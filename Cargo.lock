@@ -105,6 +105,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "genesis-bluetooth"
+version = "0.3.0"
+
+[[package]]
 name = "genesis-boot"
 version = "0.3.0"
 dependencies = [
@@ -160,6 +164,7 @@ version = "0.3.0"
 dependencies = [
  "common",
  "genesis-aml",
+ "genesis-bluetooth",
  "genesis-calc",
  "genesis-fonts",
  "genesis-gfx",

@@ -40,6 +40,7 @@ What each folder holds. Most of them are also tested on the build machine
 | `js/` | Genesis's JavaScript engine | [Browser](browser.md#how-its-built) |
 | `tls/` | TLS 1.3 and 1.2 and their cryptography, all our own | [Networking](networking.md#https) |
 | `wifi/` | Wi-Fi's hardware-free half | [Networking](networking.md#how-its-built) |
+| `bluetooth/` | Bluetooth's hardware-free half: HCI, and starting Intel's controllers | [Networking](networking.md#bluetooth) |
 | `firmware/` | Intel's Wi-Fi firmware for the AX211 (not in the repository: [`firmware/README.md`](../firmware/README.md) says where to get it) | [Networking](networking.md#how-its-built) |
 | `gpu/` | The GPU driver's hardware-free half: Intel's Gen12 graphics (registers, forcewake, the GGTT, a context image, commands, the driver's steps), tested against a simulated GPU | [Graphics](#graphics-the-gpu) |
 | `hid/` | The touchpad driver's hardware-free half: HID report descriptors, touch gestures, and finding touchpads in the ACPI tables | |
@@ -164,7 +165,8 @@ Inside `kernel/src/`:
 | `pci.rs` | Finds devices on the PCI bus |
 | `ahci.rs` | SATA disk driver (AHCI): reads and writes sectors by DMA |
 | `nvme.rs` | NVMe SSD driver: admin and I/O queues, reading and writing up to 256 KiB a command (through a list of pages; less if the drive says), one at a time |
-| `usb.rs` | USB through xHCI: finding devices (and noticing them come and go), boot-protocol keyboards and mice, USB sticks and drives (SCSI over bulk-only transport, up to 256 KiB a command), hubs (up to five deep), and phones sharing their connection (RNDIS and CDC Ethernet) |
+| `usb.rs` | USB through xHCI: finding devices (and noticing them come and go), boot-protocol keyboards and mice, USB sticks and drives (SCSI over bulk-only transport, up to 256 KiB a command), hubs (up to five deep), phones sharing their connection (RNDIS and CDC Ethernet), and Bluetooth controllers (their commands, events and data, for `bluetooth.rs`) |
+| `bluetooth.rs` | Bluetooth's first stage: `bluetooth start` asks Intel's controller what it is, sends it its firmware, starts it, gives it its configuration and reads its version |
 | `block.rs` | Block devices: disks and slices of them (partitions) |
 | `storage.rs` | The disks found, and their partitions (MBR and GPT) |
 | `fat.rs` | The FAT16/FAT32 filesystem: read, write, folders, long names, formatting. Runs of neighbouring clusters are read and written in one go, and the FAT is written a sector at a time (each sector once per change), before what depends on it. The 64 folders used last are kept as they are on the disk (up to 4 MiB), so a path's folders aren't read again for each file. `fat/stream.rs` reads a file a piece at a time (finding its clusters as reading reaches them) and writes one into new clusters that become its contents when it's finished, so the old contents stay until then |

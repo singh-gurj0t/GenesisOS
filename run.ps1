@@ -150,6 +150,11 @@ if (Test-Path "$PSScriptRoot\firmware\iwlwifi") {
     New-Item -ItemType Directory -Force "$esp\genesis\firmware" | Out-Null
     Copy-Item "$PSScriptRoot\firmware\iwlwifi\*" "$esp\genesis\firmware\"
 }
+# The same for Intel's Bluetooth firmware (`bluetooth start` reads it).
+if (Test-Path "$PSScriptRoot\firmware\ibt") {
+    New-Item -ItemType Directory -Force "$esp\genesis\firmware" | Out-Null
+    Copy-Item "$PSScriptRoot\firmware\ibt\*" "$esp\genesis\firmware\"
+}
 # The screen size the bootloader aims for.
 [System.IO.File]::WriteAllText("$esp\genesis\display.txt", $Resolution)
 # Signed for Secure Boot, where this PC has Genesis's key (made by

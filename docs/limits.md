@@ -58,6 +58,10 @@ picture.
 
 ## Networking and TLS
 
+- **Bluetooth is at its first stage**: `bluetooth start` loads the
+  firmware into Intel's USB controllers (TyP to Magnetor: the AX211's is a
+  Solar) and reads their version, untried on the real one so far; it finds
+  no devices yet, and can't pair or connect.
 - **Networking is basic.** Intel e1000 cards, Realtek RTL8111/8168 ones
   (whose driver hasn't met a real chip yet: QEMU has no such card; `net`
   shows what it says), and phones' USB tethering (tested with QEMU's RNDIS

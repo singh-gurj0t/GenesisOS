@@ -58,6 +58,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("usb", "List what's plugged into the USB ports"),
     ("touchpad", "Say how the touchpad was found (or why not)"),
     ("wifi", "Say which Wi-Fi card this PC has; 'wifi start' tries starting its firmware (AX211)"),
+    ("bluetooth", "Say which Bluetooth controller this PC has; 'bluetooth start' loads its firmware and reads its version (Intel's, on USB)"),
     ("gpu", "Say what Intel graphics this PC has, reading its registers; 'gpu blit' tries its blitter (an engine) on a test picture"),
     ("battery", "Show the battery and charger, and what the firmware's AML did (Fn keys, the power button, the lid, sleeping)"),
     ("standby", "Say how this PC sleeps; 'standby 10' sleeps now for 10 seconds, 'standby now' until the lid opens or the power button's pressed"),
@@ -455,6 +456,11 @@ fn execute(line: &str, cwd: &mut String) {
                 _ => println!("standby takes a number of seconds, or 'now'."),
             },
         },
+        "bluetooth" if rest.trim() == "start" => {
+            println!("Starting the Bluetooth controller (its firmware takes up to half a minute)...");
+            crate::bluetooth::start().iter().for_each(|line| println!("  {line}"));
+        }
+        "bluetooth" => crate::bluetooth::status().iter().for_each(|line| println!("  {line}")),
         "wifi" if rest.trim() == "start" => {
             println!("Starting the Wi-Fi card's firmware (a few seconds)...");
             crate::wifi::start().iter().for_each(|line| println!("  {line}"));

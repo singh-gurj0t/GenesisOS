@@ -22,6 +22,7 @@ with `cargo test`:
 | [`aml/`](architecture.md#aml) | `cargo test -p genesis-aml` | AML put together by hand |
 | [`gfx/`](architecture.md#gfx) | `cargo test -p genesis-gfx` | Itself: the plain Rust and the SSE2 assembly must give exactly the same pixels |
 | [`wifi/`](networking.md#how-its-built) | `cargo test -p genesis-wifi` | Python's crypto libraries, RFC 3394 and IEEE 802.11's examples, and the AX211's real files when they're in `firmware\iwlwifi` |
+| [`bluetooth/`](networking.md#bluetooth) | `cargo test -p genesis-bluetooth` | HCI's layouts, Intel's firmware format as Linux's `btintel.c` reads it, and the AX211's real files when they're in `firmware\ibt` |
 | `hid/` | `cargo test -p genesis-hid` | |
 | [`gpu/`](architecture.md#graphics-the-gpu) | `cargo test -p genesis-gpu` | A simulated Gen12 GPU: registers that sleep without forcewake, a processor cache in front of memory (so a missing flush shows), and a blitter that loads a context image and runs a ring through 4-level page tables; the layouts against i915's constants |
 | [`image/`](architecture.md#image) | `cargo test -p genesis-image` | Pillow's decoding of the same files (`image/testdata/make.py` and `make_webp.py` make them); the PNGs it writes must read back exactly, by Pillow too |

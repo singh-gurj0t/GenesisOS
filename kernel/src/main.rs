@@ -19,6 +19,7 @@ mod apic;
 mod audio;
 mod backlight;
 mod block;
+mod bluetooth;
 mod clipboard;
 mod cpu;
 mod e1000;

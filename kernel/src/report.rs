@@ -138,6 +138,9 @@ pub fn text() -> String {
     section(&mut out, "Wi-Fi");
     wifi::status().iter().for_each(|line| out.push_str(&format!("{line}\n")));
 
+    section(&mut out, "Bluetooth");
+    crate::bluetooth::status().iter().for_each(|line| out.push_str(&format!("{line}\n")));
+
     section(&mut out, "Graphics (the GPU)");
     crate::gpu::describe().iter().for_each(|line| out.push_str(&format!("{line}\n")));
 

@@ -549,7 +549,8 @@ commands:
   `js script.js` runs a file. [Browser](browser.md#the-javascript-engine)
   says what the engine has.
 - `net`, `ping`, `dns`, `fetch` and `wifi` use the network: see
-  [Networking](networking.md).
+  [Networking](networking.md). `bluetooth` names the Bluetooth controller,
+  and `bluetooth start` starts it ([Bluetooth](networking.md#bluetooth)).
 - `firewall` shows what's open and what's been turned away: see
   [Security](security.md#the-firewall).
 - `gpu` says what Intel graphics the PC has, reading the chip's registers

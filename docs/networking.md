@@ -2,6 +2,8 @@
 
 Genesis has its own TCP/IP and its own TLS, and gets online through a
 network cable, a phone's USB tethering, or (new, on Intel's AX211) Wi-Fi.
+Bluetooth, on the same card, is at its first stage
+([Bluetooth](#bluetooth)).
 [Limits](limits.md#networking-and-tls) says what's basic about it so far,
 and [the firewall](security.md#the-firewall) what it lets in.
 
@@ -105,3 +107,65 @@ PC](real-hardware.md#trying-wifi-start) has more on trying it.
 
 The passwords for saved networks are kept by the kernel's keychain
 (`keychain.rs`); [Security](security.md) says how Genesis keeps secrets.
+
+## Bluetooth
+
+Bluetooth is at its first stage: the controller is found and started,
+and nothing uses it yet. On the HP Victus it's the AX211's, a USB device
+of Intel's (8087:0033) on the laptop's internal port 10. `usb` lists it,
+and `bluetooth` names it. `bluetooth start` starts it, saying each step (in
+the hardware report too):
+
+1. asks it what it is: Intel's controllers answer with records naming
+   their chip and radio, which give the firmware file it needs
+   (`ibt-0040-0041.sfi` and `.ddc` are expected on the AX211);
+2. sends it that firmware from `genesis\firmware` (Intel's signed headers,
+   then its commands, a fragment at a time), and waits for it to say it
+   checked and took it;
+3. starts the firmware (an Intel Reset at the address the file gives),
+   and waits for it to say it's up;
+4. gives it its device configuration (the `.ddc` file);
+5. reads its Bluetooth version and its address.
+
+It hasn't met the real controller yet. Its firmware files are
+linux-firmware's ([`firmware/README.md`](../firmware/README.md) says where
+from, and their hashes); sending the firmware takes about 2,900 commands,
+some 15 seconds over USB.
+
+### The plan
+
+Each stage needs the laptop to try it on, so each is a part of its own.
+
+1. **The controller started** (this stage): found on USB, its firmware
+   loaded, its version read.
+2. **Finding devices**: the controller reset and set up (its event mask,
+   its name), then scanning: classic inquiry and Bluetooth Low Energy
+   advertisements, listing what's around (name, kind, signal).
+3. **Connections and L2CAP**: ACL links, and L2CAP's channels over them
+   (its signalling, and putting packets back together).
+4. **Pairing**: classic Secure Simple Pairing and LE Secure Connections
+   (both ECDH on P-256, which `tls/` has), with the keys kept in the
+   keychain, so paired devices come back by themselves.
+5. **Keyboards and mice**: HID over L2CAP (classic) and HID over GATT
+   (LE: ATT and GATT first), into the same paths USB keyboards and mice
+   use.
+6. **Headphones**: A2DP (AVDTP over L2CAP, with an SBC encoder) from the
+   sound mixer; later the headset profile for microphones, and LE Audio.
+7. **The Bluetooth panel**: on and off in Control Center, devices around,
+   pairing, and the paired ones.
+
+Wi-Fi and Bluetooth share the AX211's antennas; their firmwares arrange
+that between them (Wi-Fi's is told Bluetooth is there, `BT_CONFIG`).
+
+### How it's built
+
+- **`bluetooth/`** is Bluetooth's hardware-free half: HCI commands and
+  events, and putting events back together from USB's pieces (`hci`), and
+  how Intel's controllers are started: their version records, the
+  firmware file's name and how it's sent, the reset into it, and the
+  device configuration (`intel`, from Linux's `btintel.c`).
+- **The kernel's `usb.rs`** finds Bluetooth controllers (class E0/01/01)
+  and carries their commands (class requests on endpoint 0), events (the
+  interrupt endpoint) and data (the bulk ones, which in Intel's
+  bootloader also take the firmware and bring events); **`bluetooth.rs`**
+  starts the controller.
