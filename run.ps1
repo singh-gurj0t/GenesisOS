@@ -19,6 +19,10 @@
 #                          the stick) into a USB hub instead of the PC
 #   .\run.ps1 -Cpus 16     give the virtual PC 16 processor cores (4 normally)
 #   .\run.ps1 -Memory 2G   give it 2 GiB of memory (512 MiB normally; Wine wants more)
+#   .\run.ps1 -Headless -TestDisk test-data-2.img
+#                          a headless run's data disk by another name in
+#                          target (test-data.img normally): two test runs
+#                          at once, each on its own disk
 #   .\run.ps1 -CpuFeatures '+sha-ni,+ssse3,+sse4.1'
 #                          give its processor more features than the plain
 #                          64-bit one (here, SHA instructions, which password
@@ -57,6 +61,7 @@ param(
     [switch]$TamperTest,
     [int]$Cpus = 4,
     [ValidatePattern('^[0-9]+[MG]$')][string]$Memory = '512M',
+    [ValidatePattern('^test-data[A-Za-z0-9_-]*\.img$')][string]$TestDisk = 'test-data.img',
     [string]$CpuFeatures = '',
     [string]$Stick = ''
 )
@@ -202,7 +207,7 @@ if (-not (Test-Path "$targetDir\firmware\$varsName")) {
 # A second disk for the OS's own files. It keeps its contents between runs.
 # Headless (test) runs get a disk of their own, so tests never touch your
 # account or files.
-$dataName = if ($Headless) { 'test-data.img' } else { 'data.img' }
+$dataName = if ($Headless) { $TestDisk } else { 'data.img' }
 $dataDisk = "$targetDir\$dataName"
 if ($FreshDisk -or -not (Test-Path $dataDisk)) {
     $file = [System.IO.File]::Create($dataDisk)
@@ -284,7 +289,7 @@ try {
         return
     }
 
-    Remove-Item serial.log, screen.png, audio.wav, monitor.log -ErrorAction SilentlyContinue
+    Remove-Item serial.log, screen.png, audio.wav, monitor.log, until.log -ErrorAction SilentlyContinue
     # -no-reboot makes QEMU exit when the OS restarts, so `reboot` ends the run.
     # QEMU's monitor, for typing and screenshots: port 55555, or the next free
     # one while another run (from another worktree, say) has it.
@@ -322,7 +327,9 @@ try {
         foreach ($command in $Type) {
             # Special steps: @move dx dy, @wheel n, @click, @rightclick, @down, @up,
             # @key name (as QEMU names keys, e.g. pgup, alt-tab), @hold name ms
-            # (the key held down that long), @shot name, @wait seconds
+            # (the key held down that long), @shot name, @wait seconds,
+            # @until seconds text (until the serial log has a line with that text,
+            # a regular expression, or that long: then until.log says so),
             if ($command.StartsWith('@')) {
                 switch -Regex ($command) {
                     '^@move (-?\d+) (-?\d+)$' {
@@ -351,6 +358,13 @@ try {
                     '^@up$' { $writer.WriteLine('mouse_button 0') }
                     '^@shot (.+)$' { $writer.WriteLine("screendump $($Matches[1]).png -f png") }
                     '^@wait (\d+)$' { Start-Sleep -Seconds ([int]$Matches[1]) }
+                    '^@until (\d+) (.+)$' {
+                        $last = (Get-Date).AddSeconds([int]$Matches[1])
+                        $text = $Matches[2]
+                        $there = { (Test-Path serial.log) -and (Select-String -Path serial.log -Pattern $text -CaseSensitive -Quiet) }
+                        while (-not (& $there) -and (Get-Date) -lt $last -and -not $qemu.HasExited) { Start-Sleep -Seconds 1 }
+                        if (-not (& $there)) { Add-Content -Path until.log -Value "never came: $text" }
+                    }
                     '^@monitor (.+)$' {
                         # A QEMU monitor command; its reply goes to monitor.log.
                         $stream = $monitor.GetStream()

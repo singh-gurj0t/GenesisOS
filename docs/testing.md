@@ -511,12 +511,15 @@ as `target\name.png`.
 - keys: `@key name`, using QEMU's key names such as `pgup` or `alt-tab`
   (each held a tenth of a second), and `@hold name ms`, held that long
 - screenshots: `@shot name`
-- pauses: `@wait seconds`
+- pauses: `@wait seconds`, or `@until seconds text`, which goes on as soon
+  as a line of the serial log matches `text` (a regular expression), or
+  after that many seconds: `target\until.log` then says it never came
 - QEMU monitor commands: `@monitor command` (the replies go to
   `target\monitor.log`)
 
 Headless runs record the sound to `target\audio.wav`, and use a data disk
-of their own (`target\test-data.img`, made 4 GiB, as Wine needs the room;
+of their own (`target\test-data.img`, or `-TestDisk`'s name, made 4 GiB,
+as Wine needs the room;
 format it with `format sata1` at its first boot), so tests never touch
 your account or files. `-Memory 2G` gives the virtual PC 2 GiB rather than
 512 MiB (Wine's processes need more). Tests that sign in use the account in `tests/test-account.txt`, which
