@@ -234,9 +234,9 @@ extern "sysv64" fn dispatch(frame: &mut InterruptFrame) {
             cpu::disable_interrupts();
             stop_if_ended(frame);
         }
-        // A model-specific register this processor doesn't have, read
-        // through `cpu::try_read_msr`: it says so instead of stopping the
-        // kernel.
+        // A model-specific register this processor doesn't have, read or
+        // written through `cpu::try_read_msr`/`try_write_msr`: it says so
+        // instead of stopping the kernel.
         GENERAL_PROTECTION if frame.cs & 3 == 0 && cpu::msr_way_out(frame.rip).is_some() => {
             frame.rip = cpu::msr_way_out(frame.rip).unwrap_or(frame.rip);
         }
@@ -268,6 +268,9 @@ extern "sysv64" fn dispatch(frame: &mut InterruptFrame) {
             // be the first.)
             crate::linux::ring_alarms(now);
             scheduler::tick(now, frame.cs & 3 == 3);
+            // (The processor's power preference, if it changed: see
+            // `energy`. One comparison otherwise.)
+            crate::energy::processor_on_this_core();
             scheduler::on_interrupt_exit();
             stop_if_ended(frame);
         }

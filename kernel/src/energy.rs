@@ -17,7 +17,7 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU8, Ordering::SeqCst};
+use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
 
 use crate::sync::Mutex;
 use crate::{cpu, laptop, pci, scheduler};
@@ -126,10 +126,16 @@ pub fn battery_line() -> String {
 }
 
 /// Each device's power state (D0 awake, D3 asleep) and its PCI Express
-/// link's power states (ASPM) where it has a link.
+/// link's power states (ASPM) where it has a link; and what NVMe drives
+/// do by themselves.
 pub fn devices() -> Vec<String> {
     let names = ["off", "L0s", "L1", "L0s and L1"];
-    pci::devices()
+    let mut lines = Vec::new();
+    if crate::acpi::aspm_firmware_only() {
+        lines.push(String::from("(The firmware keeps link power saving to itself, as its FADT says: Genesis leaves it as set, as Linux does.)"));
+    }
+    lines.extend(crate::nvme::power_notes().into_iter().map(|note| format!("NVMe {note}.")));
+    let pci = pci::devices()
         .iter()
         .map(|d| {
             let state = d.power_state().map(|s| format!("D{s}")).unwrap_or_else(|| String::from("no power states"));
@@ -140,7 +146,9 @@ pub fn devices() -> Vec<String> {
             };
             format!("{:02x}:{:02x}.{} {:04x}:{:04x} {}: {state}{link}", d.bus, d.slot, d.function, d.vendor, d.device, d.description())
         })
-        .collect()
+        .collect::<Vec<_>>();
+    lines.extend(pci);
+    lines
 }
 
 /// `power`: the battery now, the counters over `seconds`, and the devices.
@@ -148,11 +156,110 @@ pub fn measure(seconds: u64) -> Vec<String> {
     let before = sample();
     scheduler::sleep(seconds.clamp(1, 600) * 1000);
     let after = sample();
-    let mut lines = alloc::vec![battery_line()];
+    let mut lines = alloc::vec![battery_line(), processor_line()];
     lines.extend(between(&before, &after));
     lines.push(String::from("Devices:"));
     lines.extend(devices().into_iter().map(|d| format!("  {d}")));
     lines
+}
+
+/// The processor's energy-performance bias (EPB, Linux's intel_epb) and
+/// its target ratio (PERF_CTL, as Linux's intel_pstate writes it without
+/// Speed Shift): both per logical processor, both put back as they were.
+/// Speed Shift stays off: once on, it can't be turned off until a restart.
+const ENERGY_PERF_BIAS: u32 = 0x1B0;
+const PERF_CTL: u32 = 0x199;
+const PLATFORM_INFO: u32 = 0xCE;
+/// EPB's values: Linux's "balance powersave" and "powersave".
+const BIAS_BATTERY: u64 = 8;
+const BIAS_SAVER: u64 = 15;
+
+/// What's wanted: bits 0-4 the bias plus one (0: the firmware's own), bits
+/// 8-15 the most ratio (0: as the firmware left it). Each change bumps
+/// `WANTED_TIMES`; each core applies it at its next tick.
+static WANTED: AtomicU32 = AtomicU32::new(0);
+static WANTED_TIMES: AtomicU32 = AtomicU32::new(0);
+const CORES: usize = 64;
+/// Per core: which change it last applied, and its own values before any
+/// (bit 63 set once kept).
+static APPLIED: [AtomicU32; CORES] = [const { AtomicU32::new(0) }; CORES];
+static FIRMWARE_BIAS: [AtomicU64; CORES] = [const { AtomicU64::new(0) }; CORES];
+static FIRMWARE_PERF: [AtomicU64; CORES] = [const { AtomicU64::new(0) }; CORES];
+const KEPT: u64 = 1 << 63;
+
+/// Whether this processor takes an energy-performance bias (CPUID 6, ECX
+/// bit 3).
+fn has_bias() -> bool {
+    cpu::cpuid(0).0 >= 6 && cpu::cpuid(6).2 & (1 << 3) != 0
+}
+
+/// Sets what the processor is asked for, from the battery and the battery
+/// saver: on the charger, what the firmware left (as fast as before); on
+/// battery, a bias towards saving power; with the saver, the most saving
+/// bias and no turbo (the most ratio its base one).
+pub fn processor_policy(on_battery: bool, saver: bool) {
+    let base = cpu::try_read_msr(PLATFORM_INFO).map_or(0, |info| ((info >> 8) & 0xFF) as u32);
+    let wanted = match (on_battery, saver) {
+        (_, true) => (BIAS_SAVER as u32 + 1) | base << 8,
+        (true, false) => BIAS_BATTERY as u32 + 1,
+        (false, false) => 0,
+    };
+    if WANTED.swap(wanted, SeqCst) != wanted {
+        WANTED_TIMES.fetch_add(1, SeqCst);
+    }
+}
+
+/// What the processor is asked for now, for `power`.
+pub fn processor_line() -> String {
+    let wanted = WANTED.load(Relaxed);
+    let bias = match wanted & 0x1F {
+        0 => String::from("as the firmware left it"),
+        b => format!("{} of 15", b - 1),
+    };
+    let ratio = match (wanted >> 8) & 0xFF {
+        0 => String::from("no limit"),
+        r => format!("at most {}.{} GHz (no turbo)", r / 10, r % 10),
+    };
+    format!("Processor: energy-performance bias {bias}; speed {ratio}; Speed Shift off.")
+}
+
+/// Run on each core (its timer tick): applies what `processor_policy`
+/// asked for, if it changed since this core last did. Cheap otherwise.
+pub fn processor_on_this_core() {
+    let times = WANTED_TIMES.load(Relaxed);
+    let core = scheduler::core();
+    if core >= CORES || APPLIED[core].load(Relaxed) == times {
+        return;
+    }
+    APPLIED[core].store(times, Relaxed);
+    let wanted = WANTED.load(Relaxed);
+    // This core's own values, kept the first time.
+    if FIRMWARE_BIAS[core].load(Relaxed) & KEPT == 0 {
+        FIRMWARE_BIAS[core].store(cpu::try_read_msr(ENERGY_PERF_BIAS).unwrap_or(0) | KEPT, Relaxed);
+        FIRMWARE_PERF[core].store(cpu::try_read_msr(PERF_CTL).unwrap_or(0) | KEPT, Relaxed);
+    }
+    if has_bias()
+        && let Some(now) = cpu::try_read_msr(ENERGY_PERF_BIAS)
+    {
+        let bias = match wanted & 0x1F {
+            0 => FIRMWARE_BIAS[core].load(Relaxed) & 0xF,
+            b => (b - 1) as u64,
+        };
+        cpu::try_write_msr(ENERGY_PERF_BIAS, (now & !0xF) | bias);
+    }
+    let firmware = FIRMWARE_PERF[core].load(Relaxed) & !KEPT;
+    let ratio = ((wanted >> 8) & 0xFF) as u64;
+    if firmware != 0 {
+        // The target ratio in bits 8-15; the rest as the firmware had it.
+        let value = if ratio == 0 { firmware } else { (firmware & !0xFF00) | ratio << 8 };
+        cpu::try_write_msr(PERF_CTL, value);
+    }
+}
+
+/// The charger came or went (or the battery was first read): what saves
+/// power is decided again.
+pub fn power_source_changed() {
+    processor_policy(on_battery(), false);
 }
 
 /// Whether the PC runs on its battery now (not on the charger).
@@ -216,7 +323,7 @@ static LAST: Mutex<Option<Sample>> = Mutex::new(None);
 /// package's idle states since the PC was turned on, and the devices.
 pub fn report() -> Vec<String> {
     let now = sample();
-    let mut lines = alloc::vec![battery_line()];
+    let mut lines = alloc::vec![battery_line(), processor_line()];
     if let Some(how) = discrete_graphics_state() {
         lines.push(format!("The discrete graphics: {how}"));
     }

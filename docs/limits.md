@@ -44,6 +44,15 @@ picture.
   second, so the platform may not reach its deepest state (S0ix):
   `battery` says how much of the sleep it did. USB, the disks and sound aren't put into low-power states, the
   touchpad isn't powered down (only not read), and there's no hibernation.
+- **Saving power on battery is new and untried on the laptop**, and its
+  savings are estimates until measured there (`power 60` measures).
+  Wi-Fi dozes between beacons, NVMe drives enter their low-power states
+  by themselves, the processor is biased towards saving power (its
+  energy-performance bias, not Speed Shift), and the second graphics chip
+  can be turned off (Settings, Power). Not yet: the sound card and codec
+  stay on when silent, PCI Express link power saving is left as the
+  firmware set it (the Victus's FADT says the system mustn't change it),
+  and a core's idle counters are read only on the core `power` runs on.
 - **Sound is output only**, with no microphone (laptops' microphones need
   Intel's DSP firmware) and no headphone-jack switching: speakers and
   headphones play together.

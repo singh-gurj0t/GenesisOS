@@ -6,7 +6,12 @@
 //! about itself and its first namespace (the drive's storage), make one
 //! I/O queue pair, then read and write through a 256 KiB buffer (or as
 //! much as the drive takes in one command), polling for each answer.
+//!
+//! A drive that can drop into its low-power states by itself (APST) is
+//! told when, as Linux tells it (see `genesis_power::nvme`), without the
+//! drive saving it: the next start begins as the firmware left it.
 
+use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -27,6 +32,17 @@ const DOORBELLS: u64 = 0x1000;
 const ADMIN_CREATE_SQ: u8 = 0x01;
 const ADMIN_CREATE_CQ: u8 = 0x05;
 const ADMIN_IDENTIFY: u8 = 0x06;
+const ADMIN_SET_FEATURES: u8 = 0x09;
+/// The autonomous power state transition feature.
+const FEATURE_APST: u32 = 0x0C;
+
+/// What each drive's power saving came to, for `power` and the report.
+static POWER_NOTES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// What each NVMe drive's power saving came to.
+pub fn power_notes() -> Vec<String> {
+    POWER_NOTES.lock().clone()
+}
 const IO_FLUSH: u8 = 0x00;
 const IO_WRITE: u8 = 0x01;
 const IO_READ: u8 = 0x02;
@@ -234,6 +250,7 @@ impl Nvme {
             let bytes = unsafe { core::slice::from_raw_parts(buffer.add(24), 40) };
             String::from(core::str::from_utf8(bytes).unwrap_or("NVMe drive").trim())
         };
+        let power_states = genesis_power::nvme::power_states(unsafe { core::slice::from_raw_parts(buffer, PAGE) });
         // The most one command may move (MDTS): 2^n of the smallest page
         // size it takes, or no limit for 0.
         let mdts = unsafe { *buffer.add(77) } as u32;
@@ -267,6 +284,28 @@ impl Nvme {
         command[10] = entries << 16 | 1;
         command[11] = 1 << 16 | 1; // answers on completion queue 1; contiguous
         controller.submit(false, command).ok()?;
+
+        // Its low-power states, entered by itself when idle (APST): sent in
+        // the buffer, not saved by the drive.
+        let note = match power_states {
+            None => String::from("it doesn't enter low-power states by itself (no APST)"),
+            Some(states) => {
+                let (table, deepest) = genesis_power::nvme::table(&states);
+                unsafe { core::ptr::copy_nonoverlapping(table.as_ptr(), memory::phys_to_virt(controller.buffer) as *mut u8, table.len()) };
+                let mut command = [0u32; 16];
+                command[0] = ADMIN_SET_FEATURES as u32;
+                command[6] = controller.buffer as u32;
+                command[7] = (controller.buffer >> 32) as u32;
+                command[10] = FEATURE_APST;
+                command[11] = 1; // enabled
+                match (controller.submit(false, command), deepest) {
+                    (Ok(_), Some((state, ms))) => format!("enters its low-power states by itself when idle (APST): as deep as PS{state}, after {ms} ms"),
+                    (Ok(_), None) => String::from("has no low-power state quick enough to enter by itself (APST on, unused)"),
+                    (Err(why), _) => format!("didn't take its low-power state table (APST): {why}"),
+                }
+            }
+        };
+        POWER_NOTES.lock().push(format!("{model}: {note}"));
 
         Some(Nvme { model, blocks, block_size, controller: Mutex::new(controller) })
     }

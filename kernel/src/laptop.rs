@@ -344,14 +344,22 @@ impl Laptop {
         } else {
             None
         };
-        let mut current = BATTERY.lock();
-        if *current != state {
-            if current.is_none() || state.is_none() || current.map(|c| (c.charging, c.plugged_in)) != state.map(|s| (s.charging, s.plugged_in)) {
-                note(format!("Battery now: {state:?}"));
+        let source_changed = {
+            let mut current = BATTERY.lock();
+            let changed = current.map(|c| c.plugged_in) != state.map(|s| s.plugged_in);
+            if *current != state {
+                if current.is_none() || state.is_none() || current.map(|c| (c.charging, c.plugged_in)) != state.map(|s| (s.charging, s.plugged_in)) {
+                    note(format!("Battery now: {state:?}"));
+                }
+                *current = state;
+                NEWS.store(true, Relaxed);
+                crate::gui::desktop::stir();
             }
-            *current = state;
-            NEWS.store(true, Relaxed);
-            crate::gui::desktop::stir();
+            changed
+        };
+        // On battery or the charger now: what saves power changes.
+        if source_changed {
+            crate::energy::power_source_changed();
         }
     }
 

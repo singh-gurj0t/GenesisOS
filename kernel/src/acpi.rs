@@ -76,6 +76,15 @@ pub fn low_power_s0() -> bool {
     LOW_POWER_S0.get().copied().unwrap_or(false)
 }
 
+/// Whether the FADT says the operating system mustn't turn on PCI
+/// Express link power saving (ASPM) itself (its "no ASPM" boot flag): the
+/// firmware's own setting stays, as Linux leaves it then.
+static ASPM_FIRMWARE_ONLY: Once<bool> = Once::new();
+
+pub fn aspm_firmware_only() -> bool {
+    ASPM_FIRMWARE_ONLY.get().copied().unwrap_or(false)
+}
+
 /// The ACPI tables the firmware provided, for the hardware report.
 pub fn tables() -> Vec<alloc::string::String> {
     TABLES.get().cloned().unwrap_or_default()
@@ -192,6 +201,9 @@ pub fn init(rsdp: u64) -> Result<&'static Madt, &'static str> {
                     }
                     let flags = if length >= 116 { read::<u32>(table, 112) } else { 0 };
                     LOW_POWER_S0.call_once(|| flags & (1 << 21) != 0);
+                    // IA-PC boot flags (byte 109): bit 4, no ASPM.
+                    let boot_flags = if length >= 111 { read::<u16>(table, 109) } else { 0 };
+                    ASPM_FIRMWARE_ONLY.call_once(|| boot_flags & (1 << 4) != 0);
                     EVENTS.call_once(|| Events {
                         smi_command: read::<u32>(table, 48) as u16,
                         acpi_enable: read::<u8>(table, 52),

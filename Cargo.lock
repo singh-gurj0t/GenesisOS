@@ -176,6 +176,7 @@ dependencies = [
  "genesis-hid",
  "genesis-http",
  "genesis-image",
+ "genesis-power",
  "genesis-tls",
  "genesis-wifi",
  "noto-sans-mono-bitmap",
@@ -198,6 +199,10 @@ dependencies = [
  "genesis-text",
  "genesis-tls",
 ]
+
+[[package]]
+name = "genesis-power"
+version = "0.3.0"
 
 [[package]]
 name = "genesis-svg"
