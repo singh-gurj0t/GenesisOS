@@ -26,8 +26,12 @@ name = "browser"
 version = "0.3.0"
 dependencies = [
  "genesis",
+ "genesis-audio",
+ "genesis-av1",
  "genesis-image",
+ "genesis-media",
  "genesis-text",
+ "genesis-video",
  "genesis-web",
 ]
 
@@ -188,6 +192,7 @@ version = "0.3.0"
 dependencies = [
  "genesis-fonts",
  "genesis-js",
+ "genesis-media",
  "genesis-text",
 ]
 

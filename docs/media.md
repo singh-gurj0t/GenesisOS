@@ -17,14 +17,14 @@ Sites play video one of two ways:
   connection changes).
 
 Both need the same model of the media element underneath. That model is
-`media/` (crate `genesis-media`, `no_std`, no dependencies), done and tested
-on the build machine; wiring it into Browser is phase 2.
+`media/` (crate `genesis-media`, `no_std`, no dependencies); Browser plays
+through it (phase 2).
 
 | Part | What | State |
 |---|---|---|
-| 1 | `genesis-media`: the media element's model, MSE, WebM and fragmented MP4 byte streams | **Done, tested** (on the build machine; not in Browser yet) |
-| 2 | Browser: `<video>` drawn in the page with controls and full screen, decoding on threads, the script bindings | Not started: waits for the JS engine, layout and loading work in progress |
-| 3 | YouTube's watch page, tried honestly | Not started |
+| 1 | `genesis-media`: the media element's model, MSE, WebM and fragmented MP4 byte streams | **Done, tested** on the build machine |
+| 2 | Browser: `<video>` and `<audio>` in pages, controls and full screen, decoding on threads, sound in sync, the script bindings | **Done, checked in QEMU** (see [Phase 2](#phase-2-in-browser)) |
+| 3 | YouTube's watch page, tried honestly | See [YouTube](#youtube) |
 
 ## Phase 1: `genesis-media` (done)
 
@@ -184,24 +184,80 @@ Known differences from Chrome, and gaps:
 MediaSource and lists what was buffered; `--example segment -- IN.webm DIR`
 writes DASH-style segments and the test page.
 
-## Phase 2: in Browser (next)
+## Phase 2: in Browser
 
-What's needed, in order (the detailed plan, with what it needs from the
-JavaScript engine, layout and loading work, is in the sessions' notes):
+**The script bindings** (`web/src/media.rs`): `HTMLMediaElement` (and
+`HTMLVideoElement`, `HTMLAudioElement`, `new Audio()`), `MediaSource`,
+`SourceBuffer`, `SourceBufferList`, `TimeRanges`, `MediaError`,
+`URL.createObjectURL` for a MediaSource, `canPlayType`,
+`MediaSource.isTypeSupported`, `getVideoPlaybackQuality()`, and
+`requestFullscreen()`, `document.exitFullscreen()`,
+`document.fullscreenElement` and `fullscreenchange`. Elements join the
+model when a script has their object or the tree has them, and their
+attributes (`src`, `<source>`s, `autoplay`, `loop`, `muted`, `controls`,
+`preload`) are followed as the tree changes; after each script, event or
+timer, the model's work runs and its events go to the page in order.
+Appended bytes go straight from the engine's ArrayBuffers (`appendBuffer`
+of a megabyte is a copy, not a million property reads; `fetch`'s
+`arrayBuffer()` was changed to the same). Layout gives a `<video>` its
+picture's size when CSS doesn't, and `<audio controls>` Chrome's 300 by 54
+(`<audio>` without controls shows nothing).
 
-1. **Script bindings**: `HTMLMediaElement` (and `HTMLVideoElement`,
-   `HTMLAudioElement`, `<source>`), `MediaSource`, `SourceBuffer`,
-   `SourceBufferList`, `TimeRanges`, `MediaError`,
-   `URL.createObjectURL(mediaSource)`, `canPlayType`, `isTypeSupported`,
-   `getVideoPlaybackQuality`, mapped onto `genesis-media`, its tasks
-   dispatched as events. Needs `ArrayBuffer` and typed arrays in the
-   JavaScript engine, and binary `fetch`/`XMLHttpRequest` bodies.
-2. **A player in Browser**: VP9 decoding on Genesis's threads, Opus to the
-   sound card, the picture following the sound card's clock (as the Video
-   app does), frames drawn in the video's box (`object-fit`), with controls
-   (play, the bar, time, volume, full screen) and `requestFullscreen()`.
-3. **Videos from a URL**, through streaming downloads.
-4. **YouTube's own watch page**, tried and reported honestly.
+**The player** (`programs/browser/src/player.rs`): for each media element,
+pictures are decoded (VP9 or AV1) on a thread of its own, six ahead of the
+position, from the model's track buffers (from the random access point
+before the position, in decode order); the decoders spread tiles and loop
+filtering over a pool of threads, as the Video app's do. Opus is decoded a
+little ahead (300 ms) and queued to the sound card, at the element's volume,
+and the card's clock leads the element's position (`Media::set_clock`), so
+the picture follows the sound; once a track's sound runs out, the model's
+own clock takes over. Seeks (the model counts them) start the decoders over
+from the random access point before the target, and the sound from its
+pre-roll. The picture is drawn letterboxed in the element's box, in its
+layer of the page (so what the page puts over it stays over it). With
+`controls`, Browser draws play or pause, the time, a bar with what's
+buffered and where it is, mute and full screen; clicking the picture plays
+or pauses. Full screen fills the window with the video; Esc leaves it.
+`<video src>` is fetched as it arrives, through the loader's streaming
+jobs, into the model.
+
+**Checked** on the build machine (`cargo test -p genesis-web --test
+media`): a page's script appends the test clip's segments through
+`MediaSource` and plays it to the end, with the events, states, exceptions
+and promises a script sees; `<video src>` asks for its fetch and plays what
+it's fed; autoplay with sound needs the user; full screen's events; layout's
+sizes.
+
+**Checked in QEMU** (headless, the release build, with `tests/media-server.py`
+serving the pages and media `examples/segment.rs` makes, at
+`http://10.0.2.2:8078/`):
+
+- `plain.html`, a `<video src>` (VP9 and Opus, `autoplay muted controls`):
+  plays in real time with its controls (9.5 s in: 294 pictures shown, none
+  dropped; Browser under 2% of the processor at 352x288), and ends at 20.07
+  s with its events in the HTML spec's order (`loadstart`,
+  `durationchange`, `loadedmetadata`, `loadeddata`, `canplay`, `play`,
+  `playing`, `canplaythrough`, ..., `pause`, `ended`).
+- `index.html`, an MSE page: the page's own script fetches the WebM
+  segments (`fetch().arrayBuffer()`) and appends them, video and sound in
+  two SourceBuffers; it plays to the end (duration 20.0735 s, as Chrome
+  says for these segments).
+- `sound.html`, unmuted: a click on the play control starts it (a user's
+  gesture), a click halfway along the bar seeks, and it plays to the end;
+  QEMU's recording of the sound card (`targetudio.wav`), checked with
+  `audio/examples/wavcheck.rs`, is the clip's sound sample for sample,
+  before the seek and from the seek's target (10.037 s) to the end (but
+  for one of QEMU's own 2048-sample buffer drops, which happen on a busy
+  host).
+- The controls' full-screen button fills the window with the video and its
+  controls; Esc leaves.
+
+Not there yet in Browser: only one element's sound plays at a time;
+posters aren't drawn; no captions (text tracks); full screen of an element
+that isn't a video shows the video in it, not the element's own layout;
+`<video src>` downloads front to back (seeking ahead waits for the download,
+and nothing holds it back when the buffer is full); background tabs don't
+play; keyboard controls for media (Space, arrows) aren't there.
 
 ## YouTube
 
@@ -218,3 +274,32 @@ JavaScript engine for megabytes of modern JavaScript, MSE (this crate), the
 media element, `fetch` with binary and streamed bodies, typed arrays,
 `MediaCapabilities` or `isTypeSupported` with sizes and frame rates (this
 crate answers the latter), and its bot checks passing when run as they are.
+
+**Tried, 2 Dec 2026** (QEMU, the release build, with Browser's honest user
+agent: `GenesisOS/0.3`, and `Mozilla/5.0 (Genesis OS) Browser/0.3` to
+scripts). Browser normally shows YouTube by reading its pages' data; **Alt+R**
+on a YouTube page now loads it as served, YouTube's own page and scripts
+run as a browser runs them. On `https://www.youtube.com/watch?v=jNQXAC9IVRw`:
+
+- YouTube served Genesis's Browser its whole watch page (1.4 MB of HTML, 6
+  style sheets, 10 scripts): no refusal, no "unsupported browser" page.
+- The page stays blank. Its two main scripts, the player
+  (`player_ias.vflset/.../base.js`) and the app (`ytmainappweb ...
+  kevlar_base`), aren't loaded: each is over Browser's limit of 1 MB a
+  script (`web/src/script.rs`). The smaller scripts that run stop on web
+  APIs Browser doesn't have yet: `Image`, a canvas's `getContext`, the
+  `performance` timing entries (`responseStart`), `document.initCustomEvent`,
+  and an undefined constructor's `prototype`.
+- An experiment with that limit raised to 16 MB (and scripts allowed 200
+  million steps, a page a billion): Browser ran out of memory ("memory
+  allocation of 40 bytes failed": a Genesis program may have 1 GiB) while
+  loading and running those scripts, and closed. Where the memory went isn't
+  pinned down yet; the experiment wasn't kept.
+
+So the media side is ready for what YouTube's player asks of it (MSE,
+`isTypeSupported`, the media element), but YouTube's own scripts don't get
+that far: they need Browser to run multi-megabyte scripts within its memory,
+and more of the web platform (pictures and canvases from scripts,
+performance timing, older DOM event methods, and whatever comes next once
+those run). Nothing here works around YouTube: there's nothing to report
+from YouTube's side yet, since its player never started.

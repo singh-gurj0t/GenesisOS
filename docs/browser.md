@@ -159,6 +159,36 @@ scripts.
 when there were some. A page that's only put together by scripts, which
 can't do it here, says so, instead of showing nothing.
 
+## Video and sound
+
+Pages' **`<video>` and `<audio>` play**: VP9 or AV1 pictures with Opus
+sound, in WebM or fragmented MP4, from an address (`<video src>`, or the
+first `<source>` of a type Browser plays) or fed by the page's scripts
+through **Media Source Extensions** (`MediaSource` and `SourceBuffer`,
+which is how YouTube and most big sites stream). A video is drawn in its
+box, letterboxed, in the page's layers (what the page puts over it stays
+over it); without a size from the page, it takes its picture's. Pictures
+are decoded on threads of their own, a few ahead; sound goes to the sound
+card a little ahead, and the picture follows the sound card's clock.
+
+With `controls`, Browser draws its own controls along the bottom: play
+and pause, the time, a bar (what's buffered, and where it is; click to go
+there), mute, and full screen (for videos). Click the picture to play or
+pause. **Full screen** fills the window with the video (the page's own
+button can ask too: `requestFullscreen()`); Esc leaves it.
+
+As in Chrome, media may start playing by itself (`autoplay`, or a script's
+`play()`) only if it's muted, until you've clicked or typed on the page.
+
+Scripts get the whole media element (`play()`, `pause()`, `currentTime`,
+`buffered`, `seekable`, `playbackRate`, `volume`, the events in the order
+the HTML spec gives, `getVideoPlaybackQuality()`), `MediaSource` and
+`SourceBuffer` (appending, `remove`, `timestampOffset`, append windows,
+`changeType`), `TimeRanges`, `MediaError`, `URL.createObjectURL` for a
+MediaSource, and `MediaSource.isTypeSupported`, which answers only for what
+Browser can play. [Video in web pages](media.md) says how it's built and
+tested, and what's missing.
+
 ## YouTube in Browser
 
 YouTube's pages are a script and data, so Browser reads the data: search
@@ -166,8 +196,10 @@ results, channels and playlists show as a list of videos with their
 thumbnails, channel, views, age and length, and a video's page shows its
 picture, figures, description (with its links) and what to watch next. Type
 **yt** and some words in the address bar to search YouTube
-(`yt lofi music`). Videos don't play yet: [Video in Genesis](video.md) and
-[Video in web pages](media.md) say where that work stands.
+(`yt lofi music`). **Alt+R** on a YouTube page loads it as served instead:
+YouTube's own page and scripts, as Chrome runs them (and Alt+R again goes
+back). [Video in web pages](media.md#youtube) says how far YouTube's own
+player gets.
 
 ## Keys
 
@@ -182,8 +214,8 @@ picture, figures, description (with its links) and what to watch next. Type
 | Ctrl+F | Find on the page |
 | Ctrl+D, or the star | Bookmark the page |
 | Ctrl+H | History |
-| Alt+R, or **Reader** | Reader view |
-| Esc, or **Stop** | Stop loading the page |
+| Alt+R, or **Reader** | Reader view (on YouTube: its own page as served) |
+| Esc, or **Stop** | Stop loading the page (or leave a video's full screen) |
 | Ctrl+Shift+Y | The downloads list |
 | Ctrl+J | The script console: what the page's scripts logged, and their errors |
 | Ctrl+Shift+P | How long Browser's own drawing took (in the status bar and the terminal) |
@@ -202,7 +234,8 @@ timers. [How it's built](#how-its-built) says how it runs them.
 
 ## How it's built
 
-Browser is `programs/browser`. The crates for the web, each tested on the
+Browser is `programs/browser` (its `player` decodes and draws pages'
+videos and plays their sound). The crates for the web, each tested on the
 build machine (see [Testing](testing.md#tests-on-the-build-machine)):
 
 - **`web/`**: the Browser's hardware-free half: addresses, HTTP responses,
@@ -216,7 +249,9 @@ build machine (see [Testing](testing.md#tests-on-the-build-machine)):
   requests (`fetch`, `XMLHttpRequest`, `WebSocket`, under CORS; `network`:
   kept in flight and answered later, through the event loop), the HTTP
   cache's rules (`cache`: freshness, revalidation, `Vary`, size limits),
-  WebSockets' handshake and frames (`websocket`), laying it out in lines,
+  WebSockets' handshake and frames (`websocket`), `<video>`, `<audio>`
+  and Media Source Extensions for scripts (`media`, on
+  [`genesis-media`](media.md)'s model), laying it out in lines,
   what a form sends and where, a JSON reader (without recursion, so deep
   nesting can't overflow a stack), and reading YouTube's pages from their
   data.

@@ -8,3 +8,7 @@ genesis = { path = "../../user" }
 genesis-web = { path = "../../web" }
 genesis-image = { path = "../../image" }
 genesis-text = { path = "../../text" }
+genesis-media = { path = "../../media" }
+genesis-video = { path = "../../video" }
+genesis-audio = { path = "../../audio" }
+genesis-av1 = { path = "../../av1" }
