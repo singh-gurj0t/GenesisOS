@@ -77,6 +77,10 @@ const LISTEN: u64 = 50;
 const GETSOCKNAME: u64 = 51;
 const SOCKETPAIR: u64 = 53;
 const GETSOCKOPT: u64 = 55;
+const SENDMSG: u64 = 46;
+const RECVMSG: u64 = 47;
+const GETPEERNAME: u64 = 52;
+const ACCEPT4: u64 = 288;
 const PREAD64: u64 = 17;
 const SCHED_YIELD: u64 = 24;
 const MREMAP: u64 = 25;
@@ -104,6 +108,7 @@ const ENOENT: i64 = 2;
 const EINTR: i64 = 4;
 const ECHILD: i64 = 10;
 const ECONNREFUSED: i64 = 111;
+const EADDRINUSE: i64 = 98;
 const EINPROGRESS: i64 = 115;
 const EAGAIN: i64 = 11;
 const ENOMEM: i64 = 12;
@@ -225,6 +230,7 @@ extern "C" fn start(stack: *const u64) -> ! {
     processes();
     signals();
     sockets();
+    unix_sockets();
     threads();
 
     let failed = unsafe { FAILED };
@@ -715,6 +721,7 @@ const AF_UNIX: u64 = 1;
 const AF_INET: u64 = 2;
 const SOCK_STREAM: u64 = 1;
 const SOCK_DGRAM: u64 = 2;
+const SOCK_SEQPACKET: u64 = 5;
 const SOCK_NONBLOCK: u64 = 0o4000;
 
 /// An IPv4 address and port as Linux takes them (`sockaddr_in`).
@@ -836,6 +843,207 @@ fn sockets() {
     let text = core::str::from_utf8(&text[..read.max(0) as usize]).unwrap_or("");
     let server = text.lines().find_map(|line| line.strip_prefix("nameserver ")).unwrap_or("none");
     check(server != "none", format_args!("/etc/resolv.conf names the name server: {server}"));
+}
+
+/// A Unix socket's name as Linux takes it (`sockaddr_un`), and its length:
+/// a path (a 0 after it), or an abstract name (a 0 first).
+fn unix_address(name: &[u8]) -> ([u8; 110], u64) {
+    let mut record = [0u8; 110];
+    record[0..2].copy_from_slice(&(AF_UNIX as u16).to_le_bytes());
+    record[2..2 + name.len()].copy_from_slice(name);
+    let len = 2 + name.len() as u64 + (name.first() != Some(&0)) as u64;
+    (record, len)
+}
+
+/// A file's kind and permissions (`lstat`'s st_mode).
+fn mode_of(path: &core::ffi::CStr) -> u32 {
+    let mut record = [0u8; 144];
+    if sys(LSTAT, &[path.as_ptr() as u64, record.as_mut_ptr() as u64]) != 0 {
+        return 0;
+    }
+    u32::from_le_bytes([record[24], record[25], record[26], record[27]])
+}
+
+/// Sends `data` on socket `fd` with open file `passed` (SCM_RIGHTS).
+fn send_file(fd: i64, data: &[u8], passed: i64) -> i64 {
+    let mut piece = [data.as_ptr() as u64, data.len() as u64];
+    // cmsghdr: its length, SOL_SOCKET, SCM_RIGHTS, then the descriptor.
+    let mut control = [0u64; 3];
+    control[0] = 20;
+    control[1] = 1 | 1 << 32;
+    control[2] = passed as u32 as u64;
+    let header = [0u64, 0, piece.as_mut_ptr() as u64, 1, control.as_mut_ptr() as u64, 24, 0];
+    sys(SENDMSG, &[fd as u64, header.as_ptr() as u64, 0])
+}
+
+/// Receives on socket `fd` into `buffer`: how much, the descriptor of a
+/// file passed with it (-1: none), and msg_flags.
+fn receive_file(fd: i64, buffer: &mut [u8]) -> (i64, i64, u32) {
+    let mut piece = [buffer.as_mut_ptr() as u64, buffer.len() as u64];
+    let mut control = [0u64; 4];
+    let mut header = [0u64, 0, piece.as_mut_ptr() as u64, 1, control.as_mut_ptr() as u64, 32, 0];
+    let got = sys(RECVMSG, &[fd as u64, header.as_mut_ptr() as u64, 0]);
+    let passed = if header[5] >= 20 && control[1] == 1 | 1 << 32 { control[2] as u32 as i32 as i64 } else { -1 };
+    (got, passed, header[6] as u32)
+}
+
+fn unix_sockets() {
+    // A server named by a file, and a child that connects to it.
+    let path = c"/tmp/linuxtest.sock";
+    sys(UNLINK, &[path.as_ptr() as u64]);
+    let (name, name_len) = unix_address(path.to_bytes());
+    let server = sys(SOCKET, &[AF_UNIX, SOCK_STREAM, 0]);
+    let bound = sys(BIND, &[server as u64, name.as_ptr() as u64, name_len]);
+    let listening = sys(LISTEN, &[server as u64, 4]);
+    let mode = mode_of(path);
+    let other = sys(SOCKET, &[AF_UNIX, SOCK_STREAM, 0]);
+    let taken = sys(BIND, &[other as u64, name.as_ptr() as u64, name_len]);
+    sys(CLOSE, &[other as u64]);
+    let pid = fork_with(|| {
+        let client = sys(SOCKET, &[AF_UNIX, SOCK_STREAM, 0]);
+        if sys(CONNECT, &[client as u64, name.as_ptr() as u64, name_len]) != 0 {
+            return 1;
+        }
+        let (mut peer, mut peer_len) = ([0u8; 110], 110u32);
+        sys(GETPEERNAME, &[client as u64, peer.as_mut_ptr() as u64, &raw mut peer_len as u64]);
+        if peer_len as u64 != name_len || peer[..name_len as usize] != name[..name_len as usize] {
+            return 2;
+        }
+        let message = b"hello through a socket file";
+        sys(WRITE, &[client as u64, message.as_ptr() as u64, message.len() as u64]);
+        let mut answer = [0u8; 8];
+        let got = sys(READ, &[client as u64, answer.as_mut_ptr() as u64, 8]);
+        let end = sys(READ, &[client as u64, answer.as_mut_ptr() as u64, 8]);
+        (got == 3 && &answer[..3] == b"ack" && end == 0) as u64 * 9
+    });
+    // (Not waiting for ever if the child couldn't connect.)
+    let mut asked = [server as u32 as u64 | 1 << 32];
+    let ready = sys(POLL, &[asked.as_mut_ptr() as u64, 1, 5000]);
+    let (mut from, mut from_len) = ([0u8; 110], 110u32);
+    let accepted = if ready == 1 { sys(ACCEPT, &[server as u64, from.as_mut_ptr() as u64, &raw mut from_len as u64]) } else { -1 };
+    let mut credentials = [0u32; 3];
+    let mut credentials_len = 12u32;
+    sys(GETSOCKOPT, &[accepted as u64, 1, 17, credentials.as_mut_ptr() as u64, &raw mut credentials_len as u64]);
+    let mut buffer = [0u8; 40];
+    let mut got = 0;
+    while got < 27 {
+        let read = sys(READ, &[accepted as u64, buffer[got..].as_mut_ptr() as u64, (40 - got) as u64]);
+        if read <= 0 {
+            break;
+        }
+        got += read as usize;
+    }
+    sys(WRITE, &[accepted as u64, b"ack".as_ptr() as u64, 3]);
+    sys(CLOSE, &[accepted as u64]);
+    let (_, status) = wait(pid);
+    let ok = server >= 0 && bound == 0 && listening == 0 && mode & 0o170000 == 0o140000 && taken == -EADDRINUSE;
+    check(ok, format_args!("a socket named by a file: bind makes it (mode {mode:o}), a second bind there: EADDRINUSE ({taken})"));
+    let ok = accepted >= 0 && from_len == 2 && credentials[0] as i64 == pid && &buffer[..got] == b"hello through a socket file" && status == 9 << 8;
+    check(ok, format_args!("a child connects to it by name: both ways, then the end; SO_PEERCRED names the child ({}, {status:#x})", credentials[0]));
+
+    // Closed, its file stays (refused); removed, it's gone.
+    sys(CLOSE, &[server as u64]);
+    let client = sys(SOCKET, &[AF_UNIX, SOCK_STREAM, 0]);
+    let refused = sys(CONNECT, &[client as u64, name.as_ptr() as u64, name_len]);
+    sys(UNLINK, &[path.as_ptr() as u64]);
+    let missing = sys(CONNECT, &[client as u64, name.as_ptr() as u64, name_len]);
+    sys(CLOSE, &[client as u64]);
+    check(refused == -ECONNREFUSED && missing == -ENOENT, format_args!("connect once its server closed: ECONNREFUSED ({refused}); its file removed: ENOENT ({missing})"));
+
+    // An abstract name (no file): connecting doesn't wait for accept.
+    let (name, name_len) = unix_address(b"\0linuxtest");
+    let server = sys(SOCKET, &[AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0]);
+    sys(BIND, &[server as u64, name.as_ptr() as u64, name_len]);
+    sys(LISTEN, &[server as u64, 1]);
+    let early = sys(ACCEPT, &[server as u64, 0, 0]);
+    let client = sys(SOCKET, &[AF_UNIX, SOCK_STREAM, 0]);
+    let connected = sys(CONNECT, &[client as u64, name.as_ptr() as u64, name_len]);
+    let mut asked = [server as u32 as u64 | 1 << 32];
+    let ready = sys(POLL, &[asked.as_mut_ptr() as u64, 1, 2000]);
+    let accepted = sys(ACCEPT4, &[server as u64, 0, 0, 0]);
+    sys(WRITE, &[client as u64, b"abstract".as_ptr() as u64, 8]);
+    let mut buffer = [0u8; 16];
+    let read = sys(READ, &[accepted as u64, buffer.as_mut_ptr() as u64, 16]);
+    let (mut own, mut own_len) = ([0u8; 110], 110u32);
+    sys(GETSOCKNAME, &[server as u64, own.as_mut_ptr() as u64, &raw mut own_len as u64]);
+    for fd in [server, client, accepted] {
+        sys(CLOSE, &[fd as u64]);
+    }
+    let ok = early == -EAGAIN && connected == 0 && ready == 1 && read == 8 && &buffer[..8] == b"abstract" && own_len as u64 == name_len && own[3..12] == *b"linuxtest";
+    check(ok, format_args!("an abstract name: accept says EAGAIN ({early}), connect doesn't wait ({connected}), poll sees it, then accept takes it"));
+
+    // Datagrams to a name: each whole, who sent them unnamed.
+    let path = c"/tmp/linuxtest.dgram";
+    sys(UNLINK, &[path.as_ptr() as u64]);
+    let (name, name_len) = unix_address(path.to_bytes());
+    let server = sys(SOCKET, &[AF_UNIX, SOCK_DGRAM, 0]);
+    sys(BIND, &[server as u64, name.as_ptr() as u64, name_len]);
+    let client = sys(SOCKET, &[AF_UNIX, SOCK_DGRAM, 0]);
+    sys(SENDTO, &[client as u64, b"one".as_ptr() as u64, 3, 0, name.as_ptr() as u64, name_len]);
+    sys(SENDTO, &[client as u64, b"second".as_ptr() as u64, 6, 0, name.as_ptr() as u64, name_len]);
+    let (mut buffer, mut sender, mut sender_len) = ([0u8; 16], [0u8; 110], 110u32);
+    let first = sys(RECVFROM, &[server as u64, buffer.as_mut_ptr() as u64, 16, 0, sender.as_mut_ptr() as u64, &raw mut sender_len as u64]);
+    let one = first == 3 && &buffer[..3] == b"one" && sender_len == 0;
+    // MSG_TRUNC: the whole length, though only 3 bytes fit.
+    let second = sys(RECVFROM, &[server as u64, buffer.as_mut_ptr() as u64, 3, 0x20, 0, 0]);
+    let cut = second == 6 && &buffer[..3] == b"sec";
+    let joined = sys(CONNECT, &[client as u64, name.as_ptr() as u64, name_len]);
+    sys(WRITE, &[client as u64, b"again".as_ptr() as u64, 5]);
+    let again = sys(READ, &[server as u64, buffer.as_mut_ptr() as u64, 16]);
+    sys(CLOSE, &[server as u64]);
+    let refused = sys(WRITE, &[client as u64, b"x".as_ptr() as u64, 1]);
+    sys(CLOSE, &[client as u64]);
+    sys(UNLINK, &[path.as_ptr() as u64]);
+    let ok = one && cut && joined == 0 && again == 5 && &buffer[..5] == b"again" && refused == -ECONNREFUSED;
+    check(ok, format_args!("datagrams to a name: each whole (MSG_TRUNC: {second}), connected, then refused once it's closed ({refused})"));
+
+    // An open file passed to another process (SCM_RIGHTS): the child
+    // reads the pipe its parent made.
+    let mut pair = [0i32; 2];
+    sys(SOCKETPAIR, &[AF_UNIX, SOCK_STREAM, 0, pair.as_mut_ptr() as u64]);
+    let pid = fork_with(|| {
+        sys(CLOSE, &[pair[0] as u64]);
+        let mut byte = [0u8; 4];
+        let (got, passed, _) = receive_file(pair[1] as i64, &mut byte);
+        if got != 1 || passed < 0 {
+            return 1;
+        }
+        let mut text = [0u8; 32];
+        let read = sys(READ, &[passed as u64, text.as_mut_ptr() as u64, 32]);
+        (read == 16 && &text[..16] == b"through a socket") as u64 * 7
+    });
+    sys(CLOSE, &[pair[1] as u64]);
+    let mut ends = [0i32; 2];
+    sys(PIPE, &[ends.as_mut_ptr() as u64]);
+    sys(WRITE, &[ends[1] as u64, b"through a socket".as_ptr() as u64, 16]);
+    sys(CLOSE, &[ends[1] as u64]);
+    let sent = send_file(pair[0] as i64, b"f", ends[0] as i64);
+    sys(CLOSE, &[ends[0] as u64]);
+    sys(CLOSE, &[pair[0] as u64]);
+    let (_, status) = wait(pid);
+    check(sent == 1 && status == 7 << 8, format_args!("an open file passed to a child (SCM_RIGHTS): it reads the pipe its parent made ({sent}, {:#x})", status));
+
+    // Packets, and datagrams, between a pair: each message whole; the end.
+    let mut ok = true;
+    for kind in [SOCK_SEQPACKET, SOCK_DGRAM] {
+        let mut pair = [0i32; 2];
+        ok &= sys(SOCKETPAIR, &[AF_UNIX, kind, 0, pair.as_mut_ptr() as u64]) == 0;
+        sys(WRITE, &[pair[0] as u64, b"ab".as_ptr() as u64, 2]);
+        sys(WRITE, &[pair[0] as u64, b"cde".as_ptr() as u64, 3]);
+        let mut buffer = [0u8; 16];
+        ok &= sys(READ, &[pair[1] as u64, buffer.as_mut_ptr() as u64, 16]) == 2;
+        ok &= sys(READ, &[pair[1] as u64, buffer.as_mut_ptr() as u64, 16]) == 3 && &buffer[..3] == b"cde";
+        let mut kind_is = 0u32;
+        let mut kind_len = 4u32;
+        sys(GETSOCKOPT, &[pair[1] as u64, 1, 3, &raw mut kind_is as u64, &raw mut kind_len as u64]);
+        ok &= kind_is as u64 == kind;
+        sys(CLOSE, &[pair[0] as u64]);
+        if kind == SOCK_SEQPACKET {
+            ok &= sys(READ, &[pair[1] as u64, buffer.as_mut_ptr() as u64, 16]) == 0;
+        }
+        sys(CLOSE, &[pair[1] as u64]);
+    }
+    check(ok, format_args!("socketpair of packets and of datagrams: each message whole; the end once the other closes"));
 }
 
 /// Starts a thread running `f(arg)` on the stack whose top is `stack`, as

@@ -92,6 +92,10 @@ against test vectors at every boot.
   sockets (TCP between two
   processes over the loopback, a refused connection, a connection made
   without waiting, UDP both ways, `socketpair`, `/etc/resolv.conf`),
+  sockets between programs (a server named by a file and a child
+  connecting to it, SO_PEERCRED, refused once closed and gone once
+  removed, an abstract name, datagrams each whole, an open file passed to
+  a child, pairs of packets and of datagrams),
   threads (two sharing memory, joined as `pthread_join` does, a futex
   between them, `tgkill` to one, `exit_group` from one, a process going on
   after its first thread ends, `fork` from a thread, `execve` with another
@@ -118,6 +122,9 @@ against test vectors at every boot.
   of the static BusyBox from the build machine's server on 8077 (its hash
   checked), and `apk update` then `apk add nano` from Alpine's servers
   (the downloads OK'd beforehand), then `nano` (typing, Ctrl+O, Ctrl+X).
+- Sockets between real programs: in `sh`, `syslogd -n -O
+  /tmp/messages.txt &`, `ls -l /dev/log` (an `s`), `logger -t genesis
+  hello`, `kill %1`, then `cat /tmp/messages.txt` has the messages.
 - Threads in a real program: `apk add xz` (OK'd beforehand), then
   `xz -T0 -1 -vv` compresses an 8 MB file with four threads in QEMU (its
   bigger presets need more memory than a 512 MB guest lets it use for

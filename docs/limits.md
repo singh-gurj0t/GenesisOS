@@ -228,10 +228,15 @@ picture.
   and a thread's name (`prctl`) isn't kept. Up to 128 threads run at once
   on Genesis, its own among them.
 - **The network is IPv4, TCP and UDP.** IPv6 isn't there (programs fall
-  back to IPv4), nor sockets named by files (AF_UNIX: only a connected
-  pair, `socketpair`), raw sockets (so a Linux program's `ping` doesn't
+  back to IPv4), nor raw sockets (so a Linux program's `ping` doesn't
   work; Genesis's own `ping` does), or Linux's own (netlink: `ip` and
-  `ifconfig` don't work). A port opened in the firewall for a server stays
+  `ifconfig` don't work).
+- **Sockets between programs, with two gaps.** Linux programs talk
+  through sockets named by files or abstract names (AF_UNIX) and pass
+  open files over them, but a message can't carry who sent it
+  (SCM_CREDENTIALS; SO_PEERCRED says who's at the other end), and a
+  socket sent over itself (or over one it holds) is let go of only when
+  Genesis restarts: Linux finds and frees those. A port opened in the firewall for a server stays
   open until Genesis restarts.
 - **Signals come at system calls.** A program's handler for a signal runs
   when it next makes a system call (most do, all the time); a signal that

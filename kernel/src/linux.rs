@@ -25,6 +25,7 @@ mod signals;
 mod sockets;
 mod terminal;
 mod threads;
+mod unix;
 
 pub use memory::{PROT_READ, PROT_WRITE, prot_of_segment};
 pub use paths::{find_program, program_at, seen};
@@ -960,9 +961,9 @@ fn answer(process: &Arc<Process>, state: &State, number: u64, [a1, a2, a3, a4, a
             pipes::select(process, state.slot, a1, a2, a3, a4, ms)
         }
         nr::SOCKET => sockets::socket(process, a1, a2, a3),
-        nr::SOCKETPAIR => sockets::socketpair(process, a1, a2, a4),
+        nr::SOCKETPAIR => sockets::socketpair(process, state.slot, a1, a2, a4),
         nr::BIND => sockets::bind(process, a1, a2, a3),
-        nr::LISTEN => sockets::listen(process, a1, a2),
+        nr::LISTEN => sockets::listen(process, state.slot, a1, a2),
         nr::ACCEPT => sockets::accept(process, state.slot, a1, a2, a3, 0),
         nr::ACCEPT4 => sockets::accept(process, state.slot, a1, a2, a3, a4),
         nr::CONNECT => sockets::connect(process, state.slot, a1, a2, a3),
@@ -1922,6 +1923,8 @@ fn stat_path(process: &Process, folder: i64, address: u64, buffer: u64, follow: 
             let entry = fs::stat(&path).map_err(errno)?;
             match (!follow).then(|| fs::link_target(&path, &entry)).flatten() {
                 Some(target) => stat_record(0o120777, target.len() as u64, fat_seconds(entry.modified), inode(&path), 0),
+                // A socket's file (see linux/unix.rs).
+                None if fs::socket_id(&path, &entry).is_some() => stat_record(0o140755, 0, fat_seconds(entry.modified), inode(&path), 0),
                 None => stat_record(mode_for(&path, entry.is_dir), entry.size, fat_seconds(entry.modified), inode(&path), 0),
             }
         }

@@ -186,7 +186,8 @@ Inside `kernel/src/`:
 | `linux/processes.rs` | Linux processes: their numbers, parents, groups and sessions, how each ended (for `wait4`), and the signals sent to each, in a table that a signal can be sent from anywhere into (Ctrl+C from the keyboard's interrupt) |
 | `linux/signals.rs` | What a Linux program does with each signal, which it blocks, and running its handler (a frame on its stack, which `rt_sigreturn` puts back) |
 | `linux/pipes.rs` | Pipes between Linux programs, and waiting for any of several files (`poll`, `select`) |
-| `linux/sockets.rs` | Network sockets for Linux programs over Genesis's own stack: TCP (made, or waited for: a server), UDP, connected pairs; `/etc/resolv.conf` as the network says |
+| `linux/sockets.rs` | Network sockets for Linux programs over Genesis's own stack: TCP (made, or waited for: a server), UDP; `/etc/resolv.conf` as the network says |
+| `linux/unix.rs` | Sockets between Linux programs (AF_UNIX): named by files or abstract names, or made in pairs; streams, datagrams and packets, passing open files |
 | `linux/terminal.rs` | The terminal as Linux programs see it: lines or single keys, shown or not, the keys' codes, Ctrl+C as a signal, its process group |
 | `linux/procfs.rs` | `/proc`, made up as it's read: a folder for each process, how busy the processors are |
 | `linux/threads.rs` | A Linux program's threads: each one's number, the signals it blocks and those sent to it alone, the word cleared when it ends |
@@ -414,9 +415,20 @@ Linux program:
   signal sent to the process wakes all its threads, and whichever doesn't
   block it takes it. Futexes also requeue and `WAKE_OP`; `membarrier`
   interrupts every other core.
+- **Sockets between programs** (since part 75; `linux/unix.rs`). A
+  socket's name is a file (`bind` makes it: FAT has no sockets, so it's a
+  small file marked as a link's is, holding a random number that a table
+  of named sockets is kept by; `ls -l` shows an `s`), or an abstract name
+  in that table only. What's sent waits in the receiving end's queue,
+  up to 256 KiB: a stream's bytes joined, or each message whole, with the
+  open files it passes (SCM_RIGHTS) and who sent it. A connection is
+  made at once, two queues, the server's end waiting in its listener's
+  backlog until `accept` takes it. A received file is a new descriptor
+  for the same open file, as `dup` makes. `socketpair` makes two ends
+  the same way.
 
 Tried in QEMU: `programs/linuxtest` (a Linux program of Genesis's own, made
-with no library and Linux's calls only) passes 68 checks, and BusyBox
+with no library and Linux's calls only) passes 75 checks, and BusyBox
 1.35's static build runs `ls`, `cat`, `cp`, `mv`, `rm`, `find`, `du`, `wc`,
 `sort`, `head`, `tail`, `grep`, `sed`, `awk`, `tr`, `seq`, `expr`,
 `md5sum`, `sha256sum` (the same as on the build machine), `gzip` and
@@ -435,7 +447,9 @@ a file), `less` and `top` on their own screens. Since part 73, Linux
 programs reach the network: `wget` downloads, `nslookup` looks names up,
 and `apk update` and `apk add nano` install Alpine's packages over HTTPS.
 Since part 74, they start threads: `xz -T0` compresses with one per core,
-and the file comes back the same.
+and the file comes back the same. Since part 75, they talk through
+sockets on this computer: BusyBox's `syslogd` keeps `/dev/log`, and
+`logger` writes to it.
 
 ## Floating point in apps
 

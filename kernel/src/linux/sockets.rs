@@ -1,9 +1,9 @@
 //! Network sockets for Linux programs, over Genesis's own network stack
 //! (see net/): TCP connections, made or waited for (a server), and UDP
-//! datagrams; and pairs of connected sockets (`socketpair`), made of two
-//! pipes. IPv4 only: a program asking for IPv6 is told it isn't there,
-//! and falls back to IPv4. Sockets named by files (AF_UNIX) aren't there
-//! yet, but pairs are.
+//! datagrams. IPv4 only: a program asking for IPv6 is told it isn't
+//! there, and falls back to IPv4. Sockets for programs on this computer
+//! (AF_UNIX: named by files, or pairs) are in unix.rs; the calls come here
+//! first.
 //!
 //! A server takes connections from this computer itself (127.0.0.1), and
 //! from others only on a port the user opened in the firewall (`firewall
@@ -19,9 +19,9 @@ use alloc::vec::Vec;
 
 use spin::Mutex;
 
-use super::pipes::Pipe;
 use super::signals::{self, SIGPIPE};
-use super::{EAGAIN, EBADF, EINTR, EINVAL, EPIPE, ERESTART, Errno, PipeReader, PipeWriter, errno, get, processes, put};
+use super::unix::{self, UnixSocket};
+use super::{EAGAIN, EBADF, EINTR, EINVAL, EPIPE, ERESTART, Errno, USER_ID, errno, get, processes, put};
 use crate::files::{self, OpenFile, Shared};
 use crate::net::{self, Ip, tcp};
 use crate::process::Process;
@@ -35,9 +35,12 @@ const SOCK_DGRAM: u64 = 2;
 const SOCK_NONBLOCK: u64 = 0o4000;
 const SOCK_CLOEXEC: u64 = 0o2000000;
 const MSG_PEEK: u64 = 0x2;
+const MSG_CTRUNC: u32 = 0x8;
 const MSG_TRUNC: u64 = 0x20;
 const MSG_DONTWAIT: u64 = 0x40;
 const MSG_NOSIGNAL: u64 = 0x4000;
+const MSG_CMSG_CLOEXEC: u64 = 0x4000_0000;
+const SCM_RIGHTS: u32 = 1;
 
 const EDESTADDRREQ: Errno = 89;
 const EMSGSIZE: Errno = 90;
@@ -75,9 +78,18 @@ enum State {
     /// A UDP port, and where its datagrams go and come from (if it's
     /// connected).
     Udp { port: u16, peer: Option<(Ip, u16)> },
-    /// One of a connected pair: a pipe in, a pipe out (either gone once
-    /// shut).
-    Pair { reader: Option<PipeReader>, writer: Option<PipeWriter> },
+    /// For programs on this computer (AF_UNIX): see unix.rs.
+    Unix(Arc<UnixSocket>),
+}
+
+impl Socket {
+    /// It, if it's for programs on this computer.
+    fn unix(&self) -> Option<Arc<UnixSocket>> {
+        match &*self.state.lock() {
+            State::Unix(socket) => Some(socket.clone()),
+            _ => None,
+        }
+    }
 }
 
 impl Drop for Socket {
@@ -110,9 +122,16 @@ fn socket_of(process: &Process, fd: u64) -> Result<(Arc<Socket>, bool), Errno> {
     }
 }
 
-/// `socket`: a new socket of `domain` (IPv4) and `kind` (stream: TCP,
-/// datagram: UDP).
+/// `socket`: a new socket of `domain` (IPv4: `kind` stream for TCP,
+/// datagram for UDP; or AF_UNIX).
 pub fn socket(process: &Process, domain: u64, kind: u64, protocol: u64) -> Result<u64, Errno> {
+    if domain == AF_UNIX {
+        if protocol != 0 && protocol != AF_UNIX {
+            return Err(EPROTONOSUPPORT);
+        }
+        let socket = unix::new(unix::Kind::of(kind).ok_or(EINVAL)?);
+        return add(process, State::Unix(socket), kind);
+    }
     if domain != AF_INET {
         return Err(EAFNOSUPPORT);
     }
@@ -134,20 +153,15 @@ fn add(process: &Process, state: State, flags: u64) -> Result<u64, Errno> {
     Ok(fd)
 }
 
-/// `socketpair`: two sockets connected to each other (each one's writes
-/// the other's reads), put at `address`.
-pub fn socketpair(process: &Process, domain: u64, kind: u64, address: u64) -> Result<u64, Errno> {
+/// `socketpair`: two sockets connected to each other (each one's sends
+/// the other's to receive), put at `address`.
+pub fn socketpair(process: &Process, slot: usize, domain: u64, kind: u64, address: u64) -> Result<u64, Errno> {
     if domain != AF_UNIX {
         return Err(EOPNOTSUPP);
     }
-    if kind & 0xF != SOCK_STREAM {
-        return Err(EOPNOTSUPP);
-    }
-    let (there, back) = (Pipe::new(), Pipe::new());
-    let one = State::Pair { reader: Some(PipeReader(back.clone())), writer: Some(PipeWriter(there.clone())) };
-    let other = State::Pair { reader: Some(PipeReader(there)), writer: Some(PipeWriter(back)) };
-    let first = add(process, one, kind)?;
-    let second = match add(process, other, kind) {
+    let (one, other) = unix::pair(unix::Kind::of(kind).ok_or(EINVAL)?, processes::entry(slot).pid);
+    let first = add(process, State::Unix(one), kind)?;
+    let second = match add(process, State::Unix(other), kind) {
         Ok(fd) => fd,
         Err(code) => {
             let _ = process.files.lock().take(first);
@@ -175,20 +189,37 @@ fn read_address(address: u64, len: u64) -> Result<(Ip, u16), Errno> {
     }
 }
 
-/// Puts an address and port for the program at `address`, as much as it
-/// has room for (the room at `len_at`, where the full length goes).
+/// Puts an address and port for the program at `address` (see
+/// `write_record`).
 fn write_address(address: u64, len_at: u64, (ip, port): (Ip, u16)) -> Result<(), Errno> {
-    if address == 0 || len_at == 0 {
-        return Ok(());
-    }
-    let room: u32 = get(len_at)?;
     let mut record = [0u8; 16];
     record[0..2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
     record[2..4].copy_from_slice(&port.to_be_bytes());
     record[4..8].copy_from_slice(&ip);
-    let count = (room as usize).min(16);
-    user_bytes_mut(address, count as u64).map_err(errno)?.copy_from_slice(&record[..count]);
-    put(len_at, &16u32)
+    write_record(address, len_at, &record)
+}
+
+/// Puts an address for the program at `address`, as much as it has room
+/// for (the room at `len_at`, where the full length goes).
+fn write_record(address: u64, len_at: u64, record: &[u8]) -> Result<(), Errno> {
+    if address == 0 || len_at == 0 {
+        return Ok(());
+    }
+    let room: u32 = get(len_at)?;
+    let count = (room as usize).min(record.len());
+    if count > 0 {
+        user_bytes_mut(address, count as u64).map_err(errno)?.copy_from_slice(&record[..count]);
+    }
+    put(len_at, &(record.len() as u32))
+}
+
+/// Puts who a Unix socket's message came from for the program: its name,
+/// or none (length 0).
+fn write_sender(address: u64, len_at: u64, from: &[u8]) -> Result<(), Errno> {
+    if from.is_empty() {
+        return if address != 0 && len_at != 0 { put(len_at, &0u32) } else { Ok(()) };
+    }
+    write_record(address, len_at, &unix::address_of(from))
 }
 
 /// Whether `ip` can be reached: this computer itself, or the network once
@@ -206,6 +237,9 @@ fn free_port() -> Option<u16> {
 /// uses. A UDP socket bound to a port waits for anyone's datagrams there.
 pub fn bind(process: &Process, fd: u64, address: u64, len: u64) -> Result<u64, Errno> {
     let (socket, _) = socket_of(process, fd)?;
+    if let Some(unix) = socket.unix() {
+        return unix::bind(process, &unix, address, len);
+    }
     let (_, port) = read_address(address, len)?;
     let mut state = socket.state.lock();
     match *state {
@@ -227,8 +261,11 @@ pub fn bind(process: &Process, fd: u64, address: u64, len: u64) -> Result<u64, E
 }
 
 /// `listen`: waits for connections (a server), up to `backlog` at once.
-pub fn listen(process: &Process, fd: u64, backlog: u64) -> Result<u64, Errno> {
+pub fn listen(process: &Process, slot: usize, fd: u64, backlog: u64) -> Result<u64, Errno> {
     let (socket, _) = socket_of(process, fd)?;
+    if let Some(unix) = socket.unix() {
+        return unix::listen(&unix, backlog, processes::entry(slot).pid);
+    }
     let mut state = socket.state.lock();
     match *state {
         State::New { stream: true, port } => {
@@ -250,6 +287,13 @@ pub fn listen(process: &Process, fd: u64, backlog: u64) -> Result<u64, Errno> {
 /// `address`.
 pub fn accept(process: &Process, slot: usize, fd: u64, address: u64, len_at: u64, flags: u64) -> Result<u64, Errno> {
     let (socket, nonblocking) = socket_of(process, fd)?;
+    if let Some(unix) = socket.unix() {
+        let new = unix::accept(&unix, slot, nonblocking)?;
+        let peer = unix::name(&new, true).unwrap_or_default();
+        let fd = add(process, State::Unix(new), flags)?;
+        write_record(address, len_at, &unix::address_of(&peer))?;
+        return Ok(fd);
+    }
     let State::Listening { port } = *socket.state.lock() else { return Err(EINVAL) };
     let me = scheduler::current();
     loop {
@@ -278,6 +322,9 @@ pub fn accept(process: &Process, slot: usize, fd: u64, address: u64, len_at: u64
 /// where its datagrams go and come from.
 pub fn connect(process: &Process, slot: usize, fd: u64, address: u64, len: u64) -> Result<u64, Errno> {
     let (socket, nonblocking) = socket_of(process, fd)?;
+    if let Some(unix) = socket.unix() {
+        return unix::connect(process, &unix, slot, address, len, nonblocking);
+    }
     let (ip, port) = read_address(address, len)?;
     let id = {
         let mut state = socket.state.lock();
@@ -339,11 +386,7 @@ fn send(socket: &Socket, slot: usize, data: &[u8], to: Option<(Ip, u16)>, nonblo
             drop(state);
             send_tcp(id, slot, data, nonblocking, flags)
         }
-        State::Pair { writer, .. } => {
-            let pipe = writer.as_ref().ok_or(EPIPE)?.0.clone();
-            drop(state);
-            pipe.write(data, nonblocking, slot).map(|n| n as u64)
-        }
+        State::Unix(_) => Err(EINVAL),
         State::New { stream: false, .. } | State::Udp { .. } => {
             if data.len() > MAX_DATAGRAM {
                 return Err(EMSGSIZE);
@@ -418,12 +461,6 @@ fn receive(socket: &Socket, slot: usize, buffer: &mut [u8], nonblocking: bool, f
             let (id, peer) = (*id, *peer);
             drop(state);
             receive_tcp(id, slot, buffer, nonblocking, peek).map(|n| (n, Some(peer)))
-        }
-        State::Pair { reader, .. } => {
-            let Some(reader) = reader else { return Ok((0, None)) };
-            let pipe = reader.0.clone();
-            drop(state);
-            pipe.read(buffer, nonblocking, slot).map(|n| (n, None))
         }
         State::Udp { port, peer } => {
             let (port, peer) = (*port, *peer);
@@ -505,12 +542,27 @@ fn receive_udp(port: u16, peer: Option<(Ip, u16)>, slot: usize, buffer: &mut [u8
 
 /// A socket's `read`.
 pub fn read(socket: &Socket, slot: usize, buffer: &mut [u8], nonblocking: bool) -> Result<u64, Errno> {
+    if let Some(unix) = socket.unix() {
+        // (Files passed with what's read are closed: `read` can't take them.)
+        return unix::receive(&unix, slot, buffer, nonblocking, false).map(|got| got.count as u64);
+    }
     receive(socket, slot, buffer, nonblocking, 0).map(|(n, _)| n as u64)
 }
 
 /// A socket's `write`.
 pub fn write(socket: &Socket, slot: usize, data: &[u8], nonblocking: bool) -> Result<u64, Errno> {
+    if let Some(unix) = socket.unix() {
+        return unix::send(&unix, slot, data, Vec::new(), None, nonblocking, false);
+    }
     send(socket, slot, data, None, nonblocking, 0)
+}
+
+/// The Unix socket a program names at `address` (`len` bytes), if any.
+fn unix_target(process: &Process, address: u64, len: u64) -> Result<Option<Arc<UnixSocket>>, Errno> {
+    if address == 0 || len == 0 {
+        return Ok(None);
+    }
+    unix::find(process, &unix::read_name(address, len)?).map(Some)
 }
 
 /// `sendto`: `len` bytes at `buffer` (to the address at `address`, if
@@ -519,6 +571,10 @@ pub fn write(socket: &Socket, slot: usize, data: &[u8], nonblocking: bool) -> Re
 pub fn sendto(process: &Process, slot: usize, fd: u64, buffer: u64, len: u64, flags: u64, address: u64, address_len: u64) -> Result<u64, Errno> {
     let (socket, nonblocking) = socket_of(process, fd)?;
     let data = user_bytes(buffer, len.min(1 << 20)).map_err(errno)?;
+    if let Some(unix) = socket.unix() {
+        let to = unix_target(process, address, address_len)?;
+        return unix::send(&unix, slot, data, Vec::new(), to, nonblocking || flags & MSG_DONTWAIT != 0, flags & MSG_NOSIGNAL != 0);
+    }
     let to = if address != 0 { Some(read_address(address, address_len)?) } else { None };
     send(&socket, slot, data, to, nonblocking, flags)
 }
@@ -529,6 +585,11 @@ pub fn sendto(process: &Process, slot: usize, fd: u64, buffer: u64, len: u64, fl
 pub fn recvfrom(process: &Process, slot: usize, fd: u64, buffer: u64, len: u64, flags: u64, address: u64, len_at: u64) -> Result<u64, Errno> {
     let (socket, nonblocking) = socket_of(process, fd)?;
     let buffer = user_bytes_mut(buffer, len.min(1 << 20)).map_err(errno)?;
+    if let Some(unix) = socket.unix() {
+        let got = unix::receive(&unix, slot, buffer, nonblocking || flags & MSG_DONTWAIT != 0, flags & MSG_PEEK != 0)?;
+        write_sender(address, len_at, &got.from)?;
+        return Ok(if flags & MSG_TRUNC != 0 { got.whole } else { got.count } as u64);
+    }
     let (count, from) = receive(&socket, slot, buffer, nonblocking, flags)?;
     if let Some(from) = from {
         write_address(address, len_at, from)?;
@@ -536,54 +597,156 @@ pub fn recvfrom(process: &Process, slot: usize, fd: u64, buffer: u64, len: u64, 
     Ok(count as u64)
 }
 
-/// A `msghdr`'s parts: where the address is, its length, and the pieces of
-/// memory (`iovec`s: where each is and how long).
-type Message = (u64, u64, Vec<(u64, u64)>);
+/// A `msghdr`'s parts: where the address is and its length, the pieces of
+/// memory (`iovec`s: where each is and how long), and where the control
+/// messages are and their length.
+struct Header {
+    name: u64,
+    name_len: u64,
+    pieces: Vec<(u64, u64)>,
+    control: u64,
+    control_len: u64,
+}
 
-fn message(at: u64) -> Result<Message, Errno> {
+fn message(at: u64) -> Result<Header, Errno> {
     let header: [u64; 7] = get(at)?;
-    let (name, name_len, iov, count) = (header[0], header[1] & 0xFFFF_FFFF, header[2], header[3]);
+    let (iov, count) = (header[2], header[3]);
     if count > 1024 {
         return Err(EMSGSIZE);
     }
     let pieces = (0..count).map(|i| get::<[u64; 2]>(iov + i * 16).map(|[base, len]| (base, len))).collect::<Result<Vec<_>, _>>()?;
-    Ok((name, name_len, pieces))
+    Ok(Header { name: header[0], name_len: header[1] & 0xFFFF_FFFF, pieces, control: header[4], control_len: header[5] })
 }
 
-/// `sendmsg`: the pieces, together, as one `sendto`.
+/// The open files a message's control messages pass (SCM_RIGHTS: their
+/// descriptors), for a Unix socket.
+fn passed_files(process: &Process, control: u64, len: u64) -> Result<Vec<Shared>, Errno> {
+    let mut descriptors = Vec::new();
+    let mut at = 0;
+    while control != 0 && at + 16 <= len {
+        let size: u64 = get(control + at)?;
+        let (level, kind): (u32, u32) = (get(control + at + 8)?, get(control + at + 12)?);
+        if size < 16 || at + size > len {
+            return Err(EINVAL);
+        }
+        if level == SOL_SOCKET as u32 && kind == SCM_RIGHTS {
+            let count = (size - 16) / 4;
+            if descriptors.len() as u64 + count > unix::MAX_FILES as u64 {
+                return Err(EINVAL);
+            }
+            for i in 0..count {
+                descriptors.push(get::<i32>(control + at + 16 + i * 4)?);
+            }
+        }
+        at += size.next_multiple_of(8);
+    }
+    let files = process.files.lock();
+    descriptors.into_iter().map(|fd| if fd < 0 { Err(EBADF) } else { files.get(fd as u64).map_err(|_| EBADF) }).collect()
+}
+
+/// Gives the process files passed with a message: new descriptors for
+/// them, in a control message at `control` (SCM_RIGHTS), as many as there's
+/// room for (MSG_CTRUNC in `flags` if not all: the rest are closed).
+/// Returns how much of the room it used.
+fn take_files(process: &Process, control: u64, room: u64, mut files: Vec<Shared>, close_on_exec: bool, flags: &mut u32) -> Result<u64, Errno> {
+    if files.is_empty() {
+        return Ok(0);
+    }
+    let fit = if control != 0 && room >= 16 { ((room - 16) / 4) as usize } else { 0 };
+    if fit < files.len() {
+        *flags |= MSG_CTRUNC;
+    }
+    let left_out = files.split_off(fit.min(files.len()));
+    drop(left_out);
+    if files.is_empty() {
+        return Ok(0);
+    }
+    let mut descriptors = Vec::with_capacity(files.len());
+    let mut no_room = Vec::new();
+    {
+        let mut table = process.files.lock();
+        for file in files {
+            match table.add_shared(file.clone(), 0) {
+                Ok(fd) => {
+                    table.set_close_on_exec(fd, close_on_exec);
+                    descriptors.push(fd as i32);
+                }
+                Err(_) => no_room.push(file),
+            }
+        }
+    }
+    if !no_room.is_empty() {
+        *flags |= MSG_CTRUNC;
+    }
+    drop(no_room);
+    let size = 16 + 4 * descriptors.len() as u64;
+    put(control, &size)?;
+    put(control + 8, &[SOL_SOCKET as u32, SCM_RIGHTS])?;
+    for (i, fd) in descriptors.iter().enumerate() {
+        put(control + 16 + i as u64 * 4, fd)?;
+    }
+    Ok(size.next_multiple_of(8).min(room))
+}
+
+/// `sendmsg`: the pieces, together, as one `sendto` (with the files its
+/// control messages pass, on a Unix socket).
 pub fn sendmsg(process: &Process, slot: usize, fd: u64, at: u64, flags: u64) -> Result<u64, Errno> {
     let (socket, nonblocking) = socket_of(process, fd)?;
-    let (name, name_len, pieces) = message(at)?;
+    let header = message(at)?;
     let mut data = Vec::new();
-    for (base, len) in pieces {
+    for &(base, len) in &header.pieces {
         if data.len() as u64 + len > 1 << 20 {
             return Err(EMSGSIZE);
         }
         data.extend_from_slice(user_bytes(base, len).map_err(errno)?);
     }
-    let to = if name != 0 { Some(read_address(name, name_len)?) } else { None };
+    if let Some(unix) = socket.unix() {
+        let files = passed_files(process, header.control, header.control_len)?;
+        let to = unix_target(process, header.name, header.name_len)?;
+        return unix::send(&unix, slot, &data, files, to, nonblocking || flags & MSG_DONTWAIT != 0, flags & MSG_NOSIGNAL != 0);
+    }
+    let to = if header.name != 0 { Some(read_address(header.name, header.name_len)?) } else { None };
     send(&socket, slot, &data, to, nonblocking, flags)
 }
 
-/// `recvmsg`: one `recvfrom`, spread over the pieces.
-pub fn recvmsg(process: &Process, slot: usize, fd: u64, at: u64, flags: u64) -> Result<u64, Errno> {
-    let (socket, nonblocking) = socket_of(process, fd)?;
-    let (name, _, pieces) = message(at)?;
-    let total: u64 = pieces.iter().map(|&(_, len)| len).sum::<u64>().min(1 << 20);
-    let mut buffer = vec![0u8; total as usize];
-    let (count, from) = receive(&socket, slot, &mut buffer, nonblocking, flags)?;
+/// Spreads what was received over the pieces.
+fn scatter(pieces: &[(u64, u64)], data: &[u8]) -> Result<(), Errno> {
     let mut done = 0;
-    for (base, len) in pieces {
-        let take = (len as usize).min(count.min(buffer.len()).saturating_sub(done));
+    for &(base, len) in pieces {
+        let take = (len as usize).min(data.len() - done);
         if take == 0 {
             break;
         }
-        user_bytes_mut(base, take as u64).map_err(errno)?.copy_from_slice(&buffer[done..done + take]);
+        user_bytes_mut(base, take as u64).map_err(errno)?.copy_from_slice(&data[done..done + take]);
         done += take;
     }
-    if let Some(from) = from {
+    Ok(())
+}
+
+/// `recvmsg`: one `recvfrom`, spread over the pieces (and, on a Unix
+/// socket, the files passed with it).
+pub fn recvmsg(process: &Process, slot: usize, fd: u64, at: u64, flags: u64) -> Result<u64, Errno> {
+    let (socket, nonblocking) = socket_of(process, fd)?;
+    let header = message(at)?;
+    let total: u64 = header.pieces.iter().map(|&(_, len)| len).sum::<u64>().min(1 << 20);
+    let mut buffer = vec![0u8; total as usize];
+    if let Some(unix) = socket.unix() {
+        let got = unix::receive(&unix, slot, &mut buffer, nonblocking || flags & MSG_DONTWAIT != 0, flags & MSG_PEEK != 0)?;
+        scatter(&header.pieces, &buffer[..got.count])?;
         // (msg_namelen is the second word.)
-        write_address(name, at + 8, from)?;
+        if header.name != 0 {
+            write_sender(header.name, at + 8, &got.from)?;
+        }
+        let mut out = if got.whole > got.count { MSG_TRUNC as u32 } else { 0 };
+        let used = take_files(process, header.control, header.control_len, got.files, flags & MSG_CMSG_CLOEXEC != 0, &mut out)?;
+        put(at + 40, &used)?;
+        put(at + 48, &out)?;
+        return Ok(if flags & MSG_TRUNC != 0 { got.whole } else { got.count } as u64);
+    }
+    let (count, from) = receive(&socket, slot, &mut buffer, nonblocking, flags)?;
+    scatter(&header.pieces, &buffer[..count.min(buffer.len())])?;
+    if let Some(from) = from {
+        write_address(header.name, at + 8, from)?;
     }
     // No control messages; msg_flags clear.
     put(at + 40, &0u64)?;
@@ -598,20 +761,14 @@ pub fn shutdown(process: &Process, fd: u64, how: u64) -> Result<u64, Errno> {
     if how > 2 {
         return Err(EINVAL);
     }
+    if let Some(unix) = socket.unix() {
+        return unix::shutdown(&unix, how);
+    }
     let mut state = socket.state.lock();
     match &mut *state {
         State::Tcp { id, .. } => {
             if how != 0 {
                 tcp::shut(*id);
-            }
-            Ok(0)
-        }
-        State::Pair { reader, writer } => {
-            if how != 1 {
-                *reader = None;
-            }
-            if how != 0 {
-                *writer = None;
             }
             Ok(0)
         }
@@ -622,6 +779,11 @@ pub fn shutdown(process: &Process, fd: u64, how: u64) -> Result<u64, Errno> {
 /// `getsockname` (`peer` false) and `getpeername` (true).
 pub fn name(process: &Process, fd: u64, address: u64, len_at: u64, peer: bool) -> Result<u64, Errno> {
     let (socket, _) = socket_of(process, fd)?;
+    if let Some(unix) = socket.unix() {
+        let name = unix::name(&unix, peer)?;
+        write_record(address, len_at, &unix::address_of(&name))?;
+        return Ok(0);
+    }
     let here = |to: Option<Ip>| -> Ip {
         match to {
             Some(ip) if ip[0] == 127 => [127, 0, 0, 1],
@@ -637,14 +799,6 @@ pub fn name(process: &Process, fd: u64, address: u64, len_at: u64, peer: bool) -
         },
         State::Listening { port } if !peer => Some(([0; 4], port)),
         State::New { port, .. } if !peer => Some(([0; 4], port.unwrap_or(0))),
-        State::Pair { .. } => {
-            // (A pair has no address: just its kind.)
-            if address != 0 && len_at != 0 {
-                put(address, &(AF_UNIX as u16))?;
-                put(len_at, &2u32)?;
-            }
-            return Ok(0);
-        }
         _ => None,
     };
     write_address(address, len_at, found.ok_or(ENOTCONN)?)?;
@@ -656,7 +810,11 @@ const SO_TYPE: u64 = 3;
 const SO_ERROR: u64 = 4;
 const SO_SNDBUF: u64 = 7;
 const SO_RCVBUF: u64 = 8;
+const SO_PASSCRED: u64 = 16;
+const SO_PEERCRED: u64 = 17;
 const SO_ACCEPTCONN: u64 = 30;
+const SO_PROTOCOL: u64 = 38;
+const SO_DOMAIN: u64 = 39;
 const IPPROTO_TCP: u64 = 6;
 const TCP_NODELAY: u64 = 1;
 
@@ -672,15 +830,38 @@ pub fn setsockopt(process: &Process, fd: u64, level: u64, _option: u64) -> Resul
 }
 
 /// `getsockopt`: its kind, whether a connection being made failed (and
-/// why), whether it's listening, its buffers' sizes.
+/// why), whether it's listening, its buffers' sizes, who's at the other
+/// end of a Unix socket.
 pub fn getsockopt(process: &Process, fd: u64, level: u64, option: u64, value: u64, len_at: u64) -> Result<u64, Errno> {
     let (socket, _) = socket_of(process, fd)?;
+    if (level, option) == (SOL_SOCKET, SO_PEERCRED) {
+        // `struct ucred`: the process, its user and group (none: -1).
+        let pid = socket.unix().and_then(|unix| unix::peer_pid(&unix));
+        let credentials = match pid {
+            Some(pid) => [pid, USER_ID as u32, USER_ID as u32],
+            None => [0, u32::MAX, u32::MAX],
+        };
+        let mut bytes = [0u8; 12];
+        for (to, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(credentials) {
+            *to = word.to_le_bytes();
+        }
+        write_record(value, len_at, &bytes)?;
+        return Ok(0);
+    }
     let state = socket.state.lock();
     let answer: u32 = match (level, option) {
-        (SOL_SOCKET, SO_TYPE) => match *state {
+        (SOL_SOCKET, SO_TYPE) => match &*state {
+            State::Unix(unix) => unix.kind.number(),
             State::New { stream: false, .. } | State::Udp { .. } => SOCK_DGRAM as u32,
             _ => SOCK_STREAM as u32,
         },
+        (SOL_SOCKET, SO_DOMAIN) => if matches!(*state, State::Unix(_)) { AF_UNIX as u32 } else { AF_INET as u32 },
+        (SOL_SOCKET, SO_PROTOCOL) => match &*state {
+            State::Unix(_) => 0,
+            State::New { stream: false, .. } | State::Udp { .. } => 17,
+            _ => 6,
+        },
+        (SOL_SOCKET, SO_PASSCRED) => 0,
         (SOL_SOCKET, SO_ERROR) => match *state {
             State::Tcp { id, .. } => match tcp::ready(id).status {
                 tcp::Status::Failed { refused: true } => ECONNREFUSED as u32,
@@ -689,7 +870,10 @@ pub fn getsockopt(process: &Process, fd: u64, level: u64, option: u64, value: u6
             },
             _ => 0,
         },
-        (SOL_SOCKET, SO_ACCEPTCONN) => matches!(*state, State::Listening { .. }) as u32,
+        (SOL_SOCKET, SO_ACCEPTCONN) => match &*state {
+            State::Unix(unix) => unix::is_listening(unix) as u32,
+            other => matches!(other, State::Listening { .. }) as u32,
+        },
         (SOL_SOCKET, SO_SNDBUF | SO_RCVBUF) => 256 * 1024,
         (IPPROTO_TCP, TCP_NODELAY) => 1,
         (SOL_SOCKET | IPPROTO_TCP | 0, _) => 0,
@@ -717,11 +901,7 @@ pub fn readiness(socket: &Socket) -> (bool, bool, bool) {
             }
         }
         State::Udp { port, .. } => (net::with(|net| net.udp_waiting(*port).is_some()).unwrap_or(false), true, false),
-        State::Pair { reader, writer } => {
-            let (readable, ended) = reader.as_ref().map_or((true, true), |r| r.0.readable());
-            let (writable, gone) = writer.as_ref().map_or((true, true), |w| w.0.writable());
-            (readable, writable, ended && gone)
-        }
+        State::Unix(unix) => unix::readiness(unix),
         State::New { .. } => (false, true, false),
     }
 }
@@ -735,14 +915,7 @@ pub fn watch(socket: &Socket) {
         State::Udp { port, .. } => {
             net::with(|net| net.watch_udp(*port, me));
         }
-        State::Pair { reader, writer } => {
-            if let Some(reader) = reader {
-                reader.0.watch();
-            }
-            if let Some(writer) = writer {
-                writer.0.watch();
-            }
-        }
+        State::Unix(unix) => unix::watch(unix),
         State::New { .. } => {}
     }
 }
@@ -752,7 +925,7 @@ pub fn available(socket: &Socket) -> usize {
     match &*socket.state.lock() {
         State::Tcp { id, .. } => tcp::ready(*id).available,
         State::Udp { port, .. } => net::with(|net| net.udp_waiting(*port)).flatten().unwrap_or(0),
-        State::Pair { reader: Some(reader), .. } => reader.0.available(),
+        State::Unix(unix) => unix::available(unix),
         _ => 0,
     }
 }

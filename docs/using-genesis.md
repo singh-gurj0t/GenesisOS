@@ -621,6 +621,9 @@ them, take each key as it's pressed, and draw anywhere on the screen.
 - `tar xzf archive.tar.gz` and `tar czf` (they zip and unzip through a
   pipe to another process), `ps`, `free`; programs that use several
   threads, such as `xz -T0` (one per core);
+- programs that talk through sockets: `syslogd &` keeps a log (in
+  `/var/log/messages`), and `logger hello` writes to it through
+  `/dev/log`, a socket's file (`ls -l` shows it with an `s`);
 - full-screen programs: `vi file.txt` (`i` to type, Esc, then `:wq` to save
   and leave), `less file.txt` (Space for the next page, `q` to leave),
   `top` (`q` to leave).

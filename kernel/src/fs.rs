@@ -651,11 +651,41 @@ pub fn make_link(path: &str, target: &str) -> Result<()> {
     let mut contents = Vec::from(LINK_START);
     contents.extend_from_slice(target.as_bytes());
     contents.push(0);
-    write(path, &contents)?;
+    write_marked(path, &contents)
+}
+
+/// Writes a file and marks it (a link, a socket).
+fn write_marked(path: &str, contents: &[u8]) -> Result<()> {
+    write(path, contents)?;
     let (mount, inner) = resolve_for_change(path)?;
     mount.volume.mark_system(&inner).inspect_err(|_| {
         let _ = remove(path);
     })
+}
+
+/// What a socket's file starts with: a Linux program names a socket by a
+/// file (`bind`), and others connect to it by that name. Marked as a link
+/// is, it holds this and the socket's number, by which it's found.
+const SOCKET_START: &[u8] = b"!<socket>";
+
+/// Makes the file for socket `id` at `path`.
+pub fn make_socket(path: &str, id: u64) -> Result<()> {
+    if exists(path) {
+        return Err("something with that name is already there");
+    }
+    let mut contents = Vec::from(SOCKET_START);
+    contents.extend_from_slice(&id.to_le_bytes());
+    write_marked(path, &contents)
+}
+
+/// The number of the socket whose file is at `path`, if it's one (`entry`
+/// is what `stat` says of it).
+pub fn socket_id(path: &str, entry: &Listed) -> Option<u64> {
+    if !entry.marked || entry.size != (SOCKET_START.len() + 8) as u64 {
+        return None;
+    }
+    let contents = read_prefix(path, SOCKET_START.len() + 8).ok()?;
+    Some(u64::from_le_bytes(contents.strip_prefix(SOCKET_START)?.try_into().ok()?))
 }
 
 /// Where the symbolic link at `path` points, if it's one (`entry` is what
