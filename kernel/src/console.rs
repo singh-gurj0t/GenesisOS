@@ -23,9 +23,9 @@ use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use common::boot_info;
 use common::layout::DIRECT_MAP;
-use spin::Mutex;
 
 use crate::gui::surface::{self, Color, Surface};
+use crate::sync::Mutex;
 
 // Warm graphite, like the desktop, with muted colours for status.
 pub const BACKGROUND: Color = Color(24, 23, 21);
@@ -778,7 +778,7 @@ pub fn emergency(args: fmt::Arguments) {
 /// While the terminal runs a stage of a pipe: what its thread prints,
 /// caught instead of shown (anyone else's printing, and errors in red,
 /// still show).
-static CAUGHT: spin::Mutex<Option<(usize, String)>> = spin::Mutex::new(None);
+static CAUGHT: crate::sync::Mutex<Option<(usize, String)>> = crate::sync::Mutex::new(None);
 
 /// Starts catching what this thread prints.
 pub fn catch_start() {

@@ -186,7 +186,8 @@ Inside `kernel/src/`:
 | `files.rs` | Each app's open files: keyboard, screen and files on disk, each with a lock of its own so a slow disk doesn't hold up the app's other files |
 | `memory.rs` | Physical memory manager, kernel page tables, kernel stacks. Since part 96, each frame's share count (a Linux program's pages shared with its copy after `fork`, the page cache's with every program mapping them) is an atomic in an array beside the frame bitmap, 2 bytes a frame, not a tree from the kernel heap behind one lock: once the cache kept frames shared, that lock was taken for every page freed, and the heap's every allocation took three times as long while Wine made a prefix |
 | `heap.rs` | Kernel heap, so kernel code can use `Box`, `Vec` and `String`. Big allocations (128 KiB and up: whole-screen pictures, photos, window snapshots) get pages of their own, which go straight back when freed; every few seconds long free stretches give their pages back too, so the heap doesn't stay grown |
-| `scheduler.rs` | Threads and preemptive multitasking; apps' own threads (joining, futexes); since part 93 a "thread cleanup" thread frees threads that ended unwaited-for (a core's idle thread, which did, runs only when nothing else is ready: switched away while it held a lock, such as the kernel heap's, it left every core waiting for it, and Genesis frozen) |
+| `scheduler.rs` | Threads (up to 1024, those ready or due found from bit sets rather than by looking at every thread) and preemptive multitasking; apps' own threads (joining, futexes); since part 93 a "thread cleanup" thread frees threads that ended unwaited-for (a core's idle thread, which did, runs only when nothing else is ready: switched away while it held a lock, such as the kernel heap's, it left every core waiting for it, and Genesis frozen) |
+| `sync.rs` | The kernel's locks (`Mutex`): who waits for one lets other threads run (see [Waiting for a lock](#waiting-for-a-lock)) |
 | `vectors.rs` | Each app thread's vector registers (x87, SSE, AVX), saved and loaded on every switch with XSAVE (or FXSAVE) |
 | `process.rs` | Apps: address spaces, the program loader, entering user mode, apps' blocks of memory of their own (given back to the computer when freed, forgotten only by the cores running the app), and how much memory an app may have |
 | `syscall.rs` | System calls, the only way apps can reach the kernel (a Linux program's go to `linux.rs`) |
@@ -200,6 +201,7 @@ Inside `kernel/src/`:
 | `linux/processes.rs` | Linux processes: their numbers, parents, groups and sessions, how each ended (for `wait4`), and the signals sent to each, in a table that a signal can be sent from anywhere into (Ctrl+C from the keyboard's interrupt) |
 | `linux/signals.rs` | What a Linux program does with each signal, which it blocks, and running its handler (a frame on its stack, which `rt_sigreturn` puts back) |
 | `linux/locks.rs` | Locks on files between Linux programs: a process's (`fcntl`), an opening's (F_OFD_SETLK), and `flock`'s |
+| `linux/peer.rs` | One Linux program reading and writing another's memory (`process_vm_readv`, `process_vm_writev`) |
 | `linux/pipes.rs` | Pipes between Linux programs, and waiting for any of several files (`poll`, `select`) |
 | `linux/sockets.rs` | Network sockets for Linux programs over Genesis's own stack: TCP (made, or waited for: a server), UDP; `/etc/resolv.conf` as the network says |
 | `linux/unix.rs` | Sockets between Linux programs (AF_UNIX): named by files or abstract names, or made in pairs; streams, datagrams and packets, passing open files |
@@ -299,6 +301,35 @@ could be before) was written in 2.0 s and read back in 0.2 s, using a few
 megabytes of memory; a `Vec` grown a byte at a time to 40 MiB never
 moved; 150 buffers given back under reads into them left the kernel
 running.
+
+### Waiting for a lock
+
+The kernel's locks are held for a moment, so a thread that finds one taken
+looks again until it's let go of. But a thread can lose its turn while it
+holds one. Everyone who wants that lock then spends their own turn, 20 ms,
+looking at it, and only when all have had theirs does the one who can let
+go of it run again. With a few threads that's rarely noticed. With the 150
+of Chrome for Windows it was most of what the processors did: of samples of
+where they were, 9 in 10 were in the kernel, nearly all of them in such a
+loop (or in the timer's interrupt, in the middle of one), for the heap's
+lock, the drive's or its controller's, and none in the work the locks are
+for.
+
+So two things (`sync.rs`, `scheduler.rs`):
+
+- who waits looks 64 times, a microsecond or so, then lets other threads
+  run, and looks again on its next turn (with interrupts off it only
+  looks, as no thread is switched away from then);
+- who has the heap's lock, which everything needs, isn't switched away from:
+  the core counts how many such holds there are (`Cpu::staying`), and the
+  timer's interrupt puts the switch off until the last is let go of, a
+  moment later. A thread that waits for the heap's lock may be switched
+  away from as any other.
+
+A page in Chrome took 77 seconds instead of 385 after that, and a hundred
+threads looking up a file at once do about as much in a second as one
+alone, or more, where they did an eighth of it or less (`linuxtest crowd`,
+see [Testing](testing.md)).
 
 ## System calls
 
@@ -795,6 +826,21 @@ Linux program:
   to write lets go of what it has while it waits, as Linux has it, so two
   who do don't wait for each other; and a thread that gets a lock while its
   process is ending lets go of it again.
+- **Another program's memory** (`linux/peer.rs`):
+  `process_vm_readv` and `process_vm_writev`, with which Wine's server
+  does Windows's ReadProcessMemory and WriteProcessMemory. The other
+  program's page is made there first, as if it had touched it itself, then
+  copied through the kernel's map of all memory to a page of the kernel's,
+  and from there to the caller's memory (or the other way), so neither
+  program's memory is mapped into the other. What the program couldn't
+  read or write itself isn't copied. Any Linux program may do it to any
+  other: they're all the one user's.
+- **The time of day** (`rtc.rs`) is the clock chip's, read
+  once, and counted on by the timer. Before, each call took its seconds
+  from the chip and its milliseconds from the timer, which don't change
+  together, so once a second the time stepped back by up to a second. They
+  are compared once a second, and the chip is believed if they're far
+  apart.
 - **Sandboxes, honestly refused** (since part 81). `clone` and `unshare`
   asking for namespaces answer EINVAL, as a Linux built without them
   does; `capget` says no capabilities, `capset` sets only none; and

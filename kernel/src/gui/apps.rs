@@ -712,7 +712,7 @@ struct Files {
 
 /// What was copied or cut, for pasting into another folder (or another
 /// Files window).
-static FILE_CLIPBOARD: spin::Mutex<Option<Clipped>> = spin::Mutex::new(None);
+static FILE_CLIPBOARD: crate::sync::Mutex<Option<Clipped>> = crate::sync::Mutex::new(None);
 
 #[derive(Clone)]
 struct Clipped {

@@ -35,10 +35,10 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering::{Relaxed, SeqCst}};
 
 use common::layout::PAGE_SIZE;
-use spin::Mutex;
 
 use super::{Claim, FileReader, Mount, Use, reader_on, use_key};
 use crate::memory;
+use crate::sync::Mutex;
 
 /// How much is read at a time, around the page touched: 64 KiB, an
 /// encrypted file's piece (so each piece is opened once).

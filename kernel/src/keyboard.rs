@@ -227,7 +227,7 @@ static WINDOWS_USED: AtomicBool = AtomicBool::new(false);
 /// Held while turning scancodes into keys and queuing them, by the PS/2
 /// interrupt handler and by the USB keyboard driver (which speaks the same
 /// scancodes), so the two never interleave.
-static INPUT: spin::Mutex<()> = spin::Mutex::new(());
+static INPUT: crate::sync::Mutex<()> = crate::sync::Mutex::new(());
 
 /// Scancodes from another keyboard (USB): handled exactly as if the PS/2
 /// keyboard had sent them.

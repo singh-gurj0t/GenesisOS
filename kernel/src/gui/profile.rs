@@ -7,9 +7,8 @@
 use alloc::string::String;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use spin::Mutex;
-
 use crate::cpu;
+use crate::sync::Mutex;
 
 /// Apps opened since last asked: their names, and how long from being
 /// asked for to their window being on screen, in cycles.

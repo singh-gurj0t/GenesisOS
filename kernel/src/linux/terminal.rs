@@ -19,8 +19,7 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::SeqCst};
 
-use spin::Mutex;
-
+use crate::sync::Mutex;
 use super::processes::{self, Target};
 use super::signals::{self, SIGINT, SIGQUIT, SIGTSTP, SIGWINCH};
 use super::{EAGAIN, EINVAL, ENOTTY, EPERM, ERESTART, Errno, get, put};

@@ -21,10 +21,9 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering, fence};
 
-use spin::Mutex;
-
 use crate::block::{self, BlockDevice, SECTOR_SIZE};
 use crate::net::Link;
+use crate::sync::Mutex;
 use crate::{console, fs, interrupts, keyboard, memory, mouse, net, pci, scheduler, storage};
 
 // Capability, operational and runtime registers.

@@ -19,8 +19,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use spin::Mutex;
-
+use crate::sync::Mutex;
 use super::signals::{self, SIGPIPE};
 use super::{EACCES, EAGAIN, EINTR, EINVAL, EPIPE, ERESTART, Errno, errno, paths, processes};
 use crate::files::Shared;

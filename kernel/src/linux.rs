@@ -21,6 +21,7 @@ mod locks;
 mod memfd;
 mod memory;
 mod paths;
+mod peer;
 mod pipes;
 mod processes;
 mod pty;
@@ -60,11 +61,11 @@ use alloc::format;
 use alloc::sync::Arc;
 
 use common::elf::Elf;
-use spin::Mutex;
 
 use crate::files::{self, OpenFile, Shared};
 use crate::process::{self, Process};
 use crate::scheduler::ThreadId;
+use crate::sync::Mutex;
 use crate::syscall::{Registers, check_user_memory};
 use crate::memory as ram;
 use crate::{console, cpu, fs, interrupts, random, rtc, scheduler, usercopy};
@@ -887,6 +888,8 @@ mod nr {
     pub const DUP3: u64 = 292;
     pub const PIPE2: u64 = 293;
     pub const PRLIMIT64: u64 = 302;
+    pub const PROCESS_VM_READV: u64 = 310;
+    pub const PROCESS_VM_WRITEV: u64 = 311;
     pub const RENAMEAT2: u64 = 316;
     pub const GETRANDOM: u64 = 318;
     pub const MEMBARRIER: u64 = 324;
@@ -963,6 +966,8 @@ fn answer(process: &Arc<Process>, state: &State, number: u64, [a1, a2, a3, a4, a
         }
         // setxattr, lsetxattr ... fremovexattr
         188..=199 => xattr::call(process, number, a1, a2, a3, a4, a5),
+        nr::PROCESS_VM_READV => peer::copy(a1, (a2, a3), (a4, a5), a6, false),
+        nr::PROCESS_VM_WRITEV => peer::copy(a1, (a2, a3), (a4, a5), a6, true),
         // One priority for all (`nice` 0, as Linux says it: 20 - nice).
         nr::GETPRIORITY => Ok(20),
         nr::SETPRIORITY => Ok(0),
@@ -1341,7 +1346,7 @@ fn answer(process: &Arc<Process>, state: &State, number: u64, [a1, a2, a3, a4, a
         nr::MEMBARRIER => membarrier(a1),
 
         nr::TIME => {
-            let now = rtc::now().seconds();
+            let now = realtime().0;
             if a1 != 0 {
                 put(a1, &now)?;
             }
@@ -3117,8 +3122,8 @@ fn fcntl(process: &Process, descriptor: u64, command: u64, argument: u64) -> Res
 
 /// The time now by the PC's clock, as seconds and nanoseconds since 1970.
 fn realtime() -> (u64, u64) {
-    let ms = interrupts::ticks() * 1000 / interrupts::TIMER_HZ;
-    (rtc::now().seconds(), (ms % 1000) * 1_000_000)
+    let ms = rtc::milliseconds();
+    (ms / 1000, (ms % 1000) * 1_000_000)
 }
 
 fn clock(which: u64) -> Result<(u64, u64), Errno> {

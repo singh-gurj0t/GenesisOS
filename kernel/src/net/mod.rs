@@ -34,11 +34,10 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use spin::Mutex;
-
 use crate::e1000::{self, E1000};
 use crate::rtl8168::{self, Rtl8168};
 use crate::scheduler::ThreadId;
+use crate::sync::Mutex;
 use crate::{console, interrupts, pci, scheduler};
 
 pub type Ip = [u8; 4];

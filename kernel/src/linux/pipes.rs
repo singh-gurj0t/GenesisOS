@@ -11,8 +11,7 @@ use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use spin::Mutex;
-
+use crate::sync::Mutex;
 use super::signals::{self, SIGPIPE};
 use super::{EAGAIN, EBADF, EFAULT, EINTR, EINVAL, EPIPE, ERESTART, Errno, get, processes, put, terminal};
 use crate::files::{OpenFile, Shared};

@@ -27,6 +27,10 @@ mod block;
 mod fat;
 mod before;
 
+/// The kernel's locks (there, who waits lets other threads run).
+mod sync {
+    pub use spin::Mutex;
+}
 /// The clock, for files' dates (fat.rs asks it when it writes).
 mod rtc {
     pub struct DateTime {

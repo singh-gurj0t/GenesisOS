@@ -664,7 +664,7 @@ fn process_call(process: &Arc<Process>, number: u64, [a1, a2, a3, a4, a5]: [u64;
 /// copies as many as fit when `partial`, otherwise none.
 /// A fetched response too big for the program's buffer, kept for its next
 /// call: whose (the process), which address, and the response.
-static OVERSIZED: spin::Mutex<Option<(usize, String, alloc::vec::Vec<u8>)>> = spin::Mutex::new(None);
+static OVERSIZED: crate::sync::Mutex<Option<(usize, String, alloc::vec::Vec<u8>)>> = crate::sync::Mutex::new(None);
 
 fn copy_out(bytes: &[u8], address: u64, capacity: u64, partial: bool) -> Result<u64> {
     if bytes.len() as u64 <= capacity || partial {

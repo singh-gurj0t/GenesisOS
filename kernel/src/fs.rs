@@ -8,9 +8,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
-use spin::Mutex;
-
 use crate::fat::{self, Entry, Kind, Volume};
+use crate::sync::Mutex;
 use crate::{storage, vault};
 
 pub mod cache;
@@ -297,7 +296,7 @@ pub struct Gate {
 
 impl Gate {
     /// Waits for it asleep: whoever has it may be copying a big file.
-    fn pass(&self) -> spin::MutexGuard<'_, ()> {
+    fn pass(&self) -> crate::sync::MutexGuard<'_, ()> {
         loop {
             match self.busy.try_lock() {
                 Some(held) => return held,
@@ -1605,7 +1604,7 @@ pub struct Kept {
     mount: Arc<Mount>,
     /// The companion's path on the drive.
     inner: String,
-    _still: spin::MutexGuard<'static, ()>,
+    _still: crate::sync::MutexGuard<'static, ()>,
 }
 
 /// What's kept with the file or folder that's where `place` says, asked

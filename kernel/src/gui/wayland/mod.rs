@@ -53,8 +53,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use spin::Mutex;
-
+use crate::sync::Mutex;
 use self::window::{Happened, WaylandWindow, Window, state};
 use self::wire::{Args, Bad, Event};
 use super::apps::{NewWindow, Request};

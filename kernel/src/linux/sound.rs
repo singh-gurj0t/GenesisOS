@@ -20,8 +20,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-use spin::Mutex;
-
+use crate::sync::Mutex;
 use super::memfd::SharedMemory;
 use super::pipes::Waiting;
 use super::{EAGAIN, EBUSY, EFAULT, EINTR, EINVAL, ENOENT, ENOMEM, ENOSYS, ENOTTY, EPIPE, ERESTART, Errno, get, put, signals};

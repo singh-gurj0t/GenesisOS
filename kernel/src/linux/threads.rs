@@ -34,7 +34,7 @@ pub struct Thread {
     /// Every register to go back to the program with, by `iretq` (after
     /// `rt_sigreturn`, which `sysret` couldn't give back RCX and R11 for):
     /// in `crate::process::drop_to_user`'s order.
-    pub full_return: spin::Mutex<Option<[u64; 20]>>,
+    pub full_return: crate::sync::Mutex<Option<[u64; 20]>>,
 }
 
 pub static THREADS: [Thread; MAX_THREADS] = [const {
@@ -49,7 +49,7 @@ pub static THREADS: [Thread; MAX_THREADS] = [const {
         must_end: AtomicBool::new(false),
         alt_stack: AtomicU64::new(0),
         alt_size: AtomicU64::new(0),
-        full_return: spin::Mutex::new(None),
+        full_return: crate::sync::Mutex::new(None),
     }
 }; MAX_THREADS];
 

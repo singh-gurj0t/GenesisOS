@@ -18,9 +18,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::SeqCst};
 
-use spin::Mutex;
-
 use crate::fs;
+use crate::sync::Mutex;
 
 pub type Result<T> = core::result::Result<T, &'static str>;
 
@@ -974,7 +973,7 @@ pub const ADDS: u32 = 0o2000;
 impl Cell {
     /// The open file, for one thread at a time, as it is now (see
     /// `OpenFile::catch_up`).
-    pub fn lock(&self) -> spin::MutexGuard<'_, OpenFile> {
+    pub fn lock(&self) -> crate::sync::MutexGuard<'_, OpenFile> {
         let mut file = self.0.lock();
         file.catch_up();
         file

@@ -24,8 +24,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use spin::Mutex;
-
+use crate::sync::Mutex;
 use super::apps::{Action, App, NewWindow};
 use super::icons::Icon;
 use super::surface::{self, Surface};

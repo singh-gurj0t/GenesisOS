@@ -24,9 +24,9 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use genesis_hid::acpi as hints;
 use genesis_hid::report::Descriptor;
 use genesis_hid::touchpad::{Frames, Gestures, InputMode, Mouse, Precision};
-use spin::Mutex;
 
 use crate::i2c::{self, Controller};
+use crate::sync::Mutex;
 use crate::{acpi, console, interrupts, mouse, pci, scheduler};
 
 // HID-over-I2C commands.

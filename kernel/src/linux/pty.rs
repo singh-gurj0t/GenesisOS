@@ -19,8 +19,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use spin::Mutex;
-
+use crate::sync::Mutex;
 use super::processes::{self, Target};
 use super::signals::{self, SIGINT, SIGQUIT, SIGTSTP, SIGWINCH};
 use super::terminal::{COOKED, ECHO, ECHOCTL, ECHONL, ICANON, ICRNL, IEXTEN, IGNCR, INLCR, ISIG, ONLCR, OPOST, Termios, VEOF, VEOL, VEOL2, VERASE, VINTR, VKILL, VMIN, VQUIT, VSUSP, VTIME, VWERASE};

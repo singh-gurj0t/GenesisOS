@@ -60,6 +60,7 @@ mod shell;
 mod sleep;
 mod smp;
 mod storage;
+mod sync;
 mod syscall;
 mod touchpad;
 mod usb;

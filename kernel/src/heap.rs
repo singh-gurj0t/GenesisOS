@@ -24,9 +24,9 @@
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr::null_mut;
 
-use spin::Mutex;
-
 use crate::memory::{self, HEAP_START, PAGE_SIZE};
+use crate::scheduler;
+use crate::sync::{Mutex, MutexGuard};
 
 /// Every block's address and size is a multiple of this, so even the
 /// smallest free block has room for its header.
@@ -63,6 +63,41 @@ unsafe impl Send for Heap {}
 
 struct KernelHeap(Mutex<Heap>);
 
+/// The heap, locked: whoever has it isn't switched away, as everyone else
+/// needs it all the time.
+struct Locked<'a> {
+    /// (Only `None` while it's dropped: it's let go of first.)
+    heap: Option<MutexGuard<'a, Heap>>,
+}
+
+impl KernelHeap {
+    fn lock(&self) -> Locked<'_> {
+        scheduler::stay();
+        Locked { heap: Some(self.0.lock()) }
+    }
+}
+
+impl core::ops::Deref for Locked<'_> {
+    type Target = Heap;
+
+    fn deref(&self) -> &Heap {
+        self.heap.as_ref().expect("the heap was let go of")
+    }
+}
+
+impl core::ops::DerefMut for Locked<'_> {
+    fn deref_mut(&mut self) -> &mut Heap {
+        self.heap.as_mut().expect("the heap was let go of")
+    }
+}
+
+impl Drop for Locked<'_> {
+    fn drop(&mut self) {
+        drop(self.heap.take());
+        scheduler::leave();
+    }
+}
+
 #[global_allocator]
 static HEAP: KernelHeap = KernelHeap(Mutex::new(Heap { first: null_mut(), mapped: 0, used: 0, released: 0 }));
 
@@ -75,22 +110,22 @@ pub struct Stats {
 
 /// Maps the heap's first pages. Call after switching to our page tables.
 pub fn init() {
-    assert!(unsafe { HEAP.0.lock().grow(INITIAL_SIZE) }, "no memory for the kernel heap");
+    assert!(unsafe { HEAP.lock().grow(INITIAL_SIZE) }, "no memory for the kernel heap");
 }
 
 pub fn stats() -> Stats {
-    let heap = HEAP.0.lock();
+    let heap = HEAP.lock();
     let large = LARGE_BYTES.load(core::sync::atomic::Ordering::Relaxed);
     Stats { mapped: heap.mapped - heap.released + large, used: heap.used + large }
 }
 
 /// Starts giving long free stretches' pages back every few seconds.
 pub fn start_trimming() {
-    if let Some(thread) = crate::scheduler::spawn("heap trimming", |_| loop {
-        crate::scheduler::sleep(5_000);
+    if let Some(thread) = scheduler::spawn("heap trimming", |_| loop {
+        scheduler::sleep(5_000);
         trim();
     }, 0) {
-        crate::scheduler::detach(thread);
+        scheduler::detach(thread);
     }
 }
 
@@ -101,7 +136,7 @@ pub fn trim() {
     let mut taken = [(0usize, 0usize); 8];
     let mut count = 0;
     {
-        let mut heap = HEAP.0.lock();
+        let mut heap = HEAP.lock();
         let mut link: *mut *mut FreeBlock = &raw mut heap.first;
         unsafe {
             while !(*link).is_null() && count < taken.len() {
@@ -138,7 +173,7 @@ pub fn trim() {
             released += n * PAGE;
         }
     }
-    let mut heap = HEAP.0.lock();
+    let mut heap = HEAP.lock();
     heap.released += released;
     for &(start, size) in &taken[..count] {
         unsafe { heap.insert(start, size | HOLES) };
@@ -183,7 +218,7 @@ unsafe impl GlobalAlloc for KernelHeap {
             }
             // No run of free pages that long: from the heap, then.
         }
-        let mut heap = self.0.lock();
+        let mut heap = self.lock();
         let size = block_size(layout);
         let align = layout.align().max(BLOCK_ALIGN);
         let mut shrunk = false;
@@ -199,7 +234,7 @@ unsafe impl GlobalAlloc for KernelHeap {
                 drop(heap);
                 crate::fs::cache::shrink(((size + align) / PAGE) as u64 + 1);
                 shrunk = true;
-                heap = self.0.lock();
+                heap = self.lock();
             }
         }
     }
@@ -212,7 +247,7 @@ unsafe impl GlobalAlloc for KernelHeap {
             LARGE_BYTES.fetch_sub((pages * PAGE_SIZE) as usize, core::sync::atomic::Ordering::Relaxed);
             return;
         }
-        let mut heap = self.0.lock();
+        let mut heap = self.lock();
         let size = block_size(layout);
         heap.used -= size;
         unsafe { heap.insert(ptr as usize, size) };

@@ -356,6 +356,13 @@ pub fn without_interrupts<R>(f: impl FnOnce() -> R) -> R {
     result
 }
 
+/// Whether this core takes interrupts now.
+pub fn interrupts_enabled() -> bool {
+    let flags: u64;
+    unsafe { asm!("pushfq", "pop {}", out(reg) flags, options(nomem, preserves_flags)) };
+    flags & INTERRUPTS_ENABLED != 0
+}
+
 const INTERRUPTS_ENABLED: u64 = 1 << 9;
 
 /// Restarts the computer.

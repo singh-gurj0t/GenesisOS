@@ -9,8 +9,8 @@ use common::boot_info::{BootInfo, MemoryKind};
 use common::layout::{KERNEL_STACKS, THREAD_STACKS};
 pub use common::layout::{DIRECT_MAP, HEAP_START, PAGE_SIZE, SCRATCH_PAGE};
 use common::paging::{self, FrameSource, PRESENT, WRITABLE};
-use spin::Mutex;
 
+use crate::sync::Mutex;
 use crate::{apic, cpu, interrupts, smp};
 
 /// RAM below 1 MiB stays reserved: starting more CPU cores will need it.
@@ -210,7 +210,9 @@ pub fn init(boot_info: &BootInfo) {
 const THREAD_STACK_SIZE: u64 = 64 * 1024;
 /// Each thread stack's slot: a guard page, the stack, and spare room.
 const STACK_SLOT: u64 = 128 * 1024;
-const STACK_SLOTS: usize = 256;
+/// (A few more than there may be threads: one that has ended keeps its
+/// stack until it's freed.)
+const STACK_SLOTS: usize = crate::scheduler::MAX_THREADS + 64;
 
 /// Which thread stack slots are taken, one bit each.
 static USED_STACK_SLOTS: Mutex<[u64; STACK_SLOTS / 64]> = Mutex::new([0; STACK_SLOTS / 64]);

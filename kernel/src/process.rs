@@ -18,7 +18,7 @@ use common::boot_info::Module;
 use common::elf::{Elf, PF_EXECUTE, PF_WRITE};
 use common::layout::{PAGE_SIZE, USER_END};
 use common::paging::{self, ADDRESS, BORROWED, COPY_ON_WRITE, NO_EXECUTE, PRESENT, SHARED, USER, WRITABLE};
-use spin::{Mutex, Once};
+use spin::Once;
 
 use crate::files::FileTable;
 use crate::fs::cache::Mapped;
@@ -27,6 +27,7 @@ use crate::linux::InitialArea;
 use crate::gui::client::{self, AppWindow};
 use crate::memory::{self, KernelFrames};
 use crate::scheduler::{self, ThreadId};
+use crate::sync::Mutex;
 use crate::syscall::Registers;
 use crate::vectors::VectorState;
 
@@ -551,6 +552,32 @@ impl Process {
             memory::release_frame(frame);
         }
         memory::flush_program(tables, page, 1);
+        true
+    }
+
+    /// Copies `bytes` from the program's memory at `address` (or there, if
+    /// `write`), for another program: all in one page. Through the kernel's
+    /// own map of all memory, so it doesn't matter whose memory the caller
+    /// sees. Returns whether the page was there, and the program's to read
+    /// (or write).
+    pub(crate) fn linux_copy(&self, address: u64, bytes: &mut [u8], write: bool) -> bool {
+        debug_assert!(address % PAGE_SIZE + bytes.len() as u64 <= PAGE_SIZE);
+        // (Held, so the page can't go meanwhile, or be shared by `fork`.)
+        let space = self.memory.lock();
+        let Some((place, flags)) = paging::lookup(&KernelFrames, space.tables, address) else { return false };
+        if flags & USER == 0 || (write && flags & WRITABLE == 0) {
+            return false;
+        }
+        let there = memory::phys_to_virt(place) as *mut u8;
+        // (The program may be using it at the same moment, as it may its
+        // own from two threads: it's copied as it's found.)
+        unsafe {
+            if write {
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), there, bytes.len());
+            } else {
+                core::ptr::copy_nonoverlapping(there, bytes.as_mut_ptr(), bytes.len());
+            }
+        }
         true
     }
 

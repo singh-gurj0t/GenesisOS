@@ -13,9 +13,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use spin::Mutex;
-
 use crate::block::{BlockDevice, SECTOR_SIZE};
+use crate::sync::Mutex;
 
 // (Said where it is for tests/fat-rename, which takes this file by its path.)
 #[path = "fat/stream.rs"]

@@ -28,9 +28,9 @@ use genesis_wifi::ieee80211::{self, Address, Cipher, Network, Security};
 use genesis_wifi::regulatory::{self, Rules};
 use genesis_wifi::{scan, setup, tx};
 use genesis_wifi::transport::{self, NOTIFICATION, Received};
-use spin::Mutex;
 
 use crate::memory::{self, PAGE_SIZE};
+use crate::sync::Mutex;
 
 mod join;
 pub use join::Joined;

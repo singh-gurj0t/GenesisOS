@@ -255,7 +255,7 @@ picture.
   program while others are running (`execve` from another says EAGAIN),
   a thread's name (`prctl`) isn't kept, and mutexes can't pass a
   waiting thread's priority on (priority-inheriting futexes say they're
-  not supported). Up to 128 threads run at once
+  not supported). Up to 1024 threads run at once
   on Genesis, its own among them.
 - **The network is IPv4, TCP and UDP.** IPv6 isn't there (programs fall
   back to IPv4), nor raw sockets (so a Linux program's `ping` doesn't
@@ -347,6 +347,54 @@ picture.
   interval 1, which Wine's OpenGL uses unless a program asks otherwise)
   come at the desktop's pace, which in QEMU follows the guest's slow
   clock (13 to 122 a second in two runs).
+- **Chrome for Windows: its window works, but it isn't for use.** Tried with
+  Google's Chrome for Testing 159 (64-bit, no installer) under Wine, in
+  QEMU with 4 processors and 2 GB, drawing without a GPU:
+  - `chrome.exe --version` ends well after about 8 seconds;
+  - all in one process (`--single-process`), it fetches a page from a
+    server, runs its script and prints what came of it (`--dump-dom`) in 77
+    seconds, makes a right picture of it (`--screenshot`) in 97, and opens
+    its window on Genesis's desktop, with the page in it, in about a
+    minute. Typing, clicking, scrolling, going to an address (https too),
+    dragging the window and closing it work, slowly: a quick drag is over
+    before Chrome asks for its window to be moved. That's some 90 threads
+    and 860 to 900 MB for Chrome's main process, beside Wine's own 18
+    processes (514 MB);
+  - as it's meant to run, in several processes, it doesn't get to a page,
+    with 3 GB either: the memory is gone before the page is fetched.
+    `chrome.dll` is 303 MB, and its parts don't start at whole pages in the
+    file, so Wine can't map them, which would share them between the
+    processes: it reads them all into each. Chrome is then ended, or waits
+    for good for the process it lost, and any other program that touches
+    new memory may be ended too. It hasn't been tried with more;
+  - always with `--no-sandbox`: Chrome's sandbox, which keeps a page that
+    breaks into Chrome from the rest of the computer, hasn't been tried
+    under Wine here. Without it, and all the more in one process (which
+    Chrome's makers keep for testing), **don't open pages you don't trust,
+    or sign in to anything**;
+  - always with `--disable-features=EagerlyResolveCoreDllsImports`: Chrome
+    159 wants every function it may use from Windows's libraries at its
+    start, and Wine 11.21 lacks one (`GetPointerDevice`), on Linux too;
+  - its icon for Windows's notification area comes up in a little window
+    of Wine's over the tabs, and takes the keyboard: click in Chrome's
+    window first. Sound, video and downloads haven't been tried in it.
+- **Microsoft Office and Photoshop: not tried.** They're paid programs, to
+  be tried only with a copy and a licence of your own. What they need beyond
+  what Chrome does, from their makers' requirements and what they're made
+  of (none of it tested here):
+  - Office: an installer that is partly 32-bit and a service of its own
+    that fetches and updates it (Click-to-Run); your sign-in, and parts of
+    Outlook and others, in a window that is Edge's engine (WebView2:
+    Chromium again, so what stops Chrome stops those); programs talking to
+    each other through COM (RpcSs, above); and Direct3D for its drawing,
+    or drawing without a GPU, which is slower;
+  - Photoshop (28): Adobe's own app to install it and sign in (WebView2
+    too, and services that run all the time); a GPU with Direct3D 12
+    (feature level 12_0) and 1.5 GB of its own, and Linux programs have no
+    GPU here; a processor with AVX2 (the laptop's has it, QEMU's plain one
+    hasn't); 8 GB of memory at least; and big files changed in place (its
+    scratch files, documents over 128 MiB), which Genesis holds whole in
+    memory and refuses over 128 MiB, and FAT32 can't hold over 4 GiB.
 - **Linux programs' sound plays, and that's all.** They play through
   ALSA's devices (alsa-lib, and through it `aplay`, `speaker-test`,
   Wine), but can't record (there's no capture stream: microphones wait

@@ -13,8 +13,7 @@ use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
-use spin::Mutex;
-
+use crate::sync::Mutex;
 use super::pipes::{self, Waiting};
 use super::{EAGAIN, EBADF, EEXIST, EINTR, EINVAL, ENOENT, EPERM, ERESTART, Errno, get, put, signals};
 use crate::files::{Cell, OpenFile, Shared};

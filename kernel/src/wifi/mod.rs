@@ -36,8 +36,8 @@ use genesis_wifi::ieee80211::Width;
 use genesis_wifi::chip::{self, CSR_HW_REV, CSR_HW_RF_ID, Chip, NEWEST_API, OLDEST_API};
 use genesis_wifi::firmware::{self, Image, Part};
 use genesis_wifi::pnvm;
-use spin::Mutex;
 
+use crate::sync::Mutex;
 use crate::{fs, memory, pci};
 
 /// Where firmware files go on the boot drive.

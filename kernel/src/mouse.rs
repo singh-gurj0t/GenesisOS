@@ -120,7 +120,7 @@ pub fn handle_byte(byte: u8) {
 
 /// Held while queuing an event: the PS/2 interrupt handler and the USB
 /// mouse driver both add to the queue.
-static PUSHING: spin::Mutex<()> = spin::Mutex::new(());
+static PUSHING: crate::sync::Mutex<()> = crate::sync::Mutex::new(());
 
 /// Rows a mouse wheel's notch scrolls. Scrolling is counted in rows, so a
 /// touchpad can scroll a row at a time while a wheel moves three.

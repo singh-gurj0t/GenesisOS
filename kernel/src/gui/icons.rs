@@ -5,8 +5,8 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use genesis_image::Image;
-use spin::Mutex;
 
+use crate::sync::Mutex;
 use super::surface::{BLACK, BODY_STRONG, Color, SUBTITLE, Surface, TITLE, WHITE, shape};
 
 /// Colourful pictures for apps and files.

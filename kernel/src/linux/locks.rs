@@ -18,8 +18,7 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
-use spin::Mutex;
-
+use crate::sync::Mutex;
 use super::{EAGAIN, EBADF, EINTR, EINVAL, ERESTART, Errno, get, pipes, put};
 use crate::files::{Cell, OpenFile, Shared};
 use crate::scheduler::{self, ThreadId};

@@ -128,7 +128,7 @@ fn see(entry: &processes::Entry) -> Seen {
     if entry.ended.is_some() {
         return seen;
     }
-    if let Some(info) = scheduler::snapshot()[entry.thread].filter(|info| info.program) {
+    if let Some(info) = scheduler::program_info(entry.thread) {
         seen.state = match info.state {
             scheduler::State::Running | scheduler::State::Ready => 'R',
             scheduler::State::Exited { .. } => 'Z',
@@ -233,7 +233,7 @@ fn file(name: &str) -> Option<String> {
                 "cpu  {} 0 0 {} 0 0 0 0 0 0\n{lines}intr 0\nctxt 0\nbtime {}\nprocesses {}\nprocs_running {}\nprocs_blocked 0\n",
                 hundredths(busy),
                 hundredths(all.saturating_sub(busy)),
-                rtc::now().seconds().saturating_sub(ms / 1000),
+                rtc::milliseconds().saturating_sub(ms) / 1000,
                 processes.len(),
                 running.max(1)
             )

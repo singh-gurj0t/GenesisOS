@@ -17,8 +17,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use spin::Mutex;
-
+use crate::sync::Mutex;
 use super::signals::{self, SIGPIPE};
 use super::unix::{self, UnixSocket};
 use super::{EAGAIN, EBADF, EINTR, EINVAL, EPIPE, ERESTART, Errno, USER_ID, errno, get, processes, put};

@@ -45,6 +45,9 @@ pub struct Cpu {
     pub idle: AtomicUsize,
     pub slice_left: AtomicU64,
     pub reschedule: AtomicBool,
+    /// Not zero while the running thread mustn't lose its turn (see
+    /// `scheduler::stay`), which is then taken as soon as it may.
+    pub staying: AtomicU32,
     /// Tickless idle: asleep with its tick stopped, since `slept_at`
     /// (ticks); `sleeping` until someone wakes it, `tick_stopped` until it
     /// starts its tick again; what its MWAIT watches.
@@ -88,6 +91,7 @@ impl Cpu {
             idle: AtomicUsize::new(0),
             slice_left: AtomicU64::new(0),
             reschedule: AtomicBool::new(false),
+            staying: AtomicU32::new(0),
             sleeping: AtomicBool::new(false),
             tick_stopped: AtomicBool::new(false),
             slept_at: AtomicU64::new(0),
@@ -222,6 +226,9 @@ extern "sysv64" fn ap_entry(cpu: &'static Cpu) -> ! {
     cpu::enable_protections();
     crate::vectors::enable_this_cpu();
     unsafe { cpu::write_cr3(memory::kernel_tables()) };
+    // (Before its own tables too, which come from the heap: whose lock needs
+    // to know the core. Loading them clears GS again.)
+    unsafe { adopt(cpu) };
     cpu.tables.store(gdt::init_ap(), Relaxed);
     unsafe { adopt(cpu) };
     interrupts::load();

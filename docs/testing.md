@@ -275,6 +275,24 @@ against test vectors at every boot.
   rest), a file that can't be saved when another opens it, or it's renamed:
   both the one that asks and the writer's `close` hear it, and the files are
   as they were.
+- What a big program asks for (`sharing.rs` too): 400 threads at once in one
+  process, all woken by one call, and the memory each takes of the
+  computer's; the time of day never stepping back over 2.3 seconds; and a
+  child's memory read and written by its parent (`process_vm_readv`,
+  `process_vm_writev`), refused where the child couldn't itself.
+- Many threads in the kernel at once: one thread looks a file up for a
+  second, then 100 do, and all together must do at least a third of what
+  the one did (`linuxtest crowd 3` does only this, three times). Before
+  [waiting for a lock](architecture.md#waiting-for-a-lock) let others run,
+  they did an eighth to a fiftieth; now they do three quarters of it to
+  half as much again.
+- A big Windows program, by hand, with Wine installed: Google's Chrome for
+  Testing (a zip, no installer) unpacked on the data disk. `wine
+  chrome.exe --version` first, then `--headless=new --dump-dom` with the
+  address of a page of your own, then `--screenshot`, then without
+  `--headless`. It needs the options, and has the limits, that
+  [Limits](limits.md) says; `WINEDEBUG=+file` or `+module` in the same shell
+  shows why Wine stops, `WAYLAND_DEBUG=1` what its windows ask for.
 - Wake-ups: `linuxtest wakeups N C` runs C copies at once (processes of
   their own) of N rounds each of a futex passed between two threads, an
   eventfd heard in epoll and armed again by another thread, the same

@@ -129,6 +129,8 @@ const FUTEX: u64 = 202;
 const GETDENTS64: u64 = 217;
 const CLOCK_GETTIME: u64 = 228;
 const EXIT_GROUP: u64 = 231;
+const PROCESS_VM_READV: u64 = 310;
+const PROCESS_VM_WRITEV: u64 = 311;
 const GETRANDOM: u64 = 318;
 const MEMFD_CREATE: u64 = 319;
 const FTRUNCATE: u64 = 77;
@@ -153,6 +155,7 @@ const EISDIR: i64 = 21;
 const ERANGE: i64 = 34;
 const ENODATA: i64 = 61;
 const EOPNOTSUPP: i64 = 95;
+const ESRCH: i64 = 3;
 const EINTR: i64 = 4;
 const ECHILD: i64 = 10;
 const ECONNREFUSED: i64 = 111;
@@ -298,15 +301,16 @@ extern "C" fn start(stack: *const u64) -> ! {
         finish();
     }
     // `linuxtest saves &`, copies made in the shell, then `linuxtest copies
-    // N`; `linuxtest races N`; `linuxtest killed N`; and `linuxtest full`
-    // (see sharing.rs).
-    if argc >= 2 && ["saves", "copies", "races", "killed", "full"].contains(&args[1]) {
+    // N`; `linuxtest races N`; `linuxtest killed N`; `linuxtest crowd N`; and
+    // `linuxtest full` (see sharing.rs).
+    if argc >= 2 && ["saves", "copies", "races", "killed", "crowd", "full"].contains(&args[1]) {
         let times = args.get(2).and_then(|n| n.parse().ok()).unwrap_or(1);
         match args[1] {
             "saves" => sharing::saves(),
             "copies" => sharing::copies(times),
             "races" => sharing::at_once(times),
             "killed" => sharing::killed_waiting(times),
+            "crowd" => (0..times).for_each(|_| sharing::crowd()),
             _ => sharing::full_drive(),
         }
         finish();
@@ -333,6 +337,7 @@ extern "C" fn start(stack: *const u64) -> ! {
     sharing::waiting_for_locks();
     moved_while_open();
     attributes();
+    sharing::clock();
     descriptors_and_parents();
     folders();
     the_rest();
@@ -347,6 +352,9 @@ extern "C" fn start(stack: *const u64) -> ! {
     waiting_and_terminals();
     threads();
     busy_signals();
+    sharing::many_threads();
+    sharing::crowd();
+    sharing::another_programs_memory();
     memory_taken_away();
     sound::run();
     wakeups::run(300, 2);

@@ -9,13 +9,12 @@
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
 
-use spin::Mutex;
-
+use crate::sync::Mutex;
 use super::signals::{self, SIGALRM, SIGCHLD, SIGKILL};
 use super::threads;
 use super::{EACCES, ECHILD, EPERM, ESRCH, Errno};
 use crate::cpu;
-use crate::scheduler::{self, MAX_THREADS, ThreadId};
+use crate::scheduler::{self, ThreadId, ThreadSet};
 
 pub const MAX_PROCESSES: usize = 128;
 /// The process a Linux program started from Genesis's terminal is a child
@@ -269,11 +268,9 @@ pub fn execed(slot: usize) {
 /// parent is sent SIGCHLD and woken (to collect it), or, if it doesn't ask
 /// (INIT, or a parent that ignores SIGCHLD), it's forgotten.
 pub fn end(slot: usize, status: u32) {
-    let mut woken = [0usize; MAX_THREADS];
-    let mut count = 0;
+    let mut woken = ThreadSet::new();
     // Children that asked to be told: their threads, to look.
-    let mut nudged = [0usize; MAX_THREADS];
-    let mut nudges = 0;
+    let mut nudged = ThreadSet::new();
     with(|table| {
         let me = table[slot];
         if me.pid == 0 || me.ended.is_some() {
@@ -290,19 +287,12 @@ pub fn end(slot: usize, status: u32) {
             entry.parent = INIT;
             let signal = entry.death_signal as u32;
             if signal != 0 && post(child, signal) {
-                let mut add = |thread: ThreadId| {
-                    if nudges < MAX_THREADS && !nudged[..nudges].contains(&thread) {
-                        nudged[nudges] = thread;
-                        nudges += 1;
-                    }
-                };
-                add(entry.thread);
-                threads::each_of(child, add);
+                nudged.insert(entry.thread);
+                threads::each_of(child, |thread| nudged.insert(thread));
             }
         }
         if let Some(thread) = me.vfork_parent.checked_sub(1) {
-            woken[count] = thread;
-            count += 1;
+            woken.insert(thread);
         }
         table[slot].vfork_parent = 0;
         let parent = table.iter().position(|entry| entry.pid == me.parent && entry.pid != 0 && entry.ended.is_none());
@@ -315,22 +305,16 @@ pub fn end(slot: usize, status: u32) {
                 }
                 post(parent, SIGCHLD);
                 // (Whichever of its threads waits for it.)
-                let mut add = |thread: ThreadId| {
-                    if count < MAX_THREADS && !woken[..count].contains(&thread) {
-                        woken[count] = thread;
-                        count += 1;
-                    }
-                };
-                add(table[parent].thread);
-                threads::each_of(parent, add);
+                woken.insert(table[parent].thread);
+                threads::each_of(parent, |thread| woken.insert(thread));
             }
             None => table[slot] = FREE,
         }
     });
-    for &thread in &woken[..count] {
+    for thread in woken.iter() {
         scheduler::wake(thread);
     }
-    for &thread in &nudged[..nudges] {
+    for thread in nudged.iter() {
         scheduler::nudge(thread);
     }
 }
@@ -435,9 +419,9 @@ pub enum Target {
 /// sends nothing, only checks. Every thread of a process it's sent to
 /// looks (whichever doesn't block it takes it).
 pub fn send(target: Target, signal: u32) -> Result<(), Errno> {
-    let mut woken = [0usize; MAX_THREADS];
-    let (found, count) = with(|table| {
-        let (mut found, mut count) = (false, 0);
+    let mut woken = ThreadSet::new();
+    let found = with(|table| {
+        let mut found = false;
         for (i, entry) in table.iter().enumerate() {
             let hit = entry.pid != 0
                 && match target {
@@ -450,19 +434,13 @@ pub fn send(target: Target, signal: u32) -> Result<(), Errno> {
             }
             found = true;
             if signal != 0 && entry.ended.is_none() && post(i, signal) {
-                let mut add = |thread: ThreadId| {
-                    if count < MAX_THREADS && !woken[..count].contains(&thread) {
-                        woken[count] = thread;
-                        count += 1;
-                    }
-                };
-                add(entry.thread);
-                threads::each_of(i, add);
+                woken.insert(entry.thread);
+                threads::each_of(i, |thread| woken.insert(thread));
             }
         }
-        (found, count)
+        found
     });
-    for &thread in &woken[..count] {
+    for thread in woken.iter() {
         scheduler::nudge(thread);
     }
     if found { Ok(()) } else { Err(ESRCH) }

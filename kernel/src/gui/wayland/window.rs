@@ -8,8 +8,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use spin::Mutex;
-
+use crate::sync::Mutex;
 use super::super::apps::{Action, App, Button, Placed, Request, edge};
 use super::super::surface::{self, Surface};
 use super::super::theme::palette;

@@ -267,7 +267,7 @@ fn run_piped(cwd: &str, command_line: &str, input: Vec<u8>) -> Option<Vec<u8>> {
             return None;
         }
     };
-    let caught = alloc::sync::Arc::new(spin::Mutex::new(Vec::new()));
+    let caught = alloc::sync::Arc::new(crate::sync::Mutex::new(Vec::new()));
     let piped = (!input.is_empty()).then_some(input);
     let files = crate::files::FileTable::piped(piped, Some(caught.clone()));
     match process::spawn_program(&name, &path, file.bytes(), file.cached(), args.trim(), cwd, files, false) {
@@ -891,7 +891,7 @@ fn lspci() {
 
 fn ps() {
     println!("  ID  NAME              STATE");
-    for thread in scheduler::snapshot().into_iter().flatten() {
+    for thread in scheduler::snapshot() {
         let state = match thread.state {
             State::Ready => "ready",
             State::Running => "running",

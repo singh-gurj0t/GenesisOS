@@ -713,6 +713,9 @@ them, take each key as it's pressed, and draw anywhere on the screen.
     ("self-contained"), which don't need Wine Mono: `wine program.exe`
     in their folder, windows too, but some that calculate hard on several
     threads stop for good (see [the limits](limits.md));
+  - big ones, such as Chrome, not yet in a way to use every day: Chrome's
+    window opens and shows pages, but slowly, and only with its protections
+    off (see [Limits](limits.md));
 - programs that draw 3D: OpenGL (through EGL, in a Wayland window), and
   in Windows programs OpenGL and Direct3D 9, all drawn by the processor
   with Mesa (`apk add mesa-egl mesa-gl`; Wine brings them). Small 3D

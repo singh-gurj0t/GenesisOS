@@ -13,9 +13,10 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 
-use spin::{Mutex, Once};
+use spin::Once;
 
 use crate::hda::{Hda, RING_BYTES};
+use crate::sync::Mutex;
 use crate::{memory, pci, scheduler};
 
 pub const RATE: usize = 48_000;

@@ -21,8 +21,8 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use genesis_aml::{Handler, Interpreter, Space, Value, battery, lps0};
-use spin::Mutex;
 
+use crate::sync::Mutex;
 use crate::{acpi, backlight, console, cpu, ec, interrupts, keyboard, memory, pci, scheduler, sleep, storage};
 
 /// How the battery is.

@@ -25,9 +25,9 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use common::layout::PAGE_SIZE;
-use spin::Mutex;
 
 use crate::memory;
+use crate::sync::Mutex;
 
 /// The most one may hold.
 const MAX_SIZE: u64 = 1 << 30;

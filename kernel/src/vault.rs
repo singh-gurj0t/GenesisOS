@@ -30,8 +30,8 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use genesis_tls::aead::Aead;
-use spin::Mutex;
 
+use crate::sync::Mutex;
 use crate::{crypto, fs, random, scheduler};
 
 /// Where the sealed file key is kept.

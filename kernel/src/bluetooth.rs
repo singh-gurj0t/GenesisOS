@@ -19,8 +19,8 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 
 use genesis_bluetooth::hci::{self, Assembler, Event};
 use genesis_bluetooth::intel::{self, VendorEvent};
-use spin::Mutex;
 
+use crate::sync::Mutex;
 use crate::{fs, interrupts, scheduler, usb};
 
 /// Where firmware files go on the boot drive.

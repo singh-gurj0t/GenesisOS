@@ -16,8 +16,8 @@ use alloc::vec::Vec;
 use core::arch::asm;
 
 use genesis_gpu::{Hardware, blit, ggtt, ids, info, regs};
-use spin::Mutex;
 
+use crate::sync::Mutex;
 use crate::{console, cpu, memory, pci};
 
 /// How much of BAR0 holds the registers used (the rest of its first half

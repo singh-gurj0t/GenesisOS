@@ -22,14 +22,15 @@ use core::ops::Range;
 
 use common::layout::PAGE_SIZE;
 use common::paging::{COPY_ON_WRITE, USER, WRITABLE};
-use spin::Mutex;
 
+use crate::sync::Mutex;
 use super::{EACCES, EBADF, EEXIST, EFAULT, EINVAL, ENODEV, ENOMEM, EPERM, Errno};
 use super::SharedMemory;
 use crate::files::{Edit, OpenFile, Shared};
 use crate::fs;
 use crate::memory;
 use crate::process::{self, Process};
+use crate::scheduler;
 
 pub const PROT_READ: u64 = 1;
 pub const PROT_WRITE: u64 = 2;
@@ -726,4 +727,24 @@ pub fn fill(process: &Process, areas: &Mutex<Areas>, address: u64, write: bool, 
         memory::release_frame(frame);
     }
     filled
+}
+
+/// Copies `bytes`, all in one page of a program's memory at `address`, from
+/// there (or there, if `write`), for another program: as `fill` says, only
+/// what that program could read (or write) itself. Returns whether it was
+/// copied.
+pub fn copy(process: &Process, areas: &Mutex<Areas>, address: u64, bytes: &mut [u8], write: bool) -> bool {
+    // (Once more if its own threads change the page between the two.)
+    for _ in 0..4 {
+        if !fill(process, areas, address, write, false, true) {
+            // Being changed just now, or nothing to use there.
+            if !areas.lock().at(address).is_some_and(|(_, area)| area.busy) {
+                return false;
+            }
+        } else if process.linux_copy(address, bytes, write) {
+            return true;
+        }
+        scheduler::yield_now();
+    }
+    false
 }

@@ -5,7 +5,9 @@
 //! replaced or deleted while it's open, with a whole file at its name at
 //! every moment. Locks on files, all three of Linux's kinds:
 //! a process's own (`fcntl`'s F_SETLK), an opening's (F_OFD_SETLK), and
-//! `flock`'s.
+//! `flock`'s. The clock never stepping back. More threads at once than a
+//! big program needs (a browser has some hundreds). And one program reading
+//! and writing another's memory.
 
 use core::ffi::CStr;
 use core::sync::atomic::{AtomicU32, Ordering::SeqCst};
@@ -1311,4 +1313,183 @@ pub fn locks() {
     ready.close();
     sys(MUNMAP, &[page as u64, 4096]);
     sys(UNLINK, &[FILE.as_ptr() as u64]);
+}
+
+pub fn clock() {
+    // The time of day never steps back, nor falls behind the clock that
+    // counts from the start. (Over more than two of its seconds. It may
+    // step ahead: in a virtual machine on a busy computer the timer loses
+    // time, and the clock chip then puts it right.)
+    let read = |clock: u64| {
+        let mut time = [0u64; 2];
+        sys(CLOCK_GETTIME, &[clock, time.as_mut_ptr() as u64]);
+        (time[0] * 1_000_000 + time[1] / 1000) as i64
+    };
+    let (from, steady) = (read(0), read(1));
+    let (mut last, mut back, mut behind, mut ahead) = (from, 0, 0, 0);
+    while read(1) - steady < 2_300_000 {
+        let now = read(0);
+        back = back.max(last - now);
+        last = now;
+        let apart = (now - from) - (read(1) - steady);
+        (behind, ahead) = (behind.max(-apart), ahead.max(apart));
+        nap(1);
+    }
+    check(back == 0 && behind < 100_000, format_args!("the time of day for 2.3 s: never steps back (by at most {back} us), nor falls behind the steady clock (by at most {} ms; ahead by {} ms, put right by the clock chip)", behind / 1000, ahead / 1000));
+}
+
+/// Looks a file up again and again (`stat`) until the time at the first
+/// word, and adds how often to the second.
+extern "C" fn asker(words: u64) {
+    let words = unsafe { &*(words as *const [core::sync::atomic::AtomicU64; 2]) };
+    let mut done = 0;
+    while time_of_day_us() < words[0].load(SeqCst) as i64 {
+        let mut record = [0u64; 18];
+        done += (sys(STAT, &[c"/etc/passwd".as_ptr() as u64, record.as_mut_ptr() as u64]) == 0) as u64;
+    }
+    words[1].fetch_add(done, SeqCst);
+}
+
+fn time_of_day_us() -> i64 {
+    let mut time = [0u64; 2];
+    sys(CLOCK_GETTIME, &[0, time.as_mut_ptr() as u64]);
+    (time[0] * 1_000_000 + time[1] / 1000) as i64
+}
+
+/// Many threads asking the kernel for something at once get, together, about
+/// as much done as one alone (or more, with several processors). They all
+/// need the same locks in it, for a moment: if one loses its turn while it
+/// has a lock, the others mustn't spend theirs waiting for it.
+pub fn crowd() {
+    use core::sync::atomic::AtomicU64;
+    const COUNT: usize = 100;
+    const STACK: u64 = 16 << 10;
+    static WORDS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    static mut TIDS: [u32; COUNT] = [0; COUNT];
+    let stacks = sys(MMAP, &[0, STACK * COUNT as u64, 3, 0x22, u64::MAX, 0]) as u64;
+    let tid = |i: usize| unsafe { (&raw mut TIDS as *mut u32).add(i) };
+    let done_by = |threads: usize| {
+        WORDS[1].store(0, SeqCst);
+        let from = time_of_day_us();
+        WORDS[0].store(from as u64 + 1_000_000, SeqCst);
+        let started = (0..threads).take_while(|&i| spawn(asker, WORDS.as_ptr() as u64, stacks + STACK * (i as u64 + 1), tid(i)) > 0).count();
+        (0..started).for_each(|i| join(tid(i)));
+        // (A second, by the time each thread that's had to wait ends.)
+        let took = (time_of_day_us() - from).max(1) as u64;
+        (if started == threads { WORDS[1].load(SeqCst) * 1_000_000 / took } else { 0 }, took / 1000)
+    };
+    let (alone, _) = done_by(1);
+    let (together, took) = done_by(COUNT);
+    sys(MUNMAP, &[stacks, STACK * COUNT as u64]);
+    check(alone > 0 && together >= alone / 3, format_args!("a file looked up by one thread {alone} times a second, by {COUNT} at once {together} times in all ({took} ms)"));
+}
+
+/// Waits (in a futex) until the word at `gate` isn't 0, having counted
+/// itself in the word after it.
+extern "C" fn waiter(gate: u64) {
+    let words = gate as *const AtomicU32;
+    let (gate, count) = unsafe { (&*words, &*words.add(1)) };
+    count.fetch_add(1, SeqCst);
+    while gate.load(SeqCst) == 0 {
+        sys(FUTEX, &[gate.as_ptr() as u64, 0x80, 0, 0]);
+    }
+    count.fetch_sub(1, SeqCst);
+}
+
+pub fn many_threads() {
+    const COUNT: usize = 400;
+    const STACK: u64 = 16 << 10;
+    static WORDS: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+    static mut TIDS: [u32; COUNT] = [0; COUNT];
+    let stacks = sys(MMAP, &[0, STACK * COUNT as u64, 3, 0x22, u64::MAX, 0]) as u64;
+    let tid = |i: usize| unsafe { (&raw mut TIDS as *mut u32).add(i) };
+    let free = free_ram();
+    let mut started = 0;
+    let mut refused = 0;
+    for i in 0..COUNT {
+        match spawn(waiter, WORDS.as_ptr() as u64, stacks + STACK * (i as u64 + 1), tid(i)) {
+            id if id > 0 => started += 1,
+            error => {
+                refused = error;
+                break;
+            }
+        }
+    }
+    let since = now_ms();
+    while (WORDS[1].load(SeqCst) as usize) < started && now_ms() - since < 5000 {
+        nap(5);
+    }
+    let running = WORDS[1].load(SeqCst) as usize;
+    // (The computer's memory: the kernel's part of each thread, and the page
+    // or so of its stack it's touched.)
+    let each = free.saturating_sub(free_ram()) / 1024 / COUNT as u64;
+    let before = now_ms();
+    WORDS[0].store(1, SeqCst);
+    sys(FUTEX, &[WORDS[0].as_ptr() as u64, 0x81, i32::MAX as u64]);
+    (0..started).for_each(|i| join(tid(i)));
+    let took = now_ms() - before;
+    let left = WORDS[1].load(SeqCst);
+    sys(MUNMAP, &[stacks, STACK * COUNT as u64]);
+    check(started == COUNT && running == COUNT && left == 0, format_args!("{running} of {COUNT} threads at once in one process ({refused}), about {each} KB of memory each, all woken by one call and ended ({took} ms)"));
+}
+
+/// `process_vm_readv` (or, if `write`, `process_vm_writev`): `ours` and
+/// `theirs` are pieces of memory, each an address and a size.
+fn peer(pid: i64, ours: &[[u64; 2]], theirs: &[[u64; 2]], write: bool) -> i64 {
+    let call = if write { PROCESS_VM_WRITEV } else { PROCESS_VM_READV };
+    sys(call, &[pid as u64, ours.as_ptr() as u64, ours.len() as u64, theirs.as_ptr() as u64, theirs.len() as u64, 0])
+}
+
+pub fn another_programs_memory() {
+    const PAGE: u64 = 4096;
+    // Three pages to write (the third never touched before the parent does),
+    // one only to read, and one that isn't there.
+    let pages = sys(MMAP, &[0, 5 * PAGE, 3, 0x22, u64::MAX, 0]) as u64;
+    sys(MPROTECT, &[pages + 3 * PAGE, PAGE, 1]);
+    sys(MUNMAP, &[pages + 4 * PAGE, PAGE]);
+    let across = pages + PAGE - 5;
+    let bytes = |at: u64, len: usize| unsafe { core::slice::from_raw_parts_mut(at as *mut u8, len) };
+    bytes(across, 12).copy_from_slice(b"the parent's");
+
+    let (ready, go) = (Go::new(), Go::new());
+    let pid = fork_with(|| {
+        bytes(across, 12).copy_from_slice(b"the child's!");
+        ready.say();
+        go.wait();
+        (bytes(pages + 2 * PAGE + 100, 9) != b"for you, ") as u64 + 2 * (bytes(pages + 9, 5) != b"child") as u64
+    });
+    ready.wait();
+
+    // Read in two pieces, over the end of a page; the parent's own stays.
+    let mut got = [0u8; 12];
+    let at = got.as_mut_ptr() as u64;
+    let read = peer(pid, &[[at, 3], [at + 3, 0], [at + 3, 9]], &[[across, 12]], false);
+    check(read == 12 && &got == b"the child's!" && bytes(across, 12) == b"the parent's", format_args!("process_vm_readv: {read} bytes of a child's memory (\"{}\"), its own as it was", core::str::from_utf8(&got).unwrap_or("?")));
+
+    // Written, one piece into two places.
+    let text = b"for you, child";
+    let wrote = peer(pid, &[[text.as_ptr() as u64, 14]], &[[pages + 2 * PAGE + 100, 9], [pages + 9, 5]], true);
+    let untouched = bytes(pages + 2 * PAGE + 100, 9).iter().all(|&b| b == 0);
+    let refused = [
+        // Only to be read; not there; no such flags.
+        peer(pid, &[[text.as_ptr() as u64, 4]], &[[pages + 3 * PAGE, 4]], true),
+        peer(pid, &[[at, 4]], &[[pages + 4 * PAGE, 4]], false),
+        sys(PROCESS_VM_READV, &[pid as u64, [[at, 4u64]].as_ptr() as u64, 1, [[across, 4u64]].as_ptr() as u64, 1, 1]),
+    ];
+    go.say();
+    let status = wait(pid).1;
+    check(wrote == 14 && untouched && status == 0, format_args!("process_vm_writev: {wrote} bytes into two places in the child's, which finds them there ({status:#x})"));
+
+    // What's there before what isn't counts (its own memory, here).
+    let me = sys(GETPID, &[]);
+    let mut part = [1u8; 64];
+    let some = peer(me, &[[part.as_mut_ptr() as u64, 64]], &[[pages + 4 * PAGE - 40, 64]], false);
+    let gone = peer(pid, &[[at, 4]], &[[across, 4]], false);
+    check(
+        refused == [-EFAULT, -EFAULT, -EINVAL] && some == 40 && part[39] == 0 && part[40] == 1 && gone == -ESRCH,
+        format_args!("what the child couldn't write or read itself is refused ({}, {}), as are flags ({}) and one that's ended ({gone}); of memory that ends, what's there ({some} of 64)", refused[0], refused[1], refused[2]),
+    );
+    sys(MUNMAP, &[pages, 4 * PAGE]);
+    ready.close();
+    go.close();
 }

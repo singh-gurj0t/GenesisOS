@@ -30,6 +30,10 @@ mod block;
 #[allow(dead_code, unused_imports)]
 mod fat;
 
+/// The kernel's locks (there, who waits lets other threads run).
+mod sync {
+    pub use spin::Mutex;
+}
 /// The clock, for files' dates.
 mod rtc {
     pub struct DateTime {

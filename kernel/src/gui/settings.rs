@@ -7,8 +7,7 @@ use alloc::format;
 use alloc::string::String;
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use spin::Mutex;
-
+use crate::sync::Mutex;
 use super::theme::{Accent, Appearance};
 use super::wallpaper::Scene;
 use crate::fs;
