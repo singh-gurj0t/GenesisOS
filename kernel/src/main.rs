@@ -243,8 +243,10 @@ extern "sysv64" fn _start(raw: *const BootInfo) -> ! {
         None if net::with(|net| net.through_phone()).unwrap_or(false) => {}
         None => console::warn(format_args!("No network card in use (Genesis knows Intel e1000 and Realtek RTL8111/8168 cards)")),
     }
-    if let Some(card) = wifi::init(&devices) {
-        console::warn(format_args!("Wi-Fi: {card} ('wifi' says more; a phone's USB tethering works instead)"));
+    match wifi::init(&devices) {
+        Some((card, true)) => ok(format_args!("Wi-Fi: {card}")),
+        Some((card, false)) => console::warn(format_args!("Wi-Fi: {card} ('wifi' says more; a phone's USB tethering works instead)")),
+        None => {}
     }
     if let Some(backlight) = backlight::init(&devices) {
         ok(format_args!("Screen brightness: {backlight}"));

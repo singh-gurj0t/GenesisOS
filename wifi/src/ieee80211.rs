@@ -96,6 +96,32 @@ impl Security {
     }
 }
 
+/// A cipher a network uses for its group (broadcast and multicast) frames.
+/// WPA2 routers in "WPA/WPA2" mixed mode keep TKIP for those, though
+/// their pairwise cipher is CCMP.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cipher {
+    Ccmp,
+    Tkip,
+}
+
+impl Cipher {
+    pub fn name(self) -> &'static str {
+        match self {
+            Cipher::Ccmp => "CCMP",
+            Cipher::Tkip => "TKIP",
+        }
+    }
+}
+
+/// The group cipher in an RSN element (CCMP unless it says TKIP).
+fn rsn_group_cipher(rsn: &[u8]) -> Cipher {
+    match rsn.get(2..6) {
+        Some([0x00, 0x0F, 0xAC, 2]) => Cipher::Tkip,
+        _ => Cipher::Ccmp,
+    }
+}
+
 /// A suite in an RSN element: IEEE 802.11's OUI (00-0F-AC) and a type.
 fn suites(data: &[u8]) -> Option<(Vec<u8>, &[u8])> {
     let count = u16::from_le_bytes([*data.first()?, *data.get(1)?]) as usize;
@@ -137,6 +163,8 @@ pub struct Network {
     pub beacon_interval: u16,
     /// Beacons between DTIMs (from beacons; 1 if not heard).
     pub dtim_period: u8,
+    /// The cipher for its group frames (from its RSN element).
+    pub group_cipher: Cipher,
 }
 
 impl Network {
@@ -165,6 +193,7 @@ pub fn network(frame: &[u8]) -> Option<Network> {
         capability,
         beacon_interval,
         dtim_period: 1,
+        group_cipher: Cipher::Ccmp,
     };
     for (id, data) in elements(&frame[36..]) {
         match id {
@@ -174,7 +203,10 @@ pub fn network(frame: &[u8]) -> Option<Network> {
             DS_PARAMETERS if !data.is_empty() => network.channel = data[0],
             TIM if data.len() >= 2 && data[1] > 0 => network.dtim_period = data[1],
             HT_OPERATION if !data.is_empty() && network.channel == 0 => network.channel = data[0],
-            RSN => network.security = rsn_security(data),
+            RSN => {
+                network.security = rsn_security(data);
+                network.group_cipher = rsn_group_cipher(data);
+            }
             // The first WPA: a vendor element of Microsoft's.
             VENDOR if data.len() >= 4 && data[..4] == [0x00, 0x50, 0xF2, 1] && network.security != Security::Wpa2 => {
                 network.security = Security::Wpa;
@@ -332,7 +364,7 @@ mod tests {
 
     #[test]
     fn reads_beacons() {
-        let rsn = crate::wpa::rsn_element();
+        let rsn = crate::wpa::rsn_element(Cipher::Ccmp);
         let found = network(&beacon(b"Home", 6, Some(&rsn))).unwrap();
         assert_eq!(found.name(), "Home");
         assert_eq!((found.bssid, found.channel, found.security), (ROUTER, 6, Security::Wpa2));
@@ -358,8 +390,11 @@ mod tests {
         assert_eq!(auth.len(), 30);
         assert_eq!(&auth[4..10], &ROUTER);
         assert_eq!(&auth[10..16], &US);
-        let home = network(&beacon(b"Home", 6, Some(&crate::wpa::rsn_element()))).unwrap();
-        let request = association_request(&US, &home, Some(&crate::wpa::rsn_element()));
+        let home = network(&beacon(b"Home", 6, Some(&crate::wpa::rsn_element(Cipher::Ccmp)))).unwrap();
+        assert_eq!(home.group_cipher, Cipher::Ccmp);
+        let mixed = network(&beacon(b"Home", 6, Some(&crate::wpa::rsn_element(Cipher::Tkip)))).unwrap();
+        assert_eq!((mixed.security, mixed.group_cipher), (Security::Wpa2, Cipher::Tkip));
+        let request = association_request(&US, &home, Some(&crate::wpa::rsn_element(Cipher::Ccmp)));
         assert_eq!(request[0], ASSOCIATION_REQUEST);
         let found: Vec<(u8, usize)> = elements(&request[28..]).map(|(id, data)| (id, data.len())).collect();
         assert_eq!(found, [(SSID, 4), (RATES, 4), (EXTENDED_RATES, 2), (RSN, 20)]);
