@@ -180,6 +180,22 @@ pub fn read(path: &str) -> Result<Vec<u8>> {
     vault::open(mount.volume.read(&inner)?)
 }
 
+/// The first `most` bytes of a file (all of it, if it's shorter). Only
+/// those are read from the disk, unless the file is sealed (encrypted),
+/// which can only be opened whole.
+pub fn read_prefix(path: &str, most: usize) -> Result<Vec<u8>> {
+    let (mount, inner) = resolve(path)?;
+    let start = mount.volume.read_prefix(&inner, most.max(vault::OVERHEAD))?;
+    if vault::is_sealed(&start) {
+        let mut whole = vault::open(mount.volume.read(&inner)?)?;
+        whole.truncate(most);
+        return Ok(whole);
+    }
+    let mut start = start;
+    start.truncate(most);
+    Ok(start)
+}
+
 /// Writes a file: sealed, if it's on the data drive and encryption is on.
 pub fn write(path: &str, contents: &[u8]) -> Result<()> {
     let (mount, inner) = resolve_for_change(path)?;

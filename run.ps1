@@ -107,9 +107,23 @@ $esp = "$targetDir\esp"
 Remove-Item -Recurse -Force $esp -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force "$esp\EFI\BOOT", "$esp\genesis\programs" | Out-Null
 Copy-Item "$targetDir\x86_64-unknown-uefi\$profileDir\genesis-boot.efi" "$esp\EFI\BOOT\BOOTX64.EFI"
-Copy-Item "$targetDir\x86_64-unknown-none\$profileDir\genesis-kernel" "$esp\genesis\kernel.elf"
+# A development build's files are mostly debug information (a debug
+# Browser is 76 MB, 5 MB of it the program itself). The copies on the boot
+# drive leave it out, so the bootloader reads and checks far less at
+# startup; the whole files stay in target\ for reading crash addresses.
+# (With the toolchain's objcopy; without it, the files go as they are.)
+$host_triple = ((rustc -vV) -match '^host: ' -replace '^host: ', '')
+$objcopy = Join-Path (rustc --print sysroot) "lib\rustlib\$host_triple\bin\rust-objcopy.exe"
+function Copy-Elf($from, $to) {
+    if (-not $Release -and (Test-Path $objcopy)) {
+        & $objcopy --strip-debug $from $to
+        if ($LASTEXITCODE -eq 0) { return }
+    }
+    Copy-Item $from $to
+}
+Copy-Elf "$targetDir\x86_64-unknown-none\$profileDir\genesis-kernel" "$esp\genesis\kernel.elf"
 foreach ($program in Get-ChildItem "$PSScriptRoot\programs" -Directory) {
-    Copy-Item "$targetDir\x86_64-unknown-none\$profileDir\$($program.Name)" "$esp\genesis\programs\$($program.Name).elf"
+    Copy-Elf "$targetDir\x86_64-unknown-none\$profileDir\$($program.Name)" "$esp\genesis\programs\$($program.Name).elf"
 }
 # Pictures for the desktop: the wallpapers and app icons (see assets\README.md).
 # (Their contents go into the folder, so a folder left over can't end up

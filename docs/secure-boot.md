@@ -19,8 +19,10 @@ Ventoy's Linux systems and Genesis all start with it.
 4. The bootloader checks the kernel and every program against a list of
    their SHA-256 hashes, signed with the same key (`genesis\manifest.txt`
    and `.sig`). With Secure Boot on, a changed kernel stops the start, and a
-   changed or added program is left out. So from the firmware to the last
-   program, everything that runs is checked.
+   changed or added program is left out. Programs then run from the copies
+   the bootloader checked, never read again from the drive (which could
+   change after the check). So from the firmware to the last program,
+   everything that runs is checked.
 
 The boot log says how it went, and so does Task Manager's System page:
 "Secure Boot on: the bootloader, kernel and programs are all signed with
