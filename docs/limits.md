@@ -58,8 +58,11 @@ picture.
 - **Wi-Fi is new**: on the Victus's AX211 it scans, joins a WPA2-Personal
   network and carries traffic (tried there on 2 Dec, on 2.4 GHz). Routers
   that keep TKIP for group frames ("WPA/WPA2" mixed mode) should work but
-  haven't been tried. Associations are the plain (non-HT) kind for now, so
-  Wi-Fi is slower than it could be; WPA3-only networks will need SAE.
+  haven't been tried. With a router that does Wi-Fi 4 (HT) and WMM, Genesis
+  joins as HT at 20 MHz (two streams, up to 144 Mb/s), unpacking A-MSDUs;
+  not yet aggregation (A-MPDU block acks), 40 MHz, or Wi-Fi 5 and 6
+  rates. A router that refuses HT is joined the older way (up to 54 Mb/s).
+  WPA3-only networks will need SAE.
 - **TCP is a simple client**: what arrives after a lost packet is kept until
   the gap is filled, but what we send that's lost is resent from the first
   byte not acknowledged, its window stops at 64 KB (no window scaling or

@@ -221,6 +221,9 @@ pub fn present() -> bool {
 
 /// Turns Wi-Fi on: a thread of its own starts the card and scans. Returns
 /// whether it's on (or turning on): not without a card.
+/// Networks whose routers refused us as Wi-Fi 4 (HT), by name.
+static HT_REFUSED: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
 /// The log of a run whose firmware stopped, carried into the next run's
 /// (so the report keeps it), and how often the card was started again.
 static CARRIED: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -347,6 +350,9 @@ fn run(_: usize) {
             }
             Some(Request::Scan) => {}
             Some(Request::Join(network, mut password)) => {
+                // A router that refused us as Wi-Fi 4 is joined the older
+                // way from then on.
+                let network = if HT_REFUSED.lock().contains(&network.ssid) { Network { wmm: false, ..network } } else { network };
                 if let Some(old) = joined.take() {
                     running.leave(old, true, &mut log);
                 }
@@ -354,6 +360,13 @@ fn run(_: usize) {
                 *LAST_FAILURE.lock() = None;
                 set_state(State::Joining(name.clone()));
                 let result = running.join(&network, &password, &mut log);
+                if let Err(why) = &result
+                    && why.contains("said no to joining")
+                    && network.ht_in_use().is_some()
+                {
+                    log.push(String::from("   It refused Wi-Fi 4 (HT): it's joined the older way next time."));
+                    HT_REFUSED.lock().push(network.ssid.clone());
+                }
                 if result.is_ok() {
                     // Remembered, to be joined by itself from now on.
                     if let Err(why) = crate::keychain::set(&saved_name(&network.ssid), &password) {
