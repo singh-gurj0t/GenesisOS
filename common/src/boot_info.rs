@@ -2,7 +2,9 @@
 //! definition, so they always agree on the layout.
 
 pub const MAX_MEMORY_REGIONS: usize = 512;
-pub const MAX_MODULES: usize = 16;
+/// More than there are programs: one that doesn't fit isn't loaded (or
+/// checked), so it can't be run.
+pub const MAX_MODULES: usize = 64;
 pub const MODULE_NAME_LEN: usize = 32;
 
 #[repr(C)]
