@@ -161,7 +161,7 @@ Inside `kernel/src/`:
 | `usb.rs` | USB through xHCI: finding devices (and noticing them come and go), boot-protocol keyboards and mice, USB sticks and drives (SCSI over bulk-only transport, up to 256 KiB a command), hubs (up to five deep), and phones sharing their connection (RNDIS and CDC Ethernet) |
 | `block.rs` | Block devices: disks and slices of them (partitions) |
 | `storage.rs` | The disks found, and their partitions (MBR and GPT) |
-| `fat.rs` | The FAT16/FAT32 filesystem: read, write, folders, long names, formatting. Runs of neighbouring clusters are read and written in one go, and the FAT is written a sector at a time (each sector once per change), before what depends on it. `fat/stream.rs` reads a file a piece at a time (finding its clusters as reading reaches them) and writes one into new clusters that become its contents when it's finished, so the old contents stay until then |
+| `fat.rs` | The FAT16/FAT32 filesystem: read, write, folders, long names, formatting. Runs of neighbouring clusters are read and written in one go, and the FAT is written a sector at a time (each sector once per change), before what depends on it. The 64 folders used last are kept as they are on the disk (up to 4 MiB), so a path's folders aren't read again for each file. `fat/stream.rs` reads a file a piece at a time (finding its clusters as reading reaches them) and writes one into new clusters that become its contents when it's finished, so the old contents stay until then |
 | `fs.rs` | Mount points: `/boot` (read-only), `/data` (volumes labelled GENESIS), `/disk1`... (anything else, read-only); files read and written a piece at a time (opened or sealed as they go); which files are open or being changed, so none is deleted, replaced or moved under a program reading or writing it |
 | `accounts.rs` | The user's account: name, and a check value made from the password's salted PBKDF2 |
 | `vault.rs` | Encrypted files: the file key (sealed with a key from the password, opened at sign-in), sealing files in pieces of 64 KiB as they're written and opening them a piece at a time as they're read (each piece's nonce says its number and whether it's the last), and sealing the files already there |
@@ -183,7 +183,9 @@ Inside `kernel/src/`:
 | `syscall.rs` | System calls, the only way apps can reach the kernel (a Linux program's go to `linux.rs`) |
 | `linux.rs` | Linux programs: starting one as Linux does (its arguments, environment and auxiliary vector on its stack) and answering Linux's system calls with Genesis's files, memory, time and futexes (see [Linux programs](#linux-programs)) |
 | `linux/memory.rs` | A Linux program's memory: its areas (`mmap`, `munmap`, `mprotect`, `mremap`, `brk`), each page given when it's first touched |
-| `linux/memfd.rs` | Memory shared by its descriptor (`memfd_create`): pages that every program mapping them (MAP_SHARED), and the desktop, see the same |
+| `linux/memfd.rs` | Memory shared by its descriptor (`memfd_create`) or by a name in `/dev/shm` (`shm_open`): pages, made as they're touched, that every program mapping them (MAP_SHARED), and the desktop, see the same |
+| `linux/events.rs` | Waiting Linux's newer ways: on many files at once (epoll), and on a counter (eventfd) or a timer (timerfd) |
+| `linux/pty.rs` | Pseudo-terminals (`/dev/ptmx`, `/dev/pts/N`): a terminal app's shell's terminal, with Linux's line editing |
 | `linux/paths.rs` | Where a Linux program's files are: Genesis's drives, and every other top folder in `/data/linux`; symbolic links followed |
 | `linux/processes.rs` | Linux processes: their numbers, parents, groups and sessions, how each ended (for `wait4`), and the signals sent to each, in a table that a signal can be sent from anywhere into (Ctrl+C from the keyboard's interrupt) |
 | `linux/signals.rs` | What a Linux program does with each signal, which it blocks, and running its handler (a frame on its stack, which `rt_sigreturn` puts back) |
@@ -453,10 +455,32 @@ Linux program:
   when the mouse leaves their content; the mouse's moves, left button
   and wheel go to the window under it. xdg-decoration tells programs
   Genesis draws the title bar, and a program's name for itself
-  (`set_app_id`) gives its window's icon.
+  (`set_app_id`) gives its window's icon. Since part 78, real programs:
+  `wl_data_device_manager` and `wl_subcompositor` are there (taken, doing
+  nothing yet: programs need them to start), and shared memory is made a
+  page at a time as it's touched, and mapped so (a terminal reserves 512
+  MiB to scroll through and touches a few).
+- **Waiting, Linux's newer ways** (since part 78; `linux/events.rs`). An
+  epoll set notes which descriptors to watch and for what, without
+  keeping them open; waiting on it looks at each as `poll` does
+  (edge-triggered: reported as each becomes ready), sleeping until one
+  changes or a timer watched goes off. An eventfd is a counter, a timerfd
+  a timer counting how often it's gone off (by the timer tick). The
+  signal masks `epoll_pwait`, `ppoll` and `pselect6` are given hold while
+  they wait. A futex wait woken by something else returns 0, as Linux
+  allows (EINTR only for a signal: a C library's semaphore gives up on
+  EINTR).
+- **Pseudo-terminals** (since part 78; `linux/pty.rs`). `/dev/ptmx` makes
+  one; what its master writes is typed on its terminal (`/dev/pts/N`) as
+  the terminal's settings say, Linux's line discipline as Genesis's own
+  terminal has it, and what's written to the terminal the master reads.
+  A session that takes it (`setsid`, TIOCSCTTY) finds it at `/dev/tty`;
+  its foreground group gets Ctrl+C's signal and SIGWINCH. The master
+  closing hangs the session up; the last of the terminal closing makes
+  the master's reads say EIO.
 
 Tried in QEMU: `programs/linuxtest` (a Linux program of Genesis's own, made
-with no library and Linux's calls only) passes 78 checks, and BusyBox
+with no library and Linux's calls only) passes 86 checks, and BusyBox
 1.35's static build runs `ls`, `cat`, `cp`, `mv`, `rm`, `find`, `du`, `wc`,
 `sort`, `head`, `tail`, `grep`, `sed`, `awk`, `tr`, `seq`, `expr`,
 `md5sum`, `sha256sum` (the same as on the build machine), `gzip` and
@@ -481,7 +505,11 @@ sockets on this computer: BusyBox's `syslogd` keeps `/dev/log`, and
 Wayland program of Genesis's own, with no library) opens one, draws into
 shared memory, and draws 60 frames, each as the last is shown. Since part
 77, `waylandtest keys` gets what's typed in its window and the mouse's
-clicks and wheel.
+clicks and wheel. Since part 78, Alpine's own Wayland programs run: `wev`
+(the event viewer, whose libxkbcommon reads Genesis's keymap: Shift+H is
+`H`) and `foot`, a terminal, with Alpine's shell in it, in colour and
+bold, with Noto Sans Mono; `apk add foot` (20 packages, thousands of
+files) takes 40 seconds in QEMU where it was minutes.
 
 ## Floating point in apps
 

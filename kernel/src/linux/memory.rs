@@ -5,13 +5,15 @@
 //! touches it: Linux programs often ask for far more than they use. A
 //! file's part is read in when it's mapped, as a private copy (changes to
 //! it stay in memory). Shared memory (`memfd_create`) mapped MAP_SHARED is
-//! its very pages, which whoever else maps them sees change.
+//! its very pages, which whoever else maps them sees change: each mapped
+//! as it's first touched, as the rest is.
 //!
 //! The pages themselves are the process's (see `Process::linux_install`
 //! and the rest); this keeps the areas. Pages are only given back with the
 //! areas' lock let go, as cores are asked to forget them then.
 
 use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::Range;
 
@@ -20,6 +22,7 @@ use common::paging::{USER, WRITABLE};
 use spin::Mutex;
 
 use super::{EACCES, EBADF, EEXIST, EFAULT, EINVAL, ENODEV, ENOMEM, EPERM, Errno};
+use super::SharedMemory;
 use crate::files::{OpenFile, Shared};
 use crate::memory;
 use crate::process::{self, Process};
@@ -58,9 +61,10 @@ struct Area {
     /// Holds a file's part, so its pages can't go back and come back as
     /// zeros (`madvise`).
     from_file: bool,
-    /// Shared memory's pages (MAP_SHARED): those it doesn't have aren't
-    /// filled in (touching one is a fault, as past a file's end on Linux).
-    shared: bool,
+    /// Shared memory's pages (MAP_SHARED): which (see `Areas::mappings`).
+    /// Its pages are its memory's; past its end, touching one is a fault,
+    /// as on Linux.
+    shared: Option<u32>,
     /// Being changed: it can't be used, or changed again, meanwhile.
     busy: bool,
 }
@@ -70,14 +74,18 @@ struct Area {
 pub struct Areas {
     map: BTreeMap<u64, Area>,
     brk: u64,
+    /// The shared memory areas show, by number: the memory, and where its
+    /// start would be (an address minus this is the place in it).
+    mappings: BTreeMap<u32, (Arc<SharedMemory>, u64)>,
+    next_mapping: u32,
 }
 
 impl Areas {
     /// The areas a program starts with (its segments, its stack): where
     /// each starts and ends, and what may be done with it.
     pub fn new(initial: &[(u64, u64, u64)]) -> Areas {
-        let map = initial.iter().map(|&(start, end, prot)| (start, Area { end, prot, from_file: true, shared: false, busy: false })).collect();
-        Areas { map, brk: HEAP.start }
+        let map = initial.iter().map(|&(start, end, prot)| (start, Area { end, prot, from_file: true, shared: None, busy: false })).collect();
+        Areas { map, brk: HEAP.start, mappings: BTreeMap::new(), next_mapping: 0 }
     }
 
     /// The area `address` is in.
@@ -130,8 +138,25 @@ impl Areas {
         for at in inside {
             self.map.remove(&at);
         }
-        self.map.insert(start, Area { end, prot: 0, from_file: false, shared: false, busy: true });
+        self.map.insert(start, Area { end, prot: 0, from_file: false, shared: None, busy: true });
         Ok(())
+    }
+
+    /// A new mapping of `memory`, whose place `offset` is at `start`.
+    fn add_mapping(&mut self, memory: Arc<SharedMemory>, start: u64, offset: u64) -> u32 {
+        let id = self.next_mapping;
+        self.next_mapping = self.next_mapping.wrapping_add(1);
+        self.mappings.insert(id, (memory, start.wrapping_sub(offset)));
+        id
+    }
+
+    /// Lets go of shared memory no area shows any more.
+    fn forget_unused_mappings(&mut self) {
+        if self.mappings.is_empty() {
+            return;
+        }
+        let used: alloc::collections::BTreeSet<u32> = self.map.values().filter_map(|area| area.shared).collect();
+        self.mappings.retain(|id, _| used.contains(id));
     }
 
     /// A free place within `room` for `size` bytes, with an unused page
@@ -246,11 +271,8 @@ pub fn mmap(process: &Process, areas: &Mutex<Areas>, hint: u64, len: u64, prot: 
     // What was there goes (it's MAP_FIXED's to replace).
     process.linux_drop(start, pages);
     let filled = match (&shared, &file) {
-        // Its pages themselves, as many as it has there.
-        (Some(memory), _) => {
-            let frames = memory.share_frames(offset / PAGE_SIZE, pages);
-            process.linux_share(start, &frames, flags_for(prot)).map_err(|_| ENOMEM)
-        }
+        // Its pages themselves, each as it's touched.
+        (Some(_), _) => Ok(()),
         (None, Some(file)) => read_in(process, file, start, size, offset, flags_for(prot)),
         (None, None) => Ok(()),
     };
@@ -259,7 +281,11 @@ pub fn mmap(process: &Process, areas: &Mutex<Areas>, hint: u64, len: u64, prot: 
         areas.lock().map.remove(&start);
         return Err(code);
     }
-    areas.lock().map.insert(start, Area { end: start + size, prot, from_file: file.is_some(), shared: shared.is_some(), busy: false });
+    let mut held = areas.lock();
+    let mapping = shared.map(|memory| held.add_mapping(memory, start, offset));
+    held.map.insert(start, Area { end: start + size, prot, from_file: file.is_some(), shared: mapping, busy: false });
+    // (What MAP_FIXED replaced may have been the last to show some.)
+    held.forget_unused_mappings();
     Ok(start)
 }
 
@@ -321,7 +347,9 @@ pub fn munmap(process: &Process, areas: &Mutex<Areas>, address: u64, len: u64) -
 fn release(process: &Process, areas: &Mutex<Areas>, start: u64, end: u64) -> Result<(), Errno> {
     areas.lock().claim(start, end)?;
     process.linux_drop(start, (end - start) / PAGE_SIZE);
-    areas.lock().map.remove(&start);
+    let mut held = areas.lock();
+    held.map.remove(&start);
+    held.forget_unused_mappings();
     Ok(())
 }
 
@@ -391,7 +419,13 @@ pub fn mremap(process: &Process, areas: &Mutex<Areas>, old: u64, old_len: u64, n
     held.map.remove(&to);
     match moved {
         Ok(()) => {
-            held.map.insert(to, Area { end: to + new_size, busy: false, ..area });
+            // Shared memory moved shows the same places in it.
+            let shared = area.shared.and_then(|id| held.mappings.get(&id).cloned()).map(|(memory, origin)| {
+                let offset = old.wrapping_sub(origin);
+                held.add_mapping(memory, to, offset)
+            });
+            held.map.insert(to, Area { end: to + new_size, busy: false, shared, ..area });
+            held.forget_unused_mappings();
             Ok(to)
         }
         Err(_) => {
@@ -420,7 +454,7 @@ pub fn brk(process: &Process, areas: &Mutex<Areas>, wanted: u64) -> u64 {
             Some((&at, area)) if area.end == end && at >= HEAP.start && !area.busy && !area.from_file => at,
             _ => end,
         };
-        held.map.insert(start, Area { end: new_end, prot: PROT_READ | PROT_WRITE, from_file: false, shared: false, busy: false });
+        held.map.insert(start, Area { end: new_end, prot: PROT_READ | PROT_WRITE, from_file: false, shared: None, busy: false });
     } else if new_end < end {
         drop(held);
         if release(process, areas, new_end, end).is_err() {
@@ -453,7 +487,7 @@ pub fn madvise(process: &Process, areas: &Mutex<Areas>, address: u64, len: u64, 
         let first = held.at(address).map_or(address, |(start, _)| start);
         held.map
             .range(first..end)
-            .filter(|(_, area)| !area.from_file && !area.shared)
+            .filter(|(_, area)| !area.from_file && area.shared.is_none())
             .map(|(&start, area)| (start.max(address), area.end.min(end)))
             .collect()
     };
@@ -474,9 +508,14 @@ pub fn fill(process: &Process, areas: &Mutex<Areas>, address: u64, write: bool, 
     if area.busy || area.prot == 0 || (write && area.prot & PROT_WRITE == 0) || (fetch && area.prot & PROT_EXEC == 0) {
         return false;
     }
-    // Shared memory's page that isn't there: past what it holds.
-    if area.shared && process.linux_page(page).is_none() {
-        return false;
+    // Shared memory's page: its memory's (made if it's not been touched),
+    // unless that's past its end.
+    if let Some(id) = area.shared
+        && process.linux_page(page).is_none()
+    {
+        let Some((memory, origin)) = held.mappings.get(&id) else { return false };
+        let Some(frame) = memory.share_page(page.wrapping_sub(*origin) / PAGE_SIZE) else { return false };
+        return process.linux_share(page, &[frame], flags_for(area.prot)).is_ok();
     }
     // (The lock stays held, so the area can't go meanwhile.)
     process.linux_fill(page, flags_for(area.prot), write)

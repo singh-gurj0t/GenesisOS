@@ -98,6 +98,7 @@ enum Dir {
 }
 
 /// A directory's raw contents, and the disk sector behind each 512 bytes.
+#[derive(Clone)]
 struct DirData {
     dir: Dir,
     bytes: Vec<u8>,
@@ -134,7 +135,16 @@ struct State {
     /// How many clusters are free: counted the first time it's asked
     /// (`free_space`), kept up to date after.
     free: Option<u32>,
+    /// The directories used last, as they are on the disk (kept up to date
+    /// as they're written), the latest last: a path's folders are read
+    /// from here rather than the disk each time (installing a program's
+    /// thousands of files reads the same few folders over and over).
+    dirs: Vec<DirData>,
 }
+
+/// How many directories, and how many bytes of them, are kept.
+const MAX_DIRS: usize = 64;
+const MAX_DIR_BYTES: usize = 4 << 20;
 
 fn u16_at(bytes: &[u8], offset: usize) -> u16 {
     u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
@@ -228,7 +238,7 @@ impl Volume {
             root_cluster: if kind == Kind::Fat32 { u32_at(&boot, 44) } else { 0 },
             data_start,
             clusters: clusters as u32,
-            state: Mutex::new(State { cached_sector: None, cache: [0; SECTOR_SIZE], dirty: false, next_free: FIRST_CLUSTER, free: None }),
+            state: Mutex::new(State { cached_sector: None, cache: [0; SECTOR_SIZE], dirty: false, next_free: FIRST_CLUSTER, free: None, dirs: Vec::new() }),
             label: String::new(),
         };
         volume.label = volume.read_label(&boot);
@@ -416,6 +426,13 @@ impl Volume {
                 *free += 1;
             }
         }
+        // A directory kept that started at one of them is gone.
+        if !state.dirs.is_empty() {
+            let kept: alloc::collections::BTreeSet<u32> = state.dirs.iter().filter_map(|d| if let Dir::Chain(first) = d.dir { Some(first) } else { None }).collect();
+            if clusters.iter().any(|cluster| kept.contains(cluster)) {
+                state.dirs.retain(|d| !matches!(d.dir, Dir::Chain(first) if clusters.contains(&first)));
+            }
+        }
         if let Some(&first) = clusters.iter().min() {
             state.next_free = state.next_free.min(first);
         }
@@ -494,6 +511,11 @@ impl Volume {
     // Directories.
 
     fn load_dir(&self, state: &mut State, dir: Dir) -> Result<DirData> {
+        if let Some(at) = state.dirs.iter().position(|kept| kept.dir == dir) {
+            let data = state.dirs.remove(at);
+            state.dirs.push(data.clone());
+            return Ok(data);
+        }
         let sectors: Vec<u64> = match dir {
             Dir::FixedRoot => {
                 let (start, count) = self.fixed_root.ok_or("the filesystem is damaged")?;
@@ -508,18 +530,44 @@ impl Volume {
                 })
                 .collect(),
         };
+        // (Runs of neighbouring sectors in one read each.)
         let mut bytes = vec![0; sectors.len() * SECTOR_SIZE];
-        for (sector, chunk) in sectors.iter().zip(bytes.chunks_mut(SECTOR_SIZE)) {
-            self.device.read(*sector, chunk)?;
+        let mut i = 0;
+        while i < sectors.len() {
+            let run = (1..sectors.len() - i).take_while(|&k| sectors[i + k] == sectors[i] + k as u64).count() + 1;
+            self.device.read(sectors[i], &mut bytes[i * SECTOR_SIZE..(i + run) * SECTOR_SIZE])?;
+            i += run;
         }
-        Ok(DirData { dir, bytes, sectors })
+        let data = DirData { dir, bytes, sectors };
+        Self::keep_dir(state, data.clone());
+        Ok(data)
     }
 
-    /// Writes back the sectors of a directory that cover `range`.
-    fn save_dir(&self, data: &DirData, range: Range<usize>) -> Result<()> {
-        for index in range.start / SECTOR_SIZE..range.end.div_ceil(SECTOR_SIZE) {
-            self.device.write(data.sectors[index], &data.bytes[index * SECTOR_SIZE..][..SECTOR_SIZE])?;
+    /// Keeps a directory as it is on the disk now.
+    fn keep_dir(state: &mut State, data: DirData) {
+        state.dirs.retain(|kept| kept.dir != data.dir);
+        state.dirs.push(data);
+        while state.dirs.len() > MAX_DIRS || (state.dirs.len() > 1 && state.dirs.iter().map(|d| d.bytes.len()).sum::<usize>() > MAX_DIR_BYTES) {
+            state.dirs.remove(0);
         }
+    }
+
+    /// Forgets a directory kept (it's about to change other than by
+    /// `save_dir`).
+    fn forget_dir(state: &mut State, dir: Dir) {
+        state.dirs.retain(|kept| kept.dir != dir);
+    }
+
+    /// Writes back the sectors of a directory that cover `range`; the
+    /// directory is kept as it is now.
+    fn save_dir(&self, state: &mut State, data: &DirData, range: Range<usize>) -> Result<()> {
+        for index in range.start / SECTOR_SIZE..range.end.div_ceil(SECTOR_SIZE) {
+            if let Err(problem) = self.device.write(data.sectors[index], &data.bytes[index * SECTOR_SIZE..][..SECTOR_SIZE]) {
+                Self::forget_dir(state, data.dir);
+                return Err(problem);
+            }
+        }
+        Self::keep_dir(state, data.clone());
         Ok(())
     }
 
@@ -563,6 +611,7 @@ impl Volume {
                 self.write_clusters(&[added], &[])?;
                 self.set_next_cluster(state, last, added)?;
                 self.flush_fat(state)?;
+                Self::forget_dir(state, data.dir);
                 *data = self.load_dir(state, data.dir)?;
                 free_slots(data, needed).ok_or("the name is too long")?
             }
@@ -599,7 +648,7 @@ impl Volume {
         put_u16(slot, 24, date);
         set_entry_cluster(slot, cluster);
         put_u32(slot, 28, size);
-        self.save_dir(data, start..short_slot + ENTRY_SIZE)
+        self.save_dir(state, data, start..short_slot + ENTRY_SIZE)
     }
 
     // The public interface. Paths are relative to the volume's root and
@@ -655,7 +704,7 @@ impl Volume {
                 put_u16(slot, 18, date);
                 put_u16(slot, 22, time);
                 put_u16(slot, 24, date);
-                self.save_dir(&data, old.slots.end - ENTRY_SIZE..old.slots.end)?;
+                self.save_dir(&mut state, &data, old.slots.end - ENTRY_SIZE..old.slots.end)?;
                 let old_chain = self.chain(&mut state, old.first_cluster)?;
                 self.free_clusters(&mut state, &old_chain)?;
             }
@@ -676,7 +725,7 @@ impl Volume {
         }
         let short = entry.slots.end - ENTRY_SIZE;
         data.bytes[short + 11] |= SYSTEM;
-        self.save_dir(&data, short..entry.slots.end)?;
+        self.save_dir(&mut state, &data, short..entry.slots.end)?;
         self.device.flush()
     }
 
@@ -728,7 +777,7 @@ impl Volume {
         for slot in entry.slots.clone().step_by(ENTRY_SIZE) {
             data.bytes[slot] = DELETED;
         }
-        self.save_dir(&data, entry.slots.clone())?;
+        self.save_dir(&mut state, &data, entry.slots.clone())?;
         let chain = self.chain(&mut state, entry.first_cluster)?;
         self.free_clusters(&mut state, &chain)?;
         self.device.flush()
@@ -760,7 +809,7 @@ impl Volume {
         for slot in entry.slots.clone().step_by(ENTRY_SIZE) {
             data.bytes[slot] = DELETED;
         }
-        self.save_dir(&data, entry.slots.clone())?;
+        self.save_dir(&mut state, &data, entry.slots.clone())?;
         self.device.flush()
     }
 
@@ -800,7 +849,7 @@ impl Volume {
         for slot in entry.slots.clone().step_by(ENTRY_SIZE) {
             source.bytes[slot] = DELETED;
         }
-        self.save_dir(&source, entry.slots.clone())?;
+        self.save_dir(&mut state, &source, entry.slots.clone())?;
         if entry.is_dir && entry.first_cluster != 0 {
             let mut moved = self.load_dir(&mut state, Dir::Chain(entry.first_cluster))?;
             let dot_dot = ENTRY_SIZE..2 * ENTRY_SIZE;
@@ -810,7 +859,7 @@ impl Volume {
                     _ => 0, // as `make_dir` does
                 };
                 set_entry_cluster(&mut moved.bytes[dot_dot.clone()], parent_cluster);
-                self.save_dir(&moved, dot_dot)?;
+                self.save_dir(&mut state, &moved, dot_dot)?;
             }
         }
         self.device.flush()
@@ -914,7 +963,7 @@ fn short_name(data: &DirData, name: &str) -> Option<[u8; 11]> {
     let (base, extension) = name.rsplit_once('.').unwrap_or((name, ""));
     let base = clean(base, 6);
     let extension = clean(extension, 3);
-    let taken: Vec<[u8; 11]> = data
+    let taken: alloc::collections::BTreeSet<[u8; 11]> = data
         .bytes
         .chunks(ENTRY_SIZE)
         .take_while(|slot| slot[0] != END_OF_DIRECTORY)

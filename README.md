@@ -51,7 +51,8 @@ underneath. We wrote all of it ourselves:
   Linux system's own, which use shared libraries (Alpine's with musl,
   Debian's with glibc), its files unpacked in `/data/linux`. They start
   threads and other programs, pipe between them, talk through sockets and
-  open windows on the desktop (Wayland), so a Linux shell works in
+  open windows on the desktop (Wayland: Alpine's `foot` terminal runs), so
+  a Linux shell works in
   Genesis's terminal, with its line editing, Ctrl+C and full-screen
   programs (`vi`, `less`, `top`), and they reach the network, so `apk add`
   installs Alpine's packages. Their system calls are answered by

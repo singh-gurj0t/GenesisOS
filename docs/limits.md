@@ -243,12 +243,18 @@ picture.
   the mouse there, but only its left button and wheel; each key is
   pressed and let go at once (a key held repeats as Genesis repeats it,
   but a game can't tell it's held), the keymap is the US one (typing in
-  Hindi or Punjabi doesn't reach it), and there's no clipboard. Its menus
-  (popups) close as they open, and it's drawn as it comes: no
-  transparency (alpha is ignored), no scaling, no subsurfaces. Programs
-  made only for X11 don't run (there's no Xwayland). Shared memory
-  (`memfd_create`) is mapped as a whole when it's mapped: growing it
-  later doesn't add to a mapping made before.
+  Hindi or Punjabi doesn't reach it), and there's no clipboard or
+  dragging between them. Its menus (popups) close as they open, and it's
+  drawn as it comes: no transparency (alpha is ignored), no scaling, and
+  subsurfaces aren't drawn (a terminal's search box, say). Programs made
+  only for X11 don't run (there's no Xwayland). Holes can't be punched in
+  shared memory (`fallocate`), which `foot` notes and does without.
+- **Pseudo-terminals, mostly.** Terminal apps (`foot`) run shells on
+  them, with Linux's line editing and Ctrl+C; but `/proc/self/fd` isn't
+  there, so `ttyname` and `tty` can't say which terminal is theirs, and
+  Ctrl+Z stops nothing (no process can be stopped yet).
+- **No hard links.** FAT has none, so `link` says EPERM (fontconfig's
+  cache isn't written, and fonts are looked at afresh each time).
 - **Signals come at system calls.** A program's handler for a signal runs
   when it next makes a system call (most do, all the time); a signal that
   ends it (Ctrl+C) ends a busy one at once. A program can't be stopped

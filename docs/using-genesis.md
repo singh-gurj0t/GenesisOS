@@ -627,7 +627,9 @@ them, take each key as it's pressed, and draw anywhere on the screen.
 - programs with windows, made for Wayland: their windows open on the
   desktop (Genesis tells them where with `WAYLAND_DISPLAY`), and are typed
   in, clicked, scrolled, resized and closed as Genesis's own are.
-  `waylandtest 30` shows one for 30 seconds;
+  `waylandtest 30` shows one for 30 seconds; `apk add foot`, then `foot`,
+  opens a terminal of its own with a shell in it (it needs a font in
+  `/usr/share/fonts`: `apk add font-dejavu`, say);
 - full-screen programs: `vi file.txt` (`i` to type, Esc, then `:wq` to save
   and leave), `less file.txt` (Space for the next page, `q` to leave),
   `top` (`q` to leave).

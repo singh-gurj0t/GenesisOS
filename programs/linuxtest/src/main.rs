@@ -106,6 +106,15 @@ const GETRANDOM: u64 = 318;
 const MEMFD_CREATE: u64 = 319;
 const FTRUNCATE: u64 = 77;
 const FCNTL: u64 = 72;
+const EPOLL_CREATE1: u64 = 291;
+const EPOLL_CTL: u64 = 233;
+const EPOLL_WAIT: u64 = 232;
+const EPOLL_PWAIT: u64 = 281;
+const EVENTFD2: u64 = 290;
+const TIMERFD_CREATE: u64 = 283;
+const TIMERFD_SETTIME: u64 = 286;
+const SETSID: u64 = 112;
+const SIGINT: u64 = 2;
 
 const ENOENT: i64 = 2;
 const EINTR: i64 = 4;
@@ -235,6 +244,7 @@ extern "C" fn start(stack: *const u64) -> ! {
     sockets();
     unix_sockets();
     shared_memory();
+    waiting_and_terminals();
     threads();
 
     let failed = unsafe { FAILED };
@@ -1093,6 +1103,177 @@ fn shared_memory() {
     }
     sys(CLOSE, &[fd as u64]);
     check(sealed == 0 && grown == -1 && seals == 6, format_args!("seals: once sealed, it can't grow (ftruncate: {grown}); F_GET_SEALS {seals}"));
+
+    // Sparse, as on Linux: 256 MiB set, mapped whole, one page touched.
+    let big = sys(MEMFD_CREATE, &[c"linuxtest-big".as_ptr() as u64, 1]);
+    let sized = sys(FTRUNCATE, &[big as u64, 256 << 20]);
+    let mapped = sys(MMAP, &[0, 256 << 20, 3, 1, big as u64, 0]);
+    let mut back = [0u8; 4];
+    if mapped > 0 {
+        unsafe { core::ptr::copy_nonoverlapping(b"far!".as_ptr(), (mapped as u64 + (200 << 20)) as *mut u8, 4) };
+        sys(PREAD64, &[big as u64, back.as_mut_ptr() as u64, 4, 200 << 20]);
+        sys(MUNMAP, &[mapped as u64, 256 << 20]);
+    }
+    sys(CLOSE, &[big as u64]);
+    check(sized == 0 && mapped > 0 && &back == b"far!", format_args!("memfd_create: 256 MiB set and mapped, only the page touched made ({sized}, {})", core::str::from_utf8(&back).unwrap_or("?")));
+}
+
+/// An `epoll_event`: what for, and the word handed back (packed: 12 bytes).
+fn epoll_event(events: u32, data: u64) -> [u8; 12] {
+    let mut raw = [0u8; 12];
+    raw[0..4].copy_from_slice(&events.to_le_bytes());
+    raw[4..12].copy_from_slice(&data.to_le_bytes());
+    raw
+}
+
+/// Waits on epoll set `epfd` up to `ms`: how many are ready, and the
+/// first's events and data.
+fn epoll_wait(epfd: i64, ms: i64) -> (i64, u32, u64) {
+    let mut out = [0u8; 48];
+    let got = sys(EPOLL_WAIT, &[epfd as u64, out.as_mut_ptr() as u64, 4, ms as u64]);
+    (got, u32::from_le_bytes(out[0..4].try_into().unwrap()), u64::from_le_bytes(out[4..12].try_into().unwrap()))
+}
+
+fn waiting_and_terminals() {
+    const EPOLLIN: u32 = 1;
+    const EPOLLET: u32 = 1 << 31;
+    // epoll: a pipe's reading end, level-triggered then edge-triggered.
+    let epfd = sys(EPOLL_CREATE1, &[0]);
+    let mut ends = [0i32; 2];
+    sys(PIPE, &[ends.as_mut_ptr() as u64]);
+    let watch = epoll_event(EPOLLIN, 0xABCD);
+    let added = sys(EPOLL_CTL, &[epfd as u64, 1, ends[0] as u64, watch.as_ptr() as u64]);
+    let (empty, _, _) = epoll_wait(epfd, 0);
+    sys(WRITE, &[ends[1] as u64, b"x".as_ptr() as u64, 1]);
+    let (ready, events, data) = epoll_wait(epfd, 1000);
+    let (again, _, _) = epoll_wait(epfd, 0);
+    let edge = epoll_event(EPOLLIN | EPOLLET, 7);
+    sys(EPOLL_CTL, &[epfd as u64, 3, ends[0] as u64, edge.as_ptr() as u64]);
+    let (first_edge, _, _) = epoll_wait(epfd, 0);
+    let (second_edge, _, _) = epoll_wait(epfd, 0);
+    let ok = epfd >= 0 && added == 0 && empty == 0 && ready == 1 && events == EPOLLIN && data == 0xABCD && again == 1 && first_edge == 1 && second_edge == 0;
+    check(ok, format_args!("epoll: a pipe watched, ready once written to (level: again {again}; edge: once, then {second_edge})"));
+
+    // eventfd: written to twice, read once; readable to epoll.
+    let counter = sys(EVENTFD2, &[0, 0o4000]);
+    sys(EPOLL_CTL, &[epfd as u64, 2, ends[0] as u64, 0]);
+    let watch = epoll_event(EPOLLIN, 1);
+    sys(EPOLL_CTL, &[epfd as u64, 1, counter as u64, watch.as_ptr() as u64]);
+    let (idle, _, _) = epoll_wait(epfd, 0);
+    sys(WRITE, &[counter as u64, 3u64.to_le_bytes().as_ptr() as u64, 8]);
+    sys(WRITE, &[counter as u64, 4u64.to_le_bytes().as_ptr() as u64, 8]);
+    let (woke, _, _) = epoll_wait(epfd, 1000);
+    let mut value = [0u8; 8];
+    let read = sys(READ, &[counter as u64, value.as_mut_ptr() as u64, 8]);
+    let drained = sys(READ, &[counter as u64, value.as_mut_ptr() as u64, 8]);
+    check(idle == 0 && woke == 1 && read == 8 && drained == -EAGAIN, format_args!("eventfd: 3 and 4 written, 7 read ({}), then EAGAIN; epoll sees it", u64::from_le_bytes(value)));
+    sys(EPOLL_CTL, &[epfd as u64, 2, counter as u64, 0]);
+
+    // timerfd: off in 50 ms; epoll wakes for it.
+    let timer = sys(TIMERFD_CREATE, &[1, 0]);
+    let watch = epoll_event(EPOLLIN, 2);
+    sys(EPOLL_CTL, &[epfd as u64, 1, timer as u64, watch.as_ptr() as u64]);
+    let spec = [0u64, 0, 0, 50_000_000];
+    let set = sys(TIMERFD_SETTIME, &[timer as u64, 0, spec.as_ptr() as u64, 0]);
+    let mut time = [0u64; 2];
+    sys(CLOCK_GETTIME, &[1, time.as_mut_ptr() as u64]);
+    let started = time[0] * 1000 + time[1] / 1_000_000;
+    let (rang, _, which) = epoll_wait(epfd, 5000);
+    sys(CLOCK_GETTIME, &[1, time.as_mut_ptr() as u64]);
+    let took = time[0] * 1000 + time[1] / 1_000_000 - started;
+    let read = sys(READ, &[timer as u64, value.as_mut_ptr() as u64, 8]);
+    check(set == 0 && rang == 1 && which == 2 && read == 8 && u64::from_le_bytes(value) == 1 && (30..1000).contains(&took), format_args!("timerfd: set for 50 ms, epoll woke after {took} ms; read says it went off once"));
+
+    // epoll_pwait's mask: SIGUSR1 blocked and waiting comes while it waits
+    // (EINTR, the handler run), and is blocked again after.
+    catch(SIGUSR1);
+    unsafe { core::ptr::write_volatile(&raw mut CAUGHT, core::ptr::read_volatile(&raw const CAUGHT) & !(1 << SIGUSR1)) };
+    let usr1 = 1u64 << (SIGUSR1 - 1);
+    sys(RT_SIGPROCMASK, &[0, [usr1].as_ptr() as u64, 0, 8]);
+    sys(KILL, &[sys(GETPID, &[]) as u64, SIGUSR1]);
+    let before = caught(SIGUSR1);
+    let mut out = [0u8; 12];
+    let waited = sys(EPOLL_PWAIT, &[epfd as u64, out.as_mut_ptr() as u64, 1, 1000, [0u64].as_ptr() as u64, 8]);
+    let mut now_blocked = 0u64;
+    sys(RT_SIGPROCMASK, &[1, [usr1].as_ptr() as u64, &raw mut now_blocked as u64, 8]);
+    check(!before && waited == -EINTR && caught(SIGUSR1) && now_blocked & usr1 != 0, format_args!("epoll_pwait's mask lets a blocked signal in while it waits ({waited}), and blocks it again after"));
+    for fd in [epfd, counter, timer, ends[0] as i64, ends[1] as i64] {
+        sys(CLOSE, &[fd as u64]);
+    }
+
+    // Shared memory by name (/dev/shm, as shm_open has it).
+    let name = c"/dev/shm/linuxtest";
+    let made = sys(OPEN, &[name.as_ptr() as u64, 0o2 | 0o100 | 0o200, 0o600]);
+    sys(FTRUNCATE, &[made as u64, 4096]);
+    let one = sys(MMAP, &[0, 4096, 3, 1, made as u64, 0]) as *mut u8;
+    unsafe { core::ptr::copy_nonoverlapping(b"named".as_ptr(), one, 5) };
+    let again = sys(OPEN, &[name.as_ptr() as u64, 0o2, 0]);
+    let two = sys(MMAP, &[0, 4096, 1, 1, again as u64, 0]) as *const u8;
+    let seen = (two as i64) > 0 && unsafe { core::slice::from_raw_parts(two, 5) } == b"named";
+    let twice = sys(OPEN, &[name.as_ptr() as u64, 0o2 | 0o100 | 0o200, 0o600]);
+    let removed = sys(UNLINK, &[name.as_ptr() as u64]);
+    let gone = sys(OPEN, &[name.as_ptr() as u64, 0o2, 0]);
+    sys(MUNMAP, &[one as u64, 4096]);
+    sys(MUNMAP, &[two as u64, 4096]);
+    sys(CLOSE, &[made as u64]);
+    sys(CLOSE, &[again as u64]);
+    check(made >= 0 && seen && twice == -EEXIST && removed == 0 && gone == -ENOENT, format_args!("/dev/shm: named memory opened twice is the same; O_EXCL: EEXIST; unlinked: ENOENT"));
+
+    // A pseudo-terminal: what the master writes is typed on its terminal.
+    let master = sys(OPEN, &[c"/dev/ptmx".as_ptr() as u64, 0o2 | 0o400, 0]);
+    let unlocked = sys(IOCTL, &[master as u64, 0x4004_5431, [0u32].as_ptr() as u64]);
+    let mut number = 0u32;
+    sys(IOCTL, &[master as u64, 0x8004_5430, &raw mut number as u64]);
+    let mut path = *b"/dev/pts/\0\0\0";
+    let digits = if number >= 10 { 2 } else { 1 };
+    if digits == 2 {
+        path[9] = b'0' + (number / 10) as u8;
+    }
+    path[8 + digits] = b'0' + (number % 10) as u8;
+    let terminal = sys(OPEN, &[path.as_ptr() as u64, 0o2 | 0o400, 0]);
+    sys(WRITE, &[master as u64, b"hi\r".as_ptr() as u64, 3]);
+    let mut line = [0u8; 16];
+    let got = sys(READ, &[terminal as u64, line.as_mut_ptr() as u64, 16]);
+    let mut echo = [0u8; 16];
+    let echoed = sys(READ, &[master as u64, echo.as_mut_ptr() as u64, 16]);
+    sys(WRITE, &[terminal as u64, b"out\n".as_ptr() as u64, 4]);
+    let mut shown = [0u8; 16];
+    let out = sys(READ, &[master as u64, shown.as_mut_ptr() as u64, 16]);
+    let ok = master >= 0 && unlocked == 0 && terminal >= 0 && got == 3 && &line[..3] == b"hi\n" && echoed == 4 && &echo[..4] == b"hi\r\n" && out == 5 && &shown[..5] == b"out\r\n";
+    check(ok, format_args!("a pseudo-terminal (/dev/pts/{number}): a line typed on it (CR as LF), shown back; its output's line ends CR LF"));
+
+    // Raw, then Ctrl+C: a signal to its foreground group, in a child that
+    // made it its session's terminal.
+    let mut settings = [0u8; 60];
+    sys(IOCTL, &[terminal as u64, 0x5401, settings.as_mut_ptr() as u64]);
+    let lflag = u32::from_le_bytes(settings[12..16].try_into().unwrap()) & !(0o2 | 0o10);
+    settings[12..16].copy_from_slice(&lflag.to_le_bytes());
+    sys(IOCTL, &[terminal as u64, 0x5402, settings.as_ptr() as u64]);
+    sys(WRITE, &[master as u64, b"k".as_ptr() as u64, 1]);
+    let raw = sys(READ, &[terminal as u64, line.as_mut_ptr() as u64, 16]);
+    let raw_ok = raw == 1 && line[0] == b'k';
+    let pid = fork_with(|| {
+        sys(SETSID, &[]);
+        sys(IOCTL, &[terminal as u64, 0x540E, 0]);
+        catch(SIGINT);
+        sys(WRITE, &[terminal as u64, b"r".as_ptr() as u64, 1]);
+        for _ in 0..200 {
+            if caught(SIGINT) {
+                return 4;
+            }
+            nap(10);
+        }
+        1
+    });
+    let mut ready = [0u8; 1];
+    sys(READ, &[master as u64, ready.as_mut_ptr() as u64, 1]);
+    sys(WRITE, &[master as u64, b"\x03".as_ptr() as u64, 1]);
+    let (_, status) = wait(pid);
+    sys(CLOSE, &[terminal as u64]);
+    let mut after = [0u8; 4];
+    let hung_up = sys(READ, &[master as u64, after.as_mut_ptr() as u64, 4]);
+    sys(CLOSE, &[master as u64]);
+    check(raw_ok && status == 4 << 8 && hung_up == -5, format_args!("raw mode, a key at a time; Ctrl+C signals its session's foreground ({status:#x}); closed, the master reads EIO ({hung_up})"));
 }
 
 /// Starts a thread running `f(arg)` on the stack whose top is `stack`, as

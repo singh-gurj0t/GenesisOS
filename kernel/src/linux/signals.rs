@@ -210,6 +210,16 @@ pub fn suspend_mask(_state: &State, set: u64) -> Result<(), Errno> {
     Ok(())
 }
 
+/// A call that blocked other signals while it waited (`suspend_mask`) and
+/// ran no handler (which puts the old ones back as it returns): the old
+/// ones come back now.
+pub fn restore_suspended() {
+    let me = threads::current();
+    if me.has_saved_mask.swap(false, SeqCst) {
+        me.blocked.store(me.saved_mask.load(SeqCst), SeqCst);
+    }
+}
+
 /// What happens as a system call returns, once signals are seen to.
 pub enum Outcome {
     /// It returns this (in RAX).

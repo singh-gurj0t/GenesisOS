@@ -16,11 +16,13 @@
 //! memory (`threads`). A call Genesis doesn't have answers ENOSYS, and the
 //! terminal says so once per call.
 
+mod events;
 mod memfd;
 mod memory;
 mod paths;
 mod pipes;
 mod processes;
+mod pty;
 mod procfs;
 mod signals;
 mod sockets;
@@ -28,6 +30,8 @@ mod terminal;
 mod threads;
 pub mod unix;
 
+pub use events::{Counter, Epoll, Timer};
+pub use pty::{Master as PtyMaster, Slave as PtySlave};
 pub use memfd::{Refused, SharedMemory};
 pub use memory::{PROT_READ, PROT_WRITE, prot_of_segment};
 pub use paths::{find_program, program_at, seen};
@@ -366,6 +370,47 @@ fn negated(code: Errno) -> u64 {
 /// as Linux returns one (negated). `registers` are the program's, as it
 /// made the call, and as it'll go on: running another program (`execve`)
 /// or a signal's handler changes them.
+/// The program whose system calls go to the serial port as they're made
+/// (the shell's `trace`): for finding what a Linux program needs, or where
+/// it's stuck. Checked first without the lock, so it costs nothing off.
+static TRACING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// The program traced, and the shortest call noted (in milliseconds: 0,
+/// every call).
+static TRACED: Mutex<Option<(String, u64)>> = Mutex::new(None);
+
+/// Traces the system calls of Linux programs named `name` (none: stops)
+/// that take at least `slowest` milliseconds.
+pub fn trace(name: Option<&str>, slowest: u64) {
+    *TRACED.lock() = name.map(|name| (String::from(name), slowest));
+    TRACING.store(name.is_some(), core::sync::atomic::Ordering::SeqCst);
+}
+
+/// When a traced call started (in timer ticks), if calls are traced.
+fn call_started() -> u64 {
+    if TRACING.load(core::sync::atomic::Ordering::Relaxed) { interrupts::ticks() } else { 0 }
+}
+
+fn note_call(state: &State, number: u64, args: &[u64; 6], result: u64, started: u64) {
+    if !TRACING.load(core::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let slowest = match &*TRACED.lock() {
+        Some((name, slowest)) if *name == state.name => *slowest,
+        _ => return,
+    };
+    let took = interrupts::ticks().saturating_sub(started) * 1000 / interrupts::TIMER_HZ;
+    if took < slowest {
+        return;
+    }
+    let pid = processes::entry(state.slot).pid;
+    let tid = threads::current().tid.load(core::sync::atomic::Ordering::Relaxed);
+    let line = format!("trace {} {pid}/{tid}: {number}({:#x}, {:#x}, {:#x}, {:#x}) = {} in {took} ms\n", state.name, args[0], args[1], args[2], args[3], result as i64);
+    // (A line at a time, whole, though several threads trace at once.)
+    static WRITING: Mutex<()> = Mutex::new(());
+    let _writing = WRITING.lock();
+    crate::serial::write_fmt(format_args!("{line}"));
+}
+
 pub fn call(number: u64, args: [u64; 6], registers: &mut Registers) -> u64 {
     let Some(process) = scheduler::current_process() else {
         return negated(ENOSYS);
@@ -380,6 +425,7 @@ pub fn call(number: u64, args: [u64; 6], registers: &mut Registers) -> u64 {
         drop(process);
         end_thread(code, first);
     }
+    let started = call_started();
     let mut result = match number {
         nr::RT_SIGRETURN => match signals::sigreturn(state, registers) {
             Outcome::Return(rax) => rax,
@@ -393,6 +439,7 @@ pub fn call(number: u64, args: [u64; 6], registers: &mut Registers) -> u64 {
             Err(code) => negated(code),
         },
     };
+    note_call(state, number, &args, result, started);
     let exec = state.exec.lock().take();
     if exec.is_none() && state.ending.lock().is_none() {
         match signals::deliver(state, registers, number, result) {
@@ -400,6 +447,8 @@ pub fn call(number: u64, args: [u64; 6], registers: &mut Registers) -> u64 {
             Outcome::Die(signal) => *state.ending.lock() = Some(signal),
         }
     }
+    // (A wait's signal mask, if no handler ran to put the old one back.)
+    signals::restore_suspended();
     let (ending, slot) = (*state.ending.lock(), state.slot);
     drop(process);
     if let Some(status) = ending {
@@ -639,6 +688,17 @@ mod nr {
     pub const GETRANDOM: u64 = 318;
     pub const MEMBARRIER: u64 = 324;
     pub const MEMFD_CREATE: u64 = 319;
+    pub const EPOLL_CREATE: u64 = 213;
+    pub const EPOLL_CREATE1: u64 = 291;
+    pub const EPOLL_CTL: u64 = 233;
+    pub const EPOLL_WAIT: u64 = 232;
+    pub const EPOLL_PWAIT: u64 = 281;
+    pub const EPOLL_PWAIT2: u64 = 441;
+    pub const EVENTFD: u64 = 284;
+    pub const EVENTFD2: u64 = 290;
+    pub const TIMERFD_CREATE: u64 = 283;
+    pub const TIMERFD_SETTIME: u64 = 286;
+    pub const TIMERFD_GETTIME: u64 = 287;
     pub const FALLOCATE: u64 = 285;
     pub const EXECVEAT: u64 = 322;
     pub const STATX: u64 = 332;
@@ -690,6 +750,37 @@ fn answer(process: &Arc<Process>, state: &State, number: u64, [a1, a2, a3, a4, a
             }
         }
         nr::MEMFD_CREATE => memfd_create(process, a1, a2),
+        nr::EPOLL_CREATE if (a1 as i32) <= 0 => Err(EINVAL),
+        nr::EPOLL_CREATE => events::create(process, 0),
+        nr::EPOLL_CREATE1 => events::create(process, a1),
+        nr::EPOLL_CTL => events::control(process, a1, a2, a3, a4),
+        nr::EPOLL_WAIT => events::wait(process, state.slot, a1, a2, a3, (a4 as i32 >= 0).then_some(a4 as i32 as u64)),
+        // (With the signals blocked while it waits, if it says: a program
+        // keeps SIGCHLD blocked but while it waits, say.)
+        nr::EPOLL_PWAIT => {
+            if a5 != 0 {
+                signals::suspend_mask(state, a5)?;
+            }
+            events::wait(process, state.slot, a1, a2, a3, (a4 as i32 >= 0).then_some(a4 as i32 as u64))
+        }
+        nr::EPOLL_PWAIT2 => {
+            let ms = if a4 == 0 { None } else { get::<[u64; 2]>(a4).map(|[s, n]| Some(s.saturating_mul(1000).saturating_add(n.div_ceil(1_000_000))))? };
+            if a5 != 0 {
+                signals::suspend_mask(state, a5)?;
+            }
+            events::wait(process, state.slot, a1, a2, a3, ms)
+        }
+        nr::EVENTFD => events::eventfd(process, a1, 0),
+        nr::EVENTFD2 => events::eventfd(process, a1, a2),
+        nr::TIMERFD_CREATE => events::timerfd(process, a1, a2),
+        nr::TIMERFD_SETTIME => match &*file(process, a1)?.lock() {
+            OpenFile::Timer(timer) => timer.set(a2, a3, a4),
+            _ => Err(EINVAL),
+        },
+        nr::TIMERFD_GETTIME => match &*file(process, a1)?.lock() {
+            OpenFile::Timer(timer) => timer.get_time(a2),
+            _ => Err(EINVAL),
+        },
         nr::FALLOCATE => {
             // (Growing memory shared by its descriptor: mode 0.)
             let file = file(process, a1)?;
@@ -987,6 +1078,10 @@ fn answer(process: &Arc<Process>, state: &State, number: u64, [a1, a2, a3, a4, a
         nr::POLL => pipes::poll(process, state.slot, a1, a2, (a3 as i32 >= 0).then_some(a3 as i32 as u64)),
         nr::PPOLL => {
             let ms = if a3 == 0 { None } else { get::<[u64; 2]>(a3).map(|[s, n]| Some(s.saturating_mul(1000).saturating_add(n.div_ceil(1_000_000))))? };
+            // The signals blocked while it waits, if it says.
+            if a4 != 0 {
+                signals::suspend_mask(state, a4)?;
+            }
             pipes::poll(process, state.slot, a1, a2, ms)
         }
         nr::SELECT => {
@@ -995,6 +1090,12 @@ fn answer(process: &Arc<Process>, state: &State, number: u64, [a1, a2, a3, a4, a
         }
         nr::PSELECT6 => {
             let ms = if a5 == 0 { None } else { get::<[u64; 2]>(a5).map(|[s, n]| Some(s.saturating_mul(1000).saturating_add(n.div_ceil(1_000_000))))? };
+            if a6 != 0 {
+                let [set, _]: [u64; 2] = get(a6)?;
+                if set != 0 {
+                    signals::suspend_mask(state, set)?;
+                }
+            }
             pipes::select(process, state.slot, a1, a2, a3, a4, ms)
         }
         nr::SOCKET => sockets::socket(process, a1, a2, a3),
@@ -1115,7 +1216,26 @@ fn path_at_with(process: &Process, folder: i64, address: u64, follow: bool) -> R
 /// Files Genesis makes up (/dev's, /proc's: see `procfs`), which aren't on
 /// any drive.
 fn is_special(path: &str) -> bool {
-    matches!(path, "/dev/null" | "/dev/tty" | "/dev/zero" | "/dev/urandom" | "/dev/random" | "/proc") || path.starts_with("/proc/")
+    matches!(path, "/dev/null" | "/dev/tty" | "/dev/zero" | "/dev/urandom" | "/dev/random" | "/proc" | "/dev/shm" | "/dev/ptmx" | "/dev/pts")
+        || path.starts_with("/proc/")
+        || path.starts_with("/dev/shm/")
+        || path.starts_with("/dev/pts/")
+}
+
+/// The name of shared memory a /dev/shm path names, if it names one.
+fn shm_name(path: &str) -> Option<&str> {
+    path.strip_prefix("/dev/shm/").filter(|name| !name.is_empty() && !name.contains('/'))
+}
+
+/// Whether a file Genesis makes up (in /dev) is there.
+fn special_exists(path: &str) -> bool {
+    if let Some(number) = path.strip_prefix("/dev/pts/") {
+        return pty::numbers().iter().any(|n| n == number);
+    }
+    match shm_name(path) {
+        Some(name) => memfd::named_size(name).is_some(),
+        None => is_special(path) && path.starts_with("/dev/"),
+    }
 }
 
 /// What's at `path` in /proc, for `process` (a link at the end followed if
@@ -1161,6 +1281,10 @@ enum Kind {
     Terminal,
     Pipe(Arc<pipes::Pipe>),
     Socket(Arc<Socket>),
+    Counter(Arc<Counter>),
+    Timer(Arc<Timer>),
+    /// A pseudo-terminal: its master end (true), or its terminal.
+    Pty(Arc<pty::Pty>, bool),
     Other,
 }
 
@@ -1170,6 +1294,10 @@ fn kind(file: &Shared) -> Kind {
         OpenFile::PipeIn(reader) => Kind::Pipe(reader.0.clone()),
         OpenFile::PipeOut(writer) => Kind::Pipe(writer.0.clone()),
         OpenFile::Socket(socket) => Kind::Socket(socket.clone()),
+        OpenFile::Counter(counter) => Kind::Counter(counter.clone()),
+        OpenFile::Timer(timer) => Kind::Timer(timer.clone()),
+        OpenFile::PtyMaster(master) => Kind::Pty(master.0.clone(), true),
+        OpenFile::PtySlave(slave) => Kind::Pty(slave.0.clone(), false),
         _ => Kind::Other,
     }
 }
@@ -1182,6 +1310,10 @@ fn read(process: &Process, state: &State, descriptor: u64, address: u64, len: u6
         Kind::Terminal => terminal::read(buffer, nonblocking, state.slot).map(|n| n as u64),
         Kind::Pipe(pipe) if matches!(*file.lock(), OpenFile::PipeIn(_)) => pipe.read(buffer, nonblocking, state.slot).map(|n| n as u64),
         Kind::Socket(socket) => sockets::read(&socket, state.slot, buffer, nonblocking),
+        Kind::Counter(counter) => counter.read(buffer, nonblocking, state.slot).map(|n| n as u64),
+        Kind::Timer(timer) => timer.read(buffer, nonblocking, state.slot).map(|n| n as u64),
+        Kind::Pty(pty, true) => pty.master_read(buffer, nonblocking, state.slot).map(|n| n as u64),
+        Kind::Pty(pty, false) => pty.slave_read(buffer, nonblocking, state.slot).map(|n| n as u64),
         _ => file.lock().read(buffer).map(|n| n as u64).map_err(errno),
     }
 }
@@ -1197,6 +1329,10 @@ fn write(process: &Process, state: &State, descriptor: u64, address: u64, len: u
         }
         Kind::Pipe(pipe) if matches!(*file.lock(), OpenFile::PipeOut(_)) => pipe.write(data, nonblocking, state.slot).map(|n| n as u64),
         Kind::Socket(socket) => sockets::write(&socket, state.slot, data, nonblocking),
+        Kind::Counter(counter) => counter.write(data, nonblocking, state.slot).map(|n| n as u64),
+        Kind::Timer(_) => Err(EINVAL),
+        Kind::Pty(pty, true) => pty.master_write(data).map(|n| n as u64),
+        Kind::Pty(pty, false) => pty.slave_write(data, nonblocking, state.slot).map(|n| n as u64),
         _ => file.lock().write(data).map(|n| n as u64).map_err(errno),
     }
 }
@@ -1662,6 +1798,7 @@ const O_NONBLOCK: u64 = 0o4000;
 const O_DIRECT: u64 = 0o40000;
 const O_DIRECTORY: u64 = 0o200000;
 const O_NOFOLLOW: u64 = 0o400000;
+const O_NOCTTY: u64 = 0o400;
 const O_CLOEXEC: u64 = 0o2000000;
 
 /// Opens a file or folder. Genesis's files are read, or written from the
@@ -1684,6 +1821,27 @@ fn open(process: &Process, folder: i64, address: u64, flags: u64) -> Result<u64,
         "/dev/null" => OpenFile::Nothing,
         "/dev/zero" => OpenFile::Zero,
         "/dev/urandom" | "/dev/random" => OpenFile::Random,
+        // Shared memory by name (`shm_open`).
+        _ if path.starts_with("/dev/shm/") => {
+            let name = shm_name(&path).ok_or(EINVAL)?;
+            let memory = memfd::open_named(name, flags & O_CREAT != 0, exclusive).map_err(|why| match why {
+                memfd::NotOpened::Missing => ENOENT,
+                memfd::NotOpened::Exists => EEXIST,
+                memfd::NotOpened::Full => ENOSPC,
+            })?;
+            if flags & O_TRUNC != 0 && writing {
+                memory.resize(0).map_err(refused)?;
+            }
+            OpenFile::Memory { memory, position: 0 }
+        }
+        "/dev/shm" => {
+            if writing {
+                return Err(EISDIR);
+            }
+            let mut entries = vec![dot(".", &path), dot("..", &path)];
+            entries.extend(memfd::names().into_iter().map(|(name, size)| fs::Listed { name, is_dir: false, size, modified: (0, 0), marked: false }));
+            OpenFile::Folder { path, entries, next: 0 }
+        }
         _ if is_special(&path) && path.starts_with("/proc") => {
             if writing {
                 return Err(EACCES);
@@ -1697,6 +1855,24 @@ fn open(process: &Process, folder: i64, address: u64, flags: u64) -> Result<u64,
                 }
                 procfs::Node::Link(_) => return Err(ELOOP),
             }
+        }
+        // A pseudo-terminal: a new one's master end; a terminal; the
+        // terminal of the opener's session, if it's a pseudo-terminal.
+        "/dev/ptmx" => return add_opened(process, pty::open_master()?, flags),
+        _ if path.starts_with("/dev/pts/") => {
+            let slot = process.linux.as_ref().map_or(0, |state| state.slot);
+            return add_opened(process, pty::open_terminal(&path[9..], slot, flags & O_NOCTTY == 0)?, flags);
+        }
+        "/dev/pts" => {
+            if writing {
+                return Err(EISDIR);
+            }
+            let mut entries = vec![dot(".", &path), dot("..", &path)];
+            entries.extend(pty::numbers().into_iter().map(|name| fs::Listed { name, is_dir: false, size: 0, modified: (0, 0), marked: false }));
+            OpenFile::Folder { path, entries, next: 0 }
+        }
+        "/dev/tty" if let Some(terminal) = process.linux.as_ref().and_then(|state| pty::of_session(processes::entry(state.slot).session)) => {
+            return add_opened(process, terminal, flags);
         }
         "/dev/tty" if writing => OpenFile::Screen,
         "/dev/tty" => OpenFile::Keyboard,
@@ -1738,8 +1914,15 @@ fn open(process: &Process, folder: i64, address: u64, flags: u64) -> Result<u64,
             }
         }
     };
+    add_opened(process, files::shared_with(opened, 0), flags)
+}
+
+/// Gives the process a descriptor for a file just opened, with the status
+/// and close-on-exec flags `open` was given.
+fn add_opened(process: &Process, file: Shared, flags: u64) -> Result<u64, Errno> {
+    file.set_status((flags & (O_NONBLOCK | O_APPEND)) as u32);
     let mut files = process.files.lock();
-    let descriptor = files.add_shared(files::shared_with(opened, (flags & (O_NONBLOCK | O_APPEND)) as u32), 0).map_err(errno)?;
+    let descriptor = files.add_shared(file, 0).map_err(errno)?;
     files.set_close_on_exec(descriptor, flags & O_CLOEXEC != 0);
     Ok(descriptor)
 }
@@ -1751,7 +1934,7 @@ fn dot(name: &str, _folder: &str) -> fs::Listed {
 
 /// 0 if there's a file or folder at `path`.
 fn exists(process: &Process, path: &str) -> Result<u64, Errno> {
-    if fs::exists(path) || (is_special(path) && path.starts_with("/dev/")) || proc_node(process, path, true).is_some() { Ok(0) } else { Err(ENOENT) }
+    if fs::exists(path) || special_exists(path) || proc_node(process, path, true).is_some() { Ok(0) } else { Err(ENOENT) }
 }
 
 fn make_dir(path: &str) -> Result<u64, Errno> {
@@ -1764,6 +1947,10 @@ fn make_dir(path: &str) -> Result<u64, Errno> {
 /// Deletes a file (as Linux does, one still open goes once it's closed)
 /// or an empty folder.
 fn remove(path: &str, folder: bool) -> Result<u64, Errno> {
+    // Shared memory's name (`shm_unlink`).
+    if let Some(name) = shm_name(path) {
+        return if memfd::unlink_named(name) { Ok(0) } else { Err(ENOENT) };
+    }
     if !fs::exists(path) {
         return Err(ENOENT);
     }
@@ -1794,8 +1981,11 @@ fn rename(from: &str, to: &str) -> Result<u64, Errno> {
 
 fn access(process: &Process, folder: i64, address: u64, mode: u64) -> Result<u64, Errno> {
     let path = path_at(process, folder, address)?;
-    if (is_special(&path) && path.starts_with("/dev/")) || proc_node(process, &path, true).is_some() {
+    if special_exists(&path) || proc_node(process, &path, true).is_some() {
         return Ok(0);
+    }
+    if is_special(&path) {
+        return Err(ENOENT);
     }
     if !fs::exists(&path) {
         return Err(ENOENT);
@@ -1993,6 +2183,17 @@ fn stat_path(process: &Process, folder: i64, address: u64, buffer: u64, follow: 
             procfs::Node::Link(target) => stat_record(0o120777, target.len() as u64, 0, inode(&path), 0),
         },
         "/dev/tty" => stat_record(0o020620, 0, 0, 4, 0x500),
+        "/dev/ptmx" => stat_record(0o020666, 0, 0, 10, 0x502),
+        "/dev/pts" => stat_record(0o040755, 0, 0, inode(&path), 0),
+        _ if path.starts_with("/dev/pts/") => {
+            let number: u64 = path[9..].parse().map_err(|_| ENOENT)?;
+            if !special_exists(&path) {
+                return Err(ENOENT);
+            }
+            stat_record(0o020620, 0, 0, inode(&path), 0x8800 + number)
+        }
+        "/dev/shm" => stat_record(0o041777, 0, 0, inode(&path), 0),
+        _ if path.starts_with("/dev/shm/") => stat_record(0o100600, memfd::named_size(shm_name(&path).ok_or(ENOENT)?).ok_or(ENOENT)?, 0, inode(&path), 0),
         _ => {
             let entry = fs::stat(&path).map_err(errno)?;
             match (!follow).then(|| fs::link_target(&path, &entry)).flatten() {
@@ -2024,6 +2225,11 @@ fn fstat(process: &Process, descriptor: u64, buffer: u64) -> Result<u64, Errno> 
         OpenFile::PipeOut(end) => stat_record(0o010600, 0, 0, Arc::as_ptr(&end.0) as u64, 0),
         OpenFile::Socket(socket) => stat_record(0o140777, 0, 0, Arc::as_ptr(socket) as u64, 0),
         OpenFile::Memory { memory, .. } => stat_record(0o100777, memory.size(), 0, Arc::as_ptr(memory) as u64, 0),
+        OpenFile::Epoll(epoll) => stat_record(0o600, 0, 0, Arc::as_ptr(epoll) as u64, 0),
+        OpenFile::Counter(counter) => stat_record(0o600, 0, 0, Arc::as_ptr(counter) as u64, 0),
+        OpenFile::Timer(timer) => stat_record(0o600, 0, 0, Arc::as_ptr(timer) as u64, 0),
+        OpenFile::PtyMaster(_) => stat_record(0o020666, 0, 0, 10, 0x502),
+        OpenFile::PtySlave(slave) => stat_record(0o020620, 0, 0, 0x8800 + slave.0.number as u64, 0x8800 + slave.0.number as u64),
         OpenFile::Closed => return Err(EBADF),
     };
     put(buffer, &record).map(|()| 0)
@@ -2066,6 +2272,7 @@ fn ioctl(process: &Process, state: &State, descriptor: u64, request: u64, argume
     }
     match kind(&file) {
         Kind::Terminal => terminal::ioctl(state.slot, request, argument),
+        Kind::Pty(pty, master) => pty::Pty::ioctl(&pty, process, state.slot, master, request, argument),
         Kind::Pipe(pipe) if request == FIONREAD => put(argument, &(pipe.available() as u32)).map(|()| 0),
         Kind::Socket(socket) if request == FIONREAD => put(argument, &(sockets::available(&socket) as u32)).map(|()| 0),
         _ => Err(ENOTTY),
@@ -2093,7 +2300,7 @@ fn fcntl(process: &Process, descriptor: u64, command: u64, argument: u64) -> Res
         3 => {
             let access = match &*file.lock() {
                 OpenFile::Writing(_) | OpenFile::Screen | OpenFile::Caught(_) | OpenFile::PipeOut(_) => O_WRONLY,
-                OpenFile::Nothing | OpenFile::Socket(_) | OpenFile::Memory { .. } => O_RDWR,
+                OpenFile::Nothing | OpenFile::Socket(_) | OpenFile::Memory { .. } | OpenFile::Epoll(_) | OpenFile::Counter(_) | OpenFile::Timer(_) | OpenFile::PtyMaster(_) | OpenFile::PtySlave(_) => O_RDWR,
                 _ => 0,
             };
             Ok(access | file.status() as u64)
@@ -2179,12 +2386,17 @@ fn futex(state: &State, address: u64, operation: u64, value: u64, timeout: u64, 
                 }
                 Some(ms)
             };
+            let deadline = pipes::deadline(ms);
             match scheduler::futex_wait(address, value as u32, ms).map_err(errno)? {
                 scheduler::FutexWait::Woken => Ok(0),
                 scheduler::FutexWait::Changed => Err(EAGAIN),
-                // (Cut short by a signal: a wait with no time limit can be
-                // only that.)
-                scheduler::FutexWait::TimedOut if ms.is_none() || signals::interrupted(state.slot) => Err(EINTR),
+                // Cut short by a signal for this thread: EINTR. Woken for
+                // something else (a wake meant for another wait it once
+                // made): 0, as Linux allows, and the C library looks again;
+                // EINTR there would tell it a signal came (a semaphore wait
+                // would give up). Out of time only once the time is up.
+                scheduler::FutexWait::TimedOut if signals::interrupted(state.slot) => Err(EINTR),
+                scheduler::FutexWait::TimedOut if deadline.is_none_or(|until| interrupts::ticks() < until) => Ok(0),
                 scheduler::FutexWait::TimedOut => Err(ETIMEDOUT),
             }
         }

@@ -265,7 +265,7 @@ impl Writer {
         put_u16(slot, 18, date);
         put_u16(slot, 22, time);
         put_u16(slot, 24, date);
-        if let Err(problem) = volume.save_dir(&data, entry.slots.end - ENTRY_SIZE..entry.slots.end) {
+        if let Err(problem) = volume.save_dir(&mut state, &data, entry.slots.end - ENTRY_SIZE..entry.slots.end) {
             // The old file goes on as it was, if the disk lets it.
             if self.kept > 0 {
                 let back = if volume.is_valid_cluster(old_tail) { old_tail } else { volume.end_of_chain() };

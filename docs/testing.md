@@ -97,7 +97,9 @@ against test vectors at every boot.
   removed, an abstract name, datagrams each whole, an open file passed to
   a child, pairs of packets and of datagrams), shared memory
   (`memfd_create` mapped twice and shared with a child, a private
-  mapping, seals),
+  mapping, seals, 256 MiB made only as touched, `/dev/shm`), epoll (level
+  and edge, with a signal mask), eventfd, timerfd, a pseudo-terminal (a
+  line typed, raw mode, Ctrl+C to its session, EIO once closed),
   threads (two sharing memory, joined as `pthread_join` does, a futex
   between them, `tgkill` to one, `exit_group` from one, a process going on
   after its first thread ends, `fork` from a thread, `execve` with another
@@ -135,6 +137,16 @@ against test vectors at every boot.
   keymap and xdg-decoration, then waits for `Hello` and Enter typed in its
   window (run.ps1 types it), the mouse moved onto it with a click
   (`@move -560 -200`, `@click`), and the wheel (`@wheel 1`).
+- Real Wayland programs (their downloads OK'd beforehand): `apk add wev`,
+  then `wev` in `sh`, with `Hi` typed in its window, the mouse, the wheel
+  and Alt+F4 (its log shows each key as libxkbcommon read it). `apk add
+  foot`, Genesis's `NotoSansMono.ttf` fetched from the build machine's
+  server into `/usr/share/fonts/noto`, then `foot`, a command typed in it
+  (plain, and coloured with `printf`), a screenshot, and Alt+F4.
+- What a Linux program asks Genesis for: `trace NAME` in Genesis's shell
+  sends its system calls (with how long each took) to the serial port as
+  it makes them, `trace NAME 20` those taking 20 ms or more; `trace off`
+  stops. How `apk`'s slow installs and `foot`'s needs were found.
 - Threads in a real program: `apk add xz` (OK'd beforehand), then
   `xz -T0 -1 -vv` compresses an 8 MB file with four threads in QEMU (its
   bigger presets need more memory than a 512 MB guest lets it use for

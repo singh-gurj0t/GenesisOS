@@ -59,6 +59,14 @@ pub enum OpenFile {
     /// Memory a Linux program shares (`memfd_create`, see linux/memfd.rs),
     /// read and written as a file too.
     Memory { memory: Arc<crate::linux::SharedMemory>, position: u64 },
+    /// Linux's ways of waiting (see linux/events.rs): a set of files to
+    /// watch (epoll), a counter (eventfd), a timer (timerfd).
+    Epoll(Arc<crate::linux::Epoll>),
+    Counter(Arc<crate::linux::Counter>),
+    Timer(Arc<crate::linux::Timer>),
+    /// A pseudo-terminal's master end, and its terminal (see linux/pty.rs).
+    PtyMaster(crate::linux::PtyMaster),
+    PtySlave(crate::linux::PtySlave),
 }
 
 /// An open file, shared with whichever of its program's threads is using
@@ -110,7 +118,9 @@ impl OpenFile {
             OpenFile::Screen | OpenFile::Caught(_) => Err("the screen can't be read"),
             OpenFile::Keyboard => Err("the keyboard is read with is_keyboard and read_key"),
             OpenFile::Closed => Err("that file isn't open"),
-            OpenFile::PipeIn(_) | OpenFile::PipeOut(_) | OpenFile::Socket(_) => Err("a pipe is read and written by Linux's calls"),
+            OpenFile::PipeIn(_) | OpenFile::PipeOut(_) | OpenFile::Socket(_) | OpenFile::Epoll(_) | OpenFile::Counter(_) | OpenFile::Timer(_) | OpenFile::PtyMaster(_) | OpenFile::PtySlave(_) => {
+                Err("a pipe is read and written by Linux's calls")
+            }
         }
     }
 
@@ -145,7 +155,9 @@ impl OpenFile {
             }
             OpenFile::Keyboard | OpenFile::Piped { .. } => Err("the keyboard can't be written to"),
             OpenFile::Closed => Err("that file isn't open"),
-            OpenFile::PipeIn(_) | OpenFile::PipeOut(_) | OpenFile::Socket(_) => Err("a pipe is read and written by Linux's calls"),
+            OpenFile::PipeIn(_) | OpenFile::PipeOut(_) | OpenFile::Socket(_) | OpenFile::Epoll(_) | OpenFile::Counter(_) | OpenFile::Timer(_) | OpenFile::PtyMaster(_) | OpenFile::PtySlave(_) => {
+                Err("a pipe is read and written by Linux's calls")
+            }
         }
     }
 

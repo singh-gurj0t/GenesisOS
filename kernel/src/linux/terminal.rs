@@ -28,48 +28,48 @@ use crate::{console, interrupts, keyboard, scheduler};
 
 // Linux's terminal settings (`struct termios`): its flags, and which
 // characters do what.
-const ICRNL: u32 = 0o400;
-const INLCR: u32 = 0o100;
-const IGNCR: u32 = 0o200;
-const IXON: u32 = 0o2000;
-const IUTF8: u32 = 0o40000;
-const OPOST: u32 = 0o1;
-const ONLCR: u32 = 0o4;
-const ISIG: u32 = 0o1;
-const ICANON: u32 = 0o2;
-const ECHO: u32 = 0o10;
-const ECHOE: u32 = 0o20;
-const ECHOK: u32 = 0o40;
-const ECHONL: u32 = 0o100;
-const ECHOCTL: u32 = 0o1000;
-const ECHOKE: u32 = 0o4000;
-const IEXTEN: u32 = 0o100000;
-const VINTR: usize = 0;
-const VQUIT: usize = 1;
-const VERASE: usize = 2;
-const VKILL: usize = 3;
-const VEOF: usize = 4;
-const VTIME: usize = 5;
-const VMIN: usize = 6;
-const VSUSP: usize = 10;
-const VEOL: usize = 11;
-const VWERASE: usize = 14;
-const VEOL2: usize = 16;
+pub(super) const ICRNL: u32 = 0o400;
+pub(super) const INLCR: u32 = 0o100;
+pub(super) const IGNCR: u32 = 0o200;
+pub(super) const IXON: u32 = 0o2000;
+pub(super) const IUTF8: u32 = 0o40000;
+pub(super) const OPOST: u32 = 0o1;
+pub(super) const ONLCR: u32 = 0o4;
+pub(super) const ISIG: u32 = 0o1;
+pub(super) const ICANON: u32 = 0o2;
+pub(super) const ECHO: u32 = 0o10;
+pub(super) const ECHOE: u32 = 0o20;
+pub(super) const ECHOK: u32 = 0o40;
+pub(super) const ECHONL: u32 = 0o100;
+pub(super) const ECHOCTL: u32 = 0o1000;
+pub(super) const ECHOKE: u32 = 0o4000;
+pub(super) const IEXTEN: u32 = 0o100000;
+pub(super) const VINTR: usize = 0;
+pub(super) const VQUIT: usize = 1;
+pub(super) const VERASE: usize = 2;
+pub(super) const VKILL: usize = 3;
+pub(super) const VEOF: usize = 4;
+pub(super) const VTIME: usize = 5;
+pub(super) const VMIN: usize = 6;
+pub(super) const VSUSP: usize = 10;
+pub(super) const VEOL: usize = 11;
+pub(super) const VWERASE: usize = 14;
+pub(super) const VEOL2: usize = 16;
 
 #[derive(Clone, Copy)]
 #[repr(C)]
-struct Termios {
-    iflag: u32,
-    oflag: u32,
-    cflag: u32,
-    lflag: u32,
-    line: u8,
-    cc: [u8; 19],
+pub(super) struct Termios {
+    pub(super) iflag: u32,
+    pub(super) oflag: u32,
+    pub(super) cflag: u32,
+    pub(super) lflag: u32,
+    pub(super) line: u8,
+    pub(super) cc: [u8; 19],
 }
 
 /// How a terminal starts: a line at a time, shown as typed, Ctrl+C
 /// interrupting (B38400, 8 bits a character).
-const COOKED: Termios = Termios {
+pub(super) const COOKED: Termios = Termios {
     iflag: ICRNL | IXON | IUTF8,
     oflag: OPOST | ONLCR,
     cflag: 0o17 | 0o60 | 0o200,

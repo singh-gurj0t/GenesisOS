@@ -26,8 +26,10 @@
 //! wl_keyboard, wl_pointer, xdg-shell's xdg_wm_base, xdg_surface,
 //! xdg_toplevel (a title, a name, a smallest size, and the user resizing
 //! and closing it) and xdg_positioner, and xdg-decoration (Genesis draws
-//! the title bar). Not yet: popups (one is dismissed at once),
-//! subsurfaces, scaling, the right and middle buttons, the clipboard.
+//! the title bar). Taken, but doing nothing yet (programs need them
+//! there): wl_data_device_manager (the clipboard and dragging) and
+//! wl_subcompositor (subsurfaces, which aren't drawn). Not yet: popups (one
+//! is dismissed at once), scaling, the right and middle buttons.
 
 mod keymap;
 mod window;
@@ -67,8 +69,16 @@ const MAX_SIDE: u32 = 4096;
 
 /// What the server offers (wl_registry's globals): its number, interface
 /// and highest version.
-const GLOBALS: [(u32, &str, u32); 6] =
-    [(1, "wl_compositor", 5), (2, "wl_shm", 1), (3, "xdg_wm_base", 5), (4, "wl_output", 3), (5, "wl_seat", 5), (6, "zxdg_decoration_manager_v1", 1)];
+const GLOBALS: [(u32, &str, u32); 8] = [
+    (1, "wl_compositor", 5),
+    (2, "wl_shm", 1),
+    (3, "xdg_wm_base", 5),
+    (4, "wl_output", 3),
+    (5, "wl_seat", 5),
+    (6, "zxdg_decoration_manager_v1", 1),
+    (7, "wl_data_device_manager", 3),
+    (8, "wl_subcompositor", 1),
+];
 
 // wl_display's errors.
 const INVALID_OBJECT: u32 = 0;
@@ -82,7 +92,7 @@ const XRGB8888: u32 = 1;
 const ACTIVATED: u32 = 4;
 /// The left button (Linux's BTN_LEFT).
 const BUTTON_LEFT: u32 = 0x110;
-/// How far a row of the wheel scrolls, in a surface's pixels.
+/// How far a notch of the wheel scrolls, in a surface's pixels.
 const SCROLL_STEP: i32 = 15;
 /// xdg-decoration's mode: Genesis draws the title bar.
 const SERVER_SIDE: u32 = 2;
@@ -221,6 +231,11 @@ enum Object {
     Touch,
     DecorationManager,
     Decoration,
+    DataDeviceManager,
+    DataSource,
+    DataDevice,
+    Subcompositor,
+    Subsurface,
 }
 
 struct XdgSurface {
@@ -537,6 +552,32 @@ impl Client {
             // zxdg_toplevel_decoration_v1: set_mode, unset_mode: Genesis
             // draws it, whatever the program would like.
             (Object::Decoration, 1 | 2) => self.send(Event::new(id, 0).uint(SERVER_SIDE)),
+            // wl_data_device_manager: create_data_source, get_data_device.
+            // The clipboard and dragging aren't there yet: what's offered
+            // goes nowhere.
+            (Object::DataDeviceManager, 0) => self.add(args.object()?, Object::DataSource)?,
+            (Object::DataDeviceManager, 1) => self.add(args.object()?, Object::DataDevice)?,
+            // wl_data_source: offer, destroy, set_actions.
+            (Object::DataSource, 1) => self.delete(id),
+            (Object::DataSource, 0 | 2) => {}
+            // wl_data_device: start_drag (cancelled at once), set_selection,
+            // release.
+            (Object::DataDevice, 0) => {
+                let source = args.object()?;
+                if matches!(self.objects.get(&source), Some(Object::DataSource)) {
+                    self.send(Event::new(source, 2));
+                }
+            }
+            (Object::DataDevice, 1) => {}
+            (Object::DataDevice, 2) => self.delete(id),
+            // wl_subcompositor: destroy, get_subsurface. A subsurface's
+            // pictures aren't drawn yet (it's let be, as a surface with no
+            // role).
+            (Object::Subcompositor, 0) => self.delete(id),
+            (Object::Subcompositor, 1) => self.add(args.object()?, Object::Subsurface)?,
+            // wl_subsurface: destroy, and its place and syncing.
+            (Object::Subsurface, 0) => self.delete(id),
+            (Object::Subsurface, 1..=5) => {}
             _ => return Err(bad_opcode),
         }
         Ok(())
@@ -567,6 +608,8 @@ impl Client {
                 }
             }
             6 => self.add(new, Object::DecorationManager)?,
+            7 => self.add(new, Object::DataDeviceManager)?,
+            8 => self.add(new, Object::Subcompositor)?,
             _ => {
                 self.add(new, Object::Output)?;
                 let screen = console::screen_surface();
@@ -792,14 +835,14 @@ impl Client {
             0 => {
                 let Some(Object::Toplevel { surface, xdg_surface, .. }) = self.objects.get(&id) else { return Ok(()) };
                 let (surface, xdg_surface) = (*surface, *xdg_surface);
-                if self.keyboard_on == Some(surface) {
-                    self.keyboard_leave();
-                }
-                if self.pointer_on == Some(surface) {
-                    self.pointer_leave();
-                }
-                if self.focused == Some(surface) {
-                    self.focused = None;
+                // The keyboard and mouse leave it without a word: a program
+                // destroys its surface right after (in the same breath), so
+                // by the time it read a `leave` naming it, the surface would
+                // be gone at its end.
+                for on in [&mut self.focused, &mut self.keyboard_on, &mut self.pointer_on] {
+                    if *on == Some(surface) {
+                        *on = None;
+                    }
                 }
                 if let Some(Object::Surface(surface)) = self.objects.get_mut(&surface)
                     && let Some(window) = surface.window.take()
@@ -1010,13 +1053,16 @@ impl Client {
                     Happened::Scroll(rows) => {
                         if self.pointer_on == Some(surface) {
                             let time = now_ms();
+                            // (The desktop scrolls by rows, a few a notch.)
+                            let notches = (rows / crate::mouse::NOTCH_ROWS).clamp(-8, 8);
+                            let notches = if notches == 0 { rows.signum() } else { notches };
                             for (pointer, version) in self.pointers() {
                                 if version >= 5 {
                                     // A wheel; how many notches.
                                     self.send(Event::new(pointer, 6).uint(0));
-                                    self.send(Event::new(pointer, 8).uint(0).int(rows));
+                                    self.send(Event::new(pointer, 8).uint(0).int(notches));
                                 }
-                                self.send(Event::new(pointer, 4).uint(time).uint(0).int(rows * SCROLL_STEP * 256));
+                                self.send(Event::new(pointer, 4).uint(time).uint(0).int(notches * SCROLL_STEP * 256));
                                 self.pointer_frame(pointer, version);
                             }
                         }

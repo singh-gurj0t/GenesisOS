@@ -197,12 +197,20 @@ impl Pipe {
 
 /// What an open file is ready for now: reading, writing, and whether its
 /// other end has gone (a pipe's, a socket's).
-fn readiness(file: &Shared) -> (bool, bool, bool) {
+pub(super) fn readiness(file: &Shared) -> (bool, bool, bool) {
     let pipe = match &*file.lock() {
         OpenFile::PipeIn(reader) => Some((reader.0.clone(), true)),
         OpenFile::PipeOut(writer) => Some((writer.0.clone(), false)),
         OpenFile::Keyboard | OpenFile::Screen => None,
         OpenFile::Socket(socket) => return super::sockets::readiness(socket),
+        OpenFile::Counter(counter) => {
+            let (readable, writable) = counter.readiness();
+            return (readable, writable, false);
+        }
+        OpenFile::Timer(timer) => return (timer.readiness().0, false, false),
+        OpenFile::Epoll(epoll) => return (super::events::epoll_ready(epoll), false, false),
+        OpenFile::PtyMaster(master) => return master.0.master_readiness(),
+        OpenFile::PtySlave(slave) => return slave.0.slave_readiness(),
         _ => return (true, true, false),
     };
     match pipe {
@@ -218,10 +226,35 @@ fn readiness(file: &Shared) -> (bool, bool, bool) {
     }
 }
 
+/// What a wait notes as it goes: the earliest a timer watched goes off (in
+/// timer ticks), to wake then.
+#[derive(Default)]
+pub struct Waiting {
+    pub wake_at: Option<u64>,
+}
+
 /// Notes the running thread as waiting for `file` to change. Returns
 /// whether it's the terminal (waiting for a key).
-fn watch(file: &Shared) -> bool {
+pub(super) fn watch(file: &Shared, waiting: &mut Waiting) -> bool {
     let pipe = match &*file.lock() {
+        OpenFile::Counter(counter) => {
+            counter.watch();
+            None
+        }
+        OpenFile::Timer(timer) => {
+            if let Some(at) = timer.readiness().1 {
+                waiting.wake_at = Some(waiting.wake_at.map_or(at, |was| was.min(at)));
+            }
+            None
+        }
+        OpenFile::Epoll(epoll) => {
+            super::events::epoll_watch(epoll, waiting);
+            None
+        }
+        OpenFile::PtyMaster(super::pty::Master(pty)) | OpenFile::PtySlave(super::pty::Slave(pty)) => {
+            pty.watch();
+            None
+        }
         OpenFile::PipeIn(reader) => Some(reader.0.clone()),
         OpenFile::PipeOut(writer) => Some(writer.0.clone()),
         OpenFile::Keyboard | OpenFile::Screen => {
@@ -246,15 +279,17 @@ pub fn deadline(ms: Option<u64>) -> Option<u64> {
 }
 
 /// Waits until `check` finds something ready (returning how many), the
-/// time runs out (0), or a signal comes (EINTR). `check` is told whether
-/// to note the thread as waiting on each file instead (then it returns
-/// whether one is the terminal: the cursor shows while it waits).
-fn wait_for(slot: usize, until: Option<u64>, mut check: impl FnMut(bool) -> Result<u64, Errno>) -> Result<u64, Errno> {
+/// time runs out (0), or a signal comes (EINTR). `check` is given a
+/// `Waiting` when it's to note the thread as waiting on each file instead
+/// (then it returns whether one is the terminal: the cursor shows while it
+/// waits).
+pub(super) fn wait_for(slot: usize, until: Option<u64>, mut check: impl FnMut(Option<&mut Waiting>) -> Result<u64, Errno>) -> Result<u64, Errno> {
     loop {
         // Waiting is said first, then each file looked at: whatever changes
         // after it's looked at then ends the wait at once.
-        let typing = check(true)? > 0;
-        let ready = check(false)?;
+        let mut waiting = Waiting::default();
+        let typing = check(Some(&mut waiting))? > 0;
+        let ready = check(None)?;
         let out_of_time = until.is_some_and(|until| until <= interrupts::ticks());
         if ready > 0 || out_of_time {
             return Ok(ready);
@@ -268,7 +303,12 @@ fn wait_for(slot: usize, until: Option<u64>, mut check: impl FnMut(bool) -> Resu
         if typing {
             crate::console::show_cursor(true);
         }
-        scheduler::block_for(until);
+        // (Or when a timer watched goes off.)
+        let wake = match (until, waiting.wake_at) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        scheduler::block_for(wake);
         if typing {
             crate::console::show_cursor(false);
         }
@@ -290,7 +330,8 @@ pub fn poll(process: &Process, slot: usize, address: u64, count: u64, ms: Option
         return Err(EINVAL);
     }
     let until = deadline(ms);
-    wait_for(slot, until, |watching| {
+    wait_for(slot, until, |mut waiting| {
+        let watching = waiting.is_some();
         let mut ready = 0;
         for i in 0..count {
             let at = address + i * 8;
@@ -301,7 +342,7 @@ pub fn poll(process: &Process, slot: usize, address: u64, count: u64, ms: Option
                 let file = process.files.lock().get(fd as u64);
                 match file {
                     Err(_) => revents = POLLNVAL,
-                    Ok(file) if watching => ready += watch(&file) as u64,
+                    Ok(file) if watching => ready += waiting.as_deref_mut().is_some_and(|waiting| watch(&file, waiting)) as u64,
                     Ok(file) => {
                         let (readable, writable, hung_up) = readiness(&file);
                         if readable {
@@ -351,7 +392,7 @@ pub fn select(process: &Process, slot: usize, count: u64, read: u64, write: u64,
     }
     let until = deadline(ms);
     let mut found = (alloc::vec![0u64; words], alloc::vec![0u64; words]);
-    let ready = wait_for(slot, until, |watching| {
+    let ready = wait_for(slot, until, |mut waiting| {
         let mut ready = 0;
         for (fd, file) in files.iter().enumerate() {
             let Some(file) = file else { continue };
@@ -359,8 +400,8 @@ pub fn select(process: &Process, slot: usize, count: u64, read: u64, write: u64,
             if !wants_read && !wants_write {
                 continue;
             }
-            if watching {
-                ready += watch(file) as u64;
+            if let Some(waiting) = waiting.as_deref_mut() {
+                ready += watch(file, waiting) as u64;
                 continue;
             }
             let (readable, writable, hung_up) = readiness(file);

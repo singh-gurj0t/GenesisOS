@@ -64,6 +64,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("ping", "Check a computer answers, e.g. 'ping 10.0.2.2'"),
     ("firewall", "Show which ports are open and what's been blocked; 'firewall pings on' answers pings; 'firewall open 8080' lets other computers reach a Linux server"),
     ("dns", "Look up a name's address, e.g. 'dns example.com'"),
+    ("trace", "Send a Linux program's system calls to the serial port as it makes them, e.g. 'trace apk' ('trace apk 20': those taking 20 ms or more); 'trace off' stops"),
     ("fetch", "Download a page, or save a file: 'fetch https://example.com/cat.jpg cat.jpg'"),
     ("ps", "List running threads"),
     ("cpus", "List the CPU cores and what each is running"),
@@ -398,6 +399,21 @@ fn execute(line: &str, cwd: &mut String) {
         "lspci" => lspci(),
         "net" => network(),
         "firewall" => firewall(rest),
+        "trace" => match rest.trim() {
+            "" => println!("Say which Linux program, e.g. 'trace apk'; 'trace off' stops."),
+            "off" => {
+                crate::linux::trace(None, 0);
+                println!("Not tracing any more.");
+            }
+            words => {
+                let (name, slowest) = match words.split_once(' ') {
+                    Some((name, ms)) => (name, ms.trim().parse().unwrap_or(0)),
+                    None => (words, 0),
+                };
+                crate::linux::trace(Some(name), slowest);
+                println!("Tracing '{name}': its system calls taking {slowest} ms or more go to the serial port.");
+            }
+        },
         "report" => match crate::report::save() {
             Ok(size) => println!(
                 "Saved the hardware report to {} ({} KiB). On another computer it's genesis\\hardware-report.txt on the GENESIS drive.",
