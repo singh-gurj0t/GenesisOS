@@ -257,16 +257,21 @@ against test vectors at every boot.
   CLOCK_REALTIME 293 and 275 (268); `getpid`, to compare, 216 and 257 (256).
 - How long starting programs takes: `ls /bin | wc -l` in BusyBox's shell, a
   loop of 60, then four loops of 30 at once, three times over, timed by
-  when lines reach `serial.log`. One run of each kernel, no other VM
-  running, in milliseconds a round:
+  when lines reach `serial.log`. No other VM running, in milliseconds a
+  round (of all four loops together, where there are four):
 
   | | One loop | Four at once |
   |---|---|---|
   | Before the clock, saving and inotify changed | 59.3, 49.6, 58.7 | 65.2, 53.1, 59.4 |
+  | The same kernel, ten hours later | 94.1, 84.1, 73.1 | 75.8, 70.6, 59.8 |
   | After | 41.0, 49.4, 38.7 | 54.1, 49.2, 42.0 |
+  | After, with the changes to memory, Bluetooth, graphics and power too | 37.7, 37.4, 85.1 | 49.2, 54.8, 78.2 |
 
-  So nothing shows it slower. One run of each is too few to call it faster,
-  or to see a difference of a few hundredths.
+  So nothing shows it slower, but the PC alone makes that much of a
+  difference: the same kernel's one loop took half as long again in its
+  second run. A slow-down smaller than that wouldn't show here, and none of
+  this says it's faster. (Why the last kernel's third time round took 1.5 to
+  2.3 times as long as its others wasn't looked into.)
 - What `fsync` promised, after the power goes: `linuxtest saved make` writes
   eleven files in as many ways (streamed, added to, changed in place, grown,
   cut short, through shared memory, with O_SYNC, moved over another), saves
@@ -281,9 +286,32 @@ against test vectors at every boot.
 - What saving costs: `linuxtest saving 200` writes 200 small files, each
   closed and moved over another, without and with `fsync`, then changes a
   database of 256 KiB, 4 MiB and 32 MiB 200 times, as SQLite does (a
-  journal, a page, `fsync` after each). **Not measured yet** since `fsync`
-  writes: neither this, nor `apk add` or unpacking a folder, nor anything on
-  a real drive.
+  journal, a page, `fsync` after each). Then a script changes `apk`'s
+  database (a package of nothing added and deleted, no download), and packs,
+  unpacks and copies a folder of 486 files (4.5 MB). One run of each kernel,
+  no other VM running: one whose `fsync` did nothing, and one whose `fsync`
+  writes, which has the changes to memory, Bluetooth, graphics and power too:
+
+  | | `fsync` did nothing | `fsync` writes |
+  |---|---|---|
+  | A small file, no `fsync` | 2.9 ms | 3.4 ms |
+  | A small file with `fsync`, onto one that's there | 4.4 ms | 4.3 ms |
+  | A change to a database of 256 KiB | 2.8 ms | 5.1 ms |
+  | ... of 4 MiB | 2.7 ms | 5.5 ms |
+  | ... of 32 MiB | 3.5 ms | 9.4 ms |
+  | `apk add`, three times | 0.63, 0.85, 0.57 s | 0.57, 0.56, 0.51 s |
+  | `apk del`, three times | 0.78, 0.91, 0.35 s | 0.59, 0.55, 0.36 s |
+  | `tar c`, `tar x`, `cp -r` | 0.49, 2.83, 1.55 s | 0.51, 2.66, 1.66 s |
+
+  So a database's change costs 1.8 to 2.7 times what it did when nothing
+  was saved, and the rest differs by no more than two runs do. Each change
+  has the drive write out its cache twice more (the notes, then the file:
+  1203 more flushes for the 600), at half a millisecond each here. A bigger
+  file costs more because its chain of clusters is followed from the start,
+  a sector of the FAT at a time. The kernel whose `fsync` did nothing took
+  5.5 times as long for the small files, and 23 times for `tar x`, on a
+  laptop on battery: compare only runs on mains. **Not measured**: any of
+  this on a real drive, whose own flush may take much longer.
 - What Genesis's own programs do to files, heard by a Linux one:
   `linuxtest watch &`, then in the shell a folder and a file whose names
   start with `told` are made, written, moved and deleted, `told-last` last;
@@ -679,6 +707,24 @@ figures so far.
 ran (`-Usb` adds a USB keyboard and mouse, `-Before 'browser'` opens
 something first). It also says how much of this PC's time QEMU took for it.
 What to look for is a thread with many turns that has nothing to do.
+
+What it came to in QEMU (512 MB, four processors), before the cores slept
+without a tick and threads waited for a bell, and after: how much of one of
+the laptop's processors QEMU took over 30 to 47 seconds, and how often
+Windows switched to its threads, which wait while the guest's processors
+sleep. The desktop was measured with the laptop plugged in, the page (with a
+clock a script changes every second) and the music (an MP3) on battery; one
+run of each:
+
+| | Before | After |
+|---|---|---|
+| The desktop left alone | 14 to 16%, 1,920 to 2,014 a second | 4 to 6%, 566 to 603 a second |
+| A page open in Browser | 22%, 1,982 a second | 8%, 589 a second |
+| Music playing | 30%, 1,846 a second | 7%, 276 a second |
+
+Of what's left, 100 a second are the network thread's looks at QEMU's
+network card, which doesn't interrupt Genesis. How many watts any of it
+saves on the laptop **hasn't been measured yet**.
 
 ## Measuring the drives' speed
 

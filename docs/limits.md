@@ -507,7 +507,10 @@ picture.
   written, if they're no more than 4 MiB and a quarter of it; they're noted
   in a hidden file first (`.genesis-changes`), so the file is never left with some of them. (But
   if the power goes just then, another system that reads the drive before
-  Genesis has started from it again may find such a file.) A file written
+  Genesis has started from it again may find such a file.) Each time, the
+  file's chain of clusters is followed again from its start, so a small
+  change costs more the bigger the file is (5 ms at 256 KiB, 9 ms at 32 MiB,
+  in QEMU). A file written
   under O_SYNC is saved at every write. Linux programs that have one
   file open share it, as on Linux: each reads what the others write at once.
   To do that, a file one program writes as it goes is held whole in memory
