@@ -1,0 +1,13 @@
+# Checks, on the build machine (Windows), the kernel heap: that no block is
+# ever given out twice or lost, with several cores at it at once. Not part of
+# Genesis, nor of its workspace: run it by itself, with
+#   cargo run --release --manifest-path tests/heap/Cargo.toml
+[workspace]
+
+[package]
+name = "heap"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+spin = "0.12"
