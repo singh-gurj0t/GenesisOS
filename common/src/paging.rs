@@ -26,6 +26,10 @@ pub const BORROWED: u64 = 1 << 9;
 /// until one of them writes to a page), so it's kept read-only, and a
 /// write gets a copy of its own first.
 pub const COPY_ON_WRITE: u64 = 1 << 10;
+/// Ours too (bit 11): the page is memory a Linux program shares on purpose
+/// (MAP_SHARED, see linux/memfd.rs), so a copy `fork` makes shares it too,
+/// writable, and it's never copied on writing.
+pub const SHARED: u64 = 1 << 11;
 pub const NO_EXECUTE: u64 = 1 << 63;
 /// The bits of an entry that hold the physical address it points to.
 pub const ADDRESS: u64 = 0x000F_FFFF_FFFF_F000;

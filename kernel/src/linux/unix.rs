@@ -833,6 +833,46 @@ pub fn is_listening(socket: &UnixSocket) -> bool {
     matches!(socket.inner.lock().state, State::Listening(_))
 }
 
+// For the kernel's own servers (the desktop's Wayland): sockets it
+// listens on, and connections it reads and writes without waiting.
+
+/// A socket the kernel listens on, named by a file at `place` (a place on
+/// Genesis's drives, seen by Linux programs as `name`); one left there
+/// from before goes first.
+pub fn kernel_listener(place: &str, name: &str) -> Result<Arc<UnixSocket>, &'static str> {
+    if fs::exists(place) {
+        fs::remove(place)?;
+    }
+    let id = random::secure_u64();
+    fs::make_socket(place, id)?;
+    let mut raw = Vec::from(name.as_bytes());
+    raw.push(0);
+    let socket = made(Kind::Stream, State::New, raw);
+    let key = Key::File(id);
+    NAMES.lock().insert(key.clone(), Arc::downgrade(&socket));
+    socket.inner.lock().key = Some(key);
+    listen(&socket, 128, 0).map_err(|_| "the socket can't listen")?;
+    Ok(socket)
+}
+
+/// A connection made to a socket the kernel listens on, if one's waiting.
+pub fn kernel_accept(socket: &UnixSocket) -> Option<Arc<UnixSocket>> {
+    // (Not waiting, it needs no process.)
+    accept(socket, 0, true).ok()
+}
+
+/// What's arrived on a connection, without waiting: EAGAIN if nothing;
+/// nothing at all once the other end has closed.
+pub fn kernel_receive(socket: &UnixSocket, buffer: &mut [u8]) -> Result<Received, Errno> {
+    receive(socket, 0, buffer, true, false)
+}
+
+/// Sends what fits on a connection now (and `files` with it), without
+/// waiting: how much went.
+pub fn kernel_send(socket: &UnixSocket, data: &[u8], files: Vec<Shared>) -> Result<u64, Errno> {
+    send(socket, 0, data, files, None, true, true)
+}
+
 /// What it's ready for now: reading, writing, and whether it's done for
 /// (both ways closed).
 pub fn readiness(socket: &UnixSocket) -> (bool, bool, bool) {

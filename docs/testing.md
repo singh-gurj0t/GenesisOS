@@ -95,7 +95,9 @@ against test vectors at every boot.
   sockets between programs (a server named by a file and a child
   connecting to it, SO_PEERCRED, refused once closed and gone once
   removed, an abstract name, datagrams each whole, an open file passed to
-  a child, pairs of packets and of datagrams),
+  a child, pairs of packets and of datagrams), shared memory
+  (`memfd_create` mapped twice and shared with a child, a private
+  mapping, seals),
   threads (two sharing memory, joined as `pthread_join` does, a futex
   between them, `tgkill` to one, `exit_group` from one, a process going on
   after its first thread ends, `fork` from a thread, `execve` with another
@@ -125,6 +127,11 @@ against test vectors at every boot.
 - Sockets between real programs: in `sh`, `syslogd -n -O
   /tmp/messages.txt &`, `ls -l /dev/log` (an `s`), `logger -t genesis
   hello`, `kill %1`, then `cat /tmp/messages.txt` has the messages.
+- Windows: `waylandtest 40` (a Wayland program of Genesis's own) checks
+  the server as it goes (the registry, shared memory, a window configured,
+  its first picture shown, 60 frames each drawn as the last is shown) and
+  keeps its window up for a screenshot; `mem` before and after is the
+  same (its shared memory went back).
 - Threads in a real program: `apk add xz` (OK'd beforehand), then
   `xz -T0 -1 -vv` compresses an 8 MB file with four threads in QEMU (its
   bigger presets need more memory than a 512 MB guest lets it use for

@@ -16,6 +16,7 @@
 //! memory (`threads`). A call Genesis doesn't have answers ENOSYS, and the
 //! terminal says so once per call.
 
+mod memfd;
 mod memory;
 mod paths;
 mod pipes;
@@ -25,8 +26,9 @@ mod signals;
 mod sockets;
 mod terminal;
 mod threads;
-mod unix;
+pub mod unix;
 
+pub use memfd::{Refused, SharedMemory};
 pub use memory::{PROT_READ, PROT_WRITE, prot_of_segment};
 pub use paths::{find_program, program_at, seen};
 pub use pipes::{PipeReader, PipeWriter};
@@ -311,6 +313,7 @@ const ENOSYS: Errno = 38;
 const ENOTEMPTY: Errno = 39;
 const ENODEV: Errno = 19;
 const ELOOP: Errno = 40;
+const EOPNOTSUPP: Errno = 95;
 const ETIMEDOUT: Errno = 110;
 /// Not Linux's to see: a call that was waiting when a signal came. It
 /// starts again after the handler (if the handler asked), else says EINTR
@@ -508,6 +511,7 @@ mod nr {
     pub const RT_SIGRETURN: u64 = 15;
     pub const IOCTL: u64 = 16;
     pub const PREAD64: u64 = 17;
+    pub const PWRITE64: u64 = 18;
     pub const READV: u64 = 19;
     pub const WRITEV: u64 = 20;
     pub const ACCESS: u64 = 21;
@@ -634,6 +638,8 @@ mod nr {
     pub const RENAMEAT2: u64 = 316;
     pub const GETRANDOM: u64 = 318;
     pub const MEMBARRIER: u64 = 324;
+    pub const MEMFD_CREATE: u64 = 319;
+    pub const FALLOCATE: u64 = 285;
     pub const EXECVEAT: u64 = 322;
     pub const STATX: u64 = 332;
     pub const RSEQ: u64 = 334;
@@ -671,7 +677,32 @@ fn answer(process: &Arc<Process>, state: &State, number: u64, [a1, a2, a3, a4, a
             let mut file = file.lock();
             match &mut *file {
                 OpenFile::Reading { file, .. } => file.read_at(a4, buffer).map(|n| n as u64).map_err(errno),
+                OpenFile::Memory { memory, .. } => Ok(memory.read_at(a4, buffer) as u64),
                 _ => Err(ESPIPE),
+            }
+        }
+        nr::PWRITE64 => {
+            let data = user_bytes(a2, a3.min(MAX_TRANSFER)).map_err(errno)?;
+            let file = file(process, a1)?;
+            match &*file.lock() {
+                OpenFile::Memory { memory, .. } => memory.write_at(a4, data).map(|n| n as u64).map_err(refused),
+                _ => Err(ESPIPE),
+            }
+        }
+        nr::MEMFD_CREATE => memfd_create(process, a1, a2),
+        nr::FALLOCATE => {
+            // (Growing memory shared by its descriptor: mode 0.)
+            let file = file(process, a1)?;
+            let end = a3.checked_add(a4).ok_or(EINVAL)?;
+            match &*file.lock() {
+                OpenFile::Memory { memory, .. } if a2 == 0 => {
+                    if end > memory.size() {
+                        memory.resize(end).map_err(refused)?;
+                    }
+                    Ok(0)
+                }
+                OpenFile::Memory { .. } => Err(EOPNOTSUPP),
+                _ => Err(ENODEV),
             }
         }
         nr::OPEN => open(process, AT_FDCWD, a1, a2),
@@ -774,7 +805,13 @@ fn answer(process: &Arc<Process>, state: &State, number: u64, [a1, a2, a3, a4, a
             };
             statfs(&place, a2)
         }
-        nr::FTRUNCATE => Err(EINVAL),
+        nr::FTRUNCATE => {
+            let file = file(process, a1)?;
+            match &*file.lock() {
+                OpenFile::Memory { memory, .. } => memory.resize(a2).map(|()| 0).map_err(refused),
+                _ => Err(EINVAL),
+            }
+        }
         nr::SYMLINK => symlink(process, a1, AT_FDCWD, a2),
         nr::SYMLINKAT => symlink(process, a1, a2 as i64, a3),
         // FAT has no hard links.
@@ -1161,6 +1198,43 @@ fn write(process: &Process, state: &State, descriptor: u64, address: u64, len: u
         Kind::Pipe(pipe) if matches!(*file.lock(), OpenFile::PipeOut(_)) => pipe.write(data, nonblocking, state.slot).map(|n| n as u64),
         Kind::Socket(socket) => sockets::write(&socket, state.slot, data, nonblocking),
         _ => file.lock().write(data).map(|n| n as u64).map_err(errno),
+    }
+}
+
+/// Ends the Linux process `pid` (SIGKILL): a window's program that stopped
+/// answering.
+pub fn kill_process(pid: u32) {
+    let _ = processes::send(processes::Target::Pid(pid), signals::SIGKILL);
+}
+
+/// `memfd_create`: memory to share, by a new descriptor (see memfd.rs),
+/// empty until it's given a size (`ftruncate`). Its name is only for
+/// /proc, which doesn't show it.
+fn memfd_create(process: &Process, name: u64, flags: u64) -> Result<u64, Errno> {
+    const MFD_CLOEXEC: u64 = 1;
+    const MFD_ALLOW_SEALING: u64 = 2;
+    const MFD_HUGETLB: u64 = 4;
+    const MFD_NOEXEC_SEAL: u64 = 8;
+    const MFD_EXEC: u64 = 0x10;
+    if flags & !(MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_HUGETLB | MFD_NOEXEC_SEAL | MFD_EXEC) != 0 || flags & MFD_HUGETLB != 0 {
+        return Err(EINVAL);
+    }
+    if read_cstr(name)?.len() > 249 {
+        return Err(EINVAL);
+    }
+    let memory = SharedMemory::new(flags & (MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL) != 0);
+    let mut files = process.files.lock();
+    let descriptor = files.add(OpenFile::Memory { memory, position: 0 }).map_err(errno)?;
+    files.set_close_on_exec(descriptor, flags & MFD_CLOEXEC != 0);
+    Ok(descriptor)
+}
+
+/// The error for shared memory that couldn't change.
+fn refused(refused: Refused) -> Errno {
+    match refused {
+        Refused::Sealed => EPERM,
+        Refused::NoMemory => ENOMEM,
+        Refused::TooBig => EFBIG,
     }
 }
 
@@ -1770,7 +1844,7 @@ fn lseek(process: &Process, descriptor: u64, offset: i64, whence: u64) -> Result
             *next = 0;
             Ok(0)
         }
-        OpenFile::Reading { .. } | OpenFile::Piped { .. } | OpenFile::Nothing => {
+        OpenFile::Reading { .. } | OpenFile::Piped { .. } | OpenFile::Nothing | OpenFile::Memory { .. } => {
             let base = match whence {
                 0 => 0,
                 1 => file.position().map_err(errno)? as i64,
@@ -1949,6 +2023,7 @@ fn fstat(process: &Process, descriptor: u64, buffer: u64) -> Result<u64, Errno> 
         OpenFile::PipeIn(end) => stat_record(0o010600, end.0.available() as u64, 0, Arc::as_ptr(&end.0) as u64, 0),
         OpenFile::PipeOut(end) => stat_record(0o010600, 0, 0, Arc::as_ptr(&end.0) as u64, 0),
         OpenFile::Socket(socket) => stat_record(0o140777, 0, 0, Arc::as_ptr(socket) as u64, 0),
+        OpenFile::Memory { memory, .. } => stat_record(0o100777, memory.size(), 0, Arc::as_ptr(memory) as u64, 0),
         OpenFile::Closed => return Err(EBADF),
     };
     put(buffer, &record).map(|()| 0)
@@ -2018,7 +2093,7 @@ fn fcntl(process: &Process, descriptor: u64, command: u64, argument: u64) -> Res
         3 => {
             let access = match &*file.lock() {
                 OpenFile::Writing(_) | OpenFile::Screen | OpenFile::Caught(_) | OpenFile::PipeOut(_) => O_WRONLY,
-                OpenFile::Nothing | OpenFile::Socket(_) => O_RDWR,
+                OpenFile::Nothing | OpenFile::Socket(_) | OpenFile::Memory { .. } => O_RDWR,
                 _ => 0,
             };
             Ok(access | file.status() as u64)
@@ -2032,6 +2107,12 @@ fn fcntl(process: &Process, descriptor: u64, command: u64, argument: u64) -> Res
         5..=9 => Ok(0),
         // F_GETPIPE_SZ
         1032 => Ok(64 * 1024),
+        // F_ADD_SEALS, F_GET_SEALS: on shared memory only.
+        1033 | 1034 => match &*file.lock() {
+            OpenFile::Memory { memory, .. } if command == 1034 => Ok(memory.seals() as u64),
+            OpenFile::Memory { memory, .. } => if memory.add_seals(argument as u32) { Ok(0) } else { Err(EPERM) },
+            _ => Err(EINVAL),
+        },
         _ => Err(EINVAL),
     }
 }
@@ -2281,6 +2362,9 @@ pub fn environment() -> Vec<String> {
         "USER=genesis",
         "LANG=C.UTF-8",
         "SHELL=/bin/sh",
+        // Where the desktop's Wayland server is: /run/wayland-0.
+        "XDG_RUNTIME_DIR=/run",
+        "WAYLAND_DISPLAY=wayland-0",
     ]
     .into_iter()
     .map(String::from)

@@ -167,10 +167,11 @@ pub fn create(process: &Process, title: &str, width: u64, height: u64) -> Result
     Ok((handle, pixels))
 }
 
-/// The windows programs created since the last call, ready for the desktop.
+/// The windows programs created since the last call (Wayland programs' too),
+/// ready for the desktop.
 pub fn take_new() -> Vec<NewWindow> {
     let windows = core::mem::take(&mut *NEW_WINDOWS.lock());
-    windows
+    let mut new: Vec<NewWindow> = windows
         .into_iter()
         .map(|window| {
             let (width, height) = window.size();
@@ -183,7 +184,9 @@ pub fn take_new() -> Vec<NewWindow> {
                 app: Box::new(ProcessWindow { window, blank: true }),
             }
         })
-        .collect()
+        .collect();
+    new.extend(super::wayland::take_new());
+    new
 }
 
 impl AppWindow {

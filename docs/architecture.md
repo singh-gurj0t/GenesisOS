@@ -154,6 +154,7 @@ Inside `kernel/src/`:
 | `gui/apps.rs` | Terminal, Files (with file operations), text viewer, About |
 | `gui/taskman.rs` | Task Manager: processes (with End task), performance graphs, every thread, and the hardware; from counters the kernel keeps (ticks per thread and core, pages per program, bytes through disks and the network card) |
 | `gui/client.rs` | Windows for apps: pixels shared with the app (resized with the window), and the events sent to it |
+| `gui/wayland/` | The desktop's Wayland server, for Linux programs' windows: its thread and the objects each program has (`mod.rs`), the messages (`wire.rs`), a window on the desktop (`window.rs`) |
 | `pci.rs` | Finds devices on the PCI bus |
 | `ahci.rs` | SATA disk driver (AHCI): reads and writes sectors by DMA |
 | `nvme.rs` | NVMe SSD driver: admin and I/O queues, reading and writing up to 256 KiB a command (through a list of pages; less if the drive says), one at a time |
@@ -182,6 +183,7 @@ Inside `kernel/src/`:
 | `syscall.rs` | System calls, the only way apps can reach the kernel (a Linux program's go to `linux.rs`) |
 | `linux.rs` | Linux programs: starting one as Linux does (its arguments, environment and auxiliary vector on its stack) and answering Linux's system calls with Genesis's files, memory, time and futexes (see [Linux programs](#linux-programs)) |
 | `linux/memory.rs` | A Linux program's memory: its areas (`mmap`, `munmap`, `mprotect`, `mremap`, `brk`), each page given when it's first touched |
+| `linux/memfd.rs` | Memory shared by its descriptor (`memfd_create`): pages that every program mapping them (MAP_SHARED), and the desktop, see the same |
 | `linux/paths.rs` | Where a Linux program's files are: Genesis's drives, and every other top folder in `/data/linux`; symbolic links followed |
 | `linux/processes.rs` | Linux processes: their numbers, parents, groups and sessions, how each ended (for `wait4`), and the signals sent to each, in a table that a signal can be sent from anywhere into (Ctrl+C from the keyboard's interrupt) |
 | `linux/signals.rs` | What a Linux program does with each signal, which it blocks, and running its handler (a frame on its stack, which `rt_sigreturn` puts back) |
@@ -426,9 +428,25 @@ Linux program:
   backlog until `accept` takes it. A received file is a new descriptor
   for the same open file, as `dup` makes. `socketpair` makes two ends
   the same way.
+- **Windows, through Wayland** (since part 76; `gui/wayland/`,
+  `linux/memfd.rs`). Shared memory (`memfd_create`) is pages it keeps,
+  a share of each taken by every program that maps them (MAP_SHARED):
+  marked SHARED in its page tables (bit 11, Genesis's own), so `fork`
+  keeps them shared and writable, never copied. The desktop's Wayland
+  server is a kernel thread listening on `/run/wayland-0` (a Unix socket
+  the kernel owns), which reads every program's requests without waiting
+  on any (it notes itself on their sockets, and sleeps until one has
+  something), keeps each program's objects by number, and sends events
+  back as far as each takes them. A toplevel's first commit is answered
+  with a configure; once acknowledged, each picture committed is copied
+  from the program's memory into its window (the part its geometry says
+  is the window), the buffer given straight back; the desktop shows the
+  copy, and as it does, the frame callbacks are done, so a program draws
+  as fast as the desktop shows. The user resizing a window is a
+  configure with the new size; closing it, the toplevel's `close`.
 
 Tried in QEMU: `programs/linuxtest` (a Linux program of Genesis's own, made
-with no library and Linux's calls only) passes 75 checks, and BusyBox
+with no library and Linux's calls only) passes 78 checks, and BusyBox
 1.35's static build runs `ls`, `cat`, `cp`, `mv`, `rm`, `find`, `du`, `wc`,
 `sort`, `head`, `tail`, `grep`, `sed`, `awk`, `tr`, `seq`, `expr`,
 `md5sum`, `sha256sum` (the same as on the build machine), `gzip` and
@@ -449,7 +467,9 @@ and `apk update` and `apk add nano` install Alpine's packages over HTTPS.
 Since part 74, they start threads: `xz -T0` compresses with one per core,
 and the file comes back the same. Since part 75, they talk through
 sockets on this computer: BusyBox's `syslogd` keeps `/dev/log`, and
-`logger` writes to it.
+`logger` writes to it. Since part 76, they show windows: `waylandtest` (a
+Wayland program of Genesis's own, with no library) opens one, draws into
+shared memory, and draws 60 frames, each as the last is shown.
 
 ## Floating point in apps
 

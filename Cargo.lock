@@ -489,6 +489,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "waylandtest"
+version = "0.3.0"
+
+[[package]]
 name = "wc"
 version = "0.3.0"
 dependencies = [

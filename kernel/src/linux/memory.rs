@@ -4,7 +4,8 @@
 //! page at a time, when the program (or a system call for it) first
 //! touches it: Linux programs often ask for far more than they use. A
 //! file's part is read in when it's mapped, as a private copy (changes to
-//! it stay in memory).
+//! it stay in memory). Shared memory (`memfd_create`) mapped MAP_SHARED is
+//! its very pages, which whoever else maps them sees change.
 //!
 //! The pages themselves are the process's (see `Process::linux_install`
 //! and the rest); this keeps the areas. Pages are only given back with the
@@ -18,7 +19,7 @@ use common::layout::PAGE_SIZE;
 use common::paging::{USER, WRITABLE};
 use spin::Mutex;
 
-use super::{EACCES, EBADF, EEXIST, EFAULT, EINVAL, ENODEV, ENOMEM, Errno};
+use super::{EACCES, EBADF, EEXIST, EFAULT, EINVAL, ENODEV, ENOMEM, EPERM, Errno};
 use crate::files::{OpenFile, Shared};
 use crate::memory;
 use crate::process::{self, Process};
@@ -57,6 +58,9 @@ struct Area {
     /// Holds a file's part, so its pages can't go back and come back as
     /// zeros (`madvise`).
     from_file: bool,
+    /// Shared memory's pages (MAP_SHARED): those it doesn't have aren't
+    /// filled in (touching one is a fault, as past a file's end on Linux).
+    shared: bool,
     /// Being changed: it can't be used, or changed again, meanwhile.
     busy: bool,
 }
@@ -72,7 +76,7 @@ impl Areas {
     /// The areas a program starts with (its segments, its stack): where
     /// each starts and ends, and what may be done with it.
     pub fn new(initial: &[(u64, u64, u64)]) -> Areas {
-        let map = initial.iter().map(|&(start, end, prot)| (start, Area { end, prot, from_file: true, busy: false })).collect();
+        let map = initial.iter().map(|&(start, end, prot)| (start, Area { end, prot, from_file: true, shared: false, busy: false })).collect();
         Areas { map, brk: HEAP.start }
     }
 
@@ -126,7 +130,7 @@ impl Areas {
         for at in inside {
             self.map.remove(&at);
         }
-        self.map.insert(start, Area { end, prot: 0, from_file: false, busy: true });
+        self.map.insert(start, Area { end, prot: 0, from_file: false, shared: false, busy: true });
         Ok(())
     }
 
@@ -191,12 +195,20 @@ pub fn mmap(process: &Process, areas: &Mutex<Areas>, hint: u64, len: u64, prot: 
         return Err(EINVAL);
     }
     let size = whole_pages(len)?;
+    let mut shared = None;
     let file = if flags & MAP_ANONYMOUS == 0 {
         let file = super::file(process, u64::try_from(descriptor).map_err(|_| EBADF)?)?;
         match &*file.lock() {
             // Changes to a file's memory can't go back to the file (yet).
             OpenFile::Reading { .. } if flags & MAP_TYPE != MAP_PRIVATE && prot & PROT_WRITE != 0 => return Err(EACCES),
             OpenFile::Reading { .. } => {}
+            OpenFile::Memory { memory, .. } if flags & MAP_TYPE != MAP_PRIVATE => {
+                if prot & PROT_WRITE != 0 && !memory.writable() {
+                    return Err(EPERM);
+                }
+                shared = Some(memory.clone());
+            }
+            OpenFile::Memory { .. } => {}
             OpenFile::Writing(_) => return Err(EACCES),
             _ => return Err(ENODEV),
         }
@@ -233,16 +245,21 @@ pub fn mmap(process: &Process, areas: &Mutex<Areas>, hint: u64, len: u64, prot: 
     let pages = size / PAGE_SIZE;
     // What was there goes (it's MAP_FIXED's to replace).
     process.linux_drop(start, pages);
-    let filled = match &file {
-        Some(file) => read_in(process, file, start, size, offset, flags_for(prot)),
-        None => Ok(()),
+    let filled = match (&shared, &file) {
+        // Its pages themselves, as many as it has there.
+        (Some(memory), _) => {
+            let frames = memory.share_frames(offset / PAGE_SIZE, pages);
+            process.linux_share(start, &frames, flags_for(prot)).map_err(|_| ENOMEM)
+        }
+        (None, Some(file)) => read_in(process, file, start, size, offset, flags_for(prot)),
+        (None, None) => Ok(()),
     };
     if let Err(code) = filled {
         process.linux_drop(start, pages);
         areas.lock().map.remove(&start);
         return Err(code);
     }
-    areas.lock().map.insert(start, Area { end: start + size, prot, from_file: file.is_some(), busy: false });
+    areas.lock().map.insert(start, Area { end: start + size, prot, from_file: file.is_some(), shared: shared.is_some(), busy: false });
     Ok(start)
 }
 
@@ -251,6 +268,15 @@ pub fn mmap(process: &Process, areas: &Mutex<Areas>, hint: u64, len: u64, prot: 
 /// time as it's touched).
 fn read_in(process: &Process, file: &Shared, start: u64, size: u64, offset: u64, flags: u64) -> Result<(), Errno> {
     let mut file = file.lock();
+    if let OpenFile::Memory { memory, .. } = &*file {
+        // A private copy of shared memory.
+        let length = memory.size().saturating_sub(offset).min(size) as usize;
+        let mut copy = Vec::new();
+        copy.try_reserve_exact(length).map_err(|_| ENOMEM)?;
+        copy.resize(length, 0);
+        memory.read_at(offset, &mut copy);
+        return process.linux_install(start, &copy, flags).map_err(|_| ENOMEM);
+    }
     let OpenFile::Reading { file: reader, .. } = &mut *file else {
         return Err(EACCES);
     };
@@ -394,7 +420,7 @@ pub fn brk(process: &Process, areas: &Mutex<Areas>, wanted: u64) -> u64 {
             Some((&at, area)) if area.end == end && at >= HEAP.start && !area.busy && !area.from_file => at,
             _ => end,
         };
-        held.map.insert(start, Area { end: new_end, prot: PROT_READ | PROT_WRITE, from_file: false, busy: false });
+        held.map.insert(start, Area { end: new_end, prot: PROT_READ | PROT_WRITE, from_file: false, shared: false, busy: false });
     } else if new_end < end {
         drop(held);
         if release(process, areas, new_end, end).is_err() {
@@ -427,7 +453,7 @@ pub fn madvise(process: &Process, areas: &Mutex<Areas>, address: u64, len: u64, 
         let first = held.at(address).map_or(address, |(start, _)| start);
         held.map
             .range(first..end)
-            .filter(|(_, area)| !area.from_file)
+            .filter(|(_, area)| !area.from_file && !area.shared)
             .map(|(&start, area)| (start.max(address), area.end.min(end)))
             .collect()
     };
@@ -446,6 +472,10 @@ pub fn fill(process: &Process, areas: &Mutex<Areas>, address: u64, write: bool, 
     let held = areas.lock();
     let Some((_, area)) = held.at(page) else { return false };
     if area.busy || area.prot == 0 || (write && area.prot & PROT_WRITE == 0) || (fetch && area.prot & PROT_EXEC == 0) {
+        return false;
+    }
+    // Shared memory's page that isn't there: past what it holds.
+    if area.shared && process.linux_page(page).is_none() {
         return false;
     }
     // (The lock stays held, so the area can't go meanwhile.)

@@ -17,7 +17,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering
 use common::boot_info::Module;
 use common::elf::{Elf, PF_EXECUTE, PF_WRITE};
 use common::layout::{PAGE_SIZE, USER_END};
-use common::paging::{self, ADDRESS, BORROWED, COPY_ON_WRITE, NO_EXECUTE, PRESENT, USER, WRITABLE};
+use common::paging::{self, ADDRESS, BORROWED, COPY_ON_WRITE, NO_EXECUTE, PRESENT, SHARED, USER, WRITABLE};
 use spin::{Mutex, Once};
 
 use crate::files::FileTable;
@@ -482,6 +482,30 @@ impl Process {
         result
     }
 
+    /// Maps `frames` (memory it shares: see linux/memfd.rs, which took a
+    /// share of each for it) one page after another from `start` on, where
+    /// nothing is, with `flags`. On failure the shares not used go back,
+    /// and the pages mapped stay, for the caller to take back.
+    pub(crate) fn linux_share(&self, start: u64, frames: &[u64], flags: u64) -> Result<(), &'static str> {
+        let mut result = self.may_have(frames.len() as u64);
+        let mut space = self.memory.lock();
+        let mut mapped = 0;
+        if result.is_ok() {
+            for (i, &frame) in frames.iter().enumerate() {
+                if paging::map(&mut KernelFrames, space.tables, start + i as u64 * PAGE_SIZE, frame, flags | SHARED, false).is_none() {
+                    result = Err(OUT_OF_MEMORY);
+                    break;
+                }
+                space.pages += 1;
+                mapped += 1;
+            }
+        }
+        self.own_pages.store(space.pages, Relaxed);
+        drop(space);
+        frames[mapped..].iter().copied().for_each(memory::release_frame);
+        result
+    }
+
     /// Takes the pages from `start` on (`pages` of them) out of the program
     /// and gives them back.
     pub(crate) fn linux_drop(&self, start: u64, pages: u64) {
@@ -494,6 +518,11 @@ impl Process {
             memory::flush_program(tables, start, pages);
             frames.into_iter().for_each(memory::release_frame);
         }
+    }
+
+    /// The frame at `page`, if there's one, and its flags.
+    pub(crate) fn linux_page(&self, page: u64) -> Option<(u64, u64)> {
+        paging::lookup(&KernelFrames, self.memory.lock().tables, page)
     }
 
     /// Gives the pages there are from `start` on (of `pages`) exactly `flags`.
@@ -559,7 +588,8 @@ impl Process {
                 return;
             }
             let frame = *entry & ADDRESS;
-            let flags = (*entry & !ADDRESS & !WRITABLE) | COPY_ON_WRITE;
+            // Memory shared on purpose stays shared, as it is.
+            let flags = if *entry & SHARED != 0 { *entry & !ADDRESS } else { (*entry & !ADDRESS & !WRITABLE) | COPY_ON_WRITE };
             if paging::map(&mut KernelFrames, copy.tables, page, frame, flags, false).is_none() {
                 failed = true;
                 return;
@@ -579,7 +609,7 @@ impl Process {
     /// Moves the pages there are from `from` on (of `pages`) to `to`, where
     /// nothing is yet. All or nothing.
     pub(crate) fn linux_move(&self, from: u64, to: u64, pages: u64) -> Result<(), &'static str> {
-        const KEPT: u64 = USER | WRITABLE | NO_EXECUTE | COPY_ON_WRITE;
+        const KEPT: u64 = USER | WRITABLE | NO_EXECUTE | COPY_ON_WRITE | SHARED;
         let space = self.memory.lock();
         let tables = space.tables;
         let (end, mut at) = (from + pages * PAGE_SIZE, from);
@@ -818,9 +848,9 @@ impl AddressSpace {
     /// program's own: see `Process::linux_fill`). Returns whether it
     /// changed.
     fn protect_page(&mut self, page: u64, flags: u64) -> bool {
-        const KEPT: u64 = USER | WRITABLE | NO_EXECUTE | COPY_ON_WRITE;
+        const KEPT: u64 = USER | WRITABLE | NO_EXECUTE | COPY_ON_WRITE | SHARED;
         let Some((frame, existing)) = paging::lookup(&KernelFrames, self.tables, page) else { return false };
-        let flags = if existing & COPY_ON_WRITE != 0 { (flags & !WRITABLE) | COPY_ON_WRITE } else { flags };
+        let flags = if existing & COPY_ON_WRITE != 0 { (flags & !WRITABLE) | COPY_ON_WRITE } else { flags | (existing & SHARED) };
         if existing & BORROWED != 0 || existing & KEPT == flags & KEPT {
             return false;
         }

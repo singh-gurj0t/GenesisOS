@@ -56,6 +56,9 @@ pub enum OpenFile {
     PipeOut(crate::linux::PipeWriter),
     /// A Linux program's network socket (see linux/sockets.rs).
     Socket(Arc<crate::linux::Socket>),
+    /// Memory a Linux program shares (`memfd_create`, see linux/memfd.rs),
+    /// read and written as a file too.
+    Memory { memory: Arc<crate::linux::SharedMemory>, position: u64 },
 }
 
 /// An open file, shared with whichever of its program's threads is using
@@ -98,6 +101,11 @@ impl OpenFile {
                 crate::random::secure(buffer);
                 Ok(buffer.len())
             }
+            OpenFile::Memory { memory, position } => {
+                let count = memory.read_at(*position, buffer);
+                *position += count as u64;
+                Ok(count)
+            }
             OpenFile::Folder { .. } => Err("that's a folder"),
             OpenFile::Screen | OpenFile::Caught(_) => Err("the screen can't be read"),
             OpenFile::Keyboard => Err("the keyboard is read with is_keyboard and read_key"),
@@ -118,6 +126,14 @@ impl OpenFile {
             }
             OpenFile::Reading { .. } => Err("the file was opened for reading only"),
             OpenFile::Nothing | OpenFile::Zero | OpenFile::Random => Ok(data.len()),
+            OpenFile::Memory { memory, position } => {
+                let count = memory.write_at(*position, data).map_err(|refused| match refused {
+                    crate::linux::Refused::Sealed => "that memory is sealed against it",
+                    _ => "out of memory",
+                })?;
+                *position += count as u64;
+                Ok(count)
+            }
             OpenFile::Folder { .. } => Err("that's a folder"),
             OpenFile::Caught(caught) => {
                 let mut caught = caught.lock();
@@ -139,6 +155,7 @@ impl OpenFile {
             OpenFile::Reading { file, .. } => Ok(file.size()),
             OpenFile::Writing(file) => Ok(file.size()),
             OpenFile::Piped { data, .. } => Ok(data.len() as u64),
+            OpenFile::Memory { memory, .. } => Ok(memory.size()),
             _ => Err("only files have a size"),
         }
     }
@@ -149,6 +166,7 @@ impl OpenFile {
             OpenFile::Reading { position, .. } => Ok(*position),
             OpenFile::Writing(file) => Ok(file.size()),
             OpenFile::Piped { position, .. } => Ok(*position as u64),
+            OpenFile::Memory { position, .. } => Ok(*position),
             OpenFile::Nothing => Ok(0),
             _ => Err("only files can be moved around in"),
         }
@@ -163,6 +181,10 @@ impl OpenFile {
             }
             OpenFile::Piped { data, position } => {
                 *position = (to as usize).min(data.len());
+                Ok(())
+            }
+            OpenFile::Memory { position, .. } => {
+                *position = to;
                 Ok(())
             }
             OpenFile::Writing(_) => Err("a file being written can only be added to"),

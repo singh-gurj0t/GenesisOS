@@ -230,14 +230,22 @@ picture.
 - **The network is IPv4, TCP and UDP.** IPv6 isn't there (programs fall
   back to IPv4), nor raw sockets (so a Linux program's `ping` doesn't
   work; Genesis's own `ping` does), or Linux's own (netlink: `ip` and
-  `ifconfig` don't work).
+  `ifconfig` don't work). A port opened in the firewall for a server stays
+  open until Genesis restarts.
 - **Sockets between programs, with two gaps.** Linux programs talk
   through sockets named by files or abstract names (AF_UNIX) and pass
   open files over them, but a message can't carry who sent it
   (SCM_CREDENTIALS; SO_PEERCRED says who's at the other end), and a
   socket sent over itself (or over one it holds) is let go of only when
-  Genesis restarts: Linux finds and frees those. A port opened in the firewall for a server stays
-  open until Genesis restarts.
+  Genesis restarts: Linux finds and frees those.
+- **Linux programs' windows only show, so far.** A Wayland program's
+  window is on the desktop, and the user can resize and close it, but
+  typing and the mouse don't reach it yet (no `wl_seat`), its menus
+  (popups) close as they open, and it's drawn as it comes: no
+  transparency (alpha is ignored), no scaling, no subsurfaces. Programs
+  made only for X11 don't run (there's no Xwayland). Shared memory
+  (`memfd_create`) is mapped as a whole when it's mapped: growing it
+  later doesn't add to a mapping made before.
 - **Signals come at system calls.** A program's handler for a signal runs
   when it next makes a system call (most do, all the time); a signal that
   ends it (Ctrl+C) ends a busy one at once. A program can't be stopped

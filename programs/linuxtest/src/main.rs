@@ -103,6 +103,9 @@ const GETDENTS64: u64 = 217;
 const CLOCK_GETTIME: u64 = 228;
 const EXIT_GROUP: u64 = 231;
 const GETRANDOM: u64 = 318;
+const MEMFD_CREATE: u64 = 319;
+const FTRUNCATE: u64 = 77;
+const FCNTL: u64 = 72;
 
 const ENOENT: i64 = 2;
 const EINTR: i64 = 4;
@@ -231,6 +234,7 @@ extern "C" fn start(stack: *const u64) -> ! {
     signals();
     sockets();
     unix_sockets();
+    shared_memory();
     threads();
 
     let failed = unsafe { FAILED };
@@ -1044,6 +1048,51 @@ fn unix_sockets() {
         sys(CLOSE, &[pair[1] as u64]);
     }
     check(ok, format_args!("socketpair of packets and of datagrams: each message whole; the end once the other closes"));
+}
+
+fn shared_memory() {
+    // Memory shared by its descriptor: mapped twice, the same pages; read
+    // and written as a file too.
+    let fd = sys(MEMFD_CREATE, &[c"linuxtest".as_ptr() as u64, 1 | 2]);
+    let sized = sys(FTRUNCATE, &[fd as u64, 8192]);
+    sys(WRITE, &[fd as u64, b"abc".as_ptr() as u64, 3]);
+    let mut record = [0u8; 144];
+    sys(FSTAT, &[fd as u64, record.as_mut_ptr() as u64]);
+    let size = u64::from_le_bytes(record[48..56].try_into().unwrap());
+    let one = sys(MMAP, &[0, 8192, 3, 1, fd as u64, 0]);
+    let two = sys(MMAP, &[0, 8192, 3, 1, fd as u64, 0]);
+    let (one, two) = (one as *mut u8, two as *mut u8);
+    let mut ok = fd >= 0 && sized == 0 && size == 8192 && (one as i64) > 0 && (two as i64) > 0;
+    if ok {
+        let seen = unsafe { core::slice::from_raw_parts(two, 3) } == b"abc";
+        unsafe { core::ptr::copy_nonoverlapping(b"xyz".as_ptr(), one.add(4096), 3) };
+        let mut back = [0u8; 3];
+        sys(PREAD64, &[fd as u64, back.as_mut_ptr() as u64, 3, 4096]);
+        ok = seen && unsafe { core::slice::from_raw_parts(two.add(4096), 3) } == b"xyz" && &back == b"xyz";
+    }
+    check(ok, format_args!("memfd_create: written as a file, mapped twice (MAP_SHARED): each sees the other's writes ({size} bytes)"));
+
+    // A copy of the program (fork) shares it too; a private mapping doesn't.
+    let pid = fork_with(|| {
+        unsafe { core::ptr::copy_nonoverlapping(b"child".as_ptr(), one, 5) };
+        0
+    });
+    wait(pid);
+    let from_child = unsafe { core::slice::from_raw_parts(two, 5) } == b"child";
+    let private = sys(MMAP, &[0, 4096, 3, 2, fd as u64, 0]) as *mut u8;
+    unsafe { *private = b'P' };
+    let kept = unsafe { *one } == b'c' && unsafe { *private } == b'P';
+    check(from_child && kept, format_args!("a child's writes to shared memory are its parent's to see; a private mapping's stay its own"));
+
+    // Sealed against growing and shrinking.
+    let sealed = sys(FCNTL, &[fd as u64, 1033, 2 | 4]);
+    let grown = sys(FTRUNCATE, &[fd as u64, 16384]);
+    let seals = sys(FCNTL, &[fd as u64, 1034]);
+    for (at, len) in [(one as u64, 8192), (two as u64, 8192), (private as u64, 4096)] {
+        sys(MUNMAP, &[at, len]);
+    }
+    sys(CLOSE, &[fd as u64]);
+    check(sealed == 0 && grown == -1 && seals == 6, format_args!("seals: once sealed, it can't grow (ftruncate: {grown}); F_GET_SEALS {seals}"));
 }
 
 /// Starts a thread running `f(arg)` on the stack whose top is `stack`, as
