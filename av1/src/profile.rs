@@ -16,13 +16,15 @@ pub enum Stage {
     Restoration,
     /// Motion field storage, reference update, output and film grain.
     Wrapup,
+    /// Setting up a frame: its state and buffers, motion field estimation.
+    Setup,
 }
 
-pub const STAGES: [&str; 9] =
-    ["tiles", "coefficients", "intra", "inter", "reconstruct", "loop filter", "cdef", "restoration", "wrapup"];
+pub const STAGES: [&str; 10] =
+    ["tiles", "coefficients", "intra", "inter", "reconstruct", "loop filter", "cdef", "restoration", "wrapup", "setup"];
 
 #[cfg(feature = "profile")]
-static CYCLES: [core::sync::atomic::AtomicU64; 9] = [const { core::sync::atomic::AtomicU64::new(0) }; 9];
+static CYCLES: [core::sync::atomic::AtomicU64; 10] = [const { core::sync::atomic::AtomicU64::new(0) }; 10];
 
 /// Times `f` as part of `stage`.
 #[inline(always)]
@@ -43,13 +45,13 @@ pub(crate) fn time<T>(stage: Stage, f: impl FnOnce() -> T) -> T {
 }
 
 /// Cycles per stage so far (all zero without the feature).
-pub fn cycles() -> [u64; 9] {
+pub fn cycles() -> [u64; 10] {
     #[cfg(feature = "profile")]
     {
         core::array::from_fn(|i| CYCLES[i].load(core::sync::atomic::Ordering::Relaxed))
     }
     #[cfg(not(feature = "profile"))]
     {
-        [0; 9]
+        [0; 10]
     }
 }

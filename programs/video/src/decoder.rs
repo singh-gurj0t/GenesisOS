@@ -63,8 +63,8 @@ impl Picture {
             Picture::Vp9(f) => yuv::to_rgb(f, w, h),
             Picture::Av1(f) => {
                 let planes = Planes16 {
-                    planes: [&f.planes[0], &f.planes[1], &f.planes[2]],
-                    strides: f.strides,
+                    planes: [f.plane(0), f.plane(1), f.plane(2)],
+                    strides: [f.stride(0), f.stride(1), f.stride(2)],
                     width: f.width,
                     height: f.height,
                     bit_depth: f.bit_depth,

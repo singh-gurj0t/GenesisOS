@@ -33,6 +33,7 @@ mod par;
 pub mod profile;
 mod residual;
 mod scans;
+mod simd;
 mod symbol;
 #[allow(dead_code)]
 pub mod tables;
@@ -61,7 +62,8 @@ pub trait Pool: Send + Sync {
     fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync));
 }
 
-/// A decoded picture. Samples are 16-bit whatever the bit depth.
+/// A decoded picture. Samples are 16-bit whatever the bit depth. The
+/// samples are shared with the decoder's reference frames, not copied.
 #[derive(Clone)]
 pub struct Frame {
     pub width: usize,
@@ -70,9 +72,9 @@ pub struct Frame {
     pub subsampling_x: usize,
     pub subsampling_y: usize,
     pub mono_chrome: bool,
-    /// Planes Y, U, V (U and V are mid-grey for monochrome video).
-    pub planes: [Vec<u16>; 3],
-    pub strides: [usize; 3],
+    pic: Arc<FrameBuf>,
+    /// Monochrome video's U and V: mid-grey, rows of the chroma width.
+    grey: Option<Arc<Vec<u16>>>,
     pub color_primaries: u32,
     pub transfer_characteristics: u32,
     pub matrix_coefficients: u32,
@@ -80,6 +82,22 @@ pub struct Frame {
 }
 
 impl Frame {
+    /// Plane `p` (Y, U, V): rows of `stride(p)` samples, `plane_size(p)`
+    /// of them visible.
+    pub fn plane(&self, p: usize) -> &[u16] {
+        match &self.grey {
+            Some(grey) if p > 0 => grey,
+            _ => &self.pic.planes[p].data,
+        }
+    }
+
+    pub fn stride(&self, p: usize) -> usize {
+        match &self.grey {
+            Some(_) if p > 0 => self.plane_size(1).0,
+            _ => self.pic.planes[p].stride,
+        }
+    }
+
     /// The size of plane `p` in samples.
     pub fn plane_size(&self, p: usize) -> (usize, usize) {
         if p == 0 {
@@ -106,7 +124,8 @@ impl Frame {
         for p in 0..planes {
             let (w, h) = self.plane_size(p);
             for y in 0..h {
-                let row = &self.planes[p][y * self.strides[p]..y * self.strides[p] + w];
+                let stride = self.stride(p);
+                let row = &self.plane(p)[y * stride..y * stride + w];
                 row8.clear();
                 if self.bit_depth == 8 {
                     row8.extend(row.iter().map(|&v| v as u8));
@@ -198,6 +217,12 @@ pub struct Decoder {
     tile_num: usize,
     outputs: Vec<Frame>,
     pool: Option<Arc<dyn Pool>>,
+    /// AVX2 allowed (it is used when the processor has it).
+    simd: bool,
+    /// Pictures, the last frame's state and tile buffers, kept for reuse.
+    pics: frame::PicturePool,
+    spare: Option<FrameState>,
+    tile_bufs: Vec<decode::TileBufs>,
 }
 
 impl Default for Decoder {
@@ -218,12 +243,23 @@ impl Decoder {
             tile_num: 0,
             outputs: Vec::new(),
             pool: None,
+            simd: true,
+            pics: Default::default(),
+            spare: None,
+            tile_bufs: Vec::new(),
         }
     }
 
     /// Threads to decode with (tiles and loop filters run on them).
     pub fn set_pool(&mut self, pool: Arc<dyn Pool>) {
         self.pool = Some(pool);
+    }
+
+    /// Whether to use the AVX2 code where the processor has it (on by
+    /// default; off decodes with the plain Rust code only, which gives the
+    /// same pictures).
+    pub fn set_simd(&mut self, on: bool) {
+        self.simd = on;
     }
 
     /// The sequence header seen last, if any.
@@ -387,7 +423,7 @@ impl Decoder {
             self.seen_frame_header = false;
         } else {
             self.tile_num = 0;
-            self.start_frame()?;
+            profile::time(profile::Stage::Setup, || self.start_frame())?;
         }
         Ok(())
     }
@@ -405,17 +441,19 @@ impl Decoder {
             c.clear_counts();
             c
         };
-        let mut f = FrameState::new(
-            fh.upscaled_width.max(fh.frame_width),
-            fh.frame_height,
-            fh.mi_rows,
-            fh.mi_cols,
+        let cur = self.pics.take(
+            fh.upscaled_width.max(fh.frame_width).max(fh.mi_cols * 4),
+            fh.frame_height.max(fh.mi_rows * 4),
             seq.num_planes,
             seq.bit_depth,
             seq.subsampling_x,
             seq.subsampling_y,
-            cdf,
         );
+        let mut f = match self.spare.take() {
+            Some(s) => s.reuse(fh.mi_rows, fh.mi_cols, cur, cdf),
+            None => FrameState::new(fh.mi_rows, fh.mi_cols, cur, cdf),
+        };
+        f.avx2 = self.simd && simd::avx2();
         // load_previous_segment_ids( )
         if fh.primary_ref_frame != PRIMARY_REF_NONE {
             let slot = &self.refs[fh.ref_frame_idx[fh.primary_ref_frame]];
@@ -514,6 +552,8 @@ impl Decoder {
         let fh = &self.fh;
         let f = self.frame.as_mut().unwrap();
         let refs = &self.refs;
+        let kept = &mut self.tile_bufs;
+        let bufs = par::Slots::from_vec((0..tiles.len()).map(|_| kept.pop().unwrap_or_default()).collect());
         let results = par::Slots::new(tiles.len());
         let shared = par::Shared::new(f);
         let job = |i: usize| {
@@ -524,19 +564,25 @@ impl Decoder {
             // own area (every neighbour access is limited to the tile by
             // is_inside), and the frame CDFs, which no tile writes.
             let f = unsafe { shared.get() };
-            let mut t = decode::TileDec::new(seq, fh, refs, f, data, tile_row, tile_col);
+            // SAFETY: job i takes buffer i only.
+            let b = unsafe { bufs.take(i) }.unwrap_or_default();
+            let mut t = decode::TileDec::new(seq, fh, refs, f, data, tile_row, tile_col, b);
             t.decode_tile();
             let saved = if !fh.disable_frame_end_update_cdf && tile_num == fh.tile.context_update_tile_id {
                 Some(core::mem::replace(&mut t.cdf, alloc::boxed::Box::new(CdfContext::new(0))))
             } else {
                 None
             };
+            let overrun = t.sd.overrun();
             // SAFETY: job i writes slot i only.
-            unsafe { results.set(i, (t.sd.overrun(), saved)) };
+            unsafe { results.set(i, (overrun, saved, t.into_bufs())) };
         };
         par::run(self.pool.as_deref(), tiles.len(), &job);
         for r in results.into_vec() {
-            let (overrun, saved) = r.unwrap();
+            let (overrun, saved, b) = r.unwrap();
+            if self.tile_bufs.len() < 64 {
+                self.tile_bufs.push(b);
+            }
             if overrun {
                 return Err("a tile's data ran out");
             }
@@ -557,11 +603,41 @@ impl Decoder {
         if fh.loop_filter_level[0] != 0 || fh.loop_filter_level[1] != 0 {
             profile::time(profile::Stage::LoopFilter, || lf::loop_filter(&seq, fh, &mut f, pool));
         }
-        let cdef_frame = profile::time(profile::Stage::Cdef, || cdef::cdef(&seq, fh, &f, pool));
+        // CDEF writes a new picture (it reads the deblocked one around each
+        // block); restoration reads both. Without them, no copies.
+        let cdef_on = seq.enable_cdef && !fh.coded_lossless && !fh.allow_intrabc;
+        let pics = &mut self.pics;
+        let cdef_frame = if cdef_on {
+            Some(profile::time(profile::Stage::Cdef, || cdef::cdef(&seq, fh, &f, pics.copy_of(&f.cur), pool)))
+        } else {
+            None
+        };
         let lr_frame = profile::time(profile::Stage::Restoration, || {
-            let upscaled_cdef = lr::upscale(&seq, fh, &cdef_frame);
-            let upscaled_cur = lr::upscale(&seq, fh, &f.cur);
-            lr::loop_restoration(&seq, fh, &f, &upscaled_cur, upscaled_cdef, pool)
+            let mut cur = core::mem::replace(&mut f.cur, FrameBuf::empty());
+            let mut cdef_frame = cdef_frame;
+            if fh.use_superres {
+                cdef_frame = cdef_frame.map(|c| {
+                    let up = lr::upscale(&seq, fh, &c);
+                    pics.give(c);
+                    up
+                });
+                let up = lr::upscale(&seq, fh, &cur);
+                pics.give(core::mem::replace(&mut cur, up));
+            }
+            if fh.uses_lr {
+                let src = cdef_frame.as_ref().unwrap_or(&cur);
+                let out = lr::loop_restoration(&seq, fh, &f, &cur, src, pics.copy_of(src), pool);
+                pics.give(cur);
+                if let Some(c) = cdef_frame {
+                    pics.give(c);
+                }
+                out
+            } else if let Some(c) = cdef_frame {
+                pics.give(cur);
+                c
+            } else {
+                cur
+            }
         });
         profile::time(profile::Stage::Wrapup, || self.wrapup_rest(&seq, f, lr_frame))
     }
@@ -627,7 +703,7 @@ impl Decoder {
             saved_gm_params: fh.gm_params,
             saved_segment_ids: Some(Arc::new(seg_ids)),
             saved_seg_stride: f.mi_stride,
-            cdfs: Some(Arc::new(*f.cdf)),
+            cdfs: Some(Arc::new((*f.cdf).clone())),
             film_grain: fh.film_grain,
             loop_filter_ref_deltas: fh.loop_filter_ref_deltas,
             loop_filter_mode_deltas: fh.loop_filter_mode_deltas,
@@ -637,9 +713,11 @@ impl Decoder {
         let show = fh.show_frame;
         for i in 0..NUM_REF_FRAMES {
             if (fh.refresh_frame_flags >> i) & 1 != 0 {
-                self.refs[i] = slot.clone();
+                let old = core::mem::replace(&mut self.refs[i], slot.clone());
+                self.pics.give_shared(old.frame);
             }
         }
+        self.spare = Some(f);
         if show {
             let out = self.output_frame(&slot, &fh.film_grain);
             self.outputs.push(out);
@@ -655,7 +733,8 @@ impl Decoder {
             // with refresh_frame_flags = allFrames.
             self.fh.order_hint = slot.order_hint;
             for i in 0..NUM_REF_FRAMES {
-                self.refs[i] = slot.clone();
+                let old = core::mem::replace(&mut self.refs[i], slot.clone());
+                self.pics.give_shared(old.frame);
             }
         }
         let out = self.output_frame(&slot, &grain);
@@ -663,49 +742,38 @@ impl Decoder {
         Ok(())
     }
 
-    /// The output process (section 7.18), with film grain.
+    /// The output process (section 7.18), with film grain: the frame
+    /// shares the reference picture unless film grain is added to a copy.
     fn output_frame(&self, slot: &RefSlot, grain: &FilmGrainParams) -> Frame {
         let seq = self.seq.as_ref().unwrap();
-        let buf = slot.frame.as_ref().unwrap();
         let w = slot.upscaled_width;
         let h = slot.frame_height;
-        let mut planes: [Vec<u16>; 3] = Default::default();
-        let mut strides = [0; 3];
-        for p in 0..3 {
-            let (pw, ph) = if p == 0 {
-                (w, h)
-            } else {
-                ((w + slot.subsampling_x) >> slot.subsampling_x, (h + slot.subsampling_y) >> slot.subsampling_y)
-            };
-            strides[p] = pw;
-            if p < buf.planes.len() {
-                let src = &buf.planes[p];
-                let mut v = Vec::with_capacity(pw * ph);
-                for y in 0..ph {
-                    v.extend_from_slice(&src.row(y)[..pw]);
-                }
-                planes[p] = v;
-            } else {
-                planes[p] = vec![1 << (slot.bit_depth - 1); pw * ph];
-            }
+        let mut pic = slot.frame.clone().unwrap();
+        if seq.film_grain_params_present && grain.apply_grain {
+            let mut copy = (*pic).clone();
+            grain::apply(seq, grain, &mut copy, w, h);
+            pic = Arc::new(copy);
         }
-        let mut out = Frame {
+        let grey = if pic.planes.len() < 3 {
+            let cw = (w + slot.subsampling_x) >> slot.subsampling_x;
+            let ch = (h + slot.subsampling_y) >> slot.subsampling_y;
+            Some(Arc::new(vec![1u16 << (slot.bit_depth - 1); cw * ch]))
+        } else {
+            None
+        };
+        Frame {
             width: w,
             height: h,
             bit_depth: slot.bit_depth,
             subsampling_x: slot.subsampling_x,
             subsampling_y: slot.subsampling_y,
             mono_chrome: seq.mono_chrome,
-            planes,
-            strides,
+            pic,
+            grey,
             color_primaries: seq.color_primaries,
             transfer_characteristics: seq.transfer_characteristics,
             matrix_coefficients: seq.matrix_coefficients,
             full_range: seq.color_range,
-        };
-        if seq.film_grain_params_present && grain.apply_grain {
-            grain::apply(seq, grain, &mut out);
         }
-        out
     }
 }

@@ -12,6 +12,27 @@ fn get_tx_class(tx_type: usize) -> usize {
     }
 }
 
+/// Columns and rows of zeros after a block in `TileDec::levels`.
+pub const LEVEL_PAD: usize = 4;
+
+/// The neighbour tables the contexts above hard-code.
+const _: () = {
+    let s = Sig_Ref_Diff_Offset;
+    let m = Mag_Ref_Offset_With_Tx_Class;
+    let mut c = 0;
+    while c < 3 {
+        // Every class starts with (0, 1) and (1, 0).
+        assert!(s[c][0][0] == 0 && s[c][0][1] == 1 && s[c][1][0] == 1 && s[c][1][1] == 0);
+        assert!(m[c][0][0] == 0 && m[c][0][1] == 1 && m[c][1][0] == 1 && m[c][1][1] == 0);
+        c += 1;
+    }
+    assert!(s[0][2][0] == 1 && s[0][2][1] == 1 && s[0][3][1] == 2 && s[0][4][0] == 2);
+    assert!(s[1][2][1] == 2 && s[1][3][1] == 3 && s[1][4][1] == 4);
+    assert!(s[2][2][0] == 2 && s[2][3][0] == 3 && s[2][4][0] == 4);
+    assert!(m[0][2][0] == 1 && m[0][2][1] == 1 && m[1][2][1] == 2 && m[2][2][0] == 2);
+    assert!(TX_CLASS_2D == 0 && TX_CLASS_HORIZ == 1 && TX_CLASS_VERT == 2);
+};
+
 fn scan_table(tx_sz: usize, tx_type: usize) -> &'static [u16] {
     // Scans are returned as u16 slices; the u8 tables are widened once.
     use crate::scans::*;
@@ -256,7 +277,7 @@ impl TileDec<'_> {
         if !self.b.skip {
             let eob = crate::profile::time(crate::profile::Stage::Coefficients, || self.coeffs(plane, start_x, start_y, tx_sz));
             if eob > 0 {
-                crate::profile::time(crate::profile::Stage::Reconstruct, || self.reconstruct(plane, start_x, start_y, tx_sz));
+                crate::profile::time(crate::profile::Stage::Reconstruct, || self.reconstruct(plane, start_x, start_y, tx_sz, eob));
             }
         }
         for i in 0..step_y {
@@ -429,6 +450,12 @@ impl TileDec<'_> {
             let bwl = Tx_Width_Log2[adj_tx_sz] as usize;
             let width = 1usize << bwl;
             let height = Tx_Height[adj_tx_sz] as usize;
+            // The levels read so far (at most 15 in this pass), with 4
+            // columns and rows of zeros after the block: every neighbour
+            // the contexts look at (right and down, up to 4 away) is then
+            // inside, and counts 0 when outside the block.
+            let stride = width + LEVEL_PAD;
+            self.levels[..(height + LEVEL_PAD) * stride].fill(0);
             let mut c = eob as isize - 1;
             while c >= 0 {
                 let cu = c as usize;
@@ -449,11 +476,11 @@ impl TileDec<'_> {
                     };
                     level = self.sd.read(&mut self.cdf.coeff_base_eob[tx_sz_ctx][ptype][ctx]) as i32 + 1;
                 } else {
-                    let ctx = self.coeff_base_ctx(tx_sz, tx_class, bwl, width, height, pos);
+                    let ctx = Self::coeff_base_ctx(&self.levels, stride, tx_sz, tx_class, bwl, pos);
                     level = self.sd.read(&mut self.cdf.coeff_base[tx_sz_ctx][ptype][ctx]) as i32;
                 }
                 if level > NUM_BASE_LEVELS as i32 {
-                    let ctx = self.coeff_br_ctx(tx_class, adj_tx_sz, pos);
+                    let ctx = Self::coeff_br_ctx(&self.levels, stride, tx_class, bwl, pos);
                     for _ in 0..COEFF_BASE_RANGE / (BR_CDF_SIZE - 1) {
                         let coeff_br = self.sd.read(&mut self.cdf.coeff_br[tx_sz_ctx.min(TX_32X32)][ptype][ctx]) as i32;
                         level += coeff_br;
@@ -463,10 +490,13 @@ impl TileDec<'_> {
                     }
                 }
                 self.quant[pos] = level;
+                self.levels[(pos >> bwl) * stride + (pos & (width - 1))] = level.min(15) as u8;
                 c -= 1;
             }
+            let mut last_row = 0;
             for c in 0..eob {
                 let pos = scan[c] as usize;
+                last_row = last_row.max(pos >> bwl);
                 let sign = if self.quant[pos] != 0 {
                     if c == 0 {
                         let ctx = self.dc_sign_ctx(plane, x4, y4, w4, h4);
@@ -508,6 +538,7 @@ impl TileDec<'_> {
                 }
             }
             cul_level = cul_level.min(63);
+            self.coeff_rows = last_row + 1;
         }
         for i in 0..w4 {
             self.above_level_ctx[plane][x4 + i] = cul_level as u8;
@@ -584,18 +615,20 @@ impl TileDec<'_> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn coeff_base_ctx(&self, tx_sz: usize, tx_class: usize, bwl: usize, width: usize, height: usize, pos: usize) -> usize {
+    /// get_coeff_base_ctx( ) (not for the last coefficient), from the
+    /// levels read so far (rows of `stride`, padded): the neighbours of
+    /// Sig_Ref_Diff_Offset.
+    #[inline]
+    fn coeff_base_ctx(levels: &[u8], stride: usize, tx_sz: usize, tx_class: usize, bwl: usize, pos: usize) -> usize {
         let row = pos >> bwl;
         let col = pos - (row << bwl);
-        let mut mag = 0i32;
-        for idx in 0..SIG_REF_DIFF_OFFSET_NUM {
-            let ref_row = row + Sig_Ref_Diff_Offset[tx_class][idx][0] as usize;
-            let ref_col = col + Sig_Ref_Diff_Offset[tx_class][idx][1] as usize;
-            if ref_row < height && ref_col < width {
-                mag += self.quant[(ref_row << bwl) + ref_col].abs().min(3);
-            }
-        }
+        let at = row * stride + col;
+        let l = |dr: usize, dc: usize| levels[at + dr * stride + dc].min(3) as u32;
+        let mag = match tx_class {
+            TX_CLASS_2D => l(0, 1) + l(1, 0) + l(1, 1) + l(0, 2) + l(2, 0),
+            TX_CLASS_HORIZ => l(0, 1) + l(1, 0) + l(0, 2) + l(0, 3) + l(0, 4),
+            _ => l(0, 1) + l(1, 0) + l(2, 0) + l(3, 0) + l(4, 0),
+        };
         let ctx = ((mag + 1) >> 1).min(4) as usize;
         if tx_class == TX_CLASS_2D {
             if row == 0 && col == 0 {
@@ -607,20 +640,20 @@ impl TileDec<'_> {
         ctx + Coeff_Base_Pos_Ctx_Offset[idx.min(2)] as usize
     }
 
-    fn coeff_br_ctx(&self, tx_class: usize, adj_tx_sz: usize, pos: usize) -> usize {
-        let bwl = Tx_Width_Log2[adj_tx_sz] as usize;
-        let txw = Tx_Width[adj_tx_sz] as usize;
-        let txh = Tx_Height[adj_tx_sz] as usize;
+    /// The coeff_br context, from the levels read so far (already at most
+    /// COEFF_BASE_RANGE + NUM_BASE_LEVELS + 1): the neighbours of
+    /// Mag_Ref_Offset_With_Tx_Class.
+    #[inline]
+    fn coeff_br_ctx(levels: &[u8], stride: usize, tx_class: usize, bwl: usize, pos: usize) -> usize {
         let row = pos >> bwl;
         let col = pos - (row << bwl);
-        let mut mag = 0i32;
-        for idx in 0..3 {
-            let ref_row = row + Mag_Ref_Offset_With_Tx_Class[tx_class][idx][0] as usize;
-            let ref_col = col + Mag_Ref_Offset_With_Tx_Class[tx_class][idx][1] as usize;
-            if ref_row < txh && ref_col < (1 << bwl) {
-                mag += self.quant[ref_row * txw + ref_col].min((COEFF_BASE_RANGE + NUM_BASE_LEVELS + 1) as i32);
-            }
-        }
+        let at = row * stride + col;
+        let l = |dr: usize, dc: usize| levels[at + dr * stride + dc] as u32;
+        let mag = match tx_class {
+            TX_CLASS_2D => l(0, 1) + l(1, 0) + l(1, 1),
+            TX_CLASS_HORIZ => l(0, 1) + l(1, 0) + l(0, 2),
+            _ => l(0, 1) + l(1, 0) + l(2, 0),
+        };
         let mag = ((mag + 1) >> 1).min(6) as usize;
         if pos == 0 {
             mag
@@ -678,8 +711,9 @@ impl TileDec<'_> {
         Ac_Qlookup[((self.seq.bit_depth - 8) >> 1) as usize][b.clamp(0, 255) as usize] as i32
     }
 
-    /// reconstruct( plane, x, y, txSz ).
-    fn reconstruct(&mut self, plane: usize, x: usize, y: usize, tx_sz: usize) {
+    /// reconstruct( plane, x, y, txSz ), for a block with `eob`
+    /// coefficients in its first `coeff_rows` rows.
+    fn reconstruct(&mut self, plane: usize, x: usize, y: usize, tx_sz: usize, eob: usize) {
         let dq_denom = match tx_sz {
             TX_32X32 | TX_16X32 | TX_32X16 | TX_16X64 | TX_64X16 => 2,
             TX_64X64 | TX_32X64 | TX_64X32 => 4,
@@ -707,7 +741,8 @@ impl TileDec<'_> {
         let use_qm = self.fh.using_qmatrix && t < IDTX && qm_level < 15;
         let lim_lo = -(1i64 << (7 + bd));
         let lim_hi = (1i64 << (7 + bd)) - 1;
-        for i in 0..th {
+        let rows = self.coeff_rows.min(th);
+        for i in 0..rows {
             for j in 0..tw {
                 let q = if i == 0 && j == 0 { dc_quant } else { ac_quant };
                 let q2 = if use_qm {
@@ -723,7 +758,7 @@ impl TileDec<'_> {
                 self.dequant[i * tw + j] = dq2.clamp(lim_lo, lim_hi) as i32;
             }
         }
-        crate::txfm::inverse_transform_2d(&self.dequant, &mut self.residual, tx_sz, t, self.b.lossless, bd);
+        crate::txfm::inverse_transform_2d(&self.dequant, &mut self.residual, tx_sz, t, self.b.lossless, bd, rows, eob == 1);
         let max = (1i32 << bd) - 1;
         let p = &mut self.f.cur.planes[plane];
         for i in 0..h {
