@@ -7,6 +7,7 @@ use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
+use crate::crypt::Crypt;
 use crate::filter;
 use crate::object::{Dict, Lexer, Object, Stream, Token};
 
@@ -46,18 +47,36 @@ pub struct Document {
     cache: RefCell<BTreeMap<u32, Object>>,
     /// Object streams already unpacked: each object's offset in the data.
     packed: RefCell<BTreeMap<u32, Rc<(Vec<u8>, Vec<(u32, usize)>)>>>,
+    /// An encrypted file's decryption, and its Encrypt dictionary's object
+    /// (which isn't encrypted).
+    crypt: Option<Crypt>,
+    encrypt_object: Option<u32>,
 }
 
 impl Document {
     pub fn open(data: Vec<u8>) -> Result<Document> {
         let start = find(&data, b"%PDF-").ok_or("not a PDF file")?;
         let data = if start > 0 && start < 1024 { data[start..].to_vec() } else { data };
-        let mut doc = Document { data, xref: BTreeMap::new(), trailer: Dict::default(), pages: Vec::new(), cache: RefCell::new(BTreeMap::new()), packed: RefCell::new(BTreeMap::new()) };
-        if doc.read_xref().is_err() || doc.root().is_none() {
+        let mut doc = Document { data, xref: BTreeMap::new(), trailer: Dict::default(), pages: Vec::new(), cache: RefCell::new(BTreeMap::new()), packed: RefCell::new(BTreeMap::new()), crypt: None, encrypt_object: None };
+        if doc.read_xref().is_err() {
             doc.rebuild();
         }
-        if doc.trailer.get(b"Encrypt").is_some() {
-            return Err("it's encrypted, which Genesis can't open yet");
+        // Encrypted: its Encrypt dictionary (read as it is), the first ID,
+        // and from them the key; then everything read again, decrypted.
+        if let Some(encrypt) = doc.trailer.get(b"Encrypt").cloned() {
+            if let Object::Ref(n, _) = encrypt {
+                doc.encrypt_object = Some(n);
+            }
+            let dict = doc.resolve(&encrypt);
+            let dict = dict.as_dict().ok_or("its encryption is damaged")?;
+            let id = doc.get_in(&doc.trailer, b"ID");
+            let id = id.as_array().and_then(|a| a.first()).and_then(Object::as_bytes).unwrap_or(&[]).to_vec();
+            doc.crypt = Some(Crypt::new(dict, &id)?);
+            doc.cache.borrow_mut().clear();
+            doc.packed.borrow_mut().clear();
+        }
+        if doc.root().is_none() {
+            doc.rebuild();
         }
         doc.pages = doc.collect_pages();
         if doc.pages.is_empty() {
@@ -133,7 +152,7 @@ impl Document {
             }
         }
         // A cross-reference stream.
-        let (_, object) = self.parse_at(offset).ok_or("a damaged xref stream")?;
+        let (_, _, object) = self.parse_at(offset).ok_or("a damaged xref stream")?;
         let Object::Stream(stream) = object else { return Err("a damaged xref stream") };
         let data = self.decode(&stream)?;
         let widths: Vec<usize> = stream.dict.get(b"W").and_then(Object::as_array).ok_or("no /W")?.iter().map(|w| w.as_i64().unwrap_or(0).clamp(0, 8) as usize).collect();
@@ -197,7 +216,7 @@ impl Document {
             let number = parse_u64(&self.data[i..generation_start]) as u32;
             self.xref.insert(number, Entry::Offset(i));
             // Objects in object streams.
-            if let Some((_, Object::Stream(s))) = self.parse_at(i) {
+            if let Some((_, _, Object::Stream(s))) = self.parse_at(i) {
                 if s.dict.get(b"Type").and_then(Object::as_name) == Some(b"ObjStm")
                     && let Ok((_, offsets)) = self.unpack(number, &s)
                 {
@@ -229,19 +248,19 @@ impl Document {
     }
 
     /// The object at `offset` ("n g obj ..."), with its stream if it has one.
-    fn parse_at(&self, offset: usize) -> Option<(u32, Object)> {
+    fn parse_at(&self, offset: usize) -> Option<(u32, u16, Object)> {
         let mut lexer = Lexer::new(&self.data, offset);
         let number = lexer.object()?.as_i64()? as u32;
-        lexer.object()?;
+        let generation = lexer.object()?.as_i64()?.clamp(0, 65535) as u16;
         match lexer.token()? {
             Token::Keyword(k) if k == b"obj" => {}
             _ => return None,
         }
         let object = lexer.object()?;
-        let Object::Dict(dict) = object else { return Some((number, object)) };
+        let Object::Dict(dict) = object else { return Some((number, generation, object)) };
         match lexer.token() {
             Some(Token::Keyword(k)) if k == b"stream" => {}
-            _ => return Some((number, Object::Dict(dict))),
+            _ => return Some((number, generation, Object::Dict(dict))),
         }
         // The data starts after the end of line.
         let mut start = lexer.at;
@@ -268,7 +287,7 @@ impl Document {
                 e2
             }
         };
-        Some((number, Object::Stream(Rc::new(Stream { dict, data: self.data[start..end].to_vec() }))))
+        Some((number, generation, Object::Stream(Rc::new(Stream { dict, data: self.data[start..end].to_vec() }))))
     }
 
     /// Object `number` (Null if there's none).
@@ -277,13 +296,38 @@ impl Document {
             return o.clone();
         }
         let object = match self.xref.get(&number) {
-            Some(&Entry::Offset(at)) => self.parse_at(at).filter(|(n, _)| *n == number).map(|(_, o)| o),
+            Some(&Entry::Offset(at)) => self.parse_at(at).filter(|(n, _, _)| *n == number).map(|(_, generation, o)| self.decrypted(number, generation, o)),
             Some(&Entry::Packed(stream, index)) => self.packed_object(stream, index, number),
             None => None,
         }
         .unwrap_or(Object::Null);
         self.cache.borrow_mut().insert(number, object.clone());
         object
+    }
+
+    /// An object read from the file, decrypted if the file is encrypted (but
+    /// for the Encrypt dictionary and cross-reference streams).
+    fn decrypted(&self, number: u32, generation: u16, object: Object) -> Object {
+        let Some(crypt) = &self.crypt else { return object };
+        if self.encrypt_object == Some(number) {
+            return object;
+        }
+        match object {
+            Object::Stream(s) => {
+                let mut dict = Object::Dict(s.dict.clone());
+                crypt.decrypt_strings(number, generation, &mut dict);
+                let Object::Dict(dict) = dict else { unreachable!() };
+                if dict.get(b"Type").and_then(Object::as_name) == Some(b"XRef") {
+                    return Object::Stream(s);
+                }
+                let data = crypt.decrypt_stream(number, generation, &s.data);
+                Object::Stream(Rc::new(Stream { dict, data }))
+            }
+            mut other => {
+                crypt.decrypt_strings(number, generation, &mut other);
+                other
+            }
+        }
     }
 
     fn packed_object(&self, stream: u32, index: usize, number: u32) -> Option<Object> {

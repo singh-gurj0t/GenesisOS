@@ -147,13 +147,13 @@ picture.
   decoded yet; Music says so when asked to play one. A song
   is read whole into memory (so up to 64 MB), there's no shuffle, repeat
   or playlist, and album covers aren't shown.
-- **The PDF viewer is a first version.** Type1, bare CFF and Type3 fonts
-  aren't drawn from the file yet (their text shows in Noto, by its
-  characters), and fonts a PDF names but doesn't embed (Times, say) show
-  in Noto Sans. Encrypted PDFs don't open; tiling patterns, most shading
-  kinds (only axial and radial), soft masks in graphics states, blend
-  modes, JPEG 2000, JBIG2 and fax images (shown grey), and annotations and
-  form fields aren't drawn. Text can't be selected or searched yet, and
+- **The PDF viewer is a first version.** Type3 fonts aren't drawn from
+  the file yet (their text shows in Noto, by its characters), and fonts a
+  PDF names but doesn't embed (Times, say) show in Noto Sans. Encrypted
+  PDFs open only when they need no password to read (Genesis can't ask for
+  one yet). Tiling patterns, most shading kinds (only axial and radial),
+  soft masks in graphics states, blend modes, JPEG 2000, JBIG2 and fax
+  images (shown grey), and annotations and form fields aren't drawn. Text can't be selected or searched yet, and
   links and bookmarks don't work.
 - **Drag and drop carries one thing at a time** (Files selects only one),
   and only files: not text between apps. Browser doesn't open dropped

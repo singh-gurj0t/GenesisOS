@@ -2,18 +2,23 @@
 //!
 //! `Document::open` reads the file's structure; `render` draws a page to
 //! pixels. Everything is our own, but the rasterizer (genesis-svg's), the
-//! font readers (genesis-text's) and the image codecs (genesis-image's).
+//! OpenType and TrueType readers (genesis-text's; Type 1 and bare CFF fonts
+//! are read here), the image codecs (genesis-image's) and the ciphers and
+//! hashes that encrypted files need (genesis-tls's).
 
 #![cfg_attr(not(test), no_std)]
 
 extern crate alloc;
 
+mod cff;
+mod crypt;
 pub mod document;
 mod encoding_tables;
 pub mod filter;
 pub mod font;
 pub mod object;
 pub mod render;
+mod type1;
 
 use alloc::string::String;
 

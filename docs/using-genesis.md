@@ -426,8 +426,10 @@ window or its dock icon). The mouse wheel, the arrow keys, **Page Up** and
 the toolbar) zoom from 50% to 200%, and **0** or Fit goes back to the
 width. Pages are drawn by Genesis's own PDF reader (`pdf/`): paths,
 colours (CMYK as Windows shows it), images (JPEG, CMYK too, and the PDF's
-own), gradients, and text in the fonts the PDF embeds (TrueType and
-OpenType), or in Noto where it doesn't.
+own), gradients, and text in the fonts the PDF embeds (TrueType,
+OpenType, CFF and Type 1, as LaTeX and Acrobat use), or in Noto where it
+doesn't. Encrypted PDFs that open without a password (RC4 and AES, up to
+AES-256) are read too.
 
 ### Paint
 

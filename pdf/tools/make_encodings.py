@@ -65,6 +65,8 @@ NAMES = {
     'arrowdown': '↓', 'checkmark': '✓', 'copyrightsans': '©', 'registersans': '®', 'trademarksans': '™',
 }
 
+# Letters are named by themselves.
+NAMES.update({c: c for c in 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz'})
 for name, char in NAMES.items():
     assert len(char) == 1, name
 
@@ -99,6 +101,41 @@ def table(name, chars):
 
 
 out += table('WIN_ANSI', win) + table('MAC_ROMAN', mac) + table('STANDARD', standard)
+# CFF's standard strings (its glyph names by number), from fontTools.
+from fontTools.cffLib import cffStandardStrings  # noqa: E402
+
+assert len(cffStandardStrings) == 391
+out.append("/// CFF's 391 standard strings (Adobe Technical Note 5176, appendix A).")
+out.append('pub static CFF_STANDARD_STRINGS: [&str; 391] = [')
+for i in range(0, 391, 8):
+    out.append('    ' + ', '.join(f'"{s}"' for s in cffStandardStrings[i:i + 8]) + ',')
+out.append('];')
+out.append('')
+
+# Each encoding's glyph names: a character's name, preferring CFF's
+# standard ones (Adobe's own names).
+by_char = {}
+for name, char in sorted(NAMES.items()):
+    if char not in by_char or (name in cffStandardStrings and by_char[char] not in cffStandardStrings):
+        by_char[char] = name
+standard_names = [None] * 256
+for code in range(0x20, 0x7F):
+    standard_names[code] = by_char.get(standard[code])
+standard_names[0x27] = 'quoteright'
+standard_names[0x60] = 'quoteleft'
+for code, name in STANDARD_HIGH.items():
+    standard_names[code] = name
+
+
+def names(label, chars):
+    items = ', '.join(f'"{by_char.get(c, "") if c else ""}"' for c in chars)
+    return [f'/// {label}: each code\'s glyph name ("": none).', f'pub static {label}: [&str; 256] = [{items}];', '']
+
+
+out += names('WIN_ANSI_NAMES', win) + names('MAC_ROMAN_NAMES', mac)
+out.append('/// StandardEncoding: each code\'s glyph name ("": none).')
+out.append('pub static STANDARD_NAMES: [&str; 256] = [' + ', '.join(f'"{n or ""}"' for n in standard_names) + '];')
+out.append('')
 out.append('/// Adobe Glyph List names (the common ones), sorted, and their characters.')
 out.append(f'pub static GLYPH_NAMES: [(&str, u32); {len(NAMES)}] = [')
 for name in sorted(NAMES):

@@ -13,3 +13,4 @@ edition.workspace = true
 [dependencies]
 genesis-image = { path = "../image" }
 genesis-text = { path = "../text" }
+genesis-tls = { path = "../tls" }

@@ -1,22 +1,26 @@
 //! Fonts (ISO 32000-1, 9.5-9.10): for each code a page shows, which
 //! glyph draws it and how far it moves on.
 //!
-//! Embedded TrueType and OpenType programs draw their own glyphs (found
-//! through their cmaps as 9.6.6.4 says, or CIDToGIDMap for CID fonts).
-//! Fonts not embedded, or in a format not read yet (Type1, bare CFF,
-//! Type3), are drawn with Noto, by each code's character: from the font's
-//! ToUnicode map, or its encoding's glyph names.
+//! Embedded programs draw their own glyphs: TrueType and OpenType ones
+//! (found through their cmaps as 9.6.6.4 says, or CIDToGIDMap for CID
+//! fonts), and bare CFF and Type 1 ones (by glyph name, or the font's own
+//! encoding; CFF CID fonts through their charsets). Fonts not embedded, or
+//! Type3 ones, are drawn with Noto, by each code's character: from the
+//! font's ToUnicode map, or its encoding's glyph names.
 
 use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use genesis_text::outline::Sink;
 use genesis_text::{Coords, Font};
 
+use crate::cff::{self, Cff};
 use crate::document::Document;
-use crate::encoding_tables::{GLYPH_NAMES, MAC_ROMAN, STANDARD, WIN_ANSI};
+use crate::encoding_tables::{GLYPH_NAMES, MAC_ROMAN, MAC_ROMAN_NAMES, STANDARD, STANDARD_NAMES, WIN_ANSI, WIN_ANSI_NAMES};
 use crate::object::{Dict, Lexer, Object, Token};
+use crate::type1::Type1;
 
 /// Fonts for text whose own font can't draw it.
 #[derive(Clone, Default)]
@@ -26,9 +30,26 @@ pub struct Fallbacks {
     pub mono: Option<Rc<Font>>,
 }
 
+/// What draws a font's glyphs.
+#[derive(Clone)]
+pub enum Program {
+    Text(Rc<Font>),
+    Type1(Rc<Type1>),
+}
+
+impl Program {
+    /// A glyph's outline, in 1/64ths of a font unit.
+    pub fn outline(&self, glyph: u16, coords: &Coords, sink: &mut dyn Sink) {
+        match self {
+            Program::Text(f) => f.outline(glyph, coords, sink),
+            Program::Type1(t) => t.outline(glyph, sink),
+        }
+    }
+}
+
 pub struct PdfFont {
     /// What draws the glyphs, and at which weight (for a variable fallback).
-    pub program: Option<Rc<Font>>,
+    pub program: Option<Program>,
     pub coords: Coords,
     pub units_per_em: f32,
     /// Codes are two bytes (a Type0 font).
@@ -198,18 +219,34 @@ fn to_unicode(doc: &Document, dict: &Dict) -> Option<BTreeMap<u32, char>> {
     Some(map).filter(|m| !m.is_empty())
 }
 
+/// A font program embedded in a PDF.
+enum Embedded {
+    /// TrueType or OpenType: the file, and the font.
+    Sfnt(Vec<u8>, Font),
+    /// Bare CFF, wrapped to be read as OpenType.
+    Cff(Font, Cff),
+    Type1(Type1),
+}
+
 /// The font program embedded in a font descriptor, if it's one this reads.
-fn embedded(doc: &Document, descriptor: Option<&Dict>) -> Option<(Vec<u8>, Font)> {
+/// Which kind it is comes from its first bytes, whatever the key says.
+fn embedded(doc: &Document, descriptor: Option<&Dict>) -> Option<Embedded> {
     let d = descriptor?;
-    for key in [&b"FontFile2"[..], b"FontFile3"] {
-        if let Object::Stream(s) = doc.get_in(d, key) {
-            if key == b"FontFile3" && s.dict.get(b"Subtype").and_then(Object::as_name) != Some(b"OpenType") {
-                continue; // bare CFF: not yet
-            }
-            let data = doc.decode(&s).ok()?;
+    for key in [&b"FontFile2"[..], b"FontFile3", b"FontFile"] {
+        let Object::Stream(s) = doc.get_in(d, key) else { continue };
+        let data = doc.decode(&s).ok()?;
+        let sfnt = [&b"OTTO"[..], b"true", b"ttcf", &[0, 1, 0, 0]].iter().any(|m| data.starts_with(m));
+        if sfnt {
             let font = Font::from_vec(data.clone(), 0).ok()?;
-            return Some((data, font));
+            return Some(Embedded::Sfnt(data, font));
         }
+        if data.first() == Some(&1) {
+            let parsed = cff::parse(&data)?;
+            let font = Font::from_vec(cff::wrap(&data, &parsed), 0).ok()?;
+            return Some(Embedded::Cff(font, parsed));
+        }
+        let length1 = doc.get_in(&s.dict, b"Length1").as_i64().map(|n| n.max(0) as usize);
+        return Type1::parse(&data, length1).map(Embedded::Type1);
     }
     None
 }
@@ -234,8 +271,8 @@ impl PdfFont {
         let descriptor = doc.get_in(dict, b"FontDescriptor");
         let descriptor = descriptor.as_dict();
         let flags = descriptor.and_then(|d| doc.get_in(d, b"Flags").as_i64()).unwrap_or(0);
-        let base_name = doc.get_in(dict, b"BaseFont");
-        let base_name = base_name.as_name().unwrap_or(b"");
+        let font_name = doc.get_in(dict, b"BaseFont");
+        let font_name = font_name.as_name().unwrap_or(b"");
         // The encoding: a base, and differences by glyph name.
         let mut names: Vec<Option<Vec<u8>>> = vec![None; 256];
         let encoding = doc.get_in(dict, b"Encoding");
@@ -247,9 +284,16 @@ impl PdfFont {
                 _ => None,
             }
         };
-        let mut base = match &encoding {
-            Object::Name(n) => base_of(n),
-            Object::Dict(d) => d.get(b"BaseEncoding").and_then(Object::as_name).and_then(base_of),
+        let base_name = match &encoding {
+            Object::Name(n) => Some(n.as_slice()),
+            Object::Dict(d) => d.get(b"BaseEncoding").and_then(Object::as_name),
+            _ => None,
+        };
+        let mut base = base_name.and_then(base_of);
+        let base_names: Option<&'static [&'static str; 256]> = match base_name {
+            Some(b"WinAnsiEncoding") => Some(&WIN_ANSI_NAMES),
+            Some(b"MacRomanEncoding") => Some(&MAC_ROMAN_NAMES),
+            Some(b"StandardEncoding") => Some(&STANDARD_NAMES),
             _ => None,
         };
         if let Object::Dict(d) = &encoding
@@ -282,22 +326,30 @@ impl PdfFont {
         let character = |code: usize| -> Option<char> {
             unicode.as_ref().and_then(|u| u.get(&(code as u32)).copied()).or_else(|| names[code].as_deref().and_then(glyph_char)).or_else(|| base.and_then(|b| char_at(b, code))).or_else(|| (symbolic || base.is_none()).then(|| char_at(&WIN_ANSI, code)).flatten())
         };
-        let (draw, coords, raw, fallback) = match program {
-            Some((raw, font)) => (Some(Rc::new(font)), Coords::default(), Some(raw), false),
-            None => {
-                let (font, coords) = pick_fallback(fallbacks, base_name, flags);
-                (font, coords, None, true)
-            }
+        let fallback = program.is_none();
+        let (spare, coords) = if fallback { pick_fallback(fallbacks, font_name, flags) } else { (None, Coords::default()) };
+        let units_per_em = match &program {
+            Some(Embedded::Sfnt(_, f) | Embedded::Cff(f, _)) => f.units_per_em.max(16) as f32,
+            Some(Embedded::Type1(t)) => t.units_per_em,
+            None => spare.as_ref().map_or(1000.0, |f| f.units_per_em.max(16) as f32),
         };
-        let units_per_em = draw.as_ref().map_or(1000.0, |f| f.units_per_em.max(16) as f32);
-        let cmaps = raw.as_deref().and_then(Cmaps::read);
+        let cmaps = match &program {
+            Some(Embedded::Sfnt(raw, _)) => Cmaps::read(raw),
+            _ => None,
+        };
+        // Bare CFF and Type 1 fonts find glyphs by name: the Differences',
+        // or the base encoding's; else by their own encoding.
+        let name_at = |code: usize| -> Option<&str> { names[code].as_deref().and_then(|n| core::str::from_utf8(n).ok()).or_else(|| base_names.map(|t| t[code]).filter(|n| !n.is_empty())) };
         let mut simple = Vec::with_capacity(256);
         let mut fallback_chars = BTreeMap::new();
         for code in 0..256 {
             let ch = character(code);
-            let gid = match (&draw, fallback) {
-                (Some(f), true) => ch.map_or(0, |c| f.glyph_id(c)),
-                (Some(_), false) => match &cmaps {
+            let gid = match &program {
+                None => match (&spare, ch) {
+                    (Some(f), Some(c)) => f.glyph_id(c),
+                    _ => 0,
+                },
+                Some(Embedded::Sfnt(..)) => match &cmaps {
                     Some(cmaps) => {
                         let try31 = || ch.and_then(|c| cmaps.find(3, 1).map(|t| cmaps.lookup(t, c as u32))).filter(|&g| g != 0);
                         let try30 = || cmaps.find(3, 0).and_then(|t| [code as u32, 0xF000 + code as u32, 0xF100 + code as u32, 0xF200 + code as u32].into_iter().map(|c| cmaps.lookup(t, c)).find(|&g| g != 0));
@@ -306,7 +358,8 @@ impl PdfFont {
                     }
                     None => code as u16,
                 },
-                (None, _) => 0,
+                Some(Embedded::Cff(_, c)) => name_at(code).map(|n| c.glyph(n)).filter(|&g| g != 0).unwrap_or(c.builtin[code]),
+                Some(Embedded::Type1(t)) => name_at(code).map(|n| t.glyph(n)).filter(|&g| g != 0).unwrap_or(t.builtin[code]),
             };
             if fallback && let Some(c) = ch {
                 fallback_chars.insert(code as u32, c);
@@ -314,10 +367,19 @@ impl PdfFont {
             let width = match widths.get(code.wrapping_sub(first)) {
                 Some(&w) if code >= first => w,
                 _ if missing > 0.0 => missing,
-                _ => draw.as_ref().map_or(500.0, |f| f.base_advance(gid) as f32 * 1000.0 / units_per_em),
+                _ => match &program {
+                    Some(Embedded::Sfnt(_, f) | Embedded::Cff(f, _)) => f.base_advance(gid) as f32 * 1000.0 / units_per_em,
+                    Some(Embedded::Type1(t)) => t.advance(gid) * 1000.0 / units_per_em,
+                    None => spare.as_ref().map_or(500.0, |f| f.base_advance(gid) as f32 * 1000.0 / units_per_em),
+                },
             };
             simple.push((gid, width));
         }
+        let draw = match program {
+            Some(Embedded::Sfnt(_, f) | Embedded::Cff(f, _)) => Some(Program::Text(Rc::new(f))),
+            Some(Embedded::Type1(t)) => Some(Program::Type1(Rc::new(t))),
+            None => spare.map(Program::Text),
+        };
         PdfFont {
             program: draw,
             coords,
@@ -368,17 +430,33 @@ impl PdfFont {
             Object::Stream(s) => doc.decode(&s).ok().map(|d| d.chunks_exact(2).map(|p| u16::from_be_bytes([p[0], p[1]])).collect()),
             _ => None,
         };
-        let program = embedded(doc, descriptor);
-        let (draw, coords, fallback_chars) = match program {
-            Some((_, font)) => (Some(Rc::new(font)), Coords::default(), None),
+        let mut cid_to_gid = cid_to_gid;
+        let (draw, coords, fallback_chars) = match embedded(doc, descriptor) {
+            Some(Embedded::Sfnt(_, font)) => (Some(Program::Text(Rc::new(font))), Coords::default(), None),
+            Some(Embedded::Cff(font, parsed)) => {
+                // A CID-keyed CFF font finds glyphs through its charset.
+                cid_to_gid = parsed.cids.map(|cids| {
+                    let mut map = vec![0u16; cids.iter().max().map_or(0, |&m| m as usize + 1)];
+                    for (gid, &cid) in cids.iter().enumerate().skip(1) {
+                        map[cid as usize] = gid as u16;
+                    }
+                    map
+                });
+                (Some(Program::Text(Rc::new(font))), Coords::default(), None)
+            }
+            Some(Embedded::Type1(t)) => (Some(Program::Type1(Rc::new(t))), Coords::default(), None),
             None => {
                 let base_name = doc.get_in(dict, b"BaseFont");
                 let (font, coords) = pick_fallback(fallbacks, base_name.as_name().unwrap_or(b""), flags);
-                (font, coords, Some(to_unicode(doc, dict).unwrap_or_default()))
+                (font.map(Program::Text), coords, Some(to_unicode(doc, dict).unwrap_or_default()))
             }
         };
         PdfFont {
-            units_per_em: draw.as_ref().map_or(1000.0, |f| f.units_per_em.max(16) as f32),
+            units_per_em: match &draw {
+                Some(Program::Text(f)) => f.units_per_em.max(16) as f32,
+                Some(Program::Type1(t)) => t.units_per_em,
+                None => 1000.0,
+            },
             program: draw,
             coords,
             two_byte: true,
@@ -390,6 +468,16 @@ impl PdfFont {
         }
     }
 
+    /// What draws this font's glyphs (for diagnostics).
+    pub fn drawn_by(&self) -> &'static str {
+        match (&self.program, self.fallback_chars.is_some()) {
+            (None, _) => "nothing",
+            (Some(_), true) => "a fallback font",
+            (Some(Program::Text(_)), false) => "its own OpenType, TrueType or CFF program",
+            (Some(Program::Type1(_)), false) => "its own Type 1 program",
+        }
+    }
+
     /// The glyph drawing `code` (0: none), and how wide it is
     /// (thousandths of an em).
     pub fn glyph(&self, code: u32) -> (u16, f32) {
@@ -398,7 +486,7 @@ impl PdfFont {
         }
         let width = self.cid_widths.get(&code).copied().unwrap_or(self.default_width);
         let gid = match (&self.fallback_chars, &self.program) {
-            (Some(chars), Some(f)) => chars.get(&code).map_or(0, |&c| f.glyph_id(c)),
+            (Some(chars), Some(Program::Text(f))) => chars.get(&code).map_or(0, |&c| f.glyph_id(c)),
             (None, Some(_)) => match &self.cid_to_gid {
                 Some(map) => map.get(code as usize).copied().unwrap_or(0),
                 None => code as u16,

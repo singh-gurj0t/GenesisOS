@@ -12,7 +12,13 @@ use genesis_text::Font;
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let started = std::time::Instant::now();
-    let doc = Document::open(std::fs::read(&args[0]).unwrap()).unwrap();
+    let doc = match Document::open(std::fs::read(&args[0]).unwrap()) {
+        Ok(doc) => doc,
+        Err(e) => {
+            println!("doesn't open: {e}");
+            std::process::exit(1);
+        }
+    };
     println!("{} pages; title {:?}; opened in {} ms", doc.pages.len(), doc.title(), started.elapsed().as_millis());
     let Some(page) = args.get(1).map(|p| p.parse::<usize>().unwrap()) else {
         for (i, p) in doc.pages.iter().enumerate() {
@@ -21,7 +27,7 @@ fn main() {
         return;
     };
     if args.get(2).map(String::as_str) == Some("--fonts") {
-        // Each font on the page, and whether its own program loads.
+        // Each font on the page, and what draws it.
         let fonts = doc.get_in(&doc.pages[page - 1].resources, b"Font");
         for (name, entry) in &fonts.as_dict().unwrap().0 {
             let dict = doc.resolve(entry);
@@ -40,15 +46,12 @@ fn main() {
                     if let genesis_pdf::object::Object::Stream(s) = doc.get_in(d, key) {
                         let data = doc.decode(&s).unwrap_or_default();
                         let kind = s.dict.get(b"Subtype").and_then(|s| s.as_name()).map(|n| String::from_utf8_lossy(n).into_owned()).unwrap_or_default();
-                        let loads = match Font::from_vec(data.clone(), 0) {
-                            Ok(_) => String::from("loads"),
-                            Err(e) => format!("doesn't load: {e}"),
-                        };
-                        program = format!("{} {kind} ({} bytes, starts {:02x?}): {loads}", String::from_utf8_lossy(key), data.len(), &data[..data.len().min(8)]);
+                        program = format!("{} {kind} ({} bytes, starts {:02x?})", String::from_utf8_lossy(key), data.len(), &data[..data.len().min(8)]);
                     }
                 }
             }
-            println!("/{}: {subtype} {base}: {program}", String::from_utf8_lossy(name));
+            let drawn_by = genesis_pdf::font::PdfFont::load(&doc, dict, &Fallbacks::default()).drawn_by();
+            println!("/{}: {subtype} {base}: {program}, drawn by {drawn_by}", String::from_utf8_lossy(name));
         }
         return;
     }
