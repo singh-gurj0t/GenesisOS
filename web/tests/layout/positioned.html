@@ -1,0 +1,11 @@
+<!doctype html><html id=root><head><meta name="window" content="800x600"><style>body{margin:0;font:16px/20px sans-serif} div{background:#ccc} div{box-sizing:border-box}</style></head><body>
+<div id=rel data-offset style="position:relative;top:10px;left:20px;width:200px;height:100px;margin:10px"><div id=abs1 data-offset style="position:absolute;top:5px;left:5px;width:50px;height:50px"></div><div id=abs2 data-offset style="position:absolute;right:0;bottom:0;width:30px;height:20px"></div><div id=abs3 style="position:absolute;left:10px;right:10px;top:60px;height:10px"></div><div id=abs4 style="position:absolute;top:0;bottom:0;right:50px;width:10px"></div><div id=abs5 style="position:absolute;left:0;right:0;width:100px;margin:0 auto;top:80px;height:10px"></div><div id=static1 style="height:30px"></div><div id=abs6 style="position:absolute;width:20px;height:20px"></div></div>
+<div id=plain style="width:300px;height:50px;padding:10px;border:3px solid"><div id=abs7 data-offset style="position:absolute;top:0;left:0;width:10px;height:10px"></div><div id=abs8 style="position:absolute;width:10px;height:10px;margin-left:5px"></div></div>
+<div id=fix style="position:fixed;top:10px;right:10px;width:100px;height:30px"></div>
+<div id=fix2 style="position:fixed;bottom:0;left:0;right:0;height:40px"></div>
+<div id=sticky style="position:sticky;top:0;height:30px"></div>
+<div id=shrink style="position:absolute;top:400px;left:300px"><div id=inner data-offset style="width:120px;height:10px"></div></div>
+<div id=pctabs style="position:relative;width:400px;height:200px;padding:10px;border:2px solid"><div id=pa data-offset style="position:absolute;left:25%;top:50%;width:50%;height:25%"></div><div id=pb style="position:absolute;bottom:10%;right:10%;width:20px;height:20px"></div></div>
+<div id=zi data-offset style="position:relative;z-index:5;height:10px;left:-5px"></div>
+<div id=nested style="position:relative;width:300px;height:60px"><div id=n1 style="position:absolute;top:10px;left:10px;width:100px;height:40px"><div id=n2 data-offset style="position:absolute;bottom:5px;right:5px;width:10px;height:10px"></div></div></div>
+</body></html>
