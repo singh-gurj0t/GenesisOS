@@ -494,6 +494,10 @@ pub struct Desktop {
     height: i32,
     /// Back to front: the last window that isn't minimized has the focus.
     windows: Vec<Window>,
+    /// The window last told it's in front, and the one the mouse was last
+    /// over (their ids).
+    told_focus: Option<usize>,
+    pointer_in: Option<usize>,
     /// Windows that have gone, while they shrink away.
     ghosts: Vec<Ghost>,
     next_id: usize,
@@ -616,6 +620,8 @@ impl Desktop {
             width,
             height,
             windows: Vec::new(),
+            told_focus: None,
+            pointer_in: None,
             ghosts: Vec::new(),
             next_id: 0,
             cursor: (width / 2, height / 2),
@@ -1515,19 +1521,41 @@ impl Desktop {
     }
 
     /// Tells the window in front where the mouse is, when it's over its
-    /// content and no button is held.
+    /// content and no button is held (and a window the mouse has left that
+    /// it has).
     fn hover(&mut self, x: i32, y: i32) {
         if self.dragging.is_some() || self.buttons & mouse::LEFT_BUTTON != 0 || self.start.open {
             return;
         }
-        if let Some(index) = self.focused()
-            && self.windows[index].content_contains(x, y)
-            && !self.over_shell(x, y)
-        {
+        let over = self.focused().filter(|&index| self.windows[index].content_contains(x, y) && !self.over_shell(x, y));
+        let over_id = over.map(|index| self.windows[index].id);
+        if over_id != self.pointer_in {
+            if let Some(index) = self.pointer_in.and_then(|id| self.windows.iter().position(|w| w.id == id)) {
+                self.windows[index].app.mouse_left();
+            }
+            self.pointer_in = over_id;
+        }
+        if let Some(index) = over {
             let (cx, cy) = self.windows[index].content_point(x, y);
             let action = self.windows[index].app.mouse_move(cx, cy);
             self.apply(index, action);
         }
+    }
+
+    /// Tells windows when they come to the front (and get the keyboard),
+    /// and when they stop being there.
+    fn tell_focus(&mut self) {
+        let now = self.focused().map(|index| self.windows[index].id);
+        if now == self.told_focus {
+            return;
+        }
+        if let Some(index) = self.told_focus.and_then(|id| self.windows.iter().position(|w| w.id == id)) {
+            self.windows[index].app.focus_changed(false);
+        }
+        if let Some(index) = self.focused() {
+            self.windows[index].app.focus_changed(true);
+        }
+        self.told_focus = now;
     }
 
     fn drag_to(&mut self, x: i32, y: i32) {
@@ -1753,6 +1781,7 @@ impl Desktop {
         if self.focused().map(|i| self.windows[i].id) != focused_id {
             self.dragging = None;
         }
+        self.tell_focus();
         let now = interrupts::ticks();
         let second = now >= self.next_second;
         if second {

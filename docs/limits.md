@@ -238,9 +238,12 @@ picture.
   (SCM_CREDENTIALS; SO_PEERCRED says who's at the other end), and a
   socket sent over itself (or over one it holds) is let go of only when
   Genesis restarts: Linux finds and frees those.
-- **Linux programs' windows only show, so far.** A Wayland program's
-  window is on the desktop, and the user can resize and close it, but
-  typing and the mouse don't reach it yet (no `wl_seat`), its menus
+- **Linux programs' windows, with gaps.** A Wayland program's window is
+  on the desktop: the user can resize and close it, type in it and use
+  the mouse there, but only its left button and wheel; each key is
+  pressed and let go at once (a key held repeats as Genesis repeats it,
+  but a game can't tell it's held), the keymap is the US one (typing in
+  Hindi or Punjabi doesn't reach it), and there's no clipboard. Its menus
   (popups) close as they open, and it's drawn as it comes: no
   transparency (alpha is ignored), no scaling, no subsurfaces. Programs
   made only for X11 don't run (there's no Xwayland). Shared memory

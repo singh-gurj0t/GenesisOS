@@ -73,6 +73,13 @@ pub trait App: Send {
     /// The window's picture is now `width` by `height`; `paint` follows.
     fn resized(&mut self, _width: usize, _height: usize) {}
 
+    /// The window came to the front (and gets the keyboard), or stopped
+    /// being there.
+    fn focus_changed(&mut self, _focused: bool) {}
+
+    /// The mouse, which was over the window's content, has left it.
+    fn mouse_left(&mut self) {}
+
     /// Whether the window may change size.
     fn resizable(&self) -> bool {
         true

@@ -13,7 +13,8 @@ use spin::Mutex;
 use super::super::apps::{Action, App};
 use super::super::surface::{self, Surface};
 use super::super::theme::palette;
-use crate::interrupts;
+use super::keymap;
+use crate::{interrupts, keyboard};
 
 /// What happened to a window, for the server to tell its program.
 pub enum Happened {
@@ -24,6 +25,19 @@ pub enum Happened {
     /// The picture committed last is going on screen: the program may
     /// draw the next (its frame callbacks are done).
     Shown,
+    /// It came to the front (and gets the keyboard), or stopped being there.
+    Focus(bool),
+    /// A key was pressed (and let go): its Linux key code, and the
+    /// modifiers held (the keymap's bits).
+    Key(u32, u32),
+    /// The mouse, at a point in the window's picture.
+    Motion(i32, i32),
+    /// The left button went down (true) or up there.
+    Button(i32, i32, bool),
+    /// The wheel turned: rows, positive down.
+    Scroll(i32),
+    /// The mouse left it.
+    Left,
 }
 
 /// What the server and the desktop share about a window.
@@ -87,7 +101,16 @@ impl Window {
     }
 
     fn tell(&self, happened: Happened) {
-        self.inner.lock().happened.push_back(happened);
+        {
+            let mut inner = self.inner.lock();
+            // For a moving mouse, only the latest matters.
+            if let (Happened::Motion(..), Some(Happened::Motion(..))) = (&happened, inner.happened.back()) {
+                inner.happened.pop_back();
+            }
+            if inner.happened.len() < 1024 {
+                inner.happened.push_back(happened);
+            }
+        }
         super::wake();
     }
 }
@@ -181,7 +204,48 @@ impl App for WaylandWindow {
         false
     }
 
-    fn click(&mut self, _x: i32, _y: i32) -> Action {
+    fn focus_changed(&mut self, focused: bool) {
+        self.window.tell(Happened::Focus(focused));
+    }
+
+    /// A key, as the key a Linux program knows it by, pressed with the
+    /// modifiers held then (and Shift, if that's what made it).
+    fn key(&mut self, key: u8) -> Action {
+        if let Some((code, shifted)) = keyboard::linux_key(key) {
+            let held = keyboard::key_modifiers();
+            let mut modifiers = if shifted || held & keyboard::MOD_SHIFT != 0 { keymap::SHIFT } else { 0 };
+            if held & keyboard::MOD_CTRL != 0 {
+                modifiers |= keymap::CONTROL;
+            }
+            if held & keyboard::MOD_ALT != 0 {
+                modifiers |= keymap::ALT;
+            }
+            self.window.tell(Happened::Key(code, modifiers));
+        }
+        Action::Nothing
+    }
+
+    fn click(&mut self, x: i32, y: i32) -> Action {
+        self.window.tell(Happened::Button(x, y, true));
+        Action::Nothing
+    }
+
+    fn mouse_up(&mut self, x: i32, y: i32) -> Action {
+        self.window.tell(Happened::Button(x, y, false));
+        Action::Nothing
+    }
+
+    fn mouse_move(&mut self, x: i32, y: i32) -> Action {
+        self.window.tell(Happened::Motion(x, y));
+        Action::Nothing
+    }
+
+    fn mouse_left(&mut self) {
+        self.window.tell(Happened::Left);
+    }
+
+    fn scroll(&mut self, rows: i32) -> Action {
+        self.window.tell(Happened::Scroll(rows));
         Action::Nothing
     }
 }

@@ -154,7 +154,7 @@ Inside `kernel/src/`:
 | `gui/apps.rs` | Terminal, Files (with file operations), text viewer, About |
 | `gui/taskman.rs` | Task Manager: processes (with End task), performance graphs, every thread, and the hardware; from counters the kernel keeps (ticks per thread and core, pages per program, bytes through disks and the network card) |
 | `gui/client.rs` | Windows for apps: pixels shared with the app (resized with the window), and the events sent to it |
-| `gui/wayland/` | The desktop's Wayland server, for Linux programs' windows: its thread and the objects each program has (`mod.rs`), the messages (`wire.rs`), a window on the desktop (`window.rs`) |
+| `gui/wayland/` | The desktop's Wayland server, for Linux programs' windows: its thread and the objects each program has (`mod.rs`), the messages (`wire.rs`), a window on the desktop (`window.rs`), the keymap programs are given (`keymap.rs`) |
 | `pci.rs` | Finds devices on the PCI bus |
 | `ahci.rs` | SATA disk driver (AHCI): reads and writes sectors by DMA |
 | `nvme.rs` | NVMe SSD driver: admin and I/O queues, reading and writing up to 256 KiB a command (through a list of pages; less if the drive says), one at a time |
@@ -444,6 +444,16 @@ Linux program:
   copy, and as it does, the frame callbacks are done, so a program draws
   as fast as the desktop shows. The user resizing a window is a
   configure with the new size; closing it, the toplevel's `close`.
+  Since part 77, the keyboard and the mouse: a program asking for a
+  keyboard is given an XKB keymap (the US layout, written out whole, in
+  sealed shared memory), and each key the window in front gets is sent
+  as its Linux key code (scancode set 1's, for the main keys) pressed and
+  let go, the modifiers held around it. The desktop tells windows when
+  they come to the front and leave it (keyboard enter and leave), and
+  when the mouse leaves their content; the mouse's moves, left button
+  and wheel go to the window under it. xdg-decoration tells programs
+  Genesis draws the title bar, and a program's name for itself
+  (`set_app_id`) gives its window's icon.
 
 Tried in QEMU: `programs/linuxtest` (a Linux program of Genesis's own, made
 with no library and Linux's calls only) passes 78 checks, and BusyBox
@@ -469,7 +479,9 @@ and the file comes back the same. Since part 75, they talk through
 sockets on this computer: BusyBox's `syslogd` keeps `/dev/log`, and
 `logger` writes to it. Since part 76, they show windows: `waylandtest` (a
 Wayland program of Genesis's own, with no library) opens one, draws into
-shared memory, and draws 60 frames, each as the last is shown.
+shared memory, and draws 60 frames, each as the last is shown. Since part
+77, `waylandtest keys` gets what's typed in its window and the mouse's
+clicks and wheel.
 
 ## Floating point in apps
 

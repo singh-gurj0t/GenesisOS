@@ -9,6 +9,11 @@
 //!
 //! `waylandtest N` then keeps its window open N seconds (or until it's
 //! closed), redrawing it at whatever size the user makes it.
+//!
+//! `waylandtest keys TEXT` checks the keyboard and the mouse instead: the
+//! keymap it's given, that typing TEXT (and Enter) in its window gives
+//! TEXT, and that the mouse moving onto it, clicking and turning the wheel
+//! is heard; and that Genesis draws its title bar (xdg-decoration).
 
 #![no_std]
 #![no_main]
@@ -20,7 +25,6 @@ use core::fmt::{self, Write};
 #[path = "../../../user/src/mem.rs"]
 mod mem;
 
-const READ: u64 = 0;
 const WRITE: u64 = 1;
 const POLL: u64 = 7;
 const MMAP: u64 = 9;
@@ -28,6 +32,7 @@ const MUNMAP: u64 = 11;
 const SOCKET: u64 = 41;
 const CONNECT: u64 = 42;
 const SENDMSG: u64 = 46;
+const RECVMSG: u64 = 47;
 const FTRUNCATE: u64 = 77;
 const CLOCK_GETTIME: u64 = 228;
 const EXIT_GROUP: u64 = 231;
@@ -119,6 +124,15 @@ const BUFFERS: [u32; 2] = [9, 10];
 const SURFACE: u32 = 11;
 const XDG_SURFACE: u32 = 12;
 const TOPLEVEL: u32 = 13;
+const SEAT: u32 = 14;
+const DECORATIONS: u32 = 15;
+const DECORATION: u32 = 16;
+const KEYBOARD: u32 = 17;
+const POINTER: u32 = 18;
+
+/// The US layout by Linux key code (as Genesis's keyboard has it).
+const NORMAL: &[u8; 58] = b"\0\x1b1234567890-=\x08\tqwertyuiop[]\n\0asdfghjkl;'`\0\\zxcvbnm,./\0*\0 ";
+const SHIFTED: &[u8; 58] = b"\0\x1b!@#$%^&*()_+\x08\tQWERTYUIOP{}\n\0ASDFGHJKL:\"~\0|ZXCVBNM<>?\0*\0 ";
 /// Frame callbacks are numbered from here up, a new one each frame.
 const FIRST_CALLBACK: u32 = 20;
 
@@ -175,8 +189,25 @@ struct Client {
     input: [u8; 8192],
     filled: usize,
     /// What the server offers: wl_compositor, wl_shm, xdg_wm_base,
-    /// wl_output (their numbers, 0 until seen).
-    globals: [u32; 4],
+    /// wl_output, wl_seat, zxdg_decoration_manager_v1 (their numbers, 0
+    /// until seen).
+    globals: [u32; 6],
+    /// Files that came with what's arrived, not taken yet.
+    fds: [i64; 8],
+    fd_count: usize,
+    /// The keymap: whether it was good, and its size.
+    keymap: Option<bool>,
+    keymap_size: u32,
+    decoration_mode: u32,
+    keyboard_in: bool,
+    shift: bool,
+    typed: [u8; 64],
+    typed_len: usize,
+    enter_pressed: bool,
+    pointer_in: Option<(i32, i32)>,
+    pointer_moves: u32,
+    buttons: [bool; 2],
+    scrolled: i32,
     synced: bool,
     xrgb: bool,
     screen: (i32, i32),
@@ -214,9 +245,24 @@ impl Client {
         if sys(POLL, &[asked.as_mut_ptr() as u64, 1, ms as u64]) <= 0 {
             return true;
         }
-        let got = sys(READ, &[self.socket as u64, self.input[self.filled..].as_mut_ptr() as u64, (self.input.len() - self.filled) as u64]);
+        // (recvmsg: files come only with it.)
+        let mut piece = [self.input[self.filled..].as_mut_ptr() as u64, (self.input.len() - self.filled) as u64];
+        let mut control = [0u64; 8];
+        let mut header = [0u64, 0, piece.as_mut_ptr() as u64, 1, control.as_mut_ptr() as u64, 64, 0];
+        let got = sys(RECVMSG, &[self.socket as u64, header.as_mut_ptr() as u64, 0x4000_0000]);
         if got <= 0 {
             return false;
+        }
+        if header[5] >= 20 && control[1] == 1 | 1 << 32 {
+            let count = ((control[0] - 16) / 4) as usize;
+            for i in 0..count {
+                let word = control[2 + i / 2];
+                let fd = if i % 2 == 0 { word as u32 } else { (word >> 32) as u32 };
+                if self.fd_count < self.fds.len() {
+                    self.fds[self.fd_count] = fd as i32 as i64;
+                    self.fd_count += 1;
+                }
+            }
         }
         self.filled += got as usize;
         let mut at = 0;
@@ -252,6 +298,8 @@ impl Client {
                     "wl_shm" => 1,
                     "xdg_wm_base" => 2,
                     "wl_output" => 3,
+                    "wl_seat" => 4,
+                    "zxdg_decoration_manager_v1" => 5,
                     _ => return,
                 };
                 self.globals[slot] = args[0];
@@ -264,6 +312,48 @@ impl Client {
             (TOPLEVEL, 0) => self.asked = (args[0] as i32, args[1] as i32),
             (TOPLEVEL, 1) => self.closed = true,
             (9 | 10, 0) => self.released[(object - 9) as usize] = true,
+            (DECORATION, 0) => self.decoration_mode = args[0],
+            (KEYBOARD, 0) => {
+                // keymap: its format, its file (beside the message), its size.
+                self.keymap_size = args[1];
+                let fd = if self.fd_count > 0 {
+                    self.fd_count -= 1;
+                    let fd = self.fds[0];
+                    self.fds.copy_within(1.., 0);
+                    fd
+                } else {
+                    -1
+                };
+                let mapped = if fd >= 0 { sys(MMAP, &[0, args[1] as u64, 1, 2, fd as u64, 0]) } else { -1 };
+                let good = args[0] == 1 && mapped > 0 && {
+                    let text = unsafe { core::slice::from_raw_parts(mapped as *const u8, args[1] as usize) };
+                    text.starts_with(b"xkb_keymap {") && text.last() == Some(&0) && text.windows(12).any(|w| w == b"<AC01> = 38;")
+                };
+                if mapped > 0 {
+                    sys(MUNMAP, &[mapped as u64, args[1] as u64]);
+                }
+                self.keymap = Some(good);
+            }
+            (KEYBOARD, 1) => self.keyboard_in = true,
+            (KEYBOARD, 2) => self.keyboard_in = false,
+            (KEYBOARD, 3) if args[3] == 1 => {
+                let code = args[2] as usize;
+                let table = if self.shift { SHIFTED } else { NORMAL };
+                match table.get(code) {
+                    Some(b'\n') => self.enter_pressed = true,
+                    Some(&c) if c >= b' ' && self.typed_len < self.typed.len() => {
+                        self.typed[self.typed_len] = c;
+                        self.typed_len += 1;
+                    }
+                    _ => {}
+                }
+            }
+            (KEYBOARD, 4) => self.shift = args[1] & 1 != 0,
+            (POINTER, 0) => self.pointer_in = Some((args[2] as i32 / 256, args[3] as i32 / 256)),
+            (POINTER, 1) => self.pointer_in = None,
+            (POINTER, 2) => self.pointer_moves += 1,
+            (POINTER, 3) if args[2] == 0x110 => self.buttons[(args[3] == 0) as usize] = true,
+            (POINTER, 4) => self.scrolled += args[2] as i32 / 256,
             (callback, 0) if callback == self.callback => self.callback_done = true,
             _ => {}
         }
@@ -299,7 +389,10 @@ fn draw(pixels: &mut [u32], width: usize, height: usize, frame: u32) {
 extern "C" fn start(stack: *const u64) -> ! {
     let word = |i: usize| unsafe { *stack.add(i) };
     let argc = word(0) as usize;
-    let hold: u64 = if argc > 1 { unsafe { text(word(2)) }.parse().unwrap_or(0) } else { 0 };
+    let first = if argc > 1 { unsafe { text(word(2)) } } else { "" };
+    let keys = first == "keys";
+    let expected = if keys && argc > 2 { unsafe { text(word(3)) } } else { "" };
+    let hold: u64 = first.parse().unwrap_or(0);
     let (mut runtime, mut display) = ("", "");
     let mut at = argc + 2;
     while word(at) != 0 {
@@ -332,7 +425,21 @@ extern "C" fn start(stack: *const u64) -> ! {
         socket,
         input: [0; 8192],
         filled: 0,
-        globals: [0; 4],
+        globals: [0; 6],
+        fds: [-1; 8],
+        fd_count: 0,
+        keymap: None,
+        keymap_size: 0,
+        decoration_mode: 0,
+        keyboard_in: false,
+        shift: false,
+        typed: [0; 64],
+        typed_len: 0,
+        enter_pressed: false,
+        pointer_in: None,
+        pointer_moves: 0,
+        buttons: [false; 2],
+        scrolled: 0,
         synced: false,
         xrgb: false,
         screen: (0, 0),
@@ -350,11 +457,11 @@ extern "C" fn start(stack: *const u64) -> ! {
     client.send(Message::new(DISPLAY, 0).uint(SYNC));
     let synced = client.until(5000, |c| c.synced);
     let found = client.globals.iter().all(|&name| name != 0);
-    check(synced && found, format_args!("the registry offers wl_compositor, wl_shm, xdg_wm_base and wl_output ({:?}); sync is answered", client.globals));
+    check(synced && found, format_args!("the registry offers wl_compositor, wl_shm, xdg_wm_base, wl_output, wl_seat and xdg-decoration ({:?}); sync is answered", client.globals));
     if !found {
         finish();
     }
-    let [compositor, shm, wm_base, output] = client.globals;
+    let [compositor, shm, wm_base, output, seat, decorations] = client.globals;
     client.send(Message::new(REGISTRY, 0).uint(compositor).string("wl_compositor").uint(4).uint(COMPOSITOR));
     client.send(Message::new(REGISTRY, 0).uint(shm).string("wl_shm").uint(1).uint(SHM));
     client.send(Message::new(REGISTRY, 0).uint(wm_base).string("xdg_wm_base").uint(2).uint(WM_BASE));
@@ -388,6 +495,14 @@ extern "C" fn start(stack: *const u64) -> ! {
     client.send(Message::new(WM_BASE, 2).uint(XDG_SURFACE).uint(SURFACE));
     client.send(Message::new(XDG_SURFACE, 1).uint(TOPLEVEL));
     client.send(Message::new(TOPLEVEL, 2).string("Wayland test"));
+    client.send(Message::new(TOPLEVEL, 3).string("org.genesis.waylandtest"));
+    if keys {
+        client.send(Message::new(REGISTRY, 0).uint(seat).string("wl_seat").uint(5).uint(SEAT));
+        client.send(Message::new(REGISTRY, 0).uint(decorations).string("zxdg_decoration_manager_v1").uint(1).uint(DECORATIONS));
+        client.send(Message::new(DECORATIONS, 1).uint(DECORATION).uint(TOPLEVEL));
+        client.send(Message::new(SEAT, 1).uint(KEYBOARD));
+        client.send(Message::new(SEAT, 0).uint(POINTER));
+    }
     client.send(Message::new(TOPLEVEL, 8).int(160).int(120));
     client.send(Message::new(SURFACE, 6));
     let configured = client.until(5000, |c| c.configure != 0);
@@ -429,6 +544,20 @@ extern "C" fn start(stack: *const u64) -> ! {
     }
     let took = now_ms() - started;
     check(frames == 60, format_args!("{frames} more frames, each drawn when the last was shown: {took} ms"));
+    if keys {
+        check(client.decoration_mode == 2, format_args!("xdg-decoration: Genesis draws the title bar (mode {})", client.decoration_mode));
+        let good = client.keymap == Some(true);
+        check(good, format_args!("the keymap: XKB, {} bytes in shared memory, mapped privately", client.keymap_size));
+        say!("waylandtest: type {expected} and Enter in its window, then click in it and turn the wheel");
+        client.until(120_000, |c| c.enter_pressed);
+        let typed = core::str::from_utf8(&client.typed[..client.typed_len]).unwrap_or("?");
+        check(client.enter_pressed && typed == expected, format_args!("typed in its window, with Shift for capitals: \"{typed}\", then Enter"));
+        let clicked = client.until(120_000, |c| c.buttons[0] && c.buttons[1]);
+        let at = client.pointer_in.unwrap_or((-1, -1));
+        check(clicked, format_args!("the mouse came onto it at ({}, {}) and the left button went down and up", at.0, at.1));
+        let scrolled = client.until(30_000, |c| c.scrolled != 0);
+        check(scrolled, format_args!("the wheel scrolled it {} pixels", client.scrolled));
+    }
     check(!client.error, format_args!("no protocol errors"));
     let failed = unsafe { FAILED };
     say!("waylandtest: {}", if failed { "FAIL" } else { "PASS" });

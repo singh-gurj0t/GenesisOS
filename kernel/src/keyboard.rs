@@ -567,6 +567,33 @@ fn decode(scancode: u8) -> Option<u8> {
     None
 }
 
+/// The key a Linux program knows `key` by (Linux's key code: for the main
+/// keys, the same as scancode set 1's), and whether Shift is what makes it.
+pub fn linux_key(key: u8) -> Option<(u32, bool)> {
+    let extended = match key {
+        UP => 103,
+        DOWN => 108,
+        LEFT => 105,
+        RIGHT => 106,
+        PAGE_UP => 104,
+        PAGE_DOWN => 109,
+        HOME => 102,
+        END => 107,
+        DELETE => 111,
+        _ => 0,
+    };
+    if extended != 0 {
+        return Some((extended, false));
+    }
+    if key == 0 {
+        return None;
+    }
+    match NORMAL.iter().position(|&k| k == key) {
+        Some(code) => Some((code as u32, false)),
+        None => SHIFTED.iter().position(|&k| k == key).map(|code| (code as u32, true)),
+    }
+}
+
 /// The last few extended keys that meant nothing to Genesis (their codes
 /// after 0xE0, and when, in timer ticks), for the hardware report: what a
 /// laptop's special keys send.

@@ -15,13 +15,21 @@
 //! waiting on any one of them: a program that stops reading what it's sent
 //! is let go of.
 //!
+//! The keyboard and the mouse (wl_seat) go to the window in front: a key
+//! as its Linux key code pressed and let go, with the modifiers held, read
+//! with the keymap the program is given (keymap.rs, in shared memory); the
+//! mouse as it moves over the window, its left button and its wheel.
+//!
 //! What's there so far: wl_display, wl_registry, wl_callback,
 //! wl_compositor, wl_surface, wl_region, wl_shm (ARGB8888 and XRGB8888;
-//! alpha is ignored), wl_shm_pool, wl_buffer, wl_output, and xdg-shell's
-//! xdg_wm_base, xdg_surface, xdg_toplevel (a title, a smallest size, and
-//! the user resizing and closing it) and xdg_positioner. Not yet: input
-//! (wl_seat), popups (one is dismissed at once), subsurfaces, scaling.
+//! alpha is ignored), wl_shm_pool, wl_buffer, wl_output, wl_seat,
+//! wl_keyboard, wl_pointer, xdg-shell's xdg_wm_base, xdg_surface,
+//! xdg_toplevel (a title, a name, a smallest size, and the user resizing
+//! and closing it) and xdg_positioner, and xdg-decoration (Genesis draws
+//! the title bar). Not yet: popups (one is dismissed at once),
+//! subsurfaces, scaling, the right and middle buttons, the clipboard.
 
+mod keymap;
 mod window;
 mod wire;
 
@@ -59,7 +67,8 @@ const MAX_SIDE: u32 = 4096;
 
 /// What the server offers (wl_registry's globals): its number, interface
 /// and highest version.
-const GLOBALS: [(u32, &str, u32); 4] = [(1, "wl_compositor", 5), (2, "wl_shm", 1), (3, "xdg_wm_base", 5), (4, "wl_output", 3)];
+const GLOBALS: [(u32, &str, u32); 6] =
+    [(1, "wl_compositor", 5), (2, "wl_shm", 1), (3, "xdg_wm_base", 5), (4, "wl_output", 3), (5, "wl_seat", 5), (6, "zxdg_decoration_manager_v1", 1)];
 
 // wl_display's errors.
 const INVALID_OBJECT: u32 = 0;
@@ -71,13 +80,36 @@ const XRGB8888: u32 = 1;
 
 /// xdg_toplevel's state "activated" (shown as in front).
 const ACTIVATED: u32 = 4;
+/// The left button (Linux's BTN_LEFT).
+const BUTTON_LEFT: u32 = 0x110;
+/// How far a row of the wheel scrolls, in a surface's pixels.
+const SCROLL_STEP: i32 = 15;
+/// xdg-decoration's mode: Genesis draws the title bar.
+const SERVER_SIDE: u32 = 2;
+
+/// The keymap, in shared memory (sealed: programs only read it), made the
+/// first time a program asks.
+static KEYMAP: Mutex<Option<Arc<SharedMemory>>> = Mutex::new(None);
+
+fn keymap() -> Option<Arc<SharedMemory>> {
+    let mut kept = KEYMAP.lock();
+    if kept.is_none() {
+        let memory = SharedMemory::new(true);
+        let mut text = Vec::from(keymap::KEYMAP.as_bytes());
+        text.push(0);
+        memory.write_at(0, &text).ok()?;
+        memory.add_seals(1 | 2 | 4 | 8);
+        *kept = Some(memory);
+    }
+    kept.clone()
+}
 
 /// The server's thread, to wake when a window has news.
 static SERVER: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 /// A window a program made that the desktop hasn't put on screen yet: the
-/// window, its title, and its size.
-type Waiting = (Arc<Window>, String, usize, usize);
+/// window, its title, its size, and the program's name for itself.
+type Waiting = (Arc<Window>, String, usize, usize, String);
 
 static NEW_WINDOWS: Mutex<Vec<Waiting>> = Mutex::new(Vec::new());
 
@@ -101,7 +133,12 @@ pub fn take_new() -> Vec<NewWindow> {
     let windows = core::mem::take(&mut *NEW_WINDOWS.lock());
     windows
         .into_iter()
-        .map(|(window, title, width, height)| NewWindow { title, width, height, kind: None, icon: Icon::for_program(""), app: Box::new(WaylandWindow::new(window)) })
+        .map(|(window, title, width, height, name)| {
+            // (Its initial on a tile: "org.example.App" by "app".)
+            let name = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+            let icon = Icon::for_program(if name.is_empty() { &title } else { &name });
+            NewWindow { title, width, height, kind: None, icon, app: Box::new(WaylandWindow::new(window)) }
+        })
         .collect()
 }
 
@@ -172,10 +209,18 @@ enum Object {
     Region,
     WmBase,
     XdgSurface(XdgSurface),
-    Toplevel { surface: u32, xdg_surface: u32, title: String },
+    Toplevel { surface: u32, xdg_surface: u32, title: String, name: String },
     Positioner,
     Popup,
     Output,
+    /// A seat, and its keyboards and pointers: at the version the seat
+    /// was bound at.
+    Seat { version: u32 },
+    Keyboard,
+    Pointer { version: u32 },
+    Touch,
+    DecorationManager,
+    Decoration,
 }
 
 struct XdgSurface {
@@ -212,6 +257,11 @@ struct Client {
     objects: BTreeMap<u32, Object>,
     serial: u32,
     gone: bool,
+    /// Its surface whose window is in front; the one its keyboards were
+    /// last told they're on, and its pointers.
+    focused: Option<u32>,
+    keyboard_on: Option<u32>,
+    pointer_on: Option<u32>,
 }
 
 impl Drop for Client {
@@ -235,7 +285,20 @@ impl Client {
         let pid = unix::peer_pid(&socket).unwrap_or(0);
         let mut objects = BTreeMap::new();
         objects.insert(1, Object::Display);
-        Client { socket, pid, input: Vec::new(), files: VecDeque::new(), output: Vec::new(), out_files: Vec::new(), objects, serial: 0, gone: false }
+        Client {
+            socket,
+            pid,
+            input: Vec::new(),
+            files: VecDeque::new(),
+            output: Vec::new(),
+            out_files: Vec::new(),
+            objects,
+            serial: 0,
+            gone: false,
+            focused: None,
+            keyboard_on: None,
+            pointer_on: None,
+        }
     }
 
     fn send(&mut self, event: Event) {
@@ -438,6 +501,42 @@ impl Client {
             (Object::Toplevel { .. }, _) => self.toplevel(id, opcode, &mut args)?,
             // wl_output: release.
             (Object::Output, 0) => self.delete(id),
+            // wl_seat: get_pointer, get_keyboard, get_touch, release.
+            (&Object::Seat { version }, 0) => self.add(args.object()?, Object::Pointer { version })?,
+            (&Object::Seat { version }, 1) => {
+                let keyboard = args.object()?;
+                self.add(keyboard, Object::Keyboard)?;
+                let memory = keymap().ok_or(Fail(1, 2, "out of memory"))?;
+                let size = memory.size() as u32;
+                self.out_files.push(crate::files::shared_with(OpenFile::Memory { memory, position: 0 }, 0));
+                // XKB_V1, its descriptor (beside the message), its size.
+                self.send(Event::new(keyboard, 0).uint(1).uint(size));
+                // Keys are pressed and let go at once: no repeating of its own.
+                if version >= 4 {
+                    self.send(Event::new(keyboard, 5).int(0).int(600));
+                }
+                if let Some(surface) = self.focused {
+                    self.keyboard_on = None;
+                    self.keyboard_enter(surface);
+                }
+            }
+            (Object::Seat { .. }, 2) => self.add(args.object()?, Object::Touch)?,
+            (Object::Seat { .. }, 3) => self.delete(id),
+            // wl_keyboard, wl_touch: release; wl_pointer: set_cursor (the
+            // desktop draws its own), release.
+            (Object::Keyboard | Object::Touch, 0) => self.delete(id),
+            (Object::Pointer { .. }, 0) => {}
+            (Object::Pointer { .. }, 1) => self.delete(id),
+            // zxdg_decoration_manager_v1: destroy, get_toplevel_decoration.
+            (Object::DecorationManager, 0) | (Object::Decoration, 0) => self.delete(id),
+            (Object::DecorationManager, 1) => {
+                let decoration = args.object()?;
+                self.add(decoration, Object::Decoration)?;
+                self.send(Event::new(decoration, 0).uint(SERVER_SIDE));
+            }
+            // zxdg_toplevel_decoration_v1: set_mode, unset_mode: Genesis
+            // draws it, whatever the program would like.
+            (Object::Decoration, 1 | 2) => self.send(Event::new(id, 0).uint(SERVER_SIDE)),
             _ => return Err(bad_opcode),
         }
         Ok(())
@@ -459,6 +558,15 @@ impl Client {
                 self.send(Event::new(new, 0).uint(XRGB8888));
             }
             3 => self.add(new, Object::WmBase)?,
+            5 => {
+                self.add(new, Object::Seat { version })?;
+                // A pointer and a keyboard; its name.
+                self.send(Event::new(new, 0).uint(3));
+                if version >= 2 {
+                    self.send(Event::new(new, 1).string("seat0"));
+                }
+            }
+            6 => self.add(new, Object::DecorationManager)?,
             _ => {
                 self.add(new, Object::Output)?;
                 let screen = console::screen_surface();
@@ -489,6 +597,11 @@ impl Client {
             0 => {
                 if let Some(window) = self.surface_mut(id).window.take() {
                     window.close();
+                }
+                for on in [&mut self.focused, &mut self.keyboard_on, &mut self.pointer_on] {
+                    if *on == Some(id) {
+                        *on = None;
+                    }
                 }
                 for callback in core::mem::take(&mut self.surface_mut(id).waiting) {
                     self.done(callback);
@@ -584,9 +697,9 @@ impl Client {
         };
         let (width, height) = (width as usize, height as usize);
         let pid = self.pid;
-        let title = match self.objects.get(&toplevel) {
-            Some(Object::Toplevel { title, .. }) => title.clone(),
-            _ => String::new(),
+        let (title, name) = match self.objects.get(&toplevel) {
+            Some(Object::Toplevel { title, name, .. }) => (title.clone(), name.clone()),
+            _ => (String::new(), String::new()),
         };
         let surface = self.surface_mut(id);
         let (window, new) = match &surface.window {
@@ -606,8 +719,12 @@ impl Client {
             }
         });
         if new {
-            let title = if title.is_empty() { String::from("Linux program") } else { title };
-            NEW_WINDOWS.lock().push((window, title, width, height));
+            let title = match (title.is_empty(), name.is_empty()) {
+                (false, _) => title,
+                (true, false) => name.clone(),
+                (true, true) => String::from("Linux program"),
+            };
+            NEW_WINDOWS.lock().push((window, title, width, height, name));
         }
     }
 
@@ -642,7 +759,7 @@ impl Client {
                     return Err(Fail(id, 0, "it's a toplevel already"));
                 }
                 state.toplevel = Some(new);
-                self.add(new, Object::Toplevel { surface, xdg_surface: id, title: String::new() })?;
+                self.add(new, Object::Toplevel { surface, xdg_surface: id, title: String::new(), name: String::new() })?;
             }
             // get_popup: not yet; it's dismissed at once.
             2 => {
@@ -671,10 +788,19 @@ impl Client {
     /// xdg_toplevel's requests.
     fn toplevel(&mut self, id: u32, opcode: u16, args: &mut Args) -> Result<(), Fail> {
         match opcode {
-            // destroy: its window goes.
+            // destroy: its window goes (and the keyboard and mouse with it).
             0 => {
                 let Some(Object::Toplevel { surface, xdg_surface, .. }) = self.objects.get(&id) else { return Ok(()) };
                 let (surface, xdg_surface) = (*surface, *xdg_surface);
+                if self.keyboard_on == Some(surface) {
+                    self.keyboard_leave();
+                }
+                if self.pointer_on == Some(surface) {
+                    self.pointer_leave();
+                }
+                if self.focused == Some(surface) {
+                    self.focused = None;
+                }
                 if let Some(Object::Surface(surface)) = self.objects.get_mut(&surface)
                     && let Some(window) = surface.window.take()
                 {
@@ -695,6 +821,13 @@ impl Client {
                     *kept = title;
                 }
             }
+            // set_app_id
+            3 => {
+                let name: String = args.string()?.unwrap_or("").chars().take(64).collect();
+                if let Some(Object::Toplevel { name: kept, .. }) = self.objects.get_mut(&id) {
+                    *kept = name;
+                }
+            }
             // set_min_size
             8 => {
                 let (width, height) = (args.int()?, args.int()?);
@@ -705,10 +838,114 @@ impl Client {
             // set_parent, set_app_id, show_window_menu, move, resize,
             // set_max_size, (un)set_maximized, (un)set_fullscreen,
             // set_minimized: not yet.
-            1 | 3..=7 | 9..=13 => {}
+            1 | 4..=7 | 9..=13 => {}
             _ => return Err(Fail(id, INVALID_METHOD, "no such request")),
         }
         Ok(())
+    }
+
+    fn keyboards(&self) -> Vec<u32> {
+        self.objects.iter().filter(|(_, object)| matches!(object, Object::Keyboard)).map(|(&id, _)| id).collect()
+    }
+
+    /// Its pointers, and their versions.
+    fn pointers(&self) -> Vec<(u32, u32)> {
+        self.objects
+            .iter()
+            .filter_map(|(&id, object)| match object {
+                Object::Pointer { version } => Some((id, *version)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Its keyboards are on `surface` from now on (and no longer on another).
+    fn keyboard_enter(&mut self, surface: u32) {
+        if self.keyboard_on == Some(surface) {
+            return;
+        }
+        self.keyboard_leave();
+        for keyboard in self.keyboards() {
+            let serial = self.next_serial();
+            self.send(Event::new(keyboard, 1).uint(serial).uint(surface).array(&[]));
+            let serial = self.next_serial();
+            self.send(Event::new(keyboard, 4).uint(serial).uint(0).uint(0).uint(0).uint(0));
+        }
+        self.keyboard_on = Some(surface);
+    }
+
+    fn keyboard_leave(&mut self) {
+        let Some(surface) = self.keyboard_on.take() else { return };
+        for keyboard in self.keyboards() {
+            let serial = self.next_serial();
+            self.send(Event::new(keyboard, 2).uint(serial).uint(surface));
+        }
+    }
+
+    /// Key `code` pressed and let go on `surface`, with `modifiers` held.
+    fn key(&mut self, surface: u32, code: u32, modifiers: u32) {
+        self.keyboard_enter(surface);
+        let time = now_ms();
+        for keyboard in self.keyboards() {
+            let serial = self.next_serial();
+            self.send(Event::new(keyboard, 4).uint(serial).uint(modifiers).uint(0).uint(0).uint(0));
+            for pressed in [1, 0] {
+                let serial = self.next_serial();
+                self.send(Event::new(keyboard, 3).uint(serial).uint(time).uint(code).uint(pressed));
+            }
+            let serial = self.next_serial();
+            self.send(Event::new(keyboard, 4).uint(serial).uint(0).uint(0).uint(0).uint(0));
+        }
+    }
+
+    /// Where a point in a window's picture is on its surface (fixed-point):
+    /// the picture is the part its geometry says.
+    fn on_surface(&self, surface: u32, x: i32, y: i32) -> (i32, i32) {
+        let xdg = match self.objects.get(&surface) {
+            Some(Object::Surface(state)) => state.xdg,
+            _ => None,
+        };
+        let (dx, dy) = match xdg.and_then(|xdg| self.objects.get(&xdg)) {
+            Some(Object::XdgSurface(XdgSurface { geometry: Some((gx, gy, _, _)), .. })) => (*gx, *gy),
+            _ => (0, 0),
+        };
+        ((x + dx) * 256, (y + dy) * 256)
+    }
+
+    fn pointer_frame(&mut self, pointer: u32, version: u32) {
+        if version >= 5 {
+            self.send(Event::new(pointer, 5));
+        }
+    }
+
+    /// The mouse at (x, y) in `surface`'s window: its pointers enter it,
+    /// or move there.
+    fn pointer_motion(&mut self, surface: u32, x: i32, y: i32) {
+        let (sx, sy) = self.on_surface(surface, x, y);
+        let entering = self.pointer_on != Some(surface);
+        if entering {
+            self.pointer_leave();
+            self.pointer_on = Some(surface);
+        }
+        let time = now_ms();
+        for (pointer, version) in self.pointers() {
+            if entering {
+                let serial = self.next_serial();
+                self.send(Event::new(pointer, 0).uint(serial).uint(surface).int(sx).int(sy));
+            } else {
+                self.send(Event::new(pointer, 2).uint(time).int(sx).int(sy));
+            }
+            self.pointer_frame(pointer, version);
+        }
+    }
+
+    fn pointer_leave(&mut self) {
+        let Some(surface) = self.pointer_on.take() else { return };
+        for (pointer, version) in self.pointers() {
+            let serial = self.next_serial();
+            self.send(Event::new(pointer, 1).uint(serial).uint(surface));
+            self.pointer_frame(pointer, version);
+        }
     }
 
     /// Passes on what the user did to its windows.
@@ -745,6 +982,48 @@ impl Client {
                     Happened::Shown => {
                         for callback in core::mem::take(&mut self.surface_mut(surface).waiting) {
                             self.done(callback);
+                        }
+                    }
+                    Happened::Focus(true) => {
+                        self.focused = Some(surface);
+                        self.keyboard_enter(surface);
+                    }
+                    Happened::Focus(false) => {
+                        if self.focused == Some(surface) {
+                            self.focused = None;
+                        }
+                        if self.keyboard_on == Some(surface) {
+                            self.keyboard_leave();
+                        }
+                    }
+                    Happened::Key(code, modifiers) => self.key(surface, code, modifiers),
+                    Happened::Motion(x, y) => self.pointer_motion(surface, x, y),
+                    Happened::Button(x, y, pressed) => {
+                        self.pointer_motion(surface, x, y);
+                        let time = now_ms();
+                        for (pointer, version) in self.pointers() {
+                            let serial = self.next_serial();
+                            self.send(Event::new(pointer, 3).uint(serial).uint(time).uint(BUTTON_LEFT).uint(pressed as u32));
+                            self.pointer_frame(pointer, version);
+                        }
+                    }
+                    Happened::Scroll(rows) => {
+                        if self.pointer_on == Some(surface) {
+                            let time = now_ms();
+                            for (pointer, version) in self.pointers() {
+                                if version >= 5 {
+                                    // A wheel; how many notches.
+                                    self.send(Event::new(pointer, 6).uint(0));
+                                    self.send(Event::new(pointer, 8).uint(0).int(rows));
+                                }
+                                self.send(Event::new(pointer, 4).uint(time).uint(0).int(rows * SCROLL_STEP * 256));
+                                self.pointer_frame(pointer, version);
+                            }
+                        }
+                    }
+                    Happened::Left => {
+                        if self.pointer_on == Some(surface) {
+                            self.pointer_leave();
                         }
                     }
                 }

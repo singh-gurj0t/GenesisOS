@@ -131,7 +131,10 @@ against test vectors at every boot.
   the server as it goes (the registry, shared memory, a window configured,
   its first picture shown, 60 frames each drawn as the last is shown) and
   keeps its window up for a screenshot; `mem` before and after is the
-  same (its shared memory went back).
+  same (its shared memory went back). `waylandtest keys Hello` checks the
+  keymap and xdg-decoration, then waits for `Hello` and Enter typed in its
+  window (run.ps1 types it), the mouse moved onto it with a click
+  (`@move -560 -200`, `@click`), and the wheel (`@wheel 1`).
 - Threads in a real program: `apk add xz` (OK'd beforehand), then
   `xz -T0 -1 -vv` compresses an 8 MB file with four threads in QEMU (its
   bigger presets need more memory than a 512 MB guest lets it use for
