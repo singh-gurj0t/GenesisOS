@@ -2,7 +2,7 @@
 
 Genesis has its own TCP/IP and its own TLS, and gets online through a
 network cable, a phone's USB tethering, or (new, on Intel's AX211) Wi-Fi.
-Bluetooth, on the same card, is at its first stage
+Bluetooth, on the same card, finds the devices around so far
 ([Bluetooth](#bluetooth)).
 [Limits](limits.md#networking-and-tls) says what's basic about it so far,
 and [the firewall](security.md#the-firewall) what it lets in.
@@ -110,11 +110,11 @@ The passwords for saved networks are kept by the kernel's keychain
 
 ## Bluetooth
 
-Bluetooth is at its first stage: the controller is found and started,
-and nothing uses it yet. On the HP Victus it's the AX211's, a USB device
-of Intel's (8087:0033) on the laptop's internal port 10. `usb` lists it,
-and `bluetooth` names it. `bluetooth start` starts it, saying each step (in
-the hardware report too):
+Bluetooth's controller is found and started, and devices around are
+found. On the HP Victus it's the AX211's, a USB device of Intel's
+(8087:0033) on the laptop's internal port 10. `usb` lists it, and
+`bluetooth` names it and says what it's doing. `bluetooth start` turns it
+on, saying each step (in the hardware report too):
 
 1. asks it what it is: Intel's controllers answer with records naming
    their chip and radio, which give the firmware file it needs
@@ -125,20 +125,30 @@ the hardware report too):
 3. starts the firmware (an Intel Reset at the address the file gives),
    and waits for it to say it's up;
 4. gives it its device configuration (the `.ddc` file);
-5. reads its Bluetooth version and its address.
+5. reads its Bluetooth version and its address;
+6. resets it and sets it up: what it can do, which events to send, who
+   this PC is ("Genesis", a laptop). The PC is never discoverable.
 
 It hasn't met the real controller yet. Its firmware files are
 linux-firmware's ([`firmware/README.md`](../firmware/README.md) says where
 from, and their hashes); sending the firmware takes about 2,900 commands,
 some 15 seconds over USB.
 
+`bluetooth find` looks for devices for about ten seconds: a classic
+inquiry and a Low Energy scan at once, then the names of classic devices
+that didn't say theirs. Each has a name (cleaned: it's whatever the device
+says), a kind (from its class or appearance) and a signal. The scan asks
+from an address made up for it, so it doesn't give the PC's own away.
+`bluetooth simulate` runs all of this on a simulated controller with
+simulated devices, for QEMU, which has no Bluetooth.
+
 ### The plan
 
 Each stage needs the laptop to try it on, so each is a part of its own.
 
-1. **The controller started** (this stage): found on USB, its firmware
+1. **The controller started** (written): found on USB, its firmware
    loaded, its version read.
-2. **Finding devices**: the controller reset and set up (its event mask,
+2. **Finding devices** (written): the controller reset and set up (its event mask,
    its name), then scanning: classic inquiry and Bluetooth Low Energy
    advertisements, listing what's around (name, kind, signal).
 3. **Connections and L2CAP**: ACL links, and L2CAP's channels over them
@@ -160,12 +170,17 @@ that between them (Wi-Fi's is told Bluetooth is there, `BT_CONFIG`).
 ### How it's built
 
 - **`bluetooth/`** is Bluetooth's hardware-free half: HCI commands and
-  events, and putting events back together from USB's pieces (`hci`), and
-  how Intel's controllers are started: their version records, the
-  firmware file's name and how it's sent, the reset into it, and the
-  device configuration (`intel`, from Linux's `btintel.c`).
+  events, and putting them back together from USB's pieces (`hci`); how
+  Intel's controllers are started: their version records, the firmware
+  file's name and how it's sent, the reset into it, and the device
+  configuration (`intel`, from Linux's `btintel.c`); what devices say
+  about themselves (`devices`); and everything above the controller as one
+  state machine that does no I/O (`host`).
+- **`bluetooth/src/sim.rs`** is a simulated controller, written from the
+  specification rather than from `host`: it checks each command's length
+  and values, that it comes when it's allowed, and notes what isn't.
 - **The kernel's `usb.rs`** finds Bluetooth controllers (class E0/01/01)
   and carries their commands (class requests on endpoint 0), events (the
   interrupt endpoint) and data (the bulk ones, which in Intel's
   bootloader also take the firmware and bring events); **`bluetooth.rs`**
-  starts the controller.
+  starts the controller and runs the host on a thread of its own.
