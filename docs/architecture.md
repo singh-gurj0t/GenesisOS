@@ -511,6 +511,16 @@ Linux program:
   set knows the threads waiting in it, and adding or re-arming an entry
   wakes them to look again (an async runtime re-arms from one thread
   while another waits).
+- **What Genesis doesn't have, said so** (since part 82). A socket option
+  it doesn't know answers ENOPROTOOPT, as an older Linux does, rather
+  than "0": asked for SO_PEERPIDFD (a descriptor for the process at the
+  other end), "0" was taken for descriptor 0, which zbus closed once its
+  D-Bus handshake was done: first a GTK program's terminal, then whatever
+  had taken number 0 since (the file a picture was being copied from,
+  so the copy read its own socket and waited forever). F_GETLK says no
+  lock is in the way (F_UNLCK) instead of leaving the program's question
+  as the answer. A timerfd set again wakes the threads waiting on it, to
+  wait for its new time.
 - **Waiting, Linux's newer ways** (since part 78; `linux/events.rs`). An
   epoll set notes which descriptors to watch and for what, without
   keeping them open; waiting on it looks at each as `poll` does

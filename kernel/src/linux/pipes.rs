@@ -257,7 +257,7 @@ pub(super) fn watch(file: &Shared, waiting: &mut Waiting) -> bool {
             None
         }
         OpenFile::Timer(timer) => {
-            if let Some(at) = timer.readiness().1 {
+            if let Some(at) = timer.watch() {
                 waiting.wake_at = Some(waiting.wake_at.map_or(at, |was| was.min(at)));
             }
             None

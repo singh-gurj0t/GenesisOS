@@ -848,6 +848,16 @@ pub fn getsockopt(process: &Process, fd: u64, level: u64, option: u64, value: u6
         write_record(value, len_at, &bytes)?;
         return Ok(0);
     }
+    // Those that are records, not numbers: a linger (off) and the
+    // timeouts for sending and receiving (none).
+    const SO_LINGER: u64 = 13;
+    const SO_RCVTIMEO: u64 = 20;
+    const SO_SNDTIMEO: u64 = 21;
+    match (level, option) {
+        (SOL_SOCKET, SO_LINGER) => return write_record(value, len_at, &[0u8; 8]).map(|()| 0),
+        (SOL_SOCKET, SO_RCVTIMEO | SO_SNDTIMEO) => return write_record(value, len_at, &[0u8; 16]).map(|()| 0),
+        _ => {}
+    }
     let state = socket.state.lock();
     let answer: u32 = match (level, option) {
         (SOL_SOCKET, SO_TYPE) => match &*state {
@@ -875,8 +885,19 @@ pub fn getsockopt(process: &Process, fd: u64, level: u64, option: u64, value: u6
             other => matches!(other, State::Listening { .. }) as u32,
         },
         (SOL_SOCKET, SO_SNDBUF | SO_RCVBUF) => 256 * 1024,
+        // SO_RCVLOWAT, SO_SNDLOWAT
+        (SOL_SOCKET, 18 | 19) => 1,
+        // Switches that are off, and numbers that are 0: SO_DEBUG,
+        // SO_REUSEADDR, SO_DONTROUTE, SO_BROADCAST, SO_KEEPALIVE,
+        // SO_OOBINLINE, SO_NO_CHECK, SO_PRIORITY, SO_REUSEPORT,
+        // SO_TIMESTAMP, SO_PASSSEC, SO_MARK, SO_RXQ_OVFL, SO_BUSY_POLL.
+        (SOL_SOCKET, 1 | 2 | 5 | 6 | 9 | 10 | 11 | 12 | 15 | 29 | 34 | 36 | 40 | 46) => 0,
         (IPPROTO_TCP, TCP_NODELAY) => 1,
-        (SOL_SOCKET | IPPROTO_TCP | 0, _) => 0,
+        (IPPROTO_TCP | 0, _) => 0,
+        // Others Genesis doesn't have (SO_PEERPIDFD, a descriptor for the
+        // process at the other end, say): said so, as an older Linux does.
+        // (Answering 0 there handed out descriptor 0, which zbus then
+        // closed: a GTK program's own files went with it.)
         _ => return Err(ENOPROTOOPT),
     };
     drop(state);

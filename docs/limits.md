@@ -259,12 +259,6 @@ picture.
   made: asked for one, Genesis says so, as a Linux built without them
   does. GTK's image loaders (glycin) then decode pictures in a program of
   their own, unsandboxed (they print a warning that says so).
-- **A GTK app's pictures sometimes stall it.** Now and then, as a GTK
-  program first shows a picture (a menu's radio button, a dialog's icon),
-  it and glycin's loader wait on each other until glycin gives up 30
-  seconds later; meanwhile the program doesn't answer, and closing it
-  twice ends it. Other times the same thing works at once: it's a race,
-  in how Genesis wakes the loader's threads, not yet found.
 - **Pseudo-terminals, mostly.** Terminal apps (`foot`) run shells on
   them, with Linux's line editing and Ctrl+C; but `/proc/self/fd` isn't
   there, so `ttyname` and `tty` can't say which terminal is theirs, and

@@ -376,20 +376,52 @@ fn negated(code: Errno) -> u64 {
 static TRACING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// The program traced, and the shortest call noted (in milliseconds: 0,
 /// every call).
-static TRACED: Mutex<Option<(String, u64)>> = Mutex::new(None);
+static TRACED: Mutex<Option<(Vec<String>, u64)>> = Mutex::new(None);
 
-/// Traces the system calls of Linux programs named `name` (none: stops)
-/// that take at least `slowest` milliseconds.
-pub fn trace(name: Option<&str>, slowest: u64) {
+/// Traces the system calls of Linux programs named in `names` (several,
+/// with commas between; none: stops) that take at least `slowest`
+/// milliseconds.
+pub fn trace(names: Option<&str>, slowest: u64) {
     // (As a program's name is kept: its first 15 letters, as Linux's.)
-    *TRACED.lock() = name.map(|name| (name.chars().take(15).collect(), slowest));
-    TRACING.store(name.is_some(), core::sync::atomic::Ordering::SeqCst);
+    *TRACED.lock() = names.map(|names| (names.split(',').map(|name| name.trim().chars().take(15).collect()).collect(), slowest));
+    TRACING.store(names.is_some(), core::sync::atomic::Ordering::SeqCst);
 }
 
 /// Whether what's named `name` is being traced (`trace wayland`: the
 /// desktop's Wayland server's messages).
 pub fn tracing(name: &str) -> bool {
-    TRACING.load(core::sync::atomic::Ordering::Relaxed) && TRACED.lock().as_ref().is_some_and(|(traced, _)| traced == name)
+    TRACING.load(core::sync::atomic::Ordering::Relaxed) && TRACED.lock().as_ref().is_some_and(|(traced, _)| traced.iter().any(|t| t == name))
+}
+
+/// How long a traced program's calls must take to be noted, if it's traced.
+fn traced_slowest(name: &str) -> Option<u64> {
+    match &*TRACED.lock() {
+        Some((names, slowest)) if names.iter().any(|n| n == name) => Some(*slowest),
+        _ => None,
+    }
+}
+
+/// Calls that may wait: noted as they start too, when every call is
+/// traced (one that never ends then shows where its thread waits).
+fn may_wait(number: u64) -> bool {
+    matches!(number, 0 | 7 | 17 | 23 | 34 | 35 | 43 | 45 | 47 | 61 | 202 | 230 | 232 | 247 | 270 | 271 | 281 | 288 | 441)
+}
+
+fn note_start(state: &State, number: u64, args: &[u64; 6]) {
+    if !TRACING.load(core::sync::atomic::Ordering::Relaxed) || !may_wait(number) || traced_slowest(&state.name) != Some(0) {
+        return;
+    }
+    let pid = processes::entry(state.slot).pid;
+    let tid = threads::current().tid.load(core::sync::atomic::Ordering::Relaxed);
+    let line = format!("trace {} {pid}/{tid}: {number}({:#x}, {:#x}, {:#x}, {:#x}) waits...\n", state.name, args[0], args[1], args[2], args[3]);
+    write_traced(&line);
+}
+
+/// A trace line, whole, though several threads trace at once.
+fn write_traced(line: &str) {
+    static WRITING: Mutex<()> = Mutex::new(());
+    let _writing = WRITING.lock();
+    crate::serial::write_fmt(format_args!("{line}"));
 }
 
 /// When a traced call started (in timer ticks), if calls are traced.
@@ -401,10 +433,7 @@ fn note_call(state: &State, number: u64, args: &[u64; 6], result: u64, started: 
     if !TRACING.load(core::sync::atomic::Ordering::Relaxed) {
         return;
     }
-    let slowest = match &*TRACED.lock() {
-        Some((name, slowest)) if *name == state.name => *slowest,
-        _ => return,
-    };
+    let Some(slowest) = traced_slowest(&state.name) else { return };
     let took = interrupts::ticks().saturating_sub(started) * 1000 / interrupts::TIMER_HZ;
     if took < slowest {
         return;
@@ -418,11 +447,30 @@ fn note_call(state: &State, number: u64, args: &[u64; 6], result: u64, started: 
             named.push_str(&format!(" {path:?}"));
         }
     }
+    // The descriptors it hands back in memory: a pipe's or socket pair's
+    // two, and those a message brought (SCM_RIGHTS).
+    if result as i64 >= 0 {
+        let pair_at = match number {
+            nr::PIPE | nr::PIPE2 => Some(args[0]),
+            53 => Some(args[3]),
+            _ => None,
+        };
+        if let Some(at) = pair_at
+            && let Ok(pair) = get::<[i32; 2]>(at)
+        {
+            named.push_str(&format!(" -> {pair:?}"));
+        }
+        if number == 47
+            && let Ok(control) = get::<u64>(args[1] + 32)
+            && let Ok(length) = get::<u64>(args[1] + 40)
+            && length >= 20
+            && let Ok(first) = get::<i32>(control + 16)
+        {
+            named.push_str(&format!(" files from {first} ({length} bytes of control)"));
+        }
+    }
     let line = format!("trace {} {pid}/{tid}: {number}({:#x}, {:#x}, {:#x}, {:#x}){named} = {} in {took} ms\n", state.name, args[0], args[1], args[2], args[3], result as i64);
-    // (A line at a time, whole, though several threads trace at once.)
-    static WRITING: Mutex<()> = Mutex::new(());
-    let _writing = WRITING.lock();
-    crate::serial::write_fmt(format_args!("{line}"));
+    write_traced(&line);
 }
 
 /// Which of a call's arguments are paths (by their place), for `trace`.
@@ -457,6 +505,7 @@ pub fn call(number: u64, args: [u64; 6], registers: &mut Registers) -> u64 {
         end_thread(code, first);
     }
     let started = call_started();
+    note_start(state, number, &args);
     let mut result = match number {
         nr::RT_SIGRETURN => match signals::sigreturn(state, registers) {
             Outcome::Return(rax) => rax,
@@ -2559,8 +2608,11 @@ fn fcntl(process: &Process, descriptor: u64, command: u64, argument: u64) -> Res
             file.set_status((argument & (O_NONBLOCK | O_APPEND)) as u32);
             Ok(0)
         }
-        // Locks (no one else is writing it), and who hears of input.
-        5..=9 => Ok(0),
+        // F_GETLK: whether another holds a lock that's in the way: none
+        // does (`struct flock`'s l_type is made F_UNLCK, as Linux says).
+        5 => put(argument, &2u16).map(|()| 0),
+        // Locks taken (no one else is writing it), and who hears of input.
+        6..=9 => Ok(0),
         // F_GETPIPE_SZ
         1032 => Ok(64 * 1024),
         // F_ADD_SEALS, F_GET_SEALS: on shared memory only.

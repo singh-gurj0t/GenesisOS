@@ -157,6 +157,17 @@ against test vectors at every boot.
   to change, written into again, and replaced while open; /proc/self/fd;
   close_range; and PR_SET_PDEATHSIG. `trace` shows the paths calls name,
   and takes a program's whole name (it matches the first 15 letters).
+- Wake-ups: `linuxtest wakeups N C` runs C copies at once (processes of
+  their own) of N rounds each of a futex passed between two threads, an
+  eventfd heard in epoll and armed again by another thread, the same
+  with poll, and two processes talking over a socket pair with an epoll
+  thread and a reader each; every wait is at most two seconds, and one
+  that runs out after what it waited for happened counts as lost. Plain
+  `linuxtest` runs two copies of 300 rounds. `trace a,b,c` traces several
+  programs at once; traced in full, a call that may wait is also noted as
+  it starts ("waits..."), so a thread's last line says where it's stuck,
+  and the descriptors a pipe, a socket pair or a message hand back are
+  shown (`-> [0, 13]`): how the GTK stall was found.
 - Real Wayland programs (their downloads OK'd beforehand): `apk add wev`,
   then `wev` in `sh`, with `Hi` typed in its window, the mouse, the wheel
   and Alt+F4 (its log shows each key as libxkbcommon read it). `apk add

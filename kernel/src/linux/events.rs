@@ -353,6 +353,9 @@ struct TimerState {
     every: u64,
     /// How many times it's gone off unread.
     expired: u64,
+    /// Threads waiting on it (in epoll, poll or select): set again, it's
+    /// to go off at another time, which they're woken to see.
+    waiting: Vec<ThreadId>,
 }
 
 impl TimerState {
@@ -386,7 +389,7 @@ pub fn timerfd(process: &Process, clock: u64, flags: u64) -> Result<u64, Errno> 
     if flags & !(TFD_NONBLOCK | TFD_CLOEXEC) != 0 || !matches!(clock, 0 | 1 | 7 | 8 | 9) {
         return Err(EINVAL);
     }
-    let timer = Arc::new(Timer { inner: Mutex::new(TimerState { next: None, every: 0, expired: 0 }), realtime: matches!(clock, 0 | 8) });
+    let timer = Arc::new(Timer { inner: Mutex::new(TimerState { next: None, every: 0, expired: 0, waiting: Vec::new() }), realtime: matches!(clock, 0 | 8) });
     let mut files = process.files.lock();
     let fd = files.add_shared(crate::files::shared_with(OpenFile::Timer(timer), (flags & TFD_NONBLOCK) as u32), 0).map_err(super::errno)?;
     files.set_close_on_exec(fd, flags & TFD_CLOEXEC != 0);
@@ -442,6 +445,10 @@ impl Timer {
         } else {
             Some(now + value * interrupts::TIMER_HZ / 1000)
         };
+        // Those waiting work out when to wake again.
+        let waiting = core::mem::take(&mut inner.waiting);
+        drop(inner);
+        wake(waiting);
         Ok(0)
     }
 
@@ -484,5 +491,17 @@ impl Timer {
         let mut inner = self.inner.lock();
         inner.catch_up(interrupts::ticks());
         (inner.expired > 0, inner.next)
+    }
+
+    /// Notes the running thread as waiting on it (it's woken if it's set
+    /// again); when it next goes off, to wake then.
+    pub fn watch(&self) -> Option<u64> {
+        let me = scheduler::current();
+        let mut inner = self.inner.lock();
+        if !inner.waiting.contains(&me) {
+            inner.waiting.push(me);
+        }
+        inner.catch_up(interrupts::ticks());
+        inner.next
     }
 }

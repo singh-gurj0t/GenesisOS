@@ -32,6 +32,7 @@ use core::fmt::{self, Write};
 // file Genesis's library and kernel use).
 #[path = "../../../user/src/mem.rs"]
 mod mem;
+mod wakeups;
 
 // Linux's system call numbers (x86-64).
 const READ: u64 = 0;
@@ -153,17 +154,39 @@ fn sys(number: u64, a: &[u64]) -> i64 {
     unsafe { syscall(number, args) }
 }
 
-struct Out;
+/// A line being put together, written whole (processes writing at once
+/// don't mix their lines' letters).
+struct Out {
+    line: [u8; 512],
+    len: usize,
+}
 
 impl Write for Out {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        sys(WRITE, &[1, text.as_ptr() as u64, text.len() as u64]);
+        let room = self.line.len() - self.len;
+        let count = text.len().min(room);
+        self.line[self.len..self.len + count].copy_from_slice(&text.as_bytes()[..count]);
+        self.len += count;
         Ok(())
     }
 }
 
+impl Out {
+    fn new() -> Out {
+        Out { line: [0; 512], len: 0 }
+    }
+
+    fn flush(&self) {
+        sys(WRITE, &[1, self.line.as_ptr() as u64, self.len as u64]);
+    }
+}
+
 macro_rules! say {
-    ($($arg:tt)*) => { let _ = writeln!(Out, $($arg)*); };
+    ($($arg:tt)*) => {{
+        let mut out = Out::new();
+        let _ = writeln!(out, $($arg)*);
+        out.flush();
+    }};
 }
 
 static mut FAILED: bool = false;
@@ -228,6 +251,14 @@ extern "C" fn start(stack: *const u64) -> ! {
         sys(EXIT_GROUP, &[args[2].parse::<u64>().unwrap_or(1)]);
     }
     say!("linuxtest: arguments {:?}", &args[..argc.min(16)]);
+    // `linuxtest wakeups N C`: only threads and processes waking each
+    // other, N times each, in C copies at once (a stress test).
+    if argc >= 2 && args[1] == "wakeups" {
+        let rounds = args.get(2).and_then(|n| n.parse().ok()).unwrap_or(2000);
+        let copies = args.get(3).and_then(|n| n.parse().ok()).unwrap_or(4);
+        wakeups::run(rounds, copies);
+        finish();
+    }
     check(argc >= 1 && !args[0].is_empty(), format_args!("argc {argc}, argv[0] {:?}", args[0]));
     check(env >= 1 && !home.is_empty(), format_args!("{env} environment variables, HOME={home}"));
     check(page == 4096, format_args!("AT_PAGESZ {page}"));
@@ -252,7 +283,11 @@ extern "C" fn start(stack: *const u64) -> ! {
     shared_memory();
     waiting_and_terminals();
     threads();
+    wakeups::run(300, 2);
+    finish();
+}
 
+fn finish() -> ! {
     let failed = unsafe { FAILED };
     say!("linuxtest: {}", if failed { "FAIL" } else { "PASS" });
     sys(EXIT_GROUP, &[failed as u64]);
@@ -563,6 +598,19 @@ fn descriptors_and_parents() {
     let got = sys(READLINK, &[link.as_ptr() as u64, target.as_mut_ptr() as u64, 64]);
     let named = core::str::from_utf8(&target[..got.max(0) as usize]).unwrap_or("?");
     check(named == "/data/linuxtest-fd.txt", format_args!("readlink /proc/self/fd/{fd}: {named:?}"));
+    // A socket option Genesis doesn't have is said so (ENOPROTOOPT), and
+    // nothing's written: SO_PEERPIDFD's answer, written as 0, was taken
+    // for descriptor 0 (and closed). One it has reads as it is.
+    let mut pair = [0i32; 2];
+    sys(SOCKETPAIR, &[1, 1, 0, pair.as_mut_ptr() as u64]);
+    let (mut value, mut len) = (-7i32, 4u32);
+    let pidfd = sys(GETSOCKOPT, &[pair[0] as u64, 1, 77, &raw mut value as u64, &raw mut len as u64]);
+    let (mut keep, mut keep_len) = (-7i32, 4u32);
+    let keepalive = sys(GETSOCKOPT, &[pair[0] as u64, 1, 9, &raw mut keep as u64, &raw mut keep_len as u64]);
+    sys(CLOSE, &[pair[0] as u64]);
+    sys(CLOSE, &[pair[1] as u64]);
+    check(pidfd == -92 && value == -7 && keepalive == 0 && keep == 0, format_args!("getsockopt: SO_PEERPIDFD isn't there ({pidfd}, nothing written); SO_KEEPALIVE is off ({keepalive}, {keep})"));
+
     let marked = sys(CLOSE_RANGE, &[fd as u64, fd as u64, 4]);
     let flags = sys(FCNTL, &[fd as u64, 1, 0]);
     check(marked == 0 && flags == 1, format_args!("close_range with CLOSE_RANGE_CLOEXEC marks it (FD_CLOEXEC: {flags})"));

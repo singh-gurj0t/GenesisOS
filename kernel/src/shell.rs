@@ -64,7 +64,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("ping", "Check a computer answers, e.g. 'ping 10.0.2.2'"),
     ("firewall", "Show which ports are open and what's been blocked; 'firewall pings on' answers pings; 'firewall open 8080' lets other computers reach a Linux server"),
     ("dns", "Look up a name's address, e.g. 'dns example.com'"),
-    ("trace", "Send a Linux program's system calls to the serial port as it makes them, e.g. 'trace apk' ('trace apk 20': those taking 20 ms or more; 'trace wayland': the desktop's Wayland messages); 'trace off' stops"),
+    ("trace", "Send a Linux program's system calls to the serial port as it makes them, e.g. 'trace apk' ('trace apk 20': those taking 20 ms or more; 'trace a,b' two programs; 'trace wayland': the desktop's Wayland messages); 'trace off' stops"),
     ("fetch", "Download a page, or save a file: 'fetch https://example.com/cat.jpg cat.jpg'"),
     ("ps", "List running threads"),
     ("cpus", "List the CPU cores and what each is running"),
