@@ -431,6 +431,33 @@ fn boxes_in_a_stacking_context_paint_over_its_background() {
     assert_eq!(fills[0], 0x223344, "the bar's background first, under what's in it");
 }
 #[test]
+fn equal_styles_are_kept_once() {
+    // (Cousins with siblings of other styles between them, as in a page
+    // of cards; and a sibling that differs.)
+    let tree = dom::parse(
+        "<style>.c{border:1px solid #ccc;padding:10px} .f{float:left;width:10px} .x{margin:3px}</style>\
+         <div class=c><h3>T</h3><div class=f></div><p id=a>x <a href=/q>l</a></p></div>\
+         <div class=c><h3>T</h3><div class=f></div><p id=b>y <a href=/r>m</a></p><p id=c class=x>z</p></div>",
+    );
+    let styles = css::compute(&tree, &[], &Env { width: 1906.0, height: 790.0, dark: false });
+    let at = |id: &str| styles.get(tree.by_id(DOCUMENT, id).unwrap()).unwrap() as *const css::Style;
+    assert_eq!(at("a"), at("b"), "the same style, kept once");
+    assert_ne!(at("b"), at("c"));
+    assert_eq!(styles.get(tree.by_id(DOCUMENT, "c").unwrap()).unwrap().boxes.margin[0], css::Length::Px(3.0));
+    // Cousins that each set the same custom properties share too, and
+    // what's in them; ones setting others don't.
+    let tree = dom::parse(
+        "<style>:root{--red:#f00;--blue:#00f} .v{--bg:var(--red)} .w{--bg:var(--blue)} p{color:var(--bg)}</style>\
+         <div class=v id=v1><p id=d>x</p></div><div class=v id=v2><p id=e>y</p></div><div class=w><p id=f>z</p></div>",
+    );
+    let styles = css::compute(&tree, &[], &Env { width: 1906.0, height: 790.0, dark: false });
+    let at = |id: &str| styles.get(tree.by_id(DOCUMENT, id).unwrap()).unwrap();
+    assert!(core::ptr::eq(at("v1"), at("v2")));
+    assert!(core::ptr::eq(at("d"), at("e")));
+    assert_eq!((at("d").color, at("f").color), (Some(0xFF0000), Some(0x0000FF)));
+}
+
+#[test]
 fn pictures_in_flex_and_grid_containers() {
     // (Found by the loading session: the old layout placed none of these.)
     let html_text = "<style>body{margin:8px} .grid{display:flex;flex-wrap:wrap;gap:8px} .grid img{width:120px;height:90px} .g{display:grid;grid-template-columns:repeat(2,100px)}</style>\

@@ -227,18 +227,19 @@ pub struct Frame {
     /// Its borders' widths: top, right, bottom, left; and its padding.
     pub border: [f32; 4],
     pub padding: [f32; 4],
-    /// It's an inline element's (its lines' boxes, put together).
-    pub inline: bool,
-    /// The layer it's drawn in (for clicks), and what moves it.
-    pub layer: usize,
-    pub mover: Option<usize>,
-    /// If it scrolls what's in it: that mover.
-    pub scroller: Option<usize>,
-    /// The link it's in (or is), if any.
-    pub link: Option<usize>,
     /// How big what's inside its padding box is, laid out (at least the
     /// padding box: `scrollWidth` and `scrollHeight`).
     pub content: (f32, f32),
+    /// The layer it's drawn in (for clicks), and what moves it. (Indexes
+    /// are 32 bits: a page has a frame for each element.)
+    pub layer: u32,
+    pub mover: Option<u32>,
+    /// If it scrolls what's in it: that mover.
+    pub scroller: Option<u32>,
+    /// The link it's in (or is), if any.
+    pub link: Option<u32>,
+    /// It's an inline element's (its lines' boxes, put together).
+    pub inline: bool,
 }
 
 /// A box that cuts off what's in it.
@@ -332,7 +333,7 @@ impl Page {
             }
         }
         for f in 0..self.frames.len() {
-            if self.within(self.frames[f].mover, index) {
+            if self.within(self.frames[f].mover.map(|m| m as usize), index) {
                 self.frames[f].x += dx as f32;
                 self.frames[f].y += dy as f32;
             }
@@ -514,8 +515,8 @@ impl Page {
     /// The frames in layer `layer` (with a size), in the order their
     /// elements come.
     fn frames_in(&self, layer: usize) -> &[usize] {
-        let start = self.by_layer.partition_point(|&i| self.frames[i].layer < layer);
-        let end = self.by_layer.partition_point(|&i| self.frames[i].layer <= layer);
+        let start = self.by_layer.partition_point(|&i| (self.frames[i].layer as usize) < layer);
+        let end = self.by_layer.partition_point(|&i| (self.frames[i].layer as usize) <= layer);
         &self.by_layer[start..end]
     }
 
@@ -852,7 +853,7 @@ pub fn hit(page: &Page, x: i32, y: i32) -> Option<Hit> {
         let (fx, fy) = (x as f32, y as f32);
         let inside_frame = |f: &Frame| fx >= f.x && fx < f.x + f.width && fy >= f.y && fy < f.y + f.height;
         let found = if page.by_layer.is_empty() {
-            page.frames.iter().rposition(|f| f.layer == index && inside_frame(f))
+            page.frames.iter().rposition(|f| f.layer as usize == index && inside_frame(f))
         } else {
             page.frames_in(index).iter().rev().copied().find(|&i| inside_frame(&page.frames[i]))
         };
@@ -889,12 +890,12 @@ pub fn link_at(page: &Page, x: i32, y: i32) -> Option<usize> {
     match hit(page, x, y)? {
         Hit::Piece(i) => match page.pieces[i].role {
             Role::Link(link) => Some(link),
-            _ => page.frames.iter().rev().find(|f| f.link.is_some() && f.contains(x, y)).and_then(|f| f.link),
+            _ => page.frames.iter().rev().find(|f| f.link.is_some() && f.contains(x, y)).and_then(|f| f.link.map(|l| l as usize)),
         },
         Hit::Image(i) => page.images[i].link,
         Hit::Frame(i) => {
             let layer = page.frames[i].layer;
-            page.frames.iter().rev().find(|f| f.layer == layer && f.link.is_some() && f.contains(x, y)).and_then(|f| f.link)
+            page.frames.iter().rev().find(|f| f.layer == layer && f.link.is_some() && f.contains(x, y)).and_then(|f| f.link.map(|l| l as usize))
         }
         Hit::Field(_) => None,
     }

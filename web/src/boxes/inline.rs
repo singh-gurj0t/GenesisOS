@@ -2,6 +2,7 @@
 //! floats, as tall as their `line-height`s and what's in them, lined up on
 //! a baseline.
 
+use alloc::borrow::Cow;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -13,7 +14,7 @@ use crate::measure::FontSpec;
 
 /// How text looks, beyond its font: what a piece keeps.
 #[derive(Clone, Copy, PartialEq, Debug)]
-struct Look {
+pub(super) struct Look {
     role: Role,
     node: Option<usize>,
     color: Option<u32>,
@@ -30,8 +31,9 @@ struct Look {
 }
 
 /// Something in a line.
-enum Item<'s> {
-    Word { text: String, space: f32, width: f32, wrap: bool, spec: FontSpec, font: Font, look: Look, kept: bool },
+pub(super) enum Item<'s> {
+    /// (Its text is the page's own where it can be, not a copy.)
+    Word { text: Cow<'s, str>, space: f32, width: f32, wrap: bool, spec: FontSpec, font: Font, look: Look, kept: bool },
     /// The line ends here: a `<br>`, a line break kept, or around a block
     /// in the line.
     Break,
@@ -113,7 +115,9 @@ impl<'a> Engine<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn lines(&mut self, block: Id, run: &[Id], x: f32, y: f32, width: f32, cb_height: Option<f32>, waiting: &mut Vec<Id>) -> Lines {
         let Some(style) = self.style(block) else { return Lines::default() };
-        let mut items: Vec<Item<'a>> = Vec::new();
+        // (A list used before, if there is one: lines are laid out many
+        // times over, and a list grown again each time is copied each time.)
+        let mut items: Vec<Item<'a>> = self.spare_items.pop().unwrap_or_default();
         let mut context = Context::default();
         for &id in run {
             self.collect(id, width, cb_height, &mut items, &mut context);
@@ -121,10 +125,14 @@ impl<'a> Engine<'a> {
         for float in waiting.drain(..) {
             self.place_float(float, x, x + width, y, cb_height);
         }
-        if !items.iter().any(|i| i.content() || matches!(i, Item::Break | Item::Float(_) | Item::Anchor(_))) {
-            return Lines::default();
-        }
-        self.place(items, style, x, y, width, cb_height)
+        let lines = if items.iter().any(|i| i.content() || matches!(i, Item::Break | Item::Float(_) | Item::Anchor(_))) {
+            self.place(&mut items, style, x, y, width, cb_height)
+        } else {
+            Lines::default()
+        };
+        items.clear();
+        self.spare_items.push(items);
+        lines
     }
 
     /// The things to put in lines from `id` and what's inside it.
@@ -210,7 +218,7 @@ impl<'a> Engine<'a> {
         // An inline element: what's in it, in the line (as a link, if it is
         // one), between its margins, borders and padding.
         let saved_link = self.link;
-        if let Some(&link) = self.links.get(&id) {
+        if let Some(link) = self.links.get(&id) {
             self.link = Some(link);
         }
         let saved = *context;
@@ -272,7 +280,7 @@ impl<'a> Engine<'a> {
     }
 
     /// A text node's words, as its style keeps spaces and breaks.
-    fn words(&mut self, id: Id, text: &str, style: &'a Style, items: &mut Vec<Item<'a>>, context: &mut Context) {
+    fn words(&mut self, id: Id, text: &'a str, style: &'a Style, items: &mut Vec<Item<'a>>, context: &mut Context) {
         let spec = self.spec(style);
         let font = self.measure.face(&spec);
         let (above, below, _, _) = self.line_box(style);
@@ -293,14 +301,32 @@ impl<'a> Engine<'a> {
             raise: context.raise,
             moved: context.moved,
         };
-        let transformed = match style.transform {
-            Transform::Upper => text.to_uppercase(),
-            Transform::Lower => text.to_lowercase(),
-            _ => text.to_string(),
+        let transformed: Cow<'a, str> = match style.transform {
+            Transform::Upper => Cow::Owned(text.to_uppercase()),
+            Transform::Lower => Cow::Owned(text.to_lowercase()),
+            _ => Cow::Borrowed(text),
+        };
+        // A word as the page has it (part of `text`, not a copy) when it is
+        // that.
+        let source: Option<&'a str> = match transformed {
+            Cow::Borrowed(t) => Some(t),
+            Cow::Owned(_) => None,
+        };
+        let keep = |part: &str| -> Cow<'a, str> {
+            if let Some(t) = source {
+                let at = (part.as_ptr() as usize).wrapping_sub(t.as_ptr() as usize);
+                if at <= t.len() && at + part.len() <= t.len() && t.is_char_boundary(at) && t.is_char_boundary(at + part.len()) {
+                    return Cow::Borrowed(&t[at..at + part.len()]);
+                }
+            }
+            Cow::Owned(part.to_string())
         };
         let space_width = self.space_width(style);
         let wraps = style.space.wraps();
-        let measure = |engine: &Engine, word: &str| engine.measure.width(word, &spec) + style.letter_spacing * word.chars().count() as f32;
+        let measure = |engine: &Engine, word: &str| {
+            let width = engine.measure.width(word, &spec);
+            if style.letter_spacing != 0.0 { width + style.letter_spacing * word.chars().count() as f32 } else { width }
+        };
         let push = |engine: &mut Engine<'a>, items: &mut Vec<Item<'a>>, word: &str, space: f32| {
             // Words without spaces may still break (between ideographs).
             let breaks = if wraps { engine.measure.breaks(word) } else { Vec::new() };
@@ -311,8 +337,8 @@ impl<'a> Engine<'a> {
                 if part.is_empty() {
                     continue;
                 }
-                let shown = part.replace('\u{A0}', " ");
-                let shown = if style.transform == Transform::Capitalize && k == 0 { capitalize(&shown) } else { shown };
+                let shown = if part.contains('\u{A0}') { Cow::Owned(part.replace('\u{A0}', " ")) } else { keep(part) };
+                let shown = if style.transform == Transform::Capitalize && k == 0 { Cow::Owned(capitalize(&shown)) } else { shown };
                 let width = measure(engine, &shown);
                 items.push(Item::Word { text: shown, space: if k == 0 { space } else { 0.0 }, width, wrap: wraps && (k > 0 || space > 0.0), spec, font, look, kept: style.space.keeps_spaces() });
             }
@@ -324,7 +350,8 @@ impl<'a> Engine<'a> {
                 if i > 0 {
                     items.push(Item::Break);
                 }
-                let line = line.trim_end_matches('\r').replace('\t', "        ");
+                let line = line.trim_end_matches('\r');
+                let line: Cow<str> = if line.contains('\t') { Cow::Owned(line.replace('\t', "        ")) } else { Cow::Borrowed(line) };
                 let mut spaces = 0usize;
                 let mut word = String::new();
                 for c in line.chars() {
@@ -343,15 +370,15 @@ impl<'a> Engine<'a> {
                     push(self, items, &word, spaces as f32 * space_width);
                 } else if spaces > 0 {
                     // Spaces at the end of a line still take room.
-                    items.push(Item::Word { text: String::new(), space: spaces as f32 * space_width, width: 0.0, wrap: wraps, spec, font, look, kept: true });
+                    items.push(Item::Word { text: Cow::Borrowed(""), space: spaces as f32 * space_width, width: 0.0, wrap: wraps, spec, font, look, kept: true });
                 }
             }
             context.space = false;
             return;
         }
         let keep_breaks = style.space.keeps_breaks();
-        let lines: Vec<&str> = if keep_breaks { transformed.split('\n').collect() } else { alloc::vec![transformed.as_str()] };
-        for (i, line) in lines.iter().enumerate() {
+        let lines = transformed.split(move |c: char| keep_breaks && c == '\n');
+        for (i, line) in lines.enumerate() {
             if i > 0 {
                 items.push(Item::Break);
                 context.space = false;
@@ -374,7 +401,7 @@ impl<'a> Engine<'a> {
 
     /// Places items in lines `width` wide from (x, y) (beside floats), in
     /// `style`'s alignment. Returns how tall the lines are.
-    fn place(&mut self, mut items: Vec<Item<'a>>, style: &'a Style, x: f32, y: f32, width: f32, cb_height: Option<f32>) -> Lines {
+    fn place(&mut self, items: &mut Vec<Item<'a>>, style: &'a Style, x: f32, y: f32, width: f32, cb_height: Option<f32>) -> Lines {
         let (strut_above, strut_below, _, _) = self.line_box(style);
         let strut = strut_above + strut_below;
         let indent = style.indent.of(width).unwrap_or(0.0);
@@ -501,7 +528,7 @@ impl<'a> Engine<'a> {
                 }
             }
             let last_line = end >= n;
-            let height = self.place_line(&mut items, i, end, &mut open, style, (left, right), top, (strut_above, strut_below), used, ellipsis, forced || last_line, &mut result);
+            let height = self.place_line(items, i, end, &mut open, style, (left, right), top, (strut_above, strut_below), used, ellipsis, forced || last_line, &mut result);
             top += height;
             for float in later_floats {
                 self.place_float(float, x, x + width, top, cb_height);
@@ -623,7 +650,7 @@ impl<'a> Engine<'a> {
                         // Cut short, ending in "…".
                         let dots = self.measure.width("…", spec);
                         while !text.is_empty() && pen + self.measure.width(&text, spec) + dots > right {
-                            text.pop();
+                            text.to_mut().pop();
                         }
                         cut = true;
                         if text.is_empty() && has {
@@ -643,7 +670,7 @@ impl<'a> Engine<'a> {
                             }
                             break;
                         }
-                        text.push('…');
+                        text.to_mut().push('…');
                         w = self.measure.width(&text, spec);
                     }
                     has = true;
@@ -689,7 +716,7 @@ impl<'a> Engine<'a> {
                         _ => false,
                     };
                     if !merged {
-                        let piece = Piece { x: px, y: piece_y, width: pw, height: ph, text, font: *font, role: look.role, node, color: look.color, underline: look.underline, strike: look.strike, spec: *spec };
+                        let piece = Piece { x: px, y: piece_y, width: pw, height: ph, text: text.into_owned(), font: *font, role: look.role, node, color: look.color, underline: look.underline, strike: look.strike, spec: *spec };
                         self.push_piece(piece, look.visible);
                     }
                     let _ = group;

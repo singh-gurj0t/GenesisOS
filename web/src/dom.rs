@@ -324,13 +324,26 @@ impl Tree {
         }
     }
 
+    /// The first node inside `root` (in document order) that's `wanted`:
+    /// looking no further than it.
+    fn find_inside(&self, root: NodeId, wanted: impl Fn(NodeId) -> bool) -> Option<NodeId> {
+        let mut stack: Vec<NodeId> = self.children(root).iter().rev().copied().collect();
+        while let Some(id) = stack.pop() {
+            if wanted(id) {
+                return Some(id);
+            }
+            stack.extend(self.children(id).iter().rev());
+        }
+        None
+    }
+
     /// The first element (in document order) named `name`.
     pub fn first_named(&self, name: &str) -> Option<NodeId> {
-        self.descendants(DOCUMENT).into_iter().find(|&n| self.name(n) == Some(name))
+        self.find_inside(DOCUMENT, |n| self.name(n) == Some(name))
     }
 
     pub fn by_id(&self, root: NodeId, id: &str) -> Option<NodeId> {
-        self.descendants(root).into_iter().find(|&n| self.attribute(n, "id") == Some(id))
+        self.find_inside(root, |n| self.attribute(n, "id") == Some(id))
     }
 
     /// The elements inside `root` named `name` ("*" for all).
