@@ -2,17 +2,18 @@
 //! Annex A) run against a graphics state, onto a canvas of premultiplied
 //! pixels, with genesis-svg's rasterizer, stroker and gradients.
 
-use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use genesis_image::svg::Color;
-use genesis_image::svg::paint::{Canvas, FillRule, Gradient, LineCap, LineJoin, Path, Point, Sampler, Shape, Source, Spread, Stroke, Transform, add_mask, fill, intersect, point, premultiply, stroke};
+use genesis_image::svg::paint::{Canvas, FillRule, Gradient, LineCap, LineJoin, Mask, Path, Point, Sampler, Shape, Source, Spread, Stroke, Transform, add_mask, ceil, fill, floor, intersect, point, premultiply, round, sqrt, stroke};
+
+use genesis_text::outline::{Cmd, Sink};
 
 use crate::document::{Document, Page};
 use crate::filter::Codec;
-use crate::font::{Fallbacks, PdfFont};
+use crate::font::{Fallbacks, GlyphMask, PdfFont};
 use crate::object::{Dict, Lexer, Object, Stream, Token};
 
 /// How deep forms (and patterns) may nest.
@@ -58,9 +59,12 @@ impl Space {
             }
             Space::Indexed(base, high, table) => {
                 let i = (c.first().copied().unwrap_or(0.0).max(0.0) as usize).min(*high);
-                let n = base.components();
-                let entry: Vec<f32> = (0..n).map(|k| table.get(i * n + k).copied().unwrap_or(0) as f32 / 255.0).collect();
-                base.rgb(doc, &entry)
+                let n = base.components().min(MAX_COMPONENTS);
+                let mut entry = [0f32; MAX_COMPONENTS];
+                for (k, v) in entry[..n].iter_mut().enumerate() {
+                    *v = table.get(i * n + k).copied().unwrap_or(0) as f32 / 255.0;
+                }
+                base.rgb(doc, &entry[..n])
             }
             Space::Tint(_, alternate, function) => match evaluate(doc, function, c) {
                 Some(out) => alternate.rgb(doc, &out),
@@ -264,7 +268,6 @@ struct Renderer<'a> {
     line_matrix: Transform,
     /// Glyph outlines for text drawn in a clipping mode, until ET.
     text_clip: Vec<Vec<Point>>,
-    fonts: BTreeMap<u32, Rc<PdfFont>>,
 }
 
 /// Draws page `index` of `doc` to a picture `width` pixels wide. Returns
@@ -282,8 +285,7 @@ pub fn render(doc: &Document, index: usize, width: usize, fallbacks: &Fallbacks)
         3 => Transform { a: 0.0, b: -s, c: -s, d: 0.0, e: y1 * s, f: x1 * s },
         _ => Transform { a: s, b: 0.0, c: 0.0, d: -s, e: -x0 * s, f: y1 * s },
     };
-    let mut canvas = Canvas::new(width, height);
-    canvas.pixels.fill(0xFFFF_FFFF);
+    let canvas = Canvas { width, height, pixels: vec![0xFFFF_FFFF; width * height] };
     let state = State {
         ctm: base,
         clip: None,
@@ -321,11 +323,13 @@ pub fn render(doc: &Document, index: usize, width: usize, fallbacks: &Fallbacks)
         text_matrix: Transform::default(),
         line_matrix: Transform::default(),
         text_clip: Vec::new(),
-        fonts: BTreeMap::new(),
     };
     let content = page_content(doc, page);
     r.run(&content, &page.resources, 0);
-    let pixels = r.canvas.pixels.iter().map(|p| p & 0x00FF_FFFF).collect();
+    let mut pixels = core::mem::take(&mut r.canvas.pixels);
+    for p in &mut pixels {
+        *p &= 0x00FF_FFFF;
+    }
     (pixels, height)
 }
 
@@ -357,9 +361,105 @@ fn transform_of(values: &[f32]) -> Transform {
     Transform { a: v(0), b: v(1), c: v(2), d: v(3), e: v(4), f: v(5) }
 }
 
+/// The most colour components a space has (DeviceN allows 32).
+const MAX_COMPONENTS: usize = 32;
+
+/// An opaque 0xAARRGGBB pixel.
+fn rgb_pixel(rgb: [f32; 3]) -> u32 {
+    let ch = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    0xFF00_0000 | ch(rgb[0]) << 16 | ch(rgb[1]) << 8 | ch(rgb[2])
+}
+
 fn to_color(rgb: [f32; 3]) -> Color {
     let c = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
     Color { r: c(rgb[0]), g: c(rgb[1]), b: c(rgb[2]), a: 255 }
+}
+
+/// Whether a polygon is a rectangle covering a `w` by `h` canvas (to
+/// within 1/1024 of a pixel, which coverage can't tell apart).
+fn covers(polygon: &[Point], w: f32, h: f32) -> bool {
+    if !(4..=5).contains(&polygon.len()) {
+        return false;
+    }
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for p in polygon {
+        x0 = x0.min(p.x);
+        y0 = y0.min(p.y);
+        x1 = x1.max(p.x);
+        y1 = y1.max(p.y);
+    }
+    let on_corner = |p: &Point| (p.x == x0 || p.x == x1) && (p.y == y0 || p.y == y1);
+    let e = 1.0 / 1024.0;
+    polygon.iter().all(on_corner) && x0 <= e && y0 <= e && x1 >= w - e && y1 >= h - e
+}
+
+/// A glyph drawn through transform `t` (glyph units to the canvas): its
+/// coverage and where that goes on the canvas, from the font's cache. The
+/// position is rounded to a quarter of a pixel.
+fn glyph_mask(font: &PdfFont, gid: u16, t: &Transform) -> Option<(GlyphMask, i32, i32)> {
+    let (mut ox, mut oy) = (floor(t.e), floor(t.f));
+    let (mut qx, mut qy) = (round((t.e - ox) * 4.0) as u8, round((t.f - oy) * 4.0) as u8);
+    if qx == 4 {
+        (ox, qx) = (ox + 1.0, 0);
+    }
+    if qy == 4 {
+        (oy, qy) = (oy + 1.0, 0);
+    }
+    let key = (gid, [t.a.to_bits(), t.b.to_bits(), t.c.to_bits(), t.d.to_bits()], qx, qy);
+    let cached = font.masks.borrow().get(&key).cloned();
+    let found = match cached {
+        Some(found) => found,
+        None => {
+            let drawn = draw_glyph(font, gid, &Transform { e: qx as f32 / 4.0, f: qy as f32 / 4.0, ..*t });
+            let mut masks = font.masks.borrow_mut();
+            // Kept from page to page, but not without end (each zoom
+            // draws them anew).
+            if masks.len() >= 8192 {
+                masks.clear();
+            }
+            masks.insert(key, drawn.clone());
+            drawn
+        }
+    }?;
+    let (x, y) = (ox as i32 + found.1, oy as i32 + found.2);
+    Some((found, x, y))
+}
+
+/// Rasterizes a glyph near the origin: its coverage, and the pixel offset
+/// of the coverage's corner.
+fn draw_glyph(font: &PdfFont, gid: u16, t: &Transform) -> Option<GlyphMask> {
+    let outline = font.outline(gid)?;
+    let mut path = Path::default();
+    let mut sink = GlyphSink { path: &mut path, t: *t, last: point(0.0, 0.0) };
+    for cmd in &outline.cmds {
+        match *cmd {
+            Cmd::Move(x, y) => sink.move_to(x, y),
+            Cmd::Line(x, y) => sink.line_to(x, y),
+            Cmd::Quad(x1, y1, x, y) => sink.quad_to(x1, y1, x, y),
+            Cmd::Curve(x1, y1, x2, y2, x, y) => sink.curve_to(x1, y1, x2, y2, x, y),
+            Cmd::Close => sink.close(),
+        }
+    }
+    let mut polygons: Vec<Vec<Point>> = path.flatten(0.2).into_iter().map(|(p, _)| p).collect();
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for p in polygons.iter().flatten() {
+        x0 = x0.min(p.x);
+        y0 = y0.min(p.y);
+        x1 = x1.max(p.x);
+        y1 = y1.max(p.y);
+    }
+    if x0 > x1 || !(x1 - x0 < 4096.0 && y1 - y0 < 4096.0) {
+        return None;
+    }
+    let (bx, by) = (floor(x0), floor(y0));
+    for p in polygons.iter_mut().flatten() {
+        p.x -= bx;
+        p.y -= by;
+    }
+    let (w, h) = (ceil(x1 - bx) as usize + 1, ceil(y1 - by) as usize + 1);
+    let mask = fill(&polygons, FillRule::NonZero, w, h)?;
+    let (dx, dy) = (bx as i32 + mask.x as i32, by as i32 + mask.y as i32);
+    Some((Rc::new(Mask { x: 0, y: 0, ..mask }), dx, dy))
 }
 
 /// Glyph outlines into a path, through a transform.
@@ -541,11 +641,16 @@ impl Renderer<'_> {
     /// Fills `polygons` (canvas pixels) with `paint`.
     fn paint_polygons(&mut self, polygons: &[Vec<Point>], rule: FillRule, paint: &Paint, alpha: f32) {
         let Some(mask) = fill(polygons, rule, self.canvas.width, self.canvas.height) else { return };
+        self.paint_mask(&mask, paint, alpha);
+    }
+
+    /// Paints `paint` where `mask` covers.
+    fn paint_mask(&mut self, mask: &Mask, paint: &Paint, alpha: f32) {
         let opacity = (alpha.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
         let clip = self.state.clip.clone();
         match paint {
-            Paint::Color(rgb) => self.canvas.fill(&mask, &Source::Solid(premultiply(to_color(*rgb), 1.0)), opacity, clip.as_deref().map(|c| c.as_slice())),
-            Paint::Gradient(g) => self.canvas.fill(&mask, &Source::Gradient(g), opacity, clip.as_deref().map(|c| c.as_slice())),
+            Paint::Color(rgb) => self.canvas.fill(mask, &Source::Solid(premultiply(to_color(*rgb), 1.0)), opacity, clip.as_deref().map(|c| c.as_slice())),
+            Paint::Gradient(g) => self.canvas.fill(mask, &Source::Gradient(g), opacity, clip.as_deref().map(|c| c.as_slice())),
         }
     }
 
@@ -591,6 +696,13 @@ impl Renderer<'_> {
 
     fn clip_to(&mut self, polygons: &[Vec<Point>], rule: FillRule) {
         let (w, h) = (self.canvas.width, self.canvas.height);
+        // A rectangle over the whole canvas (pages often clip to their own
+        // box, again and again) leaves the clip as it is.
+        if let [polygon] = polygons
+            && covers(polygon, w as f32, h as f32)
+        {
+            return;
+        }
         let mut clip = vec![0u8; w * h];
         if let Some(mask) = fill(polygons, rule, w, h) {
             add_mask(&mut clip, w, &mask);
@@ -609,14 +721,19 @@ impl Renderer<'_> {
             _ => None,
         };
         if let Some(k) = key
-            && let Some(f) = self.fonts.get(&k)
+            && let Some(f) = self.doc.fonts.borrow().get(&k)
         {
             return Some(f.clone());
         }
         let dict = self.doc.resolve(&entry);
         let font = Rc::new(PdfFont::load(self.doc, dict.as_dict()?, self.fallbacks));
         if let Some(k) = key {
-            self.fonts.insert(k, font.clone());
+            let mut fonts = self.doc.fonts.borrow_mut();
+            // A file with a font for every page doesn't keep them all.
+            if fonts.len() >= 64 {
+                fonts.clear();
+            }
+            fonts.insert(k, font.clone());
         }
         Some(font)
     }
@@ -628,23 +745,43 @@ impl Renderer<'_> {
         let (size, h_scale, rise) = (s.font_size, s.h_scale, s.rise);
         let mode = s.render_mode;
         let mut glyphs = Path::default();
+        let mut placed: Vec<(GlyphMask, i32, i32)> = Vec::new();
         let step = if font.two_byte { 2 } else { 1 };
         let ctm = s.ctm;
         for chunk in bytes.chunks(step) {
             let code = chunk.iter().fold(0u32, |v, &b| v << 8 | b as u32);
             let (gid, width) = font.glyph(code);
-            if mode != 3
-                && let (Some(program), true) = (&font.program, gid != 0)
+            // Glyph units (1/64 of a font unit) to text space, then on.
+            let unit = size / (64.0 * font.units_per_em);
+            let glyph = Transform { a: unit * h_scale, b: 0.0, c: 0.0, d: unit, e: 0.0, f: rise }.then(&self.text_matrix).then(&ctm);
+            // Filled glyphs up to 256 pixels an em come drawn from the
+            // font's cache of them.
+            let em = sqrt((glyph.a * glyph.d - glyph.b * glyph.c).abs()) * 64.0 * font.units_per_em;
+            if mode == 0 && gid != 0 && em < 256.0 && glyph.e.is_finite() && glyph.f.is_finite() {
+                if let Some(at) = glyph_mask(&font, gid, &glyph) {
+                    placed.push(at);
+                }
+            } else if mode != 3
+                && gid != 0
+                && let Some(outline) = font.outline(gid)
             {
-                // Glyph units (1/64 of a font unit) to text space, then on.
-                let unit = size / (64.0 * font.units_per_em);
-                let glyph = Transform { a: unit * h_scale, b: 0.0, c: 0.0, d: unit, e: 0.0, f: rise }.then(&self.text_matrix).then(&ctm);
                 let mut sink = GlyphSink { path: &mut glyphs, t: glyph, last: point(0.0, 0.0) };
-                program.outline(gid, &font.coords, &mut sink);
+                for cmd in &outline.cmds {
+                    match *cmd {
+                        Cmd::Move(x, y) => sink.move_to(x, y),
+                        Cmd::Line(x, y) => sink.line_to(x, y),
+                        Cmd::Quad(x1, y1, x, y) => sink.quad_to(x1, y1, x, y),
+                        Cmd::Curve(x1, y1, x2, y2, x, y) => sink.curve_to(x1, y1, x2, y2, x, y),
+                        Cmd::Close => sink.close(),
+                    }
+                }
             }
             let spacing = self.state.char_spacing + if !font.two_byte && code == 32 { self.state.word_spacing } else { 0.0 };
             let advance = (width / 1000.0 * size + spacing) * h_scale;
             self.text_matrix = Transform::translate(advance, 0.0).then(&self.text_matrix);
+        }
+        if !placed.is_empty() {
+            self.paint_glyphs(&placed);
         }
         let polygons: Vec<Vec<Point>> = glyphs.flatten(0.2).into_iter().map(|(p, _)| p).collect();
         if polygons.is_empty() {
@@ -664,6 +801,45 @@ impl Renderer<'_> {
         if mode >= 4 {
             self.text_clip.extend(polygons);
         }
+    }
+
+    /// Fills glyph masks placed on the canvas (their coverage added up)
+    /// with the fill paint.
+    fn paint_glyphs(&mut self, placed: &[(GlyphMask, i32, i32)]) {
+        let (cw, ch) = (self.canvas.width as i32, self.canvas.height as i32);
+        let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+        for ((m, _, _), x, y) in placed {
+            x0 = x0.min(*x);
+            y0 = y0.min(*y);
+            x1 = x1.max(x + m.width as i32);
+            y1 = y1.max(y + m.height as i32);
+        }
+        let (x0, y0, x1, y1) = (x0.max(0), y0.max(0), x1.min(cw), y1.min(ch));
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let (w, h) = ((x1 - x0) as usize, (y1 - y0) as usize);
+        let mut data = vec![0u8; w * h];
+        for ((m, _, _), x, y) in placed {
+            for row in 0..m.height as i32 {
+                let cy = y + row;
+                if cy < y0 || cy >= y1 {
+                    continue;
+                }
+                let (from, to) = ((*x).max(x0), (x + m.width as i32).min(x1));
+                if from >= to {
+                    continue;
+                }
+                let src = &m.data[(row as usize) * m.width + (from - x) as usize..(row as usize) * m.width + (to - x) as usize];
+                let at = (cy - y0) as usize * w + (from - x0) as usize;
+                for (out, &v) in data[at..at + src.len()].iter_mut().zip(src) {
+                    *out = out.saturating_add(v);
+                }
+            }
+        }
+        let mask = Mask { x: x0 as usize, y: y0 as usize, width: w, height: h, data };
+        let paint = self.state.fill.clone();
+        self.paint_mask(&mask, &paint, self.state.fill_alpha);
     }
 
     fn next_line(&mut self, tx: f32, ty: f32) {
@@ -994,14 +1170,20 @@ impl Renderer<'_> {
                 let decode: Vec<f32> = get(b"Decode", b"D").as_array().map(|a| a.iter().map(number).collect()).unwrap_or_default();
                 let invert = decode.first() == Some(&1.0);
                 let pixels = if samples.channels == 4 {
+                    let mut last = ([0u8; 4], None);
                     samples
                         .data
-                        .chunks_exact(4)
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
                         .map(|p| {
-                            let c: Vec<f32> = p.iter().map(|&v| if invert { 1.0 - v as f32 / 255.0 } else { v as f32 / 255.0 }).collect();
-                            let rgb = Space::Cmyk.rgb(self.doc, &c);
-                            let ch = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
-                            0xFF00_0000 | ch(rgb[0]) << 16 | ch(rgb[1]) << 8 | ch(rgb[2])
+                            if last.1.is_some() && last.0 == *p {
+                                return last.1.unwrap_or(0);
+                            }
+                            let v = |b: u8| if invert { 1.0 - b as f32 / 255.0 } else { b as f32 / 255.0 };
+                            let pixel = rgb_pixel(cmyk_to_rgb([v(p[0]), v(p[1]), v(p[2]), v(p[3])]));
+                            last = (*p, Some(pixel));
+                            pixel
                         })
                         .collect()
                 } else {
@@ -1042,7 +1224,10 @@ impl Renderer<'_> {
         let max = ((1u32 << bits) - 1) as f32;
         let indexed = matches!(space, Space::Indexed(..));
         let mut pixels = vec![0u32; w * h];
-        let mut c = vec![0f32; n];
+        if n == 0 || n > MAX_COMPONENTS {
+            return None;
+        }
+        let mut c = [0f32; MAX_COMPONENTS];
         // Fast paths for the common 8-bit greys and colours.
         if bits == 8 && decode.is_empty() && matches!(space, Space::Gray | Space::Rgb) {
             for y in 0..h {
@@ -1060,26 +1245,53 @@ impl Renderer<'_> {
             }
             return Some((pixels, w, h));
         }
+        let ranges: Vec<(f32, f32)> = (0..n)
+            .map(|k| match (decode.get(2 * k), decode.get(2 * k + 1)) {
+                (Some(&a), Some(&b)) => (a, b),
+                _ if indexed => (0.0, max),
+                _ => (0.0, 1.0),
+            })
+            .collect();
+        // An indexed image's colours, worked out once (when Decode leaves
+        // its indices as they are).
+        let palette: Option<Vec<u32>> = match &space {
+            Space::Indexed(_, high, _) if ranges[0] == (0.0, max) => Some((0..=(*high).min(4095)).map(|i| rgb_pixel(space.rgb(self.doc, &[i as f32]))).collect()),
+            _ => None,
+        };
+        // A pixel the same as the one before has its colour.
+        let mut raw = [0u32; MAX_COMPONENTS];
+        let mut last: Option<([u32; MAX_COMPONENTS], u32)> = None;
         for y in 0..h {
+            let line = data.get(y * row..).unwrap_or(&[]);
             for x in 0..w {
-                for (k, value) in c.iter_mut().enumerate() {
-                    let bit = y * row * 8 + (x * n + k) * bits;
-                    let mut v = 0u32;
-                    for b in 0..bits {
-                        let at = bit + b;
-                        let byte = data.get(at / 8).copied().unwrap_or(0);
-                        v = v << 1 | ((byte >> (7 - at % 8)) & 1) as u32;
-                    }
-                    let (d0, d1) = match (decode.get(2 * k), decode.get(2 * k + 1)) {
-                        (Some(&a), Some(&b)) => (a, b),
-                        _ if indexed => (0.0, max),
-                        _ => (0.0, 1.0),
+                for (k, v) in raw[..n].iter_mut().enumerate() {
+                    *v = if bits == 8 {
+                        line.get(x * n + k).copied().unwrap_or(0) as u32
+                    } else {
+                        let bit = (x * n + k) * bits;
+                        let mut v = 0u32;
+                        for b in 0..bits {
+                            let at = bit + b;
+                            let byte = line.get(at / 8).copied().unwrap_or(0);
+                            v = v << 1 | ((byte >> (7 - at % 8)) & 1) as u32;
+                        }
+                        v
                     };
-                    *value = d0 + v as f32 / max * (d1 - d0);
                 }
-                let rgb = space.rgb(self.doc, &c);
-                let ch = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
-                pixels[y * w + x] = 0xFF00_0000 | ch(rgb[0]) << 16 | ch(rgb[1]) << 8 | ch(rgb[2]);
+                let pixel = match (&palette, last) {
+                    (Some(colours), _) => *colours.get(raw[0] as usize).or(colours.last()).unwrap_or(&0xFF00_0000),
+                    (None, Some((seen, colour))) if seen[..n] == raw[..n] => colour,
+                    _ => {
+                        for k in 0..n {
+                            let (d0, d1) = ranges[k];
+                            c[k] = d0 + raw[k] as f32 / max * (d1 - d0);
+                        }
+                        let colour = rgb_pixel(space.rgb(self.doc, &c[..n]));
+                        last = Some((raw, colour));
+                        colour
+                    }
+                };
+                pixels[y * w + x] = pixel;
             }
         }
         Some((pixels, w, h))

@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use crate::crypt::Crypt;
+use crate::font::PdfFont;
 use crate::filter;
 use crate::object::{Dict, Lexer, Object, Stream, Token};
 
@@ -51,13 +52,16 @@ pub struct Document {
     /// (which isn't encrypted).
     crypt: Option<Crypt>,
     encrypt_object: Option<u32>,
+    /// Fonts already loaded, by object number, kept from page to page with
+    /// the glyphs they've drawn (loaded with the first fallbacks given).
+    pub(crate) fonts: RefCell<BTreeMap<u32, Rc<PdfFont>>>,
 }
 
 impl Document {
     pub fn open(data: Vec<u8>) -> Result<Document> {
         let start = find(&data, b"%PDF-").ok_or("not a PDF file")?;
         let data = if start > 0 && start < 1024 { data[start..].to_vec() } else { data };
-        let mut doc = Document { data, xref: BTreeMap::new(), trailer: Dict::default(), pages: Vec::new(), cache: RefCell::new(BTreeMap::new()), packed: RefCell::new(BTreeMap::new()), crypt: None, encrypt_object: None };
+        let mut doc = Document { data, xref: BTreeMap::new(), trailer: Dict::default(), pages: Vec::new(), cache: RefCell::new(BTreeMap::new()), packed: RefCell::new(BTreeMap::new()), crypt: None, encrypt_object: None, fonts: RefCell::default() };
         if doc.read_xref().is_err() {
             doc.rebuild();
         }

@@ -39,6 +39,7 @@ pub use render::Svg;
 pub mod paint {
     pub use crate::canvas::{Canvas, Gradient, Sampler, Shape, Source, Spread, add_mask, intersect, premultiply};
     pub use crate::path::{Path, Point, Transform, point};
+    pub use crate::math::{ceil, floor, round, sqrt};
     pub use crate::raster::{FillRule, Mask, fill};
     pub use crate::stroke::{Stroke, stroke};
     pub use crate::style::{LineCap, LineJoin};

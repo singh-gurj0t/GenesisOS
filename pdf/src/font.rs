@@ -10,10 +10,12 @@
 
 use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
+use core::cell::RefCell;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use genesis_text::outline::Sink;
+use genesis_image::svg::paint::Mask;
+use genesis_text::outline::{Path, Sink};
 use genesis_text::{Coords, Font};
 
 use crate::cff::{self, Cff};
@@ -62,7 +64,17 @@ pub struct PdfFont {
     cid_to_gid: Option<Vec<u16>>,
     /// Drawn with a fallback: each code's character.
     fallback_chars: Option<BTreeMap<u32, char>>,
+    /// Glyph outlines already read, by glyph.
+    outlines: RefCell<BTreeMap<u16, Rc<Path>>>,
+    /// Glyphs already drawn: by glyph, transform and quarter-pixel
+    /// position, their coverage and where it sits from the glyph's pixel.
+    pub(crate) masks: RefCell<BTreeMap<MaskKey, Option<GlyphMask>>>,
 }
+
+/// A glyph, the linear part of its transform to the canvas (as bits), and
+/// its position's fraction of a pixel in quarters.
+pub(crate) type MaskKey = (u16, [u32; 4], u8, u8);
+pub(crate) type GlyphMask = (Rc<Mask>, i32, i32);
 
 /// The character an Adobe Glyph List name stands for (uniXXXX and uXXXX
 /// included).
@@ -390,6 +402,8 @@ impl PdfFont {
             default_width: 1000.0,
             cid_to_gid: None,
             fallback_chars: fallback.then_some(fallback_chars),
+            outlines: RefCell::default(),
+            masks: RefCell::default(),
         }
     }
 
@@ -465,7 +479,23 @@ impl PdfFont {
             default_width,
             cid_to_gid,
             fallback_chars,
+            outlines: RefCell::default(),
+            masks: RefCell::default(),
         }
+    }
+
+    /// A glyph's outline (1/64ths of a font unit), read from the program
+    /// the first time and kept: a page shows the same glyphs many times.
+    pub fn outline(&self, glyph: u16) -> Option<Rc<Path>> {
+        let program = self.program.as_ref()?;
+        if let Some(path) = self.outlines.borrow().get(&glyph) {
+            return Some(path.clone());
+        }
+        let mut path = Path::default();
+        program.outline(glyph, &self.coords, &mut path);
+        let path = Rc::new(path);
+        self.outlines.borrow_mut().insert(glyph, path.clone());
+        Some(path)
     }
 
     /// What draws this font's glyphs (for diagnostics).

@@ -50,8 +50,10 @@ fn main() {
                     }
                 }
             }
+            let loading = std::time::Instant::now();
             let drawn_by = genesis_pdf::font::PdfFont::load(&doc, dict, &Fallbacks::default()).drawn_by();
-            println!("/{}: {subtype} {base}: {program}, drawn by {drawn_by}", String::from_utf8_lossy(name));
+            let took = loading.elapsed().as_secs_f64() * 1000.0;
+            println!("/{}: {subtype} {base}: {program}, drawn by {drawn_by} (loaded in {took:.2} ms)", String::from_utf8_lossy(name));
         }
         return;
     }
@@ -72,7 +74,7 @@ fn main() {
     let fallbacks = Fallbacks { sans: load("NotoSans.ttf"), italic: load("NotoSans-Italic.ttf"), mono: load("NotoSansMono.ttf") };
     let started = std::time::Instant::now();
     let (pixels, height) = render(&doc, page - 1, width, &fallbacks);
-    println!("page {page}: {width} x {height}, drawn in {} ms", started.elapsed().as_millis());
+    println!("page {page}: {width} x {height}, drawn in {:.2} ms", started.elapsed().as_secs_f64() * 1000.0);
     let mut out = format!("P6\n{width} {height}\n255\n").into_bytes();
     for p in pixels {
         out.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]);
