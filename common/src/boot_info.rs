@@ -7,8 +7,17 @@ pub const MAX_MEMORY_REGIONS: usize = 512;
 pub const MAX_MODULES: usize = 64;
 pub const MODULE_NAME_LEN: usize = 32;
 
+/// The first word of a `BootInfo`. Bootloaders before it (part 40 and
+/// earlier) began with the framebuffer and had room for 16 programs, so
+/// a kernel can tell which layout it was handed, and read either (see
+/// `legacy`): an old bootloader left on some boot drive can still start
+/// a newer kernel.
+pub const BOOT_INFO_MAGIC: u64 = u64::from_le_bytes(*b"GenBoot2");
+
 #[repr(C)]
 pub struct BootInfo {
+    /// `BOOT_INFO_MAGIC`.
+    pub magic: u64,
     pub framebuffer: Framebuffer,
     pub memory_regions: [MemoryRegion; MAX_MEMORY_REGIONS],
     pub memory_region_count: usize,
@@ -37,6 +46,28 @@ pub enum FileCheck {
     /// Something didn't match, and Secure Boot was off, so it started
     /// anyway (with Secure Boot on, it wouldn't have).
     Mismatched = 2,
+}
+
+/// The layout bootloaders used before `BOOT_INFO_MAGIC` (up to part 40):
+/// the same fields in the same order, without the magic word, and with
+/// room for 16 programs.
+pub mod legacy {
+    use super::{FileCheck, Framebuffer, MAX_MEMORY_REGIONS, MemoryRegion, Module};
+
+    pub const MAX_MODULES: usize = 16;
+
+    #[repr(C)]
+    pub struct BootInfo {
+        pub framebuffer: Framebuffer,
+        pub memory_regions: [MemoryRegion; MAX_MEMORY_REGIONS],
+        pub memory_region_count: usize,
+        pub modules: [Module; MAX_MODULES],
+        pub module_count: usize,
+        pub rsdp: u64,
+        pub secure_boot: bool,
+        pub files: FileCheck,
+        pub programs_skipped: usize,
+    }
 }
 
 impl BootInfo {
