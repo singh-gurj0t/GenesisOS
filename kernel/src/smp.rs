@@ -406,3 +406,49 @@ global_asm!(
     entry = const ENTRY,
     options(att_syntax),
 );
+
+/// What `on_every_core` asked every other core to run, and how many
+/// haven't yet.
+static EVERY_FUNCTION: AtomicUsize = AtomicUsize::new(0);
+static EVERY_WAITING: AtomicUsize = AtomicUsize::new(0);
+static EVERY_LOCK: crate::sync::Mutex<()> = crate::sync::Mutex::new(());
+
+/// Runs `f` on every core that's online, this one too (with interrupts
+/// off), and returns once all have: for what each core keeps for itself,
+/// such as its model-specific registers. `f` mustn't lock or allocate (it
+/// runs in an interrupt). Must be called with interrupts on and no locks
+/// held, so the other cores can be waited for; one caller at a time, each
+/// spinning with interrupts on for its turn, as `memory::flush_everywhere`
+/// does, so two callers (or a flush) can't wait for each other. A core
+/// asleep in MWAIT wakes for it and goes back to sleep.
+pub fn on_every_core(f: fn()) {
+    let others = cpus().filter(|cpu| cpu.online.load(Relaxed)).count().saturating_sub(1);
+    let _only_one_at_a_time = loop {
+        match EVERY_LOCK.try_lock() {
+            Some(guard) => break guard,
+            None => core::hint::spin_loop(),
+        }
+    };
+    EVERY_FUNCTION.store(f as usize, SeqCst);
+    if others > 0 {
+        EVERY_WAITING.store(others, SeqCst);
+        apic::interrupt_others(interrupts::EVERY_CORE_VECTOR);
+    }
+    cpu::without_interrupts(f);
+    while EVERY_WAITING.load(SeqCst) != 0 {
+        core::hint::spin_loop();
+    }
+}
+
+/// Called on each other core by `on_every_core`'s interrupt.
+pub fn every_core_requested() {
+    let address = EVERY_FUNCTION.load(SeqCst);
+    if address != 0 {
+        // (Only ever a `fn()` stored by `on_every_core`.)
+        let f: fn() = unsafe { core::mem::transmute::<usize, fn()>(address) };
+        f();
+    }
+    // (Never below 0: a core that came online after the caller counted
+    // them mustn't leave it waiting for ever.)
+    let _ = EVERY_WAITING.try_update(SeqCst, SeqCst, |n| n.checked_sub(1));
+}

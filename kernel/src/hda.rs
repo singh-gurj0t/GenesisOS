@@ -53,6 +53,7 @@ const GET_CONNECTIONS: u32 = 0xF02;
 const GET_CONFIG: u32 = 0xF1C;
 const SET_CONNECTION: u32 = 0x701;
 const SET_POWER: u32 = 0x705;
+const GET_POWER: u32 = 0xF05;
 const SET_STREAM: u32 = 0x706;
 const SET_PIN_CONTROL: u32 = 0x707;
 const SET_EAPD: u32 = 0x70C;
@@ -89,6 +90,8 @@ const FUNCTION_TYPE: u32 = 0x05;
 const WIDGET_CAPS: u32 = 0x09;
 const PIN_CAPS: u32 = 0x0C;
 const CONNECTION_LENGTH: u32 = 0x0E;
+/// The power states a node supports; bit 31 is EPSS (it reaches them fast).
+const POWER_STATES: u32 = 0x0F;
 const OUT_AMP_CAPS: u32 = 0x12;
 
 const OUTPUT: u32 = 0;
@@ -130,6 +133,13 @@ pub struct Hda {
     pub vendor: u16,
     /// The mute key's light, if this laptop's is the codec's to set.
     mute_light: Option<MuteLight>,
+    /// The codec playing and its audio function group, and every verb
+    /// that set its path up (codec, node, verb), to send again when it
+    /// comes back from D3 (see `codec_to_d0`).
+    afg: Option<(u8, u8)>,
+    path: Vec<(u8, u8, u32)>,
+    /// What the mute key's light was last set to, to set again after D3.
+    muted: Option<bool>,
 }
 
 fn read8(address: u64) -> u8 {
@@ -217,6 +227,9 @@ impl Hda {
             description: String::new(),
             vendor: controller.vendor,
             mute_light: None,
+            afg: None,
+            path: Vec::new(),
+            muted: None,
         };
         hda.start_rings();
         let playing = (0..15u8).filter(|bit| codecs & (1 << bit) != 0).find(|&codec| hda.setup_codec(codec, analog_only).is_some());
@@ -327,12 +340,67 @@ impl Hda {
     /// Linux's `alc_update_coef_idx` does.
     pub fn show_muted(&mut self, muted: bool) {
         let Some(light) = self.mute_light else { return };
+        self.muted = Some(muted);
         let (codec, node) = (light.codec, REALTEK_COEF_NODE);
         self.verb16(codec, node, SET_COEF_INDEX, light.index as u32);
         let Some(value) = self.verb(codec, node, GET_PROC_COEF, 0) else { return };
         let value = (value & !(light.mask as u32)) | if muted { light.on } else { light.off } as u32;
         self.verb16(codec, node, SET_COEF_INDEX, light.index as u32);
         self.verb16(codec, node, SET_PROC_COEF, value);
+    }
+
+    /// A verb that sets the path up: sent, and kept to send again.
+    fn path_verb(&mut self, codec: u8, node: u8, verb: u32) -> Option<u32> {
+        self.path.push((codec, node, verb));
+        self.command(codec, node, verb)
+    }
+
+    /// Puts the codec into D3 (asleep) while nothing plays, as Linux's
+    /// `hda_set_power_state` does: its pins' outputs and external amps
+    /// (EAPD) off first, then the wait Linux gives against a click (10 ms
+    /// on a codec with EPSS, else 100 ms), then its audio function group,
+    /// whose widgets follow it. The controller stays on. For the mixer
+    /// thread, once it has stopped its stream; it takes 10-100 ms.
+    pub fn codec_to_d3(&mut self) {
+        let Some((codec, afg)) = self.afg else { return };
+        let pins: Vec<(u8, u8, u32)> = self.path.iter().copied().filter(|&(_, _, verb)| verb >> 8 == SET_PIN_CONTROL || verb >> 8 == SET_EAPD).collect();
+        for (codec, node, verb) in pins {
+            self.command(codec, node, verb & !0xFF);
+        }
+        let fast = self.parameter(codec, afg, POWER_STATES) & (1 << 31) != 0;
+        scheduler::sleep(if fast { 10 } else { 100 });
+        self.verb(codec, afg, SET_POWER, 3);
+    }
+
+    /// Brings the codec back to D0 and waits until it says it's there (it
+    /// reports its actual state in bits 4-7 of GET_POWER), at most 500 ms,
+    /// then sends every verb of its path again (a codec may forget its
+    /// settings in D3, as Linux's resume assumes). Returns how many
+    /// milliseconds that took: the first sound waits that long (a few ms
+    /// on most codecs). For the mixer thread, before it restarts its
+    /// stream.
+    pub fn codec_to_d0(&mut self) -> u64 {
+        let Some((codec, afg)) = self.afg else { return 0 };
+        let started = crate::interrupts::ticks();
+        self.verb(codec, afg, SET_POWER, 0);
+        for _ in 0..500 {
+            match self.verb(codec, afg, GET_POWER, 0) {
+                Some(state) if (state >> 4) & 0xF == 0 => break,
+                // (Bit 8: it couldn't. Linux asks again.)
+                Some(state) if state & (1 << 8) != 0 => {
+                    self.verb(codec, afg, SET_POWER, 0);
+                }
+                _ => {}
+            }
+            scheduler::sleep(1);
+        }
+        for (codec, node, verb) in self.path.clone() {
+            self.command(codec, node, verb);
+        }
+        if let Some(muted) = self.muted {
+            self.show_muted(muted);
+        }
+        (crate::interrupts::ticks() - started) * 1000 / crate::interrupts::TIMER_HZ
     }
 
     fn parameter(&mut self, codec: u8, node: u8, parameter: u32) -> u32 {
@@ -379,6 +447,7 @@ impl Hda {
 
         let afg = self.sub_nodes(codec, 0).find(|&node| self.parameter(codec, node, FUNCTION_TYPE) & 0xFF == 1)?;
         self.verb(codec, afg, SET_POWER, 0);
+        self.path.clear();
         let default_amp = self.parameter(codec, afg, OUT_AMP_CAPS);
         let mut widgets = Vec::new();
         for nid in self.sub_nodes(codec, afg) {
@@ -424,31 +493,31 @@ impl Hda {
         for path in &paths {
             for &(nid, index) in path {
                 let Some(widget) = widgets.iter().find(|w| w.nid == nid) else { continue };
-                self.verb(codec, nid, SET_POWER, 0);
+                self.path_verb(codec, nid, SET_POWER << 8);
                 if matches!(widget.kind, PIN | SELECTOR) && widget.connections.len() > 1 {
-                    self.verb(codec, nid, SET_CONNECTION, index as u32);
+                    self.path_verb(codec, nid, SET_CONNECTION << 8 | index as u32);
                 }
                 // Unmute at 0 dB: the output amp, and a mixer's input from
                 // the next widget along.
                 let amp_caps = if widget.caps & (1 << 3) != 0 { self.parameter(codec, nid, OUT_AMP_CAPS) } else { default_amp };
                 let gain = amp_caps & 0x7F;
                 if widget.caps & (1 << 2) != 0 {
-                    self.verb16(codec, nid, SET_AMP, 0xB000 | gain);
+                    self.path_verb(codec, nid, SET_AMP << 16 | 0xB000 | gain);
                 }
                 if widget.kind == MIXER && widget.caps & (1 << 1) != 0 {
-                    self.verb16(codec, nid, SET_AMP, 0x7000 | (index as u32) << 8 | gain);
+                    self.path_verb(codec, nid, SET_AMP << 16 | 0x7000 | (index as u32) << 8 | gain);
                 }
                 match widget.kind {
                     PIN => {
                         let headphones = device(widget) == 2 && widget.pin_caps & (1 << 3) != 0;
-                        self.verb(codec, nid, SET_PIN_CONTROL, if headphones { 0xC0 } else { 0x40 });
+                        self.path_verb(codec, nid, SET_PIN_CONTROL << 8 | if headphones { 0xC0 } else { 0x40 });
                         if widget.pin_caps & (1 << 16) != 0 {
-                            self.verb(codec, nid, SET_EAPD, 0x02);
+                            self.path_verb(codec, nid, SET_EAPD << 8 | 0x02);
                         }
                     }
                     OUTPUT => {
-                        self.verb(codec, nid, SET_STREAM, STREAM_TAG << 4);
-                        self.verb16(codec, nid, SET_FORMAT, FORMAT as u32);
+                        self.path_verb(codec, nid, SET_STREAM << 8 | STREAM_TAG << 4);
+                        self.path_verb(codec, nid, SET_FORMAT << 16 | FORMAT as u32);
                     }
                     _ => {}
                 }
@@ -456,6 +525,7 @@ impl Hda {
         }
         used.dedup();
         self.description = format!("codec {:04x}:{:04x}, playing through the {}", vendor >> 16, vendor & 0xFFFF, used.join(" and "));
+        self.afg = Some((codec, afg));
         Some(())
     }
 

@@ -838,6 +838,8 @@ fn run(_: usize) {
         if round % BATTERY_EVERY == 0 {
             laptop.read_battery();
         }
+        // What the processor is asked for, on every core, if it changed.
+        crate::energy::apply_processor_policy();
     }
 }
 

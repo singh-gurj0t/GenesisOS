@@ -11,8 +11,8 @@
 //! `cpu::try_read_msr`, so a processor without one (or a virtual machine)
 //! just doesn't show it. The energy counters are 32 bits and wrap (at
 //! 10 W, every few hours), so only differences over a short time are
-//! shown. A core's counters are its own: the ones shown are the core
-//! `power` ran on.
+//! shown. A core's counters are its own, so each core reads its own
+//! (`smp::on_every_core`); the two threads of one P-core share theirs.
 
 use alloc::format;
 use alloc::string::String;
@@ -20,7 +20,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
 
 use crate::sync::Mutex;
-use crate::{cpu, laptop, pci, scheduler};
+use crate::{cpu, laptop, pci, scheduler, smp};
 
 const RAPL_UNIT: u32 = 0x606;
 const ENERGY: [(&str, u32); 4] = [("package", 0x611), ("cores", 0x639), ("graphics", 0x641), ("platform", 0x64D)];
@@ -33,18 +33,35 @@ pub struct Sample {
     cycles: u64,
     energy: [Option<u64>; 4],
     package: [Option<u64>; 5],
-    core: [Option<u64>; 3],
-    core_index: usize,
+    /// Each core's C1, C6 and C7 counters (`NOT_READ` for one it hasn't,
+    /// or a core that isn't on).
+    cores: [[u64; 3]; CORES],
 }
 
-/// Reads every counter now (the core ones on the core this runs on).
+const NOT_READ: u64 = u64::MAX;
+/// What each core last read of its own idle counters.
+static CORE_COUNTERS: [[AtomicU64; 3]; CORES] = [const { [const { AtomicU64::new(NOT_READ) }; 3] }; CORES];
+
+/// Run on every core: reads its idle counters. (No lock, no allocation.)
+fn read_core_counters() {
+    let core = scheduler::core();
+    if core >= CORES {
+        return;
+    }
+    for (counter, &(_, msr)) in CORE_COUNTERS[core].iter().zip(CORE_STATES.iter()) {
+        counter.store(cpu::try_read_msr(msr).unwrap_or(NOT_READ), Relaxed);
+    }
+}
+
+/// Reads every counter now, each core's on that core. Must be called with
+/// interrupts on and no locks held (see `smp::on_every_core`).
 pub fn sample() -> Sample {
+    smp::on_every_core(read_core_counters);
     cpu::without_interrupts(|| Sample {
         cycles: cpu::cycles(),
         energy: ENERGY.map(|(_, msr)| cpu::try_read_msr(msr)),
         package: PACKAGE_STATES.map(|(_, msr)| cpu::try_read_msr(msr)),
-        core: CORE_STATES.map(|(_, msr)| cpu::try_read_msr(msr)),
-        core_index: scheduler::core(),
+        cores: core::array::from_fn(|core| core::array::from_fn(|state| CORE_COUNTERS[core][state].load(Relaxed))),
     })
 }
 
@@ -95,9 +112,17 @@ pub fn between(before: &Sample, after: &Sample) -> Vec<String> {
     if !package.is_empty() {
         lines.push(format!("  The package idle: {}.", package.join(", ")));
     }
-    let core = states(&CORE_STATES, &before.core, &after.core);
-    if !core.is_empty() && before.core_index == after.core_index {
-        lines.push(format!("  Core {} idle: {}.", after.core_index, core.join(", ")));
+    for core in 0..CORES {
+        let (a, b) = (before.cores[core], after.cores[core]);
+        let parts: Vec<String> = CORE_STATES
+            .iter()
+            .enumerate()
+            .filter(|&(state, _)| a[state] != NOT_READ && b[state] != NOT_READ)
+            .map(|(state, &(name, _))| format!("{name} {}%", percent(b[state].wrapping_sub(a[state]), cycles)))
+            .collect();
+        if !parts.is_empty() {
+            lines.push(format!("  Processor {core}'s core idle: {}.", parts.join(", ")));
+        }
     }
     if lines.len() == 1 {
         lines.push(String::from("  The processor's energy and idle counters can't be read here (not an Intel processor, or a virtual machine)."));
@@ -176,9 +201,11 @@ const BIAS_SAVER: u64 = 15;
 
 /// What's wanted: bits 0-4 the bias plus one (0: the firmware's own), bits
 /// 8-15 the most ratio (0: as the firmware left it). Each change bumps
-/// `WANTED_TIMES`; each core applies it at its next tick.
+/// `WANTED_TIMES`; `apply_processor_policy` has every core apply it.
 static WANTED: AtomicU32 = AtomicU32::new(0);
 static WANTED_TIMES: AtomicU32 = AtomicU32::new(0);
+/// The change every core was last asked to apply.
+static APPLIED_TIMES: AtomicU32 = AtomicU32::new(0);
 const CORES: usize = 64;
 /// Per core: which change it last applied, and its own values before any
 /// (bit 63 set once kept).
@@ -224,9 +251,20 @@ pub fn processor_line() -> String {
     format!("{saver}Processor: energy-performance bias {bias}; speed {ratio}; Speed Shift off.")
 }
 
-/// Run on each core (its timer tick): applies what `processor_policy`
-/// asked for, if it changed since this core last did. Cheap otherwise.
-pub fn processor_on_this_core() {
+/// Has every core apply what `processor_policy` asked for, if it changed:
+/// from the laptop thread's loop, which holds no lock (as
+/// `smp::on_every_core` needs), so at most 50 ms after it's decided. (It's
+/// decided where locks may be held, such as the desktop's settings.)
+pub fn apply_processor_policy() {
+    let times = WANTED_TIMES.load(SeqCst);
+    if APPLIED_TIMES.swap(times, SeqCst) != times {
+        smp::on_every_core(processor_on_this_core);
+    }
+}
+
+/// Run on every core: applies what `processor_policy` asked for, if this
+/// core hasn't yet. (No lock, no allocation.)
+fn processor_on_this_core() {
     let times = WANTED_TIMES.load(Relaxed);
     let core = scheduler::core();
     if core >= CORES || APPLIED[core].load(Relaxed) == times {
@@ -262,6 +300,8 @@ pub fn processor_on_this_core() {
 pub fn power_source_changed() {
     update_saver();
     processor_policy(on_battery(), saver_active());
+    // (Wi-Fi, if it's on: its card dozes on battery.)
+    crate::wifi::request(crate::wifi::Request::PowerSave(on_battery()));
 }
 
 /// The battery saver: on battery, by hand or below a level (Settings,

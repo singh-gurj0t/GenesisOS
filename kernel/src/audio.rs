@@ -45,8 +45,10 @@ struct Mixer {
     /// it can be told how much of what it queued is still to be heard.
     played: u64,
     written: u64,
-    /// The card's stopped, there being nothing to play.
+    /// The card's stopped, there being nothing to play; and its codec is
+    /// asleep too.
     resting: bool,
+    codec_asleep: bool,
 }
 
 /// One program's sound (or the system's, owner 0): samples still to mix,
@@ -70,6 +72,9 @@ static BELL: Bell = Bell::new();
 /// it's stopped, until there's sound again. (A running card keeps the
 /// processor and memory from resting.)
 const SILENT_MS: u64 = 2000;
+/// And after how long its codec (the chip with the amplifiers) goes to
+/// sleep too: waking it holds the next sound up for a few milliseconds.
+const CODEC_SILENT_MS: u64 = 5000;
 /// Whether the mute key's light was last set to muted (1) or not (0); 2
 /// before it's been set.
 static LIGHT_SHOWS: AtomicU8 = AtomicU8::new(2);
@@ -101,7 +106,7 @@ pub fn init(devices: &[pci::Device]) -> Option<&'static str> {
         _ => "",
     };
     DESCRIPTION.call_once(|| format!("{maker} HD Audio, {}", hda.description).trim_start().into());
-    MIXER.call_once(|| Mutex::new(Mixer { hda, write: 0, last_position: 0, biggest_step: 0, played: 0, written: 0, resting: false }));
+    MIXER.call_once(|| Mutex::new(Mixer { hda, write: 0, last_position: 0, biggest_step: 0, played: 0, written: 0, resting: false, codec_asleep: false }));
     let thread = scheduler::spawn("audio", run, 0)?;
     scheduler::detach(thread);
     DESCRIPTION.get().map(String::as_str)
@@ -209,25 +214,32 @@ fn run(_: usize) {
     loop {
         BELL.answer();
         let now = interrupts::ticks();
+        // Muted is the volume at 0: the mute key's light follows it. (It's
+        // the codec's: that has to be awake.)
+        let muted = VOLUME.load(Relaxed) == 0;
+        let light = LIGHT_SHOWS.swap(muted as u8, Relaxed) != muted as u8;
         let silent = !playing();
-        if !silent {
+        if !silent || light {
             last_sound = now;
         }
-        let rest = silent && now - last_sound >= SILENT_MS * interrupts::TIMER_HZ / 1000;
+        let silent_ms = (now - last_sound) * 1000 / interrupts::TIMER_HZ;
+        let rest = silent && silent_ms >= SILENT_MS;
         if let Some(mixer) = MIXER.get() {
             let mut mixer = mixer.lock();
-            // Muted is the volume at 0: the mute key's light follows it.
-            let muted = VOLUME.load(Relaxed) == 0;
-            if LIGHT_SHOWS.swap(muted as u8, Relaxed) != muted as u8 {
-                mixer.hda.show_muted(muted);
-            }
             match (rest, mixer.resting) {
                 (true, false) => {
                     mixer.hda.stop_stream();
                     mixer.resting = true;
                 }
+                (true, true) if silent_ms >= CODEC_SILENT_MS && !mixer.codec_asleep => {
+                    mixer.hda.codec_to_d3();
+                    mixer.codec_asleep = true;
+                }
                 (false, true) => mixer.start_again(),
                 _ => {}
+            }
+            if light {
+                mixer.hda.show_muted(muted);
             }
             if !rest {
                 fill(&mut mixer);
@@ -247,6 +259,9 @@ impl Mixer {
     /// running, there's a little silence ahead of the new sound, which gives
     /// its program that long to queue more than the first piece of it.
     fn start_again(&mut self) {
+        if core::mem::take(&mut self.codec_asleep) {
+            self.hda.codec_to_d0();
+        }
         self.hda.restart_stream();
         let silence = lead(self.biggest_step);
         (self.write, self.last_position, self.written) = (silence, 0, self.played + silence as u64);

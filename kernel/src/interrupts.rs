@@ -33,6 +33,8 @@ pub const WAKE_VECTOR: u8 = 0xFC;
 /// The thread a core runs was sent a signal, or is to end: it sees to it
 /// now, though it may make no system call for a long time.
 pub const NUDGE_VECTOR: u8 = 0xFB;
+/// Runs a function on every core (`smp::on_every_core`).
+pub const EVERY_CORE_VECTOR: u8 = 37;
 
 const NON_MASKABLE: u64 = 2;
 const BREAKPOINT: u64 = 3;
@@ -49,6 +51,7 @@ const USB: u64 = USB_VECTOR as u64;
 const FLUSH: u64 = FLUSH_VECTOR as u64;
 const WAKE: u64 = WAKE_VECTOR as u64;
 const NUDGE: u64 = NUDGE_VECTOR as u64;
+const EVERY_CORE: u64 = EVERY_CORE_VECTOR as u64;
 
 const EXCEPTION_NAMES: [&str; 22] = [
     "Divide Error",
@@ -268,14 +271,15 @@ extern "sysv64" fn dispatch(frame: &mut InterruptFrame) {
             // be the first.)
             crate::linux::ring_alarms(now);
             scheduler::tick(now, frame.cs & 3 == 3);
-            // (The processor's power preference, if it changed: see
-            // `energy`. One comparison otherwise.)
-            crate::energy::processor_on_this_core();
             scheduler::on_interrupt_exit();
             stop_if_ended(frame);
         }
         FLUSH => {
             memory::flush_requested();
+            apic::end_of_interrupt();
+        }
+        EVERY_CORE => {
+            smp::every_core_requested();
             apic::end_of_interrupt();
         }
         WAKE => {

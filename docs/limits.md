@@ -51,10 +51,8 @@ picture.
   energy-performance bias, not Speed Shift), the second graphics chip can
   be turned off, and the battery saver (Settings, Power) dims the screen
   sooner, turns it off when idle, holds the processor below turbo and
-  skips animations. Not yet: the sound card and codec
-  stay on when silent, PCI Express link power saving is left as the
-  firmware set it (the Victus's FADT says the system mustn't change it),
-  and a core's idle counters are read only on the core `power` runs on.
+  skips animations. PCI Express link power saving is left as the
+  firmware set it (the Victus's FADT says the system mustn't change it).
 - **Sound is output only**, with no microphone (laptops' microphones need
   Intel's DSP firmware) and no headphone-jack switching: speakers and
   headphones play together.

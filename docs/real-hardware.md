@@ -368,7 +368,9 @@ Do it on battery, with the lid open, Wi-Fi joined, the brightness at
 about half, and nothing else running; let it sit for two minutes first.
 
 1. `power 60`. Write down the battery line (watts, time left), the
-   package's power and its idle states (PC2 to PC10), and the devices:
+   package's power and its idle states (PC2 to PC10), each processor's
+   core idle states (C1, C6, C7: an idle core should be mostly in C7, and
+   the package then reaches PC8 or PC10), and the devices:
    the NVIDIA chip (01:00.0) should say D0, and the NVMe drive whether it
    takes APST ("as deep as PS4, after 2000 ms", say).
 2. `power gpu off`. It should say "powered off (D3cold)" with each step
@@ -381,7 +383,8 @@ about half, and nothing else running; let it sit for two minutes first.
    01:00.0 should answer (D0) in `power`.
 3. `wifi`: its log should say "Power saving: on battery, it dozes between
    beacons when idle". Open a web page to check Wi-Fi still works. Plug
-   the charger in: within a few seconds "on the charger, it stays awake".
+   the charger in: within a few seconds (when the battery's next read)
+   "on the charger, it stays awake".
 4. Unplug again. `power` should say "energy-performance bias 8 of 15"
    on battery, and "as the firmware left it" on the charger.
 5. Settings, Power, Battery saver: Always. The island should say

@@ -99,6 +99,9 @@ pub enum Request {
     JoinSaved(Network),
     Leave,
     Off,
+    /// The charger came or went: in a network, the card dozes between
+    /// beacons (on battery) or stays awake (on the charger).
+    PowerSave(bool),
 }
 
 /// What a network's password is kept as in the keychain.
@@ -392,10 +395,6 @@ fn run(_: usize) {
     let mut band_checked = false;
     // Frames to and from this computer so far, and when there were more.
     let (mut traffic, mut traffic_at) = (0, 0);
-    // Whether the card was told to doze (once joined), and when the
-    // battery was last looked at for it.
-    let mut dozing: Option<bool> = None;
-    let mut power_checked = 0;
     loop {
         BELL.answer();
         let mut request = REQUESTS.lock().pop_front();
@@ -463,6 +462,8 @@ fn run(_: usize) {
                         checks_done = 0;
                         traffic_line = None;
                         band_checked = false;
+                        // Once in, it follows the battery.
+                        REQUESTS.lock().push_back(Request::PowerSave(crate::energy::on_battery()));
                     }
                     Err(why) => {
                         *LAST_FAILURE.lock() = Some(format!("Couldn't join {name}: {why}"));
@@ -490,6 +491,15 @@ fn run(_: usize) {
                 set_state(State::Off);
                 RUNNING.store(false, SeqCst);
                 return;
+            }
+            Some(Request::PowerSave(manage)) => {
+                if joined.is_some() {
+                    match running.power_save(manage) {
+                        Ok(()) => log.push(format!("   Power saving: {}.", if manage { "on battery, it dozes between beacons when idle" } else { "on the charger, it stays awake" })),
+                        Err(why) => log.push(format!("   Power saving: {why}.")),
+                    }
+                    keep(&log);
+                }
             }
             Some(Request::JoinSaved(_)) | None => {}
         }
@@ -529,23 +539,6 @@ fn run(_: usize) {
                 REQUESTS.lock().push_front(Request::JoinSaved(now.network.clone()));
                 keep(&log);
             }
-        }
-        // In a network on battery, the card dozes between beacons; on the
-        // charger it stays awake (as Windows does): set once joined, and
-        // again when the charger comes or goes.
-        if joined.is_some() && power_checked + 2_000 <= now_ms() {
-            power_checked = now_ms();
-            let manage = crate::energy::on_battery();
-            if dozing != Some(manage) {
-                dozing = Some(manage);
-                match running.power_save(manage) {
-                    Ok(()) => log.push(format!("   Power saving: {}.", if manage { "on battery, it dozes between beacons when idle" } else { "on the charger, it stays awake" })),
-                    Err(why) => log.push(format!("   Power saving: {why}.")),
-                }
-                keep(&log);
-            }
-        } else if joined.is_none() {
-            dozing = None;
         }
         // In a network: frames both ways, every millisecond or so.
         if let Some(now) = joined.as_mut() {

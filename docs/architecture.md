@@ -134,7 +134,7 @@ Inside `kernel/src/`:
 | `serial.rs` | Serial port, for debug output to the host PC |
 | `cpu.rs` | Wrappers for low-level CPU instructions, and reading a model-specific register that may not be there (`try_read_msr`: the fault is taken and passed over, as Linux's `rdmsr_safe`) |
 | `gdt.rs` | Each core's segment table and task state: kernel segments, user ones where Linux has them (32-bit code, data, 64-bit code), the running thread's own (thread-local) ones, emergency stack |
-| `smp.rs` | Multi-core: each core's own state, and starting the other cores |
+| `smp.rs` | Multi-core: each core's own state, starting the other cores, and running a function on every core (`on_every_core`, for what each keeps for itself, such as its model-specific registers) |
 | `interrupts.rs` | Interrupt table, crash screen, stopping crashed apps |
 | `acpi.rs` | Reads the firmware's ACPI tables to find CPU cores and interrupt controllers, how to turn the PC off, and where its events are (the AML in them runs in `laptop.rs`) |
 | `apic.rs` | The APIC interrupt controllers and their timer |
@@ -144,7 +144,7 @@ Inside `kernel/src/`:
 | `touchpad.rs` | Touchpads on I2C (HID over I2C): finding one (three tries, a stuck bus started again at standard speed), switching it to report fingers, and reading it |
 | `wifi/` | Wi-Fi cards: which one, which firmware it runs, and whether that's on the boot drive (reading its registers only). Turned on, a thread of its own runs the card: `card.rs` starts an AX211 with its firmware and radio settings, sends its firmware commands (reading its error log if it stops) and send queues, sets it up as a station (keeping the country's rules the firmware gives) and scans the channels they allow; `card/join.rs` joins a network (the channel and its width, the router as a station, authentication, association, WPA2's keys), moves frames between the card and the network stack, leaves when the router announces a channel switch, and leaves; `mod.rs` picks a network's router (5 GHz when it's heard well) and steps down when one refuses. Starting, scanning and joining on 2.4 GHz work on the Victus; 5 GHz and wider channels are waiting to be tried there; `memtest` checks its memory layout |
 | `laptop.rs` | A laptop's own hardware, through its firmware's AML: loads the tables, turns ACPI mode on, tells the firmware the embedded controller is ready (`_REG`) and runs its start-up as Windows would; then, every 50 ms, runs the `_Qxx` method the embedded controller asks for and acts on what it tells devices (brightness keys, the battery, the charger, the lid), watches the power button, and reads the battery every 15 s; it finds the lid and the low-power S0 idle device, and does the sleeping; and it turns the discrete graphics chip off and on (D3hot, then the root port's `_PS3` and the power resources its `_PR3` lists) |
-| `energy.rs` | Where the power goes, for `power` and the hardware report: the battery's drain in watts and the time it leaves, the processor's energy counters (RAPL: package, cores, graphics, platform) and the time its package (PC2 to PC10) and a core (C1, C6, C7) spent idle, as Linux's `turbostat` reads them on Alder Lake, and each device's power state and PCI Express link power saving (ASPM, which it leaves as the firmware set it where the FADT says so, as on the Victus); and what the processor is asked for: on the charger the firmware's own settings, on battery a bias towards saving power (EPB 8), with the battery saver the most saving one and no turbo (EPB 15, the target ratio its base one), each core applying it at its next tick and every value put back as it was (Speed Shift stays off: once on, it can't be turned off until a restart) |
+| `energy.rs` | Where the power goes, for `power` and the hardware report: the battery's drain in watts and the time it leaves, the processor's energy counters (RAPL: package, cores, graphics, platform) and the time its package (PC2 to PC10) and each core (C1, C6, C7, read on that core) spent idle, as Linux's `turbostat` reads them on Alder Lake, and each device's power state and PCI Express link power saving (ASPM, which it leaves as the firmware set it where the FADT says so, as on the Victus); and what the processor is asked for: on the charger the firmware's own settings, on battery a bias towards saving power (EPB 8), with the battery saver the most saving one and no turbo (EPB 15, the target ratio its base one), applied on every core at once (`smp::on_every_core`) and every value put back as it was (Speed Shift stays off: once on, it can't be turned off until a restart) |
 | `sleep.rs` | Sleeping (suspend-to-idle): what the desktop, the touchpad and `standby` need to know (asleep, asked to sleep, asked to lock), and the LPIT's counters of time spent in the low-power idle states |
 | `ec.rs` | The embedded controller: reading and writing its 256 bytes, and asking what happened, through its two I/O ports |
 | `keychain.rs` | Secrets kept for you (Wi-Fi passwords, paired Bluetooth devices), sealed on the drive with ChaCha20-Poly1305 under a key from your password's PBKDF2, opened at sign-in, sealed again when the password changes |
@@ -178,7 +178,7 @@ Inside `kernel/src/`:
 | `vault.rs` | Encrypted files: the file key (sealed with a key from the password, opened at sign-in), sealing files in pieces of 64 KiB as they're written and opening them a piece at a time as they're read (each piece's nonce says its number and whether it's the last), and sealing the files already there |
 | `crypto.rs` | SHA-256, HMAC and PBKDF2 (from `tls/`, with the processor's SHA instructions if it has them), checked against test vectors at boot |
 | `random.rs` | Random numbers (RDRAND where there is one, mixed with the clock) |
-| `hda.rs` | HD Audio driver: codec commands, finding the output path (to speakers and headphones before HDMI), the playback stream; Intel's own controller first, its "Smart Sound" DSP included |
+| `hda.rs` | HD Audio driver: codec commands, finding the output path (to speakers and headphones before HDMI), the playback stream; Intel's own controller first, its "Smart Sound" DSP included; the codec into D3 while nothing plays and back (`codec_to_d3`, `codec_to_d0`, for the mixer) |
 | `audio.rs` | The mixer: programs' sound queues, volume, the startup chime |
 | `e1000.rs` | Intel e1000 network card driver |
 | `rtl8168.rs` | Realtek RTL8111/8168 network card driver (the wired network in many laptops) |
@@ -403,6 +403,8 @@ So Genesis doesn't look whether there's work: it's told.
   once for all of them.
 - **The sound card stops** 2 seconds after the last sound, and starts again
   with the next. Running, it reads memory all the time, if only silence.
+  Its codec, which drives the speakers, goes to its low-power state (D3) 3
+  seconds later.
 
 `wakeups 10` counts for 10 seconds how often the cores went to sleep and
 which threads ran. See [limits](limits.md#kernel) for what still wakes them
