@@ -135,14 +135,20 @@ pub fn timestamp_hz(ctc_mode: u32, rpm_config0: u32) -> u32 {
 /// doesn't wake.
 pub fn timestamp(hw: &mut impl Hardware) -> Option<u64> {
     forcewake::get_render_and_gt(hw).ok()?;
+    let now = timestamp_awake(hw);
+    forcewake::put_render_and_gt(hw);
+    Some(now)
+}
+
+/// The same, of a chip that's kept awake.
+pub fn timestamp_awake(hw: &mut impl Hardware) -> u64 {
     let (low, high) = (RENDER_BASE + RING_TIMESTAMP, RENDER_BASE + RING_TIMESTAMP_UDW);
     let (before, mut lower, upper) = (hw.read(high), hw.read(low), hw.read(high));
     if upper != before {
         // The lower half ran over between the two.
         lower = hw.read(low);
     }
-    forcewake::put_render_and_gt(hw);
-    Some((upper as u64) << 32 | lower as u64)
+    (upper as u64) << 32 | lower as u64
 }
 
 /// The GT's speed now, in MHz, from GEN12_RPSTAT1 (0 while it sleeps).

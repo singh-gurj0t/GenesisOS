@@ -29,6 +29,11 @@ pub fn pat_of(entry: u64) -> u32 {
     (entry >> 3 & 0b11 | entry >> 5 & 0b100) as u32
 }
 
+/// The page or table an entry points at.
+pub fn address_of(entry: u64) -> u64 {
+    entry & ADDRESS
+}
+
 /// An entry pointing at the next level's table.
 pub fn table_entry(address: u64) -> u64 {
     address & ADDRESS | PRESENT | WRITABLE

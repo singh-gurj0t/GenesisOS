@@ -16,11 +16,17 @@
 //!   commands put in its ring.
 //! - [`blit`]: stage 2, running a ring on the blitter through execlists and
 //!   checking what it drew, with a way out if it doesn't finish.
+//! - [`settings`]: the cache settings and workarounds the chip needs before
+//!   it runs programs' work.
+//! - [`engine`]: running contexts, with batches in them, on the render
+//!   engine and the blitter, and resetting an engine that's stuck.
 //! - [`node`]: the render node, `/dev/dri/renderD128`: the calls a Linux
 //!   program's 3D driver makes, as Linux's i915 answers them.
 //! - [`vm`]: a program's own GPU address space, its buffers bound where it
 //!   asks (the start of letting programs use the GPU, see
 //!   docs/architecture.md).
+//! - [`writes`]: every register the driver writes on a real chip, by which
+//!   command; no others can be.
 //!
 //! Everything touches the chip through [`Hardware`], which the kernel
 //! implements with the real registers and memory, and the tests with a
@@ -34,6 +40,7 @@ extern crate alloc;
 pub mod blit;
 pub mod commands;
 pub mod context;
+pub mod engine;
 pub mod forcewake;
 pub mod ggtt;
 pub mod ids;
@@ -41,8 +48,10 @@ pub mod info;
 pub mod node;
 pub mod ppgtt;
 pub mod regs;
+pub mod settings;
 pub mod sim;
 pub mod vm;
+pub mod writes;
 
 /// What the driver needs from the computer.
 pub trait Hardware {
@@ -79,6 +88,17 @@ pub trait Hardware {
         while self.micros() < until {
             core::hint::spin_loop();
         }
+    }
+
+    /// The same, where others may well run in the meantime.
+    fn rest(&mut self, micros: u64) {
+        self.delay(micros);
+    }
+
+    /// What the last batch did, where the hardware can tell (the simulated
+    /// one can).
+    fn what_ran(&mut self) -> Option<alloc::string::String> {
+        None
     }
 
     /// Waits until `done` says so, reading register `offset`, for up to

@@ -59,7 +59,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("touchpad", "Say how the touchpad was found (or why not)"),
     ("wifi", "Say which Wi-Fi card this PC has; 'wifi start' tries starting its firmware (AX211)"),
     ("bluetooth", "Say which Bluetooth controller this PC has; 'bluetooth start' loads its firmware and reads its version (Intel's, on USB)"),
-    ("gpu", "Say what Intel graphics this PC has, reading its registers; 'gpu blit' tries its blitter (an engine) on a test picture; 'gpu node on' shows Linux programs a simulated one, 'gpu calls' what they asked it"),
+    ("gpu", "Say what Intel graphics this PC has, reading its registers; 'gpu blit' tries its blitter (an engine) on a test picture, 'gpu render' its render engine too; 'gpu node on' shows Linux programs a simulated one, 'gpu calls' what they asked it"),
     ("battery", "Show the battery and charger, and what the firmware's AML did (Fn keys, the power button, the lid, sleeping)"),
     ("standby", "Say how this PC sleeps; 'standby 10' sleeps now for 10 seconds, 'standby now' until the lid opens or the power button's pressed"),
     ("report", "Save the hardware report to the GENESIS drive"),
@@ -475,6 +475,10 @@ fn execute(line: &str, cwd: &mut String) {
         "gpu" if rest.trim() == "blit" => {
             println!("Giving the GPU's blitter its first job (a fraction of a second; at most a second if it doesn't answer)...");
             crate::gpu::blit().iter().for_each(|line| println!("  {line}"));
+        }
+        "gpu" if rest.trim() == "render" => {
+            println!("Trying the GPU's render engine and blitter...");
+            crate::gpu::render().iter().for_each(|line| println!("  {line}"));
         }
         "gpu" if rest.trim().starts_with("node") => match rest.trim()[4..].trim() {
             "" => crate::linux::show_gpu(None).iter().for_each(|line| println!("  {line}")),

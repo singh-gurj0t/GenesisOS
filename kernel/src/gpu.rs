@@ -6,8 +6,8 @@
 //!
 //! It stays out of the way: at boot Genesis only reads the chip's PCI
 //! configuration (for the hardware report). Its registers are read when
-//! `gpu` is typed, and only `gpu blit` gives its blitter work. The NVIDIA
-//! card some laptops also have is never touched.
+//! `gpu` is typed, and only `gpu blit` and `gpu render` give its engines
+//! work. The NVIDIA card some laptops also have is never touched.
 
 use alloc::format;
 use alloc::string::String;
@@ -15,10 +15,11 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::arch::asm;
 
-use genesis_gpu::{Hardware, blit, ggtt, ids, info, regs};
+use genesis_gpu::writes::{self, Command};
+use genesis_gpu::{Hardware, blit, engine, ggtt, ids, info, regs};
 
 use crate::sync::Mutex;
-use crate::{console, cpu, memory, pci};
+use crate::{console, cpu, memory, pci, scheduler};
 
 /// How much of BAR0 holds the registers used (the rest of its first half
 /// is unused).
@@ -26,8 +27,9 @@ const REGISTERS: u64 = 2 << 20;
 /// The GGTT's entries: the second half of BAR0.
 const GGTT_ENTRIES: u64 = 8 << 20;
 
-/// What `gpu` and `gpu blit` found last, for the hardware report.
-static LAST: Mutex<(Vec<String>, Vec<String>)> = Mutex::new((Vec::new(), Vec::new()));
+/// What `gpu`, `gpu blit` and `gpu render` found last, for the hardware
+/// report.
+static LAST: Mutex<[Vec<String>; 3]> = Mutex::new([const { Vec::new() }; 3]);
 /// The pages the blitter was given, kept until restart.
 static SETUP: Mutex<Option<blit::Setup>> = Mutex::new(None);
 /// One user of the chip at a time.
@@ -55,13 +57,24 @@ fn pci_facts(device: &pci::Device) -> info::Pci {
 /// reaches.
 struct Chip {
     registers: u64,
+    /// What it's for, which says what may be written.
+    command: Command,
+    /// The registers that weren't written, as they aren't that command's.
+    refused: Vec<u32>,
 }
 
 impl Chip {
-    fn map(bar0: u64) -> Option<Chip> {
+    fn map(bar0: u64, command: Command) -> Option<Chip> {
         let registers = memory::map_device_memory(bar0, REGISTERS)?;
         memory::map_device_memory(bar0 + ggtt::ENTRIES_IN_BAR0, GGTT_ENTRIES)?;
-        Some(Chip { registers })
+        Some(Chip { registers, command, refused: Vec::new() })
+    }
+
+    /// A line for each register that wasn't written: a mistake of this
+    /// driver's, caught.
+    fn refusals(&self) -> Vec<String> {
+        let line = |register: &u32| format!("Genesis's own mistake: register {register:#x} isn't one this command writes, so it wasn't written");
+        self.refused.iter().map(line).collect()
     }
 }
 
@@ -72,7 +85,12 @@ impl Hardware for Chip {
     }
 
     fn write(&mut self, offset: u32, value: u32) {
-        debug_assert!((offset as u64) < REGISTERS);
+        if !writes::allowed(self.command, offset) {
+            if !self.refused.contains(&offset) {
+                self.refused.push(offset);
+            }
+            return;
+        }
         unsafe { ((self.registers + offset as u64) as *mut u32).write_volatile(value) }
     }
 
@@ -116,6 +134,13 @@ impl Hardware for Chip {
         }
         unsafe { asm!("mfence", options(nostack, preserves_flags)) };
     }
+
+    fn rest(&mut self, micros: u64) {
+        match micros / 1000 {
+            0 => self.delay(micros),
+            millis => scheduler::sleep(millis),
+        }
+    }
 }
 
 /// The chip and what its PCI ID says, or why there's nothing to do.
@@ -145,22 +170,21 @@ pub fn describe() -> Vec<String> {
     };
     let mut lines = info::identity(&pci_facts(&device), &platform);
     let last = LAST.lock();
-    if last.0.is_empty() {
+    if last[0].is_empty() {
         lines.push(String::from("Its registers haven't been read: type 'gpu' (and 'report' to save this again)."));
     }
-    lines.extend(last.0.iter().cloned());
-    lines.extend(last.1.iter().cloned());
+    lines.extend(last.iter().flatten().cloned());
     lines
 }
 
 /// The chip's registers, mapped, after checking the firmware left them
 /// switched on.
-fn open(facts: &info::Pci, lines: &mut Vec<String>) -> Option<Chip> {
+fn open(facts: &info::Pci, command: Command, lines: &mut Vec<String>) -> Option<Chip> {
     if !facts.decodes_memory() || facts.bar0 == 0 {
         lines.push(String::from("Its registers are switched off (memory decoding is off, or BAR0 has no address): not touching it."));
         return None;
     }
-    let chip = Chip::map(facts.bar0);
+    let chip = Chip::map(facts.bar0, command);
     if chip.is_none() {
         lines.push(String::from("Couldn't map its registers."));
     }
@@ -176,15 +200,16 @@ pub fn probe() -> Vec<String> {
     let _only = CHIP.lock();
     let facts = pci_facts(&device);
     let mut lines = info::identity(&facts, &platform);
-    let Some(mut hw) = open(&facts, &mut lines) else { return lines };
+    let Some(mut hw) = open(&facts, Command::Read, &mut lines) else { return lines };
     let screen = console::screen_memory().map(|(address, width, height, stride)| info::Screen {
         address,
         width: width as u32,
         height: height as u32,
         pitch: stride as u32 * 4,
     });
-    let found = info::read(&mut hw, &facts, &platform, screen);
-    LAST.lock().0 = found.clone();
+    let mut found = info::read(&mut hw, &facts, &platform, screen);
+    found.extend(hw.refusals());
+    LAST.lock()[0] = found.clone();
     lines.extend(found);
     lines
 }
@@ -198,21 +223,51 @@ pub fn blit() -> Vec<String> {
     let _only = CHIP.lock();
     let facts = pci_facts(&device);
     let mut lines = vec![format!("{}'s graphics: trying its blitter with a 64 x 64 test picture.", platform.name)];
-    let Some(mut hw) = open(&facts, &mut lines) else { return lines };
+    let Some(mut hw) = open(&facts, Command::Blit, &mut lines) else { return lines };
+    let_it_reach_memory(&device, &facts, &mut lines);
+    let mut setup = SETUP.lock();
+    let outcome = blit::run(&mut hw, room(&facts), *setup);
+    *setup = outcome.setup;
+    lines.extend(outcome.lines);
+    lines.extend(hw.refusals());
+    lines.push(String::from(if outcome.drew { "The blitter works." } else { "The blitter test failed: the lines above say how far it got." }));
+    LAST.lock()[1] = lines.clone();
+    lines
+}
+
+/// The GPU reads and writes memory itself, so it needs this, as i915 sets
+/// it.
+fn let_it_reach_memory(device: &pci::Device, facts: &info::Pci, lines: &mut Vec<String>) {
     if !facts.bus_master() {
-        // The GPU reads and writes memory itself, so it needs this, as
-        // i915 sets it.
         device.enable_memory_and_dma();
         lines.push(String::from("Turned its bus mastering on (the firmware had left it off)."));
     }
-    // Above the aperture (256 MiB on most) and stolen memory.
+}
+
+/// Where in the GGTT the driver's own pages may go: above the aperture
+/// (256 MiB on most) and stolen memory.
+fn room(facts: &info::Pci) -> ggtt::Room {
     let size = ggtt::size(facts.gmch_control);
     let from = (512u64 << 20).min(size / 2).max(ggtt::stolen_size(facts.gmch_control));
-    let mut setup = SETUP.lock();
-    let outcome = blit::run(&mut hw, blit::Room { from, size }, *setup);
-    *setup = outcome.setup;
-    lines.extend(outcome.lines);
-    lines.push(String::from(if outcome.drew { "The blitter works." } else { "The blitter test failed: the lines above say how far it got." }));
-    LAST.lock().1 = lines.clone();
+    ggtt::Room { from, size }
+}
+
+/// `gpu render`: the render engine and the blitter, set up as they'd run
+/// programs' work, each with a small batch, one that never ends (which it
+/// has to be reset out of), and the small one again.
+pub fn render() -> Vec<String> {
+    let (device, platform) = match chip() {
+        Ok(found) => found,
+        Err(why) => return vec![why],
+    };
+    let _only = CHIP.lock();
+    let facts = pci_facts(&device);
+    let mut lines = vec![format!("{}'s graphics: trying its render engine and its blitter.", platform.name)];
+    let Some(mut hw) = open(&facts, Command::Engines, &mut lines) else { return lines };
+    let_it_reach_memory(&device, &facts, &mut lines);
+    let good = engine::try_out(&mut hw, room(&facts), &mut lines);
+    lines.extend(hw.refusals());
+    lines.push(String::from(if good { "Both engines work, and come back from work that never ends." } else { "The test failed: the lines above say how far it got." }));
+    LAST.lock()[2] = lines.clone();
     lines
 }

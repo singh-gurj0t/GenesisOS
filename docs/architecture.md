@@ -42,7 +42,7 @@ What each folder holds. Most of them are also tested on the build machine
 | `wifi/` | Wi-Fi's hardware-free half | [Networking](networking.md#how-its-built) |
 | `bluetooth/` | Bluetooth's hardware-free half: HCI, and starting Intel's controllers | [Networking](networking.md#bluetooth) |
 | `firmware/` | Intel's Wi-Fi firmware for the AX211 (not in the repository: [`firmware/README.md`](../firmware/README.md) says where to get it) | [Networking](networking.md#how-its-built) |
-| `gpu/` | The GPU driver's hardware-free half: Intel's Gen12 graphics (registers, forcewake, the GGTT, a context image, commands, the driver's steps, and what the render node answers), tested against a simulated GPU | [Graphics](#graphics-the-gpu) |
+| `gpu/` | The GPU driver's hardware-free half: Intel's Gen12 graphics (registers, forcewake, the GGTT, context images, commands, running work on its engines, the driver's steps, and what the render node answers), tested against a simulated GPU | [Graphics](#graphics-the-gpu) |
 | `hid/` | The touchpad driver's hardware-free half: HID report descriptors, touch gestures, and finding touchpads in the ACPI tables | |
 | `aml/` | An interpreter for AML, the bytecode in a PC's ACPI tables | [Below](#aml) |
 | `calc/` | Arithmetic for Search's answers: numbers, `+ - * / % ^`, brackets | |
@@ -1178,6 +1178,11 @@ boot Genesis only reads the chip's PCI configuration.
    stops its ring, resets just the blitter (`GDRST`) and says what its
    registers showed. The pages stay the GPU's until restart, as the engine
    was told about them.
+
+   **The render engine too** (written, waiting for a laptop test; only
+   with `gpu render`): both engines set up as they'd run programs' work,
+   and brought back from work that never ends: see
+   [below](#running-work-on-the-engines).
 3. **2D for the desktop**: the desktop's surfaces in memory the GPU
    reaches (in the GGTT or a PPGTT); fills and copies by the blitter
    (`XY_COLOR_BLT`, `XY_SRC_COPY_BLT`, or `XY_FAST_COPY_BLT`); waiting by
@@ -1188,10 +1193,9 @@ boot Genesis only reads the chip's PCI configuration.
    kernel). Setting modes of Genesis's own (other resolutions, an
    external screen) is a separate step: the display's power wells, PLLs
    and eDP panel power, and the DMC firmware for low-power states.
-4. **3D and Vulkan.** The render engine's context (14 pages on Gen12,
-   and i915's list of workarounds), the 3D pipeline's state, a shader
-   compiler for the EUs' instruction set, memory management with GPU page
-   faults handled, and fences. The realistic way: give Linux programs
+4. **3D and Vulkan.** The render engine is ready for it (stage 2); what's
+   left is the 3D pipeline's state and a shader compiler for the EUs'
+   instruction set. The realistic way: give Linux programs
    the interface of one of Linux's Intel drivers (`/dev/dri/renderD128`:
    buffers, address spaces, submissions, waits), so Alpine's own Mesa
    (iris for OpenGL, ANV for Vulkan) drives the chip, with Genesis's
@@ -1203,6 +1207,58 @@ boot Genesis only reads the chip's PCI configuration.
    `i915/tgl_huc.bin`, `i915/adlp_dmc.bin`). Execlists work without the
    GuC, so stages 1 to 3 need none of them; any download needs the
    user's OK first.
+
+### Running work on the engines
+
+[`engine`](../gpu/src/engine.rs) does what i915's execlists back end does,
+cut down to an engine with one thing to do at a time. It's what `gpu
+render` tries on the real chip, and what runs programs' batches on the
+simulated one.
+
+- **Setting up** ([`settings`](../gpu/src/settings.rs)): the cache settings
+  (PAT and MOCS), i915's workarounds for this chip and for each engine
+  (each named by its number where it's set), and which registers a
+  program's batches may use. Each is read back; what didn't take is said.
+  The chip is kept awake while engines run, as one that sleeps loses all
+  this.
+- **A context** ([`context`](../gpu/src/context.rs)) is what an engine
+  keeps of a program between its batches: a page of its own, then its
+  registers and state (14 pages on the render engine, 2 on the blitter),
+  laid out as i915's `gen12_rcs_offsets` and `gen12_xcs_offsets` say. The
+  engine fills most of it itself the first time, and saves it when the
+  context leaves. Two short batches it runs whenever the context comes
+  back drop what may be old, as i915's do.
+- **A job** is commands in the context's ring: drop what the caches may
+  hold that's old (`PIPE_CONTROL` or `MI_FLUSH_DW`), store "started", start
+  the program's batch without privileges, flush what it wrote, store the
+  fence's number, and MI_USER_INTERRUPT. The context goes to the engine
+  through the ELSQ, and the driver waits for the fence, then for the
+  engine to say in its CSB that it saved the context.
+- **Time-outs.** Every wait has one: 5 s for a program's batch, half a
+  second for the driver's own, 50 ms for a context to be saved. A context
+  that's late has its engine reset, alone, as i915 does it (stop the
+  ring, wait for pending power messages, ask through `RING_RESET_CTL`,
+  then `GDRST`), and is made anew; the other engine goes on. If even the
+  reset fails, nothing more is run until restart, and memory the engine
+  could still reach isn't given back.
+- **Memory given back.** Before a buffer's pages are anyone else's, the
+  engine is told to forget its translations (`GEN12_GFX_TLB_INV_CR` and
+  the blitter's), and that's waited for too.
+
+**What may be written.** Every register the driver writes on a real chip
+is in a table ([`writes`](../gpu/src/writes.rs)), with i915's name for it,
+what it's for, and which of the terminal's commands writes it. The kernel
+refuses any other, and the command's report says so. A test runs each
+command against the simulated chip and compares: a register written but
+not listed fails it, and so does one listed but never written.
+
+**The simulated chip** checks what a real one would do rather than taking
+anything: registers read as 0 without forcewake; memory is seen past the
+processor's caches, so a missing flush shows; addresses go through the
+GGTT and the program's own page tables, with translations held until
+they're invalidated; a context image, a ring or a command that isn't as
+the chip needs it is an error; a reset without the steps before it is
+too, and takes the engine's settings with it. It doesn't draw.
 
 ### 3D drawn by the processor
 
@@ -1360,9 +1416,11 @@ drivers need neither the HuC (media) nor the DMC (display power).
   own walk of the tables.
 - **B2, done (hardware-free):** the render node in the Linux layer,
   answering from the simulated chip (see below).
-- **B3 (on the laptop, after stage 2 has run there):** the same node
-  answering from the real chip: batches on its render engine (its 14-page
-  context and i915's workarounds), syncobjs polled; `eglinfo` names iris
+- **B3, half done:** programs' batches run
+  [on an engine](#running-work-on-the-engines), with contexts, fences and
+  resets of their own; so far the simulated chip's, which goes over their
+  commands and draws nothing. On the laptop, once `gpu render` has worked
+  there: the same node answering from the real chip; `eglinfo` names iris
   and a triangle draws.
 - **B4:** interrupts (MSI), dma-buf sharing with the desktop, timeouts
   and resets per program, several programs at once.
@@ -1395,6 +1453,10 @@ away again, and Mesa draws with the processor as before.
   `/sys` it makes up what libdrm and Mesa's loader read:
   `/sys/dev/char/226:128/device/` with `vendor`, `device`, `revision`,
   `subsystem_*`, `uevent` and `drm/`.
+- **The driver** between them is the one a real chip gets
+  ([above](#running-work-on-the-engines)): a program's context has its
+  image, its ring and its fence, and a batch that gets stuck has the
+  engine reset. `gpu node` says what the simulated chip made of it all.
 - **The simulated chip** ([`gpu/src/sim.rs`](../gpu/src/sim.rs)) goes over
   each batch command by command, through the program's own GPU page tables:
   every command must be one Gen12 has, of the right length and in memory

@@ -126,20 +126,22 @@ impl Facts {
     }
 }
 
-/// A batch to run: where its first command is, in the page tables at
-/// `pml4`, on the engine of class `class`.
-#[derive(Clone, Copy, Debug)]
-pub struct Batch {
-    pub pml4: u64,
-    pub address: u64,
-    pub class: u16,
-}
-
-/// What runs the programs' batches.
+/// What runs the programs' batches ([`crate::engine::Driver`]), on a chip
+/// it keeps awake.
 pub trait Runner: Hardware {
-    /// Runs `batch` to its end. Says what it did, or how it got stuck (the
-    /// engine is as good as new either way).
-    fn run(&mut self, batch: Batch) -> Result<String, String>;
+    /// A new context for the engine of class `class` ([`i915::RENDER`] or
+    /// [`i915::COPY`]), which sees memory through the page tables at
+    /// `pml4`; its number.
+    fn context(&mut self, class: u16, pml4: u64) -> Option<u32>;
+    /// Runs the batch at `address` in the context `number`, to its end.
+    /// Says what it did, or how it got stuck.
+    fn run(&mut self, number: u32, address: u64) -> Result<String, String>;
+    /// Ends the context `number`.
+    fn end(&mut self, number: u32);
+    /// Has the engines drop the translations they hold, so that pages
+    /// unbound can be given back. `false` if that can't be known: then they
+    /// must not be.
+    fn forget(&mut self) -> bool;
 }
 
 /// A buffer ("GEM object").
@@ -238,6 +240,9 @@ pub struct Node<M> {
     log: VecDeque<String>,
     /// How often the last line came again, and how many lines were let go.
     repeats: u32,
+    /// An engine didn't let go of its translations, or couldn't be reset:
+    /// it may still reach any page it had, so none is given back any more.
+    keeps_all: bool,
     let_go: u64,
 }
 
@@ -336,6 +341,7 @@ impl<M: Clone + PartialEq> Node<M> {
             held: 0,
             log: VecDeque::new(),
             repeats: 0,
+            keeps_all: false,
             let_go: 0,
         }
     }
@@ -392,7 +398,7 @@ impl<M: Clone + PartialEq> Node<M> {
 
     /// A program named `name` opens the node. Returns its number, for the
     /// other calls.
-    pub fn open(&mut self, hw: &mut impl Hardware, name: &str) -> Option<u32> {
+    pub fn open(&mut self, hw: &mut impl Runner, name: &str) -> Option<u32> {
         let space = self.new_space(hw)?;
         let id = self.new_id();
         self.clients.insert(id, Client { name: String::from(name), buffers: Handles::new(), syncobjs: Handles::new(), i915: i915::Client::new(space) });
@@ -401,8 +407,11 @@ impl<M: Clone + PartialEq> Node<M> {
     }
 
     /// The program let go of it: so do all its things.
-    pub fn close(&mut self, hw: &mut impl Hardware, client: u32) {
+    pub fn close(&mut self, hw: &mut impl Runner, client: u32) {
         let Some(gone) = self.clients.remove(&client) else { return };
+        for running in gone.i915.running() {
+            hw.end(running);
+        }
         for space in gone.i915.spaces_held() {
             self.release_space(hw, space);
         }
@@ -422,20 +431,39 @@ impl<M: Clone + PartialEq> Node<M> {
 
     // Address spaces.
 
-    fn new_space(&mut self, hw: &mut impl Hardware) -> Option<u32> {
+    fn new_space(&mut self, hw: &mut impl Runner) -> Option<u32> {
         let vm = Vm::new(hw)?;
         let id = self.new_id();
         self.spaces.insert(id, Space { vm, bound: BTreeMap::new(), holders: 1 });
         Some(id)
     }
 
-    fn release_space(&mut self, hw: &mut impl Hardware, id: u32) {
+    /// Has the engines forget what they know of the address spaces, before
+    /// any page that was in one is given back.
+    fn forget(&mut self, hw: &mut impl Runner) {
+        if !self.keeps_all && !hw.forget() {
+            self.keeps_all = true;
+            self.note(String::from("the GPU didn't let go of its translations: no memory it had is given back from here on"));
+        }
+        if !self.keeps_all {
+            for space in self.spaces.values_mut() {
+                space.vm.give_back(hw);
+            }
+        }
+    }
+
+    /// One holder less of the space `id`; contexts that ran in it must have
+    /// been ended.
+    fn release_space(&mut self, hw: &mut impl Runner, id: u32) {
         let Some(space) = self.spaces.get_mut(&id) else { return };
         space.holders -= 1;
         if space.holders == 0
             && let Some(space) = self.spaces.remove(&id)
         {
-            space.vm.free(hw);
+            self.forget(hw);
+            if !self.keeps_all {
+                space.vm.free(hw);
+            }
         }
     }
 
@@ -443,7 +471,7 @@ impl<M: Clone + PartialEq> Node<M> {
     /// already. What was there goes: a program's driver places its buffers
     /// itself, and knows what it's done with; but not one of `keep`, which
     /// the same batch uses.
-    fn bind<H: Host<Memory = M>>(&mut self, hw: &mut impl Hardware, host: &mut H, id: u32, buffer: u32, address: u64, keep: &[(u64, u32)]) -> Result<(), Errno> {
+    fn bind<H: Host<Memory = M>>(&mut self, hw: &mut impl Runner, host: &mut H, id: u32, buffer: u32, address: u64, keep: &[(u64, u32)]) -> Result<(), Errno> {
         let held = self.buffers.get(&buffer).ok_or(ENOENT)?;
         let pages = held.size / PAGE;
         let space = self.spaces.get_mut(&id).ok_or(ENOENT)?;
@@ -545,21 +573,29 @@ impl<M: Clone + PartialEq> Node<M> {
         debug_assert!(self.spaces.values().all(|space| space.bound.values().all(|&(bound, _)| bound != id)));
         if let Some(buffer) = self.buffers.remove(&id) {
             self.held -= buffer.size;
+            if self.keeps_all {
+                core::mem::forget(buffer.memory);
+            }
         }
     }
 
     /// The program closes `handle`: the buffer leaves its address spaces
     /// (nothing is running in them), and goes if this was the last handle.
-    fn close_buffer(&mut self, hw: &mut impl Hardware, client: u32, handle: u32) -> Result<(), Errno> {
+    fn close_buffer(&mut self, hw: &mut impl Runner, client: u32, handle: u32) -> Result<(), Errno> {
         let holder = self.client(client);
         let id = holder.buffers.by_handle.remove(&handle).ok_or(EINVAL)?;
+        let mut was_bound = false;
         for space in holder.i915.spaces_held() {
             let Some(space) = self.spaces.get_mut(&space) else { continue };
             let there: Vec<(u64, u64)> = space.bound.iter().filter(|(_, (bound, _))| *bound == id).map(|(&at, &(_, pages))| (at, pages)).collect();
             for (at, pages) in there {
                 space.vm.unbind(hw, at, pages);
                 space.bound.remove(&at);
+                was_bound = true;
             }
+        }
+        if was_bound {
+            self.forget(hw);
         }
         self.release_buffer(id);
         Ok(())

@@ -555,8 +555,10 @@ commands:
   [Security](security.md#the-firewall).
 - `gpu` says what Intel graphics the PC has, reading the chip's registers
   (its fuses, clocks, power saving and what the display shows); `gpu
-  blit` gives its blitter a first job, filling a test picture. Nothing
-  else uses the GPU yet: see [Graphics](architecture.md#graphics-the-gpu).
+  blit` gives its blitter a first job, filling a test picture, and `gpu
+  render` gives both its engines a few small jobs and one that never
+  ends, to see that they come back from it. Nothing else uses the GPU
+  yet: see [Graphics](architecture.md#graphics-the-gpu).
   `gpu node on` shows Linux programs a *simulated* GPU, to see what their
   3D driver would ask of a real one (`gpu calls`): it draws nothing, so 3D
   programs show empty pictures until `gpu node off`.

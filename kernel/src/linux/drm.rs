@@ -5,8 +5,9 @@
 //! pictures in, and descriptors.
 //!
 //! It isn't there unless `gpu node on` is typed: Mesa takes it as soon as
-//! it sees it, and what answers now is the simulated chip, which checks and
-//! counts a program's commands but draws nothing. Without it Mesa draws
+//! it sees it, and what answers now is the simulated chip (through the
+//! driver that will run the real one's engines), which checks and counts a
+//! program's commands but draws nothing. Without it Mesa draws
 //! with the processor (llvmpipe), as before. `gpu calls` shows what
 //! programs asked; each call goes to the serial port too.
 //!
@@ -20,6 +21,9 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use common::layout::PAGE_SIZE;
+use genesis_gpu::engine::Driver;
+use genesis_gpu::ggtt::Room;
+use genesis_gpu::info::Pci;
 use genesis_gpu::node::{self, Facts, Host, Node, Outcome};
 use genesis_gpu::sim::{Ram, Sim};
 
@@ -51,9 +55,17 @@ static CARD: Mutex<Option<Card>> = Mutex::new(None);
 static GONE: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
 struct Card {
-    chip: Sim<Memory>,
+    chip: Driver<Sim<Memory>>,
     node: Node<Buffer>,
+    pci: Pci,
 }
+
+/// How long a program's batch may take. (The simulated chip has run it, or
+/// given up on it, by the time it's asked.)
+const TIMEOUT_US: u64 = 10_000;
+/// Where in the GGTT the driver's own pages go: past what the firmware uses
+/// on a real chip.
+const ROOM_FROM: u64 = 512 << 20;
 
 /// The computer's memory, as the simulated chip and the driver reach it.
 struct Memory;
@@ -195,9 +207,18 @@ pub fn show(on: Option<bool>) -> Vec<String> {
             let mut chip = Sim::with(Memory);
             let pci = chip.pci();
             // (Programs' buffers may take half of what memory there is.)
-            match Facts::read(&mut chip, &pci, memory::stats().total / 2) {
-                Some(facts) => *card = Some(Card { chip, node: Node::new(facts) }),
-                None => lines.push(String::from("The simulated chip didn't answer.")),
+            let facts = Facts::read(&mut chip, &pci, memory::stats().total / 2);
+            let mut said = Vec::new();
+            let started = facts.and_then(|facts| Some((facts, Driver::start(chip, Room { from: ROOM_FROM, size: facts.ggtt }, &mut said).ok()?)));
+            match started {
+                Some((facts, mut chip)) => {
+                    chip.timeout = TIMEOUT_US;
+                    *card = Some(Card { chip, node: Node::new(facts), pci });
+                }
+                None => {
+                    lines.push(String::from("The simulated chip's engines didn't start."));
+                    lines.extend(said);
+                }
             }
         }
         SHOWN.store(card.is_some(), Relaxed);
@@ -210,6 +231,9 @@ pub fn show(on: Option<bool>) -> Vec<String> {
     } else {
         "Linux programs see no /dev/dri: they draw 3D with the processor. ('gpu node on' shows them a simulated GPU, to see what they'd ask of a real one.)"
     }));
+    if let Some(errors) = with_card(|card| card.chip.chip.errors.clone()) {
+        lines.extend(errors.into_iter().map(|wrong| format!("Genesis's own mistake, says the simulated chip: {wrong}")));
+    }
     if let Some([clients, buffers, spaces, fences, bytes]) = with_card(|card| card.node.counts()) {
         lines.push(format!("Now: {clients} programs have it open, with {buffers} buffers ({} KiB), {spaces} address spaces and {fences} fences.", bytes / 1024));
     }
@@ -302,7 +326,7 @@ pub fn sys(rest: &str) -> Option<Made> {
     }
     // The device itself, by its PCI address or from its device file.
     let inner = ["dev/char/226:128/device", "devices/pci0000:00/0000:00:02.0"].iter().find_map(|at| rest.strip_prefix(at))?;
-    let pci = with_card(|card| card.chip.pci())?;
+    let pci = with_card(|card| card.pci)?;
     match inner.trim_start_matches('/') {
         "" => Some(folder(&[
             ("class", false),

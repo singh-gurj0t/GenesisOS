@@ -17,6 +17,8 @@ use alloc::vec::Vec;
 
 use crate::commands::{self, MI_NOOP};
 use crate::context::{self, Ring, Status};
+use crate::engine::{self, Kind};
+pub use crate::ggtt::Room;
 use crate::ggtt::PAGE;
 use crate::regs::*;
 use crate::{Hardware, forcewake, ggtt, ppgtt};
@@ -65,14 +67,6 @@ impl Setup {
     fn gpu(&self, n: u64) -> u32 {
         self.ggtt + (n * PAGE) as u32
     }
-}
-
-/// Where in the GGTT the driver may look for room: from GPU address `from`
-/// (above the aperture and what the firmware uses) up to `size`.
-#[derive(Clone, Copy, Debug)]
-pub struct Room {
-    pub from: u64,
-    pub size: u64,
 }
 
 pub struct Outcome {
@@ -158,7 +152,7 @@ pub fn run(hw: &mut impl Hardware, room: Room, setup: Option<Setup>) -> Outcome 
         ));
         lines.push(format!("Its registers: {}", engine_state(hw)));
         lines.push(format!("Its status: {}", status_text(hw, &setup)));
-        stop_and_reset(hw, &mut lines);
+        lines.push(format!("Way out: {}", engine::reset(hw, Kind::Blitter).text("blitter")));
         false
     };
     forcewake::put_render_and_gt(hw);
@@ -218,11 +212,7 @@ fn write_pages(hw: &mut impl Hardware, setup: &Setup) -> u32 {
     for page in 0..PAGES as u64 {
         fill(hw, setup.page(page), PAGE, 0);
     }
-    // The status page: no context status yet, the last entry written the
-    // twelfth (so the next is the first).
-    let status = setup.page(STATUS);
-    fill(hw, status + STATUS_PAGE_CSB as u64 * 4, CSB_ENTRIES as u64 * 8, u32::MAX);
-    hw.write_memory(status + STATUS_PAGE_CSB_WRITE as u64 * 4, CSB_ENTRIES - 1);
+    engine::clear_status_page(hw, setup.page(STATUS));
 
     // The picture's page tables.
     let [pml4, pdp, pd, pt] = [0, 1, 2, 3].map(|n| setup.page(TABLES + n));
@@ -259,19 +249,9 @@ fn write_pages(hw: &mut impl Hardware, setup: &Setup) -> u32 {
     tail
 }
 
-/// Turns execlists on for the blitter, as i915's `enable_execlists`.
+/// Turns execlists on for the blitter.
 fn start_engine(hw: &mut impl Hardware, setup: &Setup, lines: &mut Vec<String>) {
-    hw.write(reg(RING_HWSTAM), u32::MAX);
-    hw.write(reg(RING_MODE), masked_enable(DISABLE_LEGACY_MODE));
-    hw.write(reg(RING_MI_MODE), masked_disable(STOP_RING));
-    hw.write(reg(RING_HWS_PGA), setup.gpu(STATUS));
-    let status_page = hw.read(reg(RING_HWS_PGA));
-    // No error interrupts (Genesis waits by polling); clear old errors.
-    hw.write(reg(RING_EMR), u32::MAX);
-    hw.write(reg(RING_EIR), u32::MAX);
-    let errors = hw.read(reg(RING_ESR));
-    let last = CSB_ENTRIES - 1;
-    hw.write(reg(RING_CSB_POINTERS), 0xFFFF << 16 | last << 8 | last);
+    let (status_page, errors) = engine::enable(hw, BLITTER_BASE, setup.gpu(STATUS));
     let mut line = format!("Execlists on for the blitter, its status page at GGTT {status_page:#x}");
     if errors != 0 {
         line += &format!("; its error status still says {errors:#x}");
@@ -280,26 +260,8 @@ fn start_engine(hw: &mut impl Hardware, setup: &Setup, lines: &mut Vec<String>) 
 }
 
 fn engine_state(hw: &mut impl Hardware) -> String {
-    let [head, tail, acthd, ipehr, ipeir, instdone, esr, eir, status_high, status_low, mi_mode, mode] = [
-        RING_HEAD,
-        RING_TAIL,
-        RING_ACTHD,
-        RING_IPEHR,
-        RING_IPEIR,
-        RING_INSTDONE,
-        RING_ESR,
-        RING_EIR,
-        RING_EXECLIST_STATUS_HI,
-        RING_EXECLIST_STATUS_LO,
-        RING_MI_MODE,
-        RING_MODE,
-    ]
-    .map(|offset| hw.read(reg(offset)));
     let fault = hw.read(RING_FAULT);
-    format!(
-        "head {head:#x}, tail {tail:#x}, ACTHD {acthd:#x}, IPEHR {ipehr:#x}, IPEIR {ipeir:#x}, INSTDONE {instdone:#x}, ESR {esr:#x}, EIR {eir:#x}, \
-         execlist status {status_high:#x}:{status_low:#x}, MI_MODE {mi_mode:#x}, RING_MODE {mode:#x}, fault {fault:#x}"
-    )
+    format!("{}, fault {fault:#x}", engine::state(hw, BLITTER_BASE))
 }
 
 /// The context status entries the engine has copied to its status page.
@@ -347,45 +309,6 @@ fn check_picture(hw: &mut impl Hardware, setup: &Setup, lines: &mut Vec<String>)
         )),
     }
     first_wrong.is_none()
-}
-
-/// Stops the blitter's ring and resets the blitter alone: i915's
-/// `intel_engine_stop_cs`, `gen8_engine_reset_prepare` and
-/// `gen6_hw_domain_reset`, each wait with its time-out.
-fn stop_and_reset(hw: &mut impl Hardware, lines: &mut Vec<String>) {
-    hw.write(reg(RING_MI_MODE), masked_enable(STOP_RING));
-    let (_, stopped) = hw.wait(reg(RING_MI_MODE), 100_000, |mode| mode & MODE_IDLE != 0);
-    let control = hw.read(reg(RING_RESET_CTL));
-    let ready = if control & RESET_CATASTROPHIC != 0 {
-        hw.write(reg(RING_RESET_CTL), masked_enable(RESET_CATASTROPHIC));
-        hw.wait(reg(RING_RESET_CTL), 700, |c| c & RESET_CATASTROPHIC == 0).1
-    } else if control & RESET_READY == 0 {
-        hw.write(reg(RING_RESET_CTL), masked_enable(RESET_REQUEST));
-        hw.wait(reg(RING_RESET_CTL), 700, |c| c & RESET_READY != 0).1
-    } else {
-        true
-    };
-    // Twice, as i915 does before Meteor Lake.
-    let mut reset = true;
-    for _ in 0..2 {
-        hw.write(GDRST, GDRST_BLITTER);
-        if !hw.wait(GDRST, 2000, |value| value & GDRST_BLITTER == 0).1 {
-            reset = false;
-            break;
-        }
-    }
-    hw.delay(50);
-    hw.write(reg(RING_RESET_CTL), masked_disable(RESET_REQUEST));
-    lines.push(format!(
-        "Way out: the ring {}, the blitter {} for a reset, and {}",
-        if stopped { "stopped" } else { "didn't stop within 100 ms" },
-        if ready { "was ready" } else { "wasn't ready within 700 us (reset anyway)" },
-        if reset {
-            "the reset finished: the blitter is as it was at power-on"
-        } else {
-            "the reset didn't finish within 2 ms: restart the computer before trying the GPU again"
-        }
-    ));
 }
 
 #[cfg(test)]
@@ -440,7 +363,7 @@ mod tests {
         assert!(!outcome.drew);
         assert!(text.contains("didn't finish within 500 ms (nothing in the ring ran)"), "{text}");
         assert!(text.contains("the reset finished"), "{text}");
-        assert_eq!(sim.resets, 2);
+        assert_eq!(sim.resets, 1);
         assert!(sim.micros() - start < 1_000_000);
         assert_eq!(sim.read(FORCEWAKE_GT) & FORCEWAKE_KERNEL, 0);
     }

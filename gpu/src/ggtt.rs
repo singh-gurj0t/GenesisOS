@@ -15,6 +15,14 @@ pub const ENTRIES_IN_BAR0: u64 = 8 << 20;
 pub const PRESENT: u64 = 1;
 const ADDRESS: u64 = 0x3FFF_FFFF_F000;
 
+/// Where in the GGTT the driver may look for room: from GPU address `from`
+/// (above the aperture and what the firmware uses) up to `size`.
+#[derive(Clone, Copy, Debug)]
+pub struct Room {
+    pub from: u64,
+    pub size: u64,
+}
+
 /// How many bytes of GPU addresses the GGTT covers, from GMCH_CTRL (its
 /// GGMS field, bits 7:6, says how many MiB of entries there are: 2^GGMS).
 pub fn size(gmch_control: u16) -> u64 {

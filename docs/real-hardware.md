@@ -13,7 +13,7 @@ boot menu differ.
 
 | | |
 |---|---|
-| Screen | Works, at the panel's resolution, through the firmware's framebuffer (no graphics acceleration yet). The GPU driver's first steps, `gpu` and `gpu blit`, are waiting to be tried (see below) |
+| Screen | Works, at the panel's resolution, through the firmware's framebuffer (no graphics acceleration yet). The GPU driver's first steps are waiting to be tried: [three commands, in order](#trying-the-graphics-commands) |
 | Built-in keyboard | Should work: laptop keyboards behave like PS/2 ones |
 | Touchpad | **Works** (2 Dec: the ELAN pad's touches came through, about 1,800 reports in one session). Tap to click (two fingers for a right click), two fingers to scroll, press the pad to click (on the right with two fingers, or in the bottom right corner). `touchpad` (and the hardware report) says how it went |
 | USB keyboard and mouse | Should work (xHCI), plugged into the laptop or into a USB hub |
@@ -218,29 +218,27 @@ since. In Genesis's terminal, too:
   answered (a photo of this is the most useful thing if it doesn't work),
 - `gpu` says what it read from the Intel graphics chip (see below).
 
-### Trying `gpu` and `gpu blit`
+### Trying the graphics commands
 
-These are the GPU driver's first steps, and haven't met a real chip yet
-(QEMU has none). Nothing touches the GPU at boot. `gpu`:
+The driver for the laptop's Intel graphics is tested against a simulated
+chip; it hasn't met a real one yet (QEMU has none). Nothing touches the
+chip at boot, only these commands, and nothing they do outlasts a restart.
+None of them changes what's on the screen, and
+[every register each one writes](gpu-registers.md) is listed. Do them in
+this order, stop at the first that goes wrong, and type `report` after
+each:
 
-1. reads the chip's PCI configuration (its ID, where its registers are,
-   how big its GGTT and stolen memory are),
-2. reads registers that are always on: its clocks, and what the display
-   is showing (pipe A and its first plane, against where Genesis draws),
-3. wakes the GT and render domains (forcewake, each wait at most 50 ms),
-4. reads its fuses (how many EUs: 64 on the i7-12650H), which engines it
-   has, and whether its power saving (RC6) is on,
-5. lets them sleep again, and reads one GGTT entry per MiB.
+| | Type | What it does | What should appear |
+|---|---|---|---|
+| 1 | `gpu` | Only reads, after waking the chip | `Forcewake: woke ...`, 64 EUs (on the i7-12650H), and the screen on pipe A's plane 1, at the address Genesis draws at |
+| 2 | `gpu blit` | The blitter fills a small picture in memory | `The blitter works.` |
+| 3 | `gpu render` | The render engine and the blitter each run a small job, then one that never ends, are reset, and run the small one again | `Both engines work, and come back from work that never ends.` |
 
-`gpu blit` then gives the blitter, one of the GPU's engines, its first
-job: it puts 64 KiB of memory in unused GGTT entries, turns execlists on
-for the blitter, submits a ring that fills a 64 x 64 picture, and checks
-every pixel. If the blitter doesn't finish within half a second, the
-driver stops its ring and resets the blitter alone, and says what its
-registers showed. Neither should change what's on screen. If the laptop
-stops responding, hold the power button. Type `gpu`, then `gpu blit`,
-then `report`, and bring back `genesis\hardware-report.txt`: its
-"Graphics (the GPU)" section has both.
+If one says it failed, nothing's harmed: don't go on to the next. If it
+says to restart the computer, do that before trying again. If the laptop
+stops responding for half a minute, hold the power button, start it again,
+and say which command it was. Bring back `genesis\hardware-report.txt`:
+its "Graphics (the GPU)" section has what each found last.
 
 ### Trying `wifi start`
 

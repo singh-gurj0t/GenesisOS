@@ -42,6 +42,9 @@ pub(super) struct Client {
 
 struct Context {
     space: u32,
+    /// What the engines keep of it, by which engine of its a batch asked
+    /// for: made when one first does.
+    running: BTreeMap<u16, u32>,
     /// The engines a batch picks from by number, if the program gave a list.
     engines: Option<Vec<Option<u16>>>,
     recoverable: bool,
@@ -56,7 +59,7 @@ struct Context {
 
 impl Context {
     fn new(space: u32) -> Context {
-        Context { space, engines: None, recoverable: true, bannable: true, persistent: true, error_capture: true, priority: 0, stuck: 0, banned: false }
+        Context { space, running: BTreeMap::new(), engines: None, recoverable: true, bannable: true, persistent: true, error_capture: true, priority: 0, stuck: 0, banned: false }
     }
 }
 
@@ -64,6 +67,11 @@ impl Client {
     /// Context 0 is there from the start, with an address space of its own.
     pub fn new(space: u32) -> Client {
         Client { contexts: BTreeMap::from([(0, Context::new(space))]), spaces: Handles::new(), next_context: 1 }
+    }
+
+    /// What the engines keep of all its contexts.
+    pub fn running(&self) -> Vec<u32> {
+        self.contexts.values().flat_map(|context| context.running.values().copied()).collect()
     }
 
     /// The address spaces it holds, each as often as it does.
@@ -374,7 +382,7 @@ impl<M: Clone + PartialEq> Node<M> {
                 if register != (crate::regs::RENDER_BASE + crate::regs::RING_TIMESTAMP) as u64 {
                     return Err(EINVAL);
                 }
-                argument.set_u64(8, crate::info::timestamp(hw).ok_or(EIO)?);
+                argument.set_u64(8, crate::info::timestamp_awake(hw));
                 DONE
             }
             GEM_VM_CREATE => {
@@ -415,6 +423,7 @@ impl<M: Clone + PartialEq> Node<M> {
                     return Err(ENOENT);
                 }
                 let context = self.client(client).i915.contexts.remove(&id).ok_or(ENOENT)?;
+                context.running.values().for_each(|&running| hw.end(running));
                 self.release_space(hw, context.space);
                 DONE
             }
@@ -609,6 +618,10 @@ impl<M: Clone + PartialEq> Node<M> {
     /// the number itself), which, and the value.
     fn set_context<H: Host<Memory = M>>(&mut self, hw: &mut impl Runner, host: &mut H, client: u32, id: u32, [size, which, value]: [u64; 3], note: &mut Note) -> Result<(), Errno> {
         note.add(&format!("{} {value:#x}", context_parameter(which)));
+        // (Once it's been used, it stays where it is.)
+        if matches!(which, 0x9 | 0xA) && !self.context(client, id)?.running.is_empty() {
+            return Err(EINVAL);
+        }
         let number = |right: bool| if size == 0 && right { Ok(()) } else { Err(EINVAL) };
         match which {
             0x4 => {
@@ -706,14 +719,17 @@ impl<M: Clone + PartialEq> Node<M> {
         }
         let space = context.space;
         let number = flags & exec::ENGINE;
-        let class = match &context.engines {
-            Some(engines) => engines.get(number as usize).copied().flatten().ok_or(EINVAL)?,
+        // (Each entry of the program's list has state of its own, even two
+        // that are the same engine.)
+        let (class, engine) = match &context.engines {
+            Some(engines) => (engines.get(number as usize).copied().flatten().ok_or(EINVAL)?, number as u16),
             None => match number {
-                0 | 1 => RENDER,
-                3 => COPY,
+                0 | 1 => (RENDER, 0),
+                3 => (COPY, 3),
                 _ => return Err(EINVAL),
             },
         };
+        let running = context.running.get(&engine).copied();
 
         // The buffers, each where the program put it.
         let objects = copy_in(host, objects_at, count as usize, OBJECT_BYTES)?;
@@ -753,8 +769,17 @@ impl<M: Clone + PartialEq> Node<M> {
         }
         let pml4 = self.spaces.get(&space).ok_or(ENOENT)?.vm.pml4;
 
+        let running = match running {
+            Some(running) => running,
+            None => {
+                let running = hw.context(class, pml4).ok_or(EIO)?;
+                self.context(client, context_id)?.running.insert(engine, running);
+                running
+            }
+        };
+
         note.add(&format!("context {context_id}, {}, {count} buffers of {}, batch at {:#x}", engine_name(class), bytes_text(bytes), batch.0 + start));
-        match hw.run(Batch { pml4, address: batch.0 + start, class }) {
+        match hw.run(running, batch.0 + start) {
             Ok(did) => note.add(&format!("ran: {did}")),
             Err(why) => {
                 // As when Linux finds a batch stuck: the call that gave it

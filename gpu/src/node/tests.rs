@@ -6,6 +6,8 @@ use std::rc::Rc;
 use super::calls::*;
 use super::*;
 use crate::commands::MI_BATCH_BUFFER_END;
+use crate::engine::Driver;
+use crate::ggtt::Room;
 use crate::sim::{CachedRam, Ram, Sim};
 
 /// The simulated memory, which the chip and the programs share.
@@ -113,7 +115,7 @@ impl Host for Program {
 }
 
 struct Computer {
-    sim: Sim<Shared>,
+    chip: Driver<Sim<Shared>>,
     node: Node<Memory>,
     program: Program,
 }
@@ -129,17 +131,20 @@ impl Computer {
         let mut sim = Sim::with(ram.clone());
         let pci = sim.pci();
         let facts = Facts::read(&mut sim, &pci, 1 << 30).unwrap();
-        Computer { sim, node: Node::new(facts), program: Program { ram, memory: vec![0; 0x10000], descriptors: Vec::new() } }
+        let mut lines = Vec::new();
+        let room = Room { from: 512 << 20, size: facts.ggtt };
+        let chip = Driver::start(sim, room, &mut lines).unwrap_or_else(|_| panic!("{lines:?}"));
+        Computer { chip, node: Node::new(facts), program: Program { ram, memory: vec![0; 0x10000], descriptors: Vec::new() } }
     }
 
     fn open(&mut self) -> u32 {
-        self.node.open(&mut self.sim, "test").unwrap()
+        self.node.open(&mut self.chip, "test").unwrap()
     }
 
     /// The call `number` with `argument`, which comes back changed.
     fn ask(&mut self, client: u32, number: u8, argument: &mut [u8]) -> Outcome {
         self.program.memory[..argument.len()].copy_from_slice(argument);
-        let (outcome, _) = self.node.call(&mut self.sim, &mut self.program, client, both_ways(number, argument.len()), PROGRAM);
+        let (outcome, _) = self.node.call(&mut self.chip, &mut self.program, client, both_ways(number, argument.len()), PROGRAM);
         argument.copy_from_slice(&self.program.memory[..argument.len()]);
         outcome
     }
@@ -226,6 +231,18 @@ impl Computer {
         self.ask(client, SYNCOBJ_WAIT, &mut wait)
     }
 
+    /// How many pages of memory are handed out, buffers' too.
+    fn pages(&self) -> u32 {
+        let ram = self.program.ram.0.borrow();
+        ram.given - ram.freed
+    }
+
+    /// Nothing happened a real chip would have gone wrong on.
+    fn nothing_wrong(&self) {
+        assert!(self.chip.chip.errors.is_empty(), "{:#?}", self.chip.chip.errors);
+        assert!(self.program.ram.0.borrow().errors.is_empty(), "{:#?}", self.program.ram.0.borrow().errors);
+    }
+
     fn log(&mut self) -> String {
         self.node.log().join("\n")
     }
@@ -280,6 +297,7 @@ fn says_what_the_chip_is() {
 #[test]
 fn runs_a_batch() {
     let mut computer = Computer::new();
+    let before = computer.pages();
     let client = computer.open();
     let context = computer.context(client);
     let target = computer.buffer(client, 4096, &[]);
@@ -301,14 +319,49 @@ fn runs_a_batch() {
     assert_eq!([0, 4, 8, 16, 20].map(|offset| computer.read(client, target, offset)), [0x1234, 77, 9, 0xAAAA, 0xBBBB], "{log}");
     assert_eq!(computer.wait(client, fence, 0), Outcome::Done(0));
     assert!(log.contains("ran: 8 commands (2 MI_BATCH_BUFFER_END, 2 MI_STORE_DATA_IMM,"), "{log}");
-    assert!(computer.program.ram.0.borrow().errors.is_empty(), "{:?}", computer.program.ram.0.borrow().errors);
-
-    // Closing it gives everything back.
-    let before = computer.program.ram.0.borrow().freed;
-    computer.node.close(&mut computer.sim, client);
+    // Closing it gives everything back (but the buffers' own pages, which
+    // the tests' program never does).
+    computer.node.close(&mut computer.chip, client);
     assert_eq!(computer.node.counts(), [0; 5]);
-    // Two address spaces: one never used, one with two regions.
-    assert_eq!(computer.program.ram.0.borrow().freed - before, 1 + 7);
+    assert_eq!(computer.pages() - before, 1 + 2);
+    computer.nothing_wrong();
+}
+
+#[test]
+fn a_context_keeps_its_state_between_batches() {
+    let mut computer = Computer::new();
+    let client = computer.open();
+    let (one, other) = (computer.context(client), computer.context(client));
+    let target = computer.buffer(client, 4096, &[]);
+    // 0x7010 is a register programs' batches may set.
+    let set = computer.buffer(client, 4096, &[0x22 << 23 | 1, 0x7010, 0x40_0040, MI_BATCH_BUFFER_END]);
+    let get = computer.buffer(client, 4096, &[0x24 << 23 | 2, 0x7010, 0x20_0000, 0, MI_BATCH_BUFFER_END, 0]);
+    computer.execute(client, one, &[(set, 0x10_0000)], &[]);
+    for (context, value) in [(other, 0), (one, 0x40)] {
+        assert_eq!(computer.execute(client, context, &[(target, 0x20_0000), (get, 0x10_0000)], &[]), Outcome::Done(0));
+        assert_eq!(computer.read(client, target, 0), value, "{}", computer.log());
+    }
+    // Its address space stays, now that it's been used.
+    let mut space = pack(&[(0, 8), (0, 8)]);
+    assert_eq!(computer.i915(client, GEM_VM_CREATE, &mut space), Outcome::Done(0));
+    let mut set = pack(&[(one as u64, 8), (9, 8), (u32_at(&space, 12) as u64, 8)]);
+    assert_eq!(computer.i915(client, GEM_CONTEXT_SETPARAM, &mut set), Outcome::Failed(EINVAL));
+    computer.nothing_wrong();
+}
+
+#[test]
+fn nothing_is_given_back_once_a_reset_failed() {
+    let mut computer = Computer::new();
+    let client = computer.open();
+    let batch = computer.buffer(client, 4096, &[MI_BATCH_BUFFER_END, 0]);
+    computer.chip.chip.hang = true;
+    computer.chip.chip.reset_dead = true;
+    assert_eq!(computer.execute(client, 0, &[(batch, 0x10_0000)], &[]), Outcome::Done(0));
+    assert!(computer.log().contains("restart the computer"), "{}", computer.log());
+    let freed = computer.program.ram.0.borrow().freed;
+    computer.node.close(&mut computer.chip, client);
+    assert_eq!(computer.program.ram.0.borrow().freed, freed);
+    computer.nothing_wrong();
 }
 
 #[test]
@@ -343,12 +396,13 @@ fn a_buffer_moves_when_told_to() {
     assert_eq!(computer.ask(client, GEM_CLOSE, &mut pack(&[(first as u64, 8)])), Outcome::Done(0));
     assert_eq!(computer.execute(client, 0, &[(store, 0x40_0000)], &[]), Outcome::Done(0));
     let log = computer.log();
-    assert!(log.contains("STUCK: at 0x400000, MI_STORE_DATA_IMM writes to 0x300000, where nothing is bound"), "{log}");
+    assert!(log.contains("STUCK: at 0x400000, MI_STORE_DATA_IMM reaches 0x300000, where nothing is bound"), "{log}");
 }
 
 #[test]
 fn a_stuck_batch_costs_only_its_context() {
     let mut computer = Computer::new();
+    computer.chip.chip.most_commands = 10_000;
     let client = computer.open();
     let (bad, good) = (computer.context(client), computer.context(client));
     // Asks to be told at once.
@@ -396,9 +450,9 @@ fn programs_reach_only_whats_theirs() {
     assert_eq!(computer.read(second, 1, 0), 42);
     assert!(computer.node.mapping(second, at, PAGE).is_ok());
     // It stays when the first lets go of it.
-    computer.node.close(&mut computer.sim, first);
+    computer.node.close(&mut computer.chip, first);
     assert_eq!(computer.read(second, 1, 0), 42);
-    computer.node.close(&mut computer.sim, second);
+    computer.node.close(&mut computer.chip, second);
     assert_eq!(computer.node.counts(), [0; 5]);
 }
 
@@ -427,7 +481,7 @@ fn address_spaces_can_be_shared_by_contexts() {
     // The number can go before the context does.
     assert_eq!(computer.i915(client, GEM_VM_DESTROY, &mut pack(&[(0, 8), (0, 4), (space as u64, 4)])), Outcome::Done(0));
     assert_eq!(computer.execute(client, context, &[(batch, 0x1000)], &[]), Outcome::Done(0));
-    computer.node.close(&mut computer.sim, client);
+    computer.node.close(&mut computer.chip, client);
     assert_eq!(computer.node.counts(), [0; 5]);
 }
 
@@ -462,12 +516,13 @@ fn whatever_a_program_asks_nothing_breaks() {
                 _ => both_ways(random(256) as u8, random(100) as usize),
             };
             let client = clients[random(2) as usize];
-            computer.node.call(&mut computer.sim, &mut computer.program, client, number, PROGRAM + random(0x100) * 8);
+            computer.node.call(&mut computer.chip, &mut computer.program, client, number, PROGRAM + random(0x100) * 8);
             let _ = computer.node.mapping(client, random(1 << 33), random(1 << 16));
         }
         for client in clients {
-            computer.node.close(&mut computer.sim, client);
+            computer.node.close(&mut computer.chip, client);
         }
         assert_eq!(computer.node.counts(), [0; 5]);
     }
+    computer.nothing_wrong();
 }
