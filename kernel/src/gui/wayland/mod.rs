@@ -26,10 +26,12 @@
 //! wl_keyboard, wl_pointer, xdg-shell's xdg_wm_base, xdg_surface,
 //! xdg_toplevel (a title, a name, a smallest size, and the user resizing
 //! and closing it) and xdg_positioner, and xdg-decoration (Genesis draws
-//! the title bar). Taken, but doing nothing yet (programs need them
-//! there): wl_data_device_manager (the clipboard and dragging) and
-//! wl_subcompositor (subsurfaces, which aren't drawn). Not yet: popups (one
-//! is dismissed at once), scaling, the right and middle buttons.
+//! the title bar), wl_subcompositor (a surface's subsurfaces are drawn onto
+//! its window, blended by their alpha), and wl_data_device_manager's
+//! clipboard: Genesis's own, text, which a program copying fills (read
+//! from it through a pipe) and every program is offered (written into the
+//! pipe each gives to paste). Not yet: popups (one is dismissed at once),
+//! dragging, scaling.
 
 mod keymap;
 mod window;
@@ -50,9 +52,9 @@ use self::wire::{Args, Bad, Event};
 use super::apps::NewWindow;
 use super::icons::Icon;
 use crate::files::{OpenFile, Shared};
-use crate::linux::SharedMemory;
 use crate::linux::unix::{self, UnixSocket};
-use crate::{console, interrupts, scheduler};
+use crate::linux::{Arrived, KernelPipe, SharedMemory};
+use crate::{clipboard, console, interrupts, scheduler};
 
 /// Where the socket's file is, on Genesis's drives and as Linux programs
 /// see it.
@@ -91,11 +93,20 @@ const XRGB8888: u32 = 1;
 /// xdg_toplevel's state "activated" (shown as in front).
 const ACTIVATED: u32 = 4;
 /// The left button (Linux's BTN_LEFT).
-const BUTTON_LEFT: u32 = 0x110;
+pub const BUTTON_LEFT: u32 = 0x110;
 /// How far a notch of the wheel scrolls, in a surface's pixels.
 const SCROLL_STEP: i32 = 15;
 /// xdg-decoration's mode: Genesis draws the title bar.
 const SERVER_SIDE: u32 = 2;
+/// The mouse's buttons, as Linux numbers them.
+pub const BUTTON_RIGHT: u32 = 0x111;
+pub const BUTTON_MIDDLE: u32 = 0x112;
+/// What the clipboard's text is offered as.
+const TEXT_TYPES: [&str; 4] = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "TEXT"];
+/// Objects the server makes are numbered from here up.
+const SERVER_IDS: u32 = 0xFF00_0000;
+/// How deep subsurfaces may go.
+const MAX_DEPTH: usize = 8;
 
 /// The keymap, in shared memory (sealed: programs only read it), made the
 /// first time a program asks.
@@ -154,6 +165,8 @@ pub fn take_new() -> Vec<NewWindow> {
 
 fn serve(_: usize) {
     SERVER.store(scheduler::current(), Ordering::SeqCst);
+    // (Woken when the clipboard changes, to offer it.)
+    clipboard::watch(scheduler::current());
     let mut listener: Option<Arc<UnixSocket>> = None;
     let mut retry_at = 0;
     let mut clients: Vec<Client> = Vec::new();
@@ -175,8 +188,11 @@ fn serve(_: usize) {
         }
         for client in &mut clients {
             unix::watch(&client.socket);
+            client.watch_transfers();
             client.read();
             client.handle_happened();
+            client.transfer();
+            client.offer_clipboard();
             client.flush();
         }
         clients.retain(|client| !client.gone);
@@ -192,6 +208,7 @@ struct Buffer {
     width: u32,
     height: u32,
     stride: u32,
+    format: u32,
 }
 
 struct Surface {
@@ -205,6 +222,34 @@ struct Surface {
     /// Its xdg_surface, if it has one.
     xdg: Option<u32>,
     window: Option<Arc<Window>>,
+    /// What it shows: the picture last committed (copied then, 0xAARRGGBB,
+    /// premultiplied), its size, and whether its alpha counts (ARGB8888).
+    picture: Vec<u32>,
+    size: (usize, usize),
+    alpha: bool,
+    /// As a subsurface: the surface it's on, and where. Its own
+    /// subsurfaces, bottom to top.
+    parent: Option<u32>,
+    position: (i32, i32),
+    children: Vec<u32>,
+}
+
+impl Surface {
+    fn new() -> Surface {
+        Surface {
+            attached: None,
+            frames: Vec::new(),
+            waiting: Vec::new(),
+            xdg: None,
+            window: None,
+            picture: Vec::new(),
+            size: (0, 0),
+            alpha: false,
+            parent: None,
+            position: (0, 0),
+            children: Vec::new(),
+        }
+    }
 }
 
 enum Object {
@@ -232,10 +277,13 @@ enum Object {
     DecorationManager,
     Decoration,
     DataDeviceManager,
-    DataSource,
+    /// A program's offer of what it copied: the kinds it has it as.
+    DataSource { types: Vec<String> },
     DataDevice,
+    /// The clipboard, offered to a program (the server's object).
+    DataOffer,
     Subcompositor,
-    Subsurface,
+    Subsurface { surface: u32 },
 }
 
 struct XdgSurface {
@@ -277,6 +325,16 @@ struct Client {
     focused: Option<u32>,
     keyboard_on: Option<u32>,
     pointer_on: Option<u32>,
+    /// The next number for an object the server makes.
+    next_id: u32,
+    /// The clipboard's change it was last offered.
+    offered: Option<u64>,
+    /// What it copied, being read from it: the pipe, what's come, and
+    /// its source (told it's done with, after).
+    fetching: Option<(KernelPipe, Vec<u8>, u32)>,
+    /// The clipboard, being written to it to paste: each pipe it gave,
+    /// the text, how far it's got.
+    pastes: Vec<(Shared, Arc<Vec<u8>>, usize)>,
 }
 
 impl Drop for Client {
@@ -286,6 +344,24 @@ impl Drop for Client {
             if let Object::Surface(Surface { window: Some(window), .. }) = object {
                 window.close();
             }
+        }
+    }
+}
+
+/// `over` (premultiplied 0xAARRGGBB, as Wayland's ARGB8888 is) drawn over
+/// `under`.
+fn over_pixel(over: u32, under: u32) -> u32 {
+    let alpha = over >> 24;
+    match alpha {
+        255 => over,
+        0 if over & 0x00FF_FFFF == 0 => under,
+        _ => {
+            let keep = 255 - alpha;
+            let channel = |shift: u32| {
+                let sum = (over >> shift & 0xFF) + ((under >> shift & 0xFF) * keep + 127) / 255;
+                sum.min(255) << shift
+            };
+            channel(16) | channel(8) | channel(0)
         }
     }
 }
@@ -313,11 +389,20 @@ impl Client {
             focused: None,
             keyboard_on: None,
             pointer_on: None,
+            next_id: SERVER_IDS,
+            offered: None,
+            fetching: None,
+            pastes: Vec::new(),
         }
     }
 
     fn send(&mut self, event: Event) {
-        self.output.extend_from_slice(&event.finish());
+        let bytes = event.finish();
+        if crate::linux::tracing("wayland") {
+            let word = |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+            crate::serial::write_fmt(format_args!("wayland {}: -> {}.{} ({} bytes)\n", self.pid, word(0), word(4) & 0xFFFF, bytes.len()));
+        }
+        self.output.extend_from_slice(&bytes);
     }
 
     fn next_serial(&mut self) -> u32 {
@@ -325,10 +410,13 @@ impl Client {
         self.serial
     }
 
-    /// The object `id` is gone: the program may use its number again.
+    /// The object `id` is gone: the program may use its number again (one
+    /// the server made isn't the program's to use).
     fn delete(&mut self, id: u32) {
         self.objects.remove(&id);
-        self.send(Event::new(1, 1).uint(id));
+        if id < SERVER_IDS {
+            self.send(Event::new(1, 1).uint(id));
+        }
     }
 
     /// A frame callback is done (and gone).
@@ -410,6 +498,10 @@ impl Client {
     }
 
     fn handle(&mut self, id: u32, opcode: u16, message: &[u8]) -> Result<(), Fail> {
+        if crate::linux::tracing("wayland") {
+            let first = message.get(..4).map_or(0, |w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
+            crate::serial::write_fmt(format_args!("wayland {}: <- {id}.{opcode} ({} bytes, first {first:#x})\n", self.pid, message.len()));
+        }
         let mut args = Args::new(message);
         let Some(object) = self.objects.get(&id) else {
             // (Requests to an object it's just destroyed are let be.)
@@ -441,10 +533,7 @@ impl Client {
                 self.bind(name, interface, version, new)?;
             }
             // wl_compositor: create_surface, create_region.
-            (Object::Compositor, 0) => {
-                let surface = Surface { attached: None, frames: Vec::new(), waiting: Vec::new(), xdg: None, window: None };
-                self.add(args.object()?, Object::Surface(surface))?;
-            }
+            (Object::Compositor, 0) => self.add(args.object()?, Object::Surface(Surface::new()))?,
             (Object::Compositor, 1) => self.add(args.object()?, Object::Region)?,
             // wl_shm: create_pool.
             (Object::Shm, 0) => {
@@ -476,7 +565,7 @@ impl Client {
                 if !fits {
                     return Err(Fail(id, 1, "the buffer doesn't fit its pool"));
                 }
-                let buffer_object = Buffer { memory, offset: offset as u64, width: width as u32, height: height as u32, stride: stride as u32 };
+                let buffer_object = Buffer { memory, offset: offset as u64, width: width as u32, height: height as u32, stride: stride as u32, format };
                 self.add(buffer, Object::Buffer(buffer_object))?;
             }
             (Object::Pool { .. }, 1) => self.delete(id),
@@ -552,32 +641,80 @@ impl Client {
             // zxdg_toplevel_decoration_v1: set_mode, unset_mode: Genesis
             // draws it, whatever the program would like.
             (Object::Decoration, 1 | 2) => self.send(Event::new(id, 0).uint(SERVER_SIDE)),
-            // wl_data_device_manager: create_data_source, get_data_device.
-            // The clipboard and dragging aren't there yet: what's offered
-            // goes nowhere.
-            (Object::DataDeviceManager, 0) => self.add(args.object()?, Object::DataSource)?,
-            (Object::DataDeviceManager, 1) => self.add(args.object()?, Object::DataDevice)?,
+            // wl_data_device_manager: create_data_source, get_data_device
+            // (offered the clipboard at once).
+            (Object::DataDeviceManager, 0) => self.add(args.object()?, Object::DataSource { types: Vec::new() })?,
+            (Object::DataDeviceManager, 1) => {
+                let device = args.object()?;
+                self.add(device, Object::DataDevice)?;
+                self.offer_to(device);
+            }
             // wl_data_source: offer, destroy, set_actions.
-            (Object::DataSource, 1) => self.delete(id),
-            (Object::DataSource, 0 | 2) => {}
-            // wl_data_device: start_drag (cancelled at once), set_selection,
-            // release.
+            (Object::DataSource { .. }, 0) => {
+                let kind = args.string()?.unwrap_or("");
+                if let Some(Object::DataSource { types }) = self.objects.get_mut(&id)
+                    && types.len() < 32
+                {
+                    types.push(String::from(kind));
+                }
+            }
+            (Object::DataSource { .. }, 1) => self.delete(id),
+            (Object::DataSource { .. }, 2) => {}
+            // wl_data_device: start_drag (cancelled at once: no dragging
+            // yet), set_selection (copying), release.
             (Object::DataDevice, 0) => {
                 let source = args.object()?;
-                if matches!(self.objects.get(&source), Some(Object::DataSource)) {
+                if matches!(self.objects.get(&source), Some(Object::DataSource { .. })) {
                     self.send(Event::new(source, 2));
                 }
             }
-            (Object::DataDevice, 1) => {}
+            (Object::DataDevice, 1) => {
+                let source = args.object()?;
+                self.copy_from(source);
+            }
             (Object::DataDevice, 2) => self.delete(id),
-            // wl_subcompositor: destroy, get_subsurface. A subsurface's
-            // pictures aren't drawn yet (it's let be, as a surface with no
-            // role).
+            // wl_data_offer: accept, receive (pasting), destroy, finish,
+            // set_actions.
+            (Object::DataOffer, 1) => {
+                let _kind = args.string()?;
+                let file = self.files.pop_front().ok_or(Fail(id, INVALID_METHOD, "receive needs a file"))?;
+                let text = clipboard::with(|text| Arc::new(Vec::from(text)));
+                self.pastes.push((file, text, 0));
+            }
+            (Object::DataOffer, 2) => self.delete(id),
+            (Object::DataOffer, 0 | 3 | 4) => {}
+            // wl_subcompositor: destroy, get_subsurface.
             (Object::Subcompositor, 0) => self.delete(id),
-            (Object::Subcompositor, 1) => self.add(args.object()?, Object::Subsurface)?,
-            // wl_subsurface: destroy, and its place and syncing.
-            (Object::Subsurface, 0) => self.delete(id),
-            (Object::Subsurface, 1..=5) => {}
+            (Object::Subcompositor, 1) => {
+                let (new, child, parent) = (args.object()?, args.object()?, args.object()?);
+                let is_surface = |id: &u32| matches!(self.objects.get(id), Some(Object::Surface(_)));
+                if !is_surface(&child) || !is_surface(&parent) || child == parent || self.root_of(parent) == child {
+                    return Err(Fail(id, 0, "that can't be a subsurface of that"));
+                }
+                self.add(new, Object::Subsurface { surface: child })?;
+                self.detach(child);
+                self.surface_mut(child).parent = Some(parent);
+                self.surface_mut(parent).children.push(child);
+            }
+            // wl_subsurface: destroy, set_position, place_above,
+            // place_below, set_sync, set_desync.
+            (&Object::Subsurface { surface }, 0) => {
+                let root = self.root_of(surface);
+                self.detach(surface);
+                self.delete(id);
+                self.present(root);
+            }
+            (&Object::Subsurface { surface }, 1) => {
+                let position = (args.int()?, args.int()?);
+                if let Some(Object::Surface(child)) = self.objects.get_mut(&surface) {
+                    child.position = position;
+                }
+            }
+            (&Object::Subsurface { surface }, 2 | 3) => {
+                let sibling = args.object()?;
+                self.restack(surface, sibling, opcode == 2);
+            }
+            (Object::Subsurface { .. }, 4 | 5) => {}
             _ => return Err(bad_opcode),
         }
         Ok(())
@@ -641,6 +778,16 @@ impl Client {
                 if let Some(window) = self.surface_mut(id).window.take() {
                     window.close();
                 }
+                let root = self.root_of(id);
+                self.detach(id);
+                for child in core::mem::take(&mut self.surface_mut(id).children) {
+                    if let Some(Object::Surface(child)) = self.objects.get_mut(&child) {
+                        child.parent = None;
+                    }
+                }
+                if root != id {
+                    self.present(root);
+                }
                 for on in [&mut self.focused, &mut self.keyboard_on, &mut self.pointer_on] {
                     if *on == Some(id) {
                         *on = None;
@@ -678,8 +825,6 @@ impl Client {
         let (attached, frames, xdg) = (surface.attached.take(), core::mem::take(&mut surface.frames), surface.xdg);
         // Its role's side: the geometry set for this commit; the first
         // configure, after the first commit (which has no buffer).
-        let mut toplevel = None;
-        let mut geometry = None;
         let mut first_configure = false;
         if let Some(xdg) = xdg
             && let Some(Object::XdgSurface(state)) = self.objects.get_mut(&xdg)
@@ -687,41 +832,46 @@ impl Client {
             if let Some(pending) = state.pending_geometry.take() {
                 state.geometry = Some(pending);
             }
-            geometry = state.geometry;
             if state.toplevel.is_some() {
                 first_configure = !state.configured;
                 state.configured = true;
-                if state.acked {
-                    toplevel = state.toplevel;
-                }
             }
         }
         if first_configure && let Some(xdg) = xdg {
             self.configure(xdg, 0, 0);
         }
-        let mut shown = false;
         match attached {
             Some(Some(buffer_id)) => {
                 let Some(Object::Buffer(buffer)) = self.objects.get(&buffer_id) else {
                     return Err(Fail(id, INVALID_OBJECT, "that isn't a buffer"));
                 };
                 let buffer = buffer.clone();
-                if let Some(toplevel) = toplevel {
-                    self.show(id, toplevel, &buffer, geometry);
-                    shown = true;
+                let (width, height) = (buffer.width as usize, buffer.height as usize);
+                let surface = self.surface_mut(id);
+                let mut picture = core::mem::take(&mut surface.picture);
+                picture.resize(width * height, 0);
+                for row in 0..height {
+                    let line = &mut picture[row * width..][..width];
+                    let bytes = unsafe { core::slice::from_raw_parts_mut(line.as_mut_ptr().cast::<u8>(), width * 4) };
+                    buffer.memory.read_at(buffer.offset + row as u64 * buffer.stride as u64, bytes);
                 }
-                // Copied (or not shown at all): the program may have it back.
+                (surface.picture, surface.size, surface.alpha) = (picture, (width, height), buffer.format == ARGB8888);
+                // Copied: the program may have it back.
                 self.send(Event::new(buffer_id, 0));
             }
             Some(None) => {
-                if let Some(window) = self.surface_mut(id).window.take() {
+                let surface = self.surface_mut(id);
+                (surface.picture, surface.size) = (Vec::new(), (0, 0));
+                if let Some(window) = surface.window.take() {
                     window.close();
                 }
             }
             None => {}
         }
-        if shown {
-            self.surface_mut(id).waiting.extend(frames);
+        // The window it's part of shows it as it is now.
+        let root = self.root_of(id);
+        if self.present(root) {
+            self.surface_mut(root).waiting.extend(frames);
         } else {
             for callback in frames {
                 self.done(callback);
@@ -730,44 +880,111 @@ impl Client {
         Ok(())
     }
 
-    /// Puts a buffer's picture (the window's part of it) in the window of
-    /// surface `id`, making the window if it hasn't one yet.
-    fn show(&mut self, id: u32, toplevel: u32, buffer: &Buffer, geometry: Option<(i32, i32, i32, i32)>) {
-        let (bw, bh) = (buffer.width as i32, buffer.height as i32);
-        let (x, y, width, height) = match geometry {
+    /// The surface at the bottom of `id`'s subsurfaces: the window's.
+    fn root_of(&self, mut id: u32) -> u32 {
+        for _ in 0..MAX_DEPTH {
+            match self.objects.get(&id) {
+                Some(Object::Surface(Surface { parent: Some(parent), .. })) => id = *parent,
+                _ => break,
+            }
+        }
+        id
+    }
+
+    /// Takes surface `id` off the surface it's a subsurface of.
+    fn detach(&mut self, id: u32) {
+        let Some(Object::Surface(surface)) = self.objects.get_mut(&id) else { return };
+        let Some(parent) = surface.parent.take() else { return };
+        if let Some(Object::Surface(parent)) = self.objects.get_mut(&parent) {
+            parent.children.retain(|&child| child != id);
+        }
+    }
+
+    /// Puts subsurface `id` just above (or below) `sibling` among its
+    /// parent's subsurfaces (the parent itself: at the bottom).
+    fn restack(&mut self, id: u32, sibling: u32, above: bool) {
+        let Some(Object::Surface(Surface { parent: Some(parent), .. })) = self.objects.get(&id) else { return };
+        let parent = *parent;
+        let children = &mut self.surface_mut(parent).children;
+        children.retain(|&child| child != id);
+        let at = match children.iter().position(|&child| child == sibling) {
+            Some(at) => if above { at + 1 } else { at },
+            None => 0,
+        };
+        children.insert(at, id);
+    }
+
+    /// Shows surface `root` (with its subsurfaces) in its window, making
+    /// the window if it hasn't one yet: once it's an acknowledged toplevel
+    /// with a picture. Returns whether it's shown.
+    fn present(&mut self, root: u32) -> bool {
+        let Some(Object::Surface(surface)) = self.objects.get(&root) else { return false };
+        let Some(Object::XdgSurface(state)) = surface.xdg.and_then(|xdg| self.objects.get(&xdg)) else { return false };
+        let Some(toplevel) = state.toplevel.filter(|_| state.acked) else { return false };
+        let (bw, bh) = (surface.size.0 as i32, surface.size.1 as i32);
+        if bw == 0 || bh == 0 {
+            return false;
+        }
+        // The window is the part its geometry says (without shadows).
+        let (gx, gy, width, height) = match state.geometry {
             Some((x, y, w, h)) if w > 0 && h > 0 && x >= 0 && y >= 0 && x < bw && y < bh => (x, y, w.min(bw - x), h.min(bh - y)),
             _ => (0, 0, bw, bh),
         };
         let (width, height) = (width as usize, height as usize);
-        let pid = self.pid;
-        let (title, name) = match self.objects.get(&toplevel) {
-            Some(Object::Toplevel { title, name, .. }) => (title.clone(), name.clone()),
-            _ => (String::new(), String::new()),
-        };
-        let surface = self.surface_mut(id);
         let (window, new) = match &surface.window {
             Some(window) => (window.clone(), false),
-            None => {
-                let window = Window::new(pid);
-                surface.window = Some(window.clone());
-                (window, true)
-            }
+            None => (Window::new(self.pid), true),
         };
-        window.present(width, height, |picture| {
-            for row in 0..height {
-                let at = buffer.offset + (y as u64 + row as u64) * buffer.stride as u64 + x as u64 * 4;
-                let line = &mut picture[row * width..][..width];
-                let bytes = unsafe { core::slice::from_raw_parts_mut(line.as_mut_ptr().cast::<u8>(), width * 4) };
-                buffer.memory.read_at(at, bytes);
-            }
-        });
+        let this = &*self;
+        window.present(width, height, |picture| this.draw(root, (-gx, -gy), picture, (width, height), 0));
         if new {
+            self.surface_mut(root).window = Some(window.clone());
+            let (title, name) = match self.objects.get(&toplevel) {
+                Some(Object::Toplevel { title, name, .. }) => (title.clone(), name.clone()),
+                _ => (String::new(), String::new()),
+            };
             let title = match (title.is_empty(), name.is_empty()) {
                 (false, _) => title,
                 (true, false) => name.clone(),
                 (true, true) => String::from("Linux program"),
             };
             NEW_WINDOWS.lock().push((window, title, width, height, name));
+        }
+        true
+    }
+
+    /// Draws surface `id`'s picture with its top left at `at` in `out`
+    /// (`size` big), and its subsurfaces over it: the window's own picture
+    /// as it is, the rest blended by their alpha.
+    fn draw(&self, id: u32, at: (i32, i32), out: &mut [u32], size: (usize, usize), depth: usize) {
+        let Some(Object::Surface(surface)) = self.objects.get(&id) else { return };
+        let (w, h) = surface.size;
+        let blend = depth > 0 && surface.alpha;
+        for row in 0..h as i32 {
+            let y = at.1 + row;
+            if y < 0 || y >= size.1 as i32 {
+                continue;
+            }
+            let (from, to) = (at.0.max(0), (at.0 + w as i32).min(size.0 as i32));
+            if from >= to {
+                continue;
+            }
+            let source = &surface.picture[row as usize * w + (from - at.0) as usize..][..(to - from) as usize];
+            let target = &mut out[y as usize * size.0 + from as usize..][..(to - from) as usize];
+            if blend {
+                for (pixel, &over) in target.iter_mut().zip(source) {
+                    *pixel = over_pixel(over, *pixel);
+                }
+            } else {
+                target.copy_from_slice(source);
+            }
+        }
+        if depth < MAX_DEPTH {
+            for &child in &surface.children {
+                if let Some(Object::Surface(sub)) = self.objects.get(&child) {
+                    self.draw(child, (at.0 + sub.position.0, at.1 + sub.position.1), out, size, depth + 1);
+                }
+            }
         }
     }
 
@@ -885,6 +1102,91 @@ impl Client {
             _ => return Err(Fail(id, INVALID_METHOD, "no such request")),
         }
         Ok(())
+    }
+
+    /// Offers the clipboard to its data device `device`: a new offer of it
+    /// as text (none if it's empty), as its selection.
+    fn offer_to(&mut self, device: u32) {
+        if clipboard::with(|text| text.is_empty()) {
+            self.send(Event::new(device, 5).uint(0));
+            return;
+        }
+        let offer = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(SERVER_IDS);
+        self.objects.insert(offer, Object::DataOffer);
+        self.send(Event::new(device, 0).uint(offer));
+        for kind in TEXT_TYPES {
+            self.send(Event::new(offer, 0).string(kind));
+        }
+        self.send(Event::new(device, 5).uint(offer));
+    }
+
+    /// The clipboard has changed since it was last offered to it: offered
+    /// again, to each of its data devices.
+    fn offer_clipboard(&mut self) {
+        let changes = clipboard::changes();
+        if self.offered == Some(changes) {
+            return;
+        }
+        self.offered = Some(changes);
+        let devices: Vec<u32> = self.objects.iter().filter(|(_, object)| matches!(object, Object::DataDevice)).map(|(&id, _)| id).collect();
+        for device in devices {
+            self.offer_to(device);
+        }
+    }
+
+    /// It copied (set_selection with `source`): what it has as text is read
+    /// from it, into Genesis's clipboard.
+    fn copy_from(&mut self, source: u32) {
+        let Some(Object::DataSource { types }) = self.objects.get(&source) else { return };
+        let Some(kind) = TEXT_TYPES.iter().find(|kind| types.iter().any(|t| t == *kind)) else { return };
+        let (end, pipe) = crate::linux::kernel_pipe();
+        self.out_files.push(end);
+        self.send(Event::new(source, 1).string(kind));
+        self.fetching = Some((pipe, Vec::new(), source));
+    }
+
+    /// Notes the server's thread as waiting on what it's reading from it
+    /// and writing to it.
+    fn watch_transfers(&self) {
+        if let Some((pipe, _, _)) = &self.fetching {
+            pipe.watch();
+        }
+        for (file, _, _) in &self.pastes {
+            crate::linux::kernel_watch(file);
+        }
+    }
+
+    /// Goes on reading what it copied, and writing what it pastes, as far
+    /// as each goes now.
+    fn transfer(&mut self) {
+        if let Some((pipe, text, source)) = &mut self.fetching {
+            let mut buffer = [0u8; 4096];
+            loop {
+                match pipe.read(&mut buffer) {
+                    Arrived::Bytes(count) if text.len() + count <= clipboard::MAX => text.extend_from_slice(&buffer[..count]),
+                    Arrived::Nothing => break,
+                    // The end (or more than the clipboard holds): it's
+                    // Genesis's clipboard now, and its own copy is done with.
+                    _ => {
+                        let source = *source;
+                        clipboard::set(text);
+                        self.fetching = None;
+                        if matches!(self.objects.get(&source), Some(Object::DataSource { .. })) {
+                            self.send(Event::new(source, 2));
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        self.pastes.retain_mut(|(file, text, at)| match crate::linux::kernel_write(file, &text[*at..]) {
+            Some(count) => {
+                *at += count;
+                *at < text.len()
+            }
+            None => false,
+        });
     }
 
     fn keyboards(&self) -> Vec<u32> {
@@ -1041,12 +1343,12 @@ impl Client {
                     }
                     Happened::Key(code, modifiers) => self.key(surface, code, modifiers),
                     Happened::Motion(x, y) => self.pointer_motion(surface, x, y),
-                    Happened::Button(x, y, pressed) => {
+                    Happened::Button(x, y, button, pressed) => {
                         self.pointer_motion(surface, x, y);
                         let time = now_ms();
                         for (pointer, version) in self.pointers() {
                             let serial = self.next_serial();
-                            self.send(Event::new(pointer, 3).uint(serial).uint(time).uint(BUTTON_LEFT).uint(pressed as u32));
+                            self.send(Event::new(pointer, 3).uint(serial).uint(time).uint(button).uint(pressed as u32));
                             self.pointer_frame(pointer, version);
                         }
                     }

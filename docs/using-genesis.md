@@ -629,7 +629,9 @@ them, take each key as it's pressed, and draw anywhere on the screen.
   in, clicked, scrolled, resized and closed as Genesis's own are.
   `waylandtest 30` shows one for 30 seconds; `apk add foot`, then `foot`,
   opens a terminal of its own with a shell in it (it needs a font in
-  `/usr/share/fonts`: `apk add font-dejavu`, say);
+  `/usr/share/fonts`: `apk add font-dejavu`, say). Text they copy goes on
+  Genesis's clipboard, and what's there they paste (in `foot`,
+  Ctrl+Shift+C and Ctrl+Shift+V);
 - full-screen programs: `vi file.txt` (`i` to type, Esc, then `:wq` to save
   and leave), `less file.txt` (Space for the next page, `q` to leave),
   `top` (`q` to leave).

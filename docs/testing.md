@@ -137,6 +137,12 @@ against test vectors at every boot.
   keymap and xdg-decoration, then waits for `Hello` and Enter typed in its
   window (run.ps1 types it), the mouse moved onto it with a click
   (`@move -560 -200`, `@click`), and the wheel (`@wheel 1`).
+- `waylandtest` also puts a half-clear square over its window (a
+  subsurface: a screenshot shows it), and copies text and pastes it back
+  through Genesis's clipboard; then `foot`, with Ctrl+Shift+V
+  (`@key ctrl-shift-v`), pastes that same text into its shell, and
+  `sleep 30` there stops at Ctrl+C. `trace wayland` in Genesis's shell
+  logs the Wayland messages (how a lost key was found).
 - Real Wayland programs (their downloads OK'd beforehand): `apk add wev`,
   then `wev` in `sh`, with `Hi` typed in its window, the mouse, the wheel
   and Alt+F4 (its log shows each key as libxkbcommon read it). `apk add

@@ -385,6 +385,12 @@ pub fn trace(name: Option<&str>, slowest: u64) {
     TRACING.store(name.is_some(), core::sync::atomic::Ordering::SeqCst);
 }
 
+/// Whether what's named `name` is being traced (`trace wayland`: the
+/// desktop's Wayland server's messages).
+pub fn tracing(name: &str) -> bool {
+    TRACING.load(core::sync::atomic::Ordering::Relaxed) && TRACED.lock().as_ref().is_some_and(|(traced, _)| traced == name)
+}
+
 /// When a traced call started (in timer ticks), if calls are traced.
 fn call_started() -> u64 {
     if TRACING.load(core::sync::atomic::Ordering::Relaxed) { interrupts::ticks() } else { 0 }
@@ -1334,6 +1340,60 @@ fn write(process: &Process, state: &State, descriptor: u64, address: u64, len: u
         Kind::Pty(pty, true) => pty.master_write(data).map(|n| n as u64),
         Kind::Pty(pty, false) => pty.slave_write(data, nonblocking, state.slot).map(|n| n as u64),
         _ => file.lock().write(data).map(|n| n as u64).map_err(errno),
+    }
+}
+
+// Pipes between the kernel and a program (the clipboard, to and from a
+// Wayland program): the kernel's end never waits.
+
+/// A pipe the kernel reads what a program writes into: the end to hand the
+/// program (as a file it's given), and the kernel's.
+pub fn kernel_pipe() -> (Shared, KernelPipe) {
+    let pipe = pipes::Pipe::new();
+    let writer = files::shared_with(OpenFile::PipeOut(PipeWriter(pipe.clone())), 0);
+    (writer, KernelPipe(PipeReader(pipe)))
+}
+
+/// What the kernel reads of a pipe: what's arrived, or nothing yet, or the
+/// end (the program has closed its end).
+pub enum Arrived {
+    Bytes(usize),
+    Nothing,
+    End,
+}
+
+pub struct KernelPipe(PipeReader);
+
+impl KernelPipe {
+    pub fn read(&self, buffer: &mut [u8]) -> Arrived {
+        match self.0.0.read(buffer, true, 0) {
+            Ok(0) => Arrived::End,
+            Ok(count) => Arrived::Bytes(count),
+            Err(EAGAIN) => Arrived::Nothing,
+            Err(_) => Arrived::End,
+        }
+    }
+
+    /// Notes the running thread as waiting for it to change.
+    pub fn watch(&self) {
+        self.0.0.watch();
+    }
+}
+
+/// Writes into a file a program handed the kernel, without waiting: how
+/// much went (0: no room now); none if it can't be written any more.
+pub fn kernel_write(file: &Shared, data: &[u8]) -> Option<usize> {
+    match &*file.lock() {
+        OpenFile::PipeOut(writer) => writer.0.try_write(data).ok(),
+        _ => None,
+    }
+}
+
+/// Notes the running thread as waiting for a file a program handed the
+/// kernel to change (to have room).
+pub fn kernel_watch(file: &Shared) {
+    if let OpenFile::PipeOut(writer) = &*file.lock() {
+        writer.0.watch();
     }
 }
 

@@ -10,6 +10,10 @@
 //! `waylandtest N` then keeps its window open N seconds (or until it's
 //! closed), redrawing it at whatever size the user makes it.
 //!
+//! It also puts a half-clear square over its picture (a subsurface), and
+//! copies text and pastes it back (the clipboard, which is Genesis's: what
+//! it copied is left there, `echo pasted from the clipboard`).
+//!
 //! `waylandtest keys TEXT` checks the keyboard and the mouse instead: the
 //! keymap it's given, that typing TEXT (and Enter) in its window gives
 //! TEXT, and that the mouse moving onto it, clicking and turning the wheel
@@ -25,6 +29,7 @@ use core::fmt::{self, Write};
 #[path = "../../../user/src/mem.rs"]
 mod mem;
 
+const READ: u64 = 0;
 const WRITE: u64 = 1;
 const POLL: u64 = 7;
 const MMAP: u64 = 9;
@@ -32,6 +37,8 @@ const MUNMAP: u64 = 11;
 const SOCKET: u64 = 41;
 const CONNECT: u64 = 42;
 const SENDMSG: u64 = 46;
+const CLOSE: u64 = 3;
+const PIPE: u64 = 22;
 const RECVMSG: u64 = 47;
 const FTRUNCATE: u64 = 77;
 const CLOCK_GETTIME: u64 = 228;
@@ -129,6 +136,17 @@ const DECORATIONS: u32 = 15;
 const DECORATION: u32 = 16;
 const KEYBOARD: u32 = 17;
 const POINTER: u32 = 18;
+// (Numbered above the frame callbacks', which count up from 20.)
+const DATA_MANAGER: u32 = 100_000;
+const DATA_DEVICE: u32 = 100_001;
+const DATA_SOURCE: u32 = 100_002;
+const SUBCOMPOSITOR: u32 = 100_003;
+const SQUARE_SURFACE: u32 = 100_004;
+const SQUARE: u32 = 100_005;
+const SQUARE_BUFFER: u32 = 100_006;
+/// What it copies (and leaves on the clipboard), and the square's side.
+const COPIED: &[u8] = b"echo pasted from the clipboard";
+const SQUARE_SIDE: usize = 96;
 
 /// The US layout by Linux key code (as Genesis's keyboard has it).
 const NORMAL: &[u8; 58] = b"\0\x1b1234567890-=\x08\tqwertyuiop[]\n\0asdfghjkl;'`\0\\zxcvbnm,./\0*\0 ";
@@ -191,7 +209,13 @@ struct Client {
     /// What the server offers: wl_compositor, wl_shm, xdg_wm_base,
     /// wl_output, wl_seat, zxdg_decoration_manager_v1 (their numbers, 0
     /// until seen).
-    globals: [u32; 6],
+    globals: [u32; 8],
+    /// The clipboard: asked for what it copied; its copy done with; the
+    /// offer it's been given last, and whether it's text.
+    copy_asked: bool,
+    copy_done: bool,
+    offer: u32,
+    offer_text: bool,
     /// Files that came with what's arrived, not taken yet.
     fds: [i64; 8],
     fd_count: usize,
@@ -300,6 +324,8 @@ impl Client {
                     "wl_output" => 3,
                     "wl_seat" => 4,
                     "zxdg_decoration_manager_v1" => 5,
+                    "wl_data_device_manager" => 6,
+                    "wl_subcompositor" => 7,
                     _ => return,
                 };
                 self.globals[slot] = args[0];
@@ -312,6 +338,27 @@ impl Client {
             (TOPLEVEL, 0) => self.asked = (args[0] as i32, args[1] as i32),
             (TOPLEVEL, 1) => self.closed = true,
             (9 | 10, 0) => self.released[(object - 9) as usize] = true,
+            (DATA_SOURCE, 1) => {
+                // send: what it copied, written into the file beside it.
+                if self.fd_count > 0 {
+                    self.fd_count -= 1;
+                    let fd = self.fds[0];
+                    self.fds.copy_within(1.., 0);
+                    sys(WRITE, &[fd as u64, COPIED.as_ptr() as u64, COPIED.len() as u64]);
+                    sys(CLOSE, &[fd as u64]);
+                    self.copy_asked = true;
+                }
+            }
+            (DATA_SOURCE, 2) => self.copy_done = true,
+            (DATA_DEVICE, 0) => {
+                self.offer = args[0];
+                self.offer_text = false;
+            }
+            (DATA_DEVICE, 5) => self.offer = args[0],
+            (offer, 0) if offer == self.offer && offer != 0 => {
+                let length = args[0] as usize;
+                self.offer_text |= &self.input[at + 4..at + 4 + length.saturating_sub(1)] == b"text/plain;charset=utf-8";
+            }
             (DECORATION, 0) => self.decoration_mode = args[0],
             (KEYBOARD, 0) => {
                 // keymap: its format, its file (beside the message), its size.
@@ -425,7 +472,11 @@ extern "C" fn start(stack: *const u64) -> ! {
         socket,
         input: [0; 8192],
         filled: 0,
-        globals: [0; 6],
+        globals: [0; 8],
+        copy_asked: false,
+        copy_done: false,
+        offer: 0,
+        offer_text: false,
         fds: [-1; 8],
         fd_count: 0,
         keymap: None,
@@ -461,7 +512,7 @@ extern "C" fn start(stack: *const u64) -> ! {
     if !found {
         finish();
     }
-    let [compositor, shm, wm_base, output, seat, decorations] = client.globals;
+    let [compositor, shm, wm_base, output, seat, decorations, data, subcompositor] = client.globals;
     client.send(Message::new(REGISTRY, 0).uint(compositor).string("wl_compositor").uint(4).uint(COMPOSITOR));
     client.send(Message::new(REGISTRY, 0).uint(shm).string("wl_shm").uint(1).uint(SHM));
     client.send(Message::new(REGISTRY, 0).uint(wm_base).string("xdg_wm_base").uint(2).uint(WM_BASE));
@@ -473,9 +524,11 @@ extern "C" fn start(stack: *const u64) -> ! {
 
     // Shared memory for two buffers, as big as the window may become.
     let buffer_bytes = MAX_WIDTH * MAX_HEIGHT * 4;
+    // (Two buffers, then the square's.)
+    let pool_bytes = buffer_bytes * 2 + SQUARE_SIDE * SQUARE_SIDE * 4;
     let memory = sys(MEMFD_CREATE, &[c"waylandtest".as_ptr() as u64, 1]);
-    let sized = sys(FTRUNCATE, &[memory as u64, (buffer_bytes * 2) as u64]);
-    let mapped = sys(MMAP, &[0, (buffer_bytes * 2) as u64, 3, 1, memory as u64, 0]);
+    let sized = sys(FTRUNCATE, &[memory as u64, pool_bytes as u64]);
+    let mapped = sys(MMAP, &[0, pool_bytes as u64, 3, 1, memory as u64, 0]);
     let ok = memory >= 0 && sized == 0 && mapped > 0;
     check(ok, format_args!("shared memory: memfd_create ({memory}), ftruncate, mmap MAP_SHARED"));
     if !ok {
@@ -483,7 +536,7 @@ extern "C" fn start(stack: *const u64) -> ! {
     }
     let pixels = |i: usize| unsafe { core::slice::from_raw_parts_mut((mapped as usize + i * buffer_bytes) as *mut u32, MAX_WIDTH * MAX_HEIGHT) };
     // (The file goes beside the message, not in it.)
-    client.send_with_file(Message::new(SHM, 0).uint(POOL).int((buffer_bytes * 2) as i32), memory);
+    client.send_with_file(Message::new(SHM, 0).uint(POOL).int(pool_bytes as i32), memory);
     let make_buffers = |client: &Client, width: usize, height: usize| {
         for (i, &id) in BUFFERS.iter().enumerate() {
             client.send(Message::new(POOL, 0).uint(id).int((i * buffer_bytes) as i32).int(width as i32).int(height as i32).int(width as i32 * 4).uint(1));
@@ -558,6 +611,49 @@ extern "C" fn start(stack: *const u64) -> ! {
         let scrolled = client.until(30_000, |c| c.scrolled != 0);
         check(scrolled, format_args!("the wheel scrolled it {} pixels", client.scrolled));
     }
+    if !keys {
+        // A subsurface: a square, half clear, over the window's top left.
+        client.send(Message::new(REGISTRY, 0).uint(subcompositor).string("wl_subcompositor").uint(1).uint(SUBCOMPOSITOR));
+        client.send(Message::new(COMPOSITOR, 0).uint(SQUARE_SURFACE));
+        client.send(Message::new(SUBCOMPOSITOR, 1).uint(SQUARE).uint(SQUARE_SURFACE).uint(SURFACE));
+        client.send(Message::new(SQUARE, 1).int(24).int(24));
+        let square = unsafe { core::slice::from_raw_parts_mut((mapped as usize + 2 * buffer_bytes) as *mut u32, SQUARE_SIDE * SQUARE_SIDE) };
+        // Premultiplied: half clear, a warm orange.
+        square.fill(0x8070_3810);
+        client.send(Message::new(POOL, 0).uint(SQUARE_BUFFER).int((2 * buffer_bytes) as i32).int(SQUARE_SIDE as i32).int(SQUARE_SIDE as i32).int(SQUARE_SIDE as i32 * 4).uint(0));
+        client.send(Message::new(SQUARE_SURFACE, 1).uint(SQUARE_BUFFER).int(0).int(0));
+        client.send(Message::new(SQUARE_SURFACE, 6));
+        client.send(Message::new(SURFACE, 6));
+        client.synced = false;
+        client.send(Message::new(DISPLAY, 0).uint(SYNC));
+        client.until(5000, |c| c.synced);
+        check(!client.error, format_args!("a subsurface: a half-clear square over the window's picture"));
+
+        // The clipboard: copied, read into Genesis's, offered back, pasted.
+        client.send(Message::new(REGISTRY, 0).uint(seat).string("wl_seat").uint(5).uint(SEAT));
+        client.send(Message::new(REGISTRY, 0).uint(data).string("wl_data_device_manager").uint(3).uint(DATA_MANAGER));
+        client.send(Message::new(DATA_MANAGER, 1).uint(DATA_DEVICE).uint(SEAT));
+        client.send(Message::new(DATA_MANAGER, 0).uint(DATA_SOURCE));
+        client.send(Message::new(DATA_SOURCE, 0).string("text/plain;charset=utf-8"));
+        client.send(Message::new(DATA_DEVICE, 1).uint(DATA_SOURCE).uint(0));
+        let copied = client.until(5000, |c| c.copy_asked && c.copy_done && c.offer != 0 && c.offer_text);
+        let mut ends = [0i32; 2];
+        sys(PIPE, &[ends.as_mut_ptr() as u64]);
+        client.send_with_file(Message::new(client.offer, 1).string("text/plain;charset=utf-8"), ends[1] as i64);
+        sys(CLOSE, &[ends[1] as u64]);
+        let mut pasted = [0u8; 64];
+        let mut got = 0;
+        loop {
+            let read = sys(READ, &[ends[0] as u64, pasted[got..].as_mut_ptr() as u64, (64 - got) as u64]);
+            if read <= 0 {
+                break;
+            }
+            got += read as usize;
+        }
+        sys(CLOSE, &[ends[0] as u64]);
+        let text = core::str::from_utf8(&pasted[..got]).unwrap_or("?");
+        check(copied && &pasted[..got] == COPIED, format_args!("the clipboard: copied, taken into Genesis's, offered back and pasted: \"{text}\""));
+    }
     check(!client.error, format_args!("no protocol errors"));
     let failed = unsafe { FAILED };
     say!("waylandtest: {}", if failed { "FAIL" } else { "PASS" });
@@ -592,7 +688,7 @@ extern "C" fn start(stack: *const u64) -> ! {
     client.send(Message::new(TOPLEVEL, 0));
     client.send(Message::new(XDG_SURFACE, 0));
     client.send(Message::new(SURFACE, 0));
-    sys(MUNMAP, &[mapped as u64, (buffer_bytes * 2) as u64]);
+    sys(MUNMAP, &[mapped as u64, pool_bytes as u64]);
     sys(EXIT_GROUP, &[failed as u64]);
     unreachable!()
 }

@@ -77,6 +77,12 @@ pub trait App: Send {
     /// being there.
     fn focus_changed(&mut self, _focused: bool) {}
 
+    /// The right or middle button went down (or up) at (x, y) in the
+    /// window's picture (Genesis's own apps have no use for them yet).
+    fn other_button(&mut self, _x: i32, _y: i32, _button: Button, _pressed: bool) -> Action {
+        Action::Nothing
+    }
+
     /// The mouse, which was over the window's content, has left it.
     fn mouse_left(&mut self) {}
 
@@ -139,6 +145,13 @@ pub trait App: Send {
     /// Files were moved or copied by dragging: look again. `note` says
     /// what happened, for the window they were dropped on.
     fn files_changed(&mut self, _note: Option<&str>) {}
+}
+
+/// The mouse's other buttons.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Button {
+    Right,
+    Middle,
 }
 
 /// What dropping something does: where it goes, and whether it's copied

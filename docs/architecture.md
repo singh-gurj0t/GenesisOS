@@ -460,6 +460,18 @@ Linux program:
   nothing yet: programs need them to start), and shared memory is made a
   page at a time as it's touched, and mapped so (a terminal reserves 512
   MiB to scroll through and touches a few).
+  Since part 79, each surface keeps the picture it last committed, and
+  a window shows its surface's with its subsurfaces drawn over it where
+  they are (blended by their alpha, deepest last). The clipboard is
+  Genesis's own: a program copying text (`set_selection`) is asked for it
+  through a pipe the kernel reads (its copy then done with), and each
+  change of Genesis's clipboard, from whichever program, is offered to
+  every program as a new `wl_data_offer` (objects the server makes,
+  numbered from 0xFF000000), the text written into the pipe each gives
+  to paste. The right and middle buttons go to the window under them
+  (`App::other_button`), and Ctrl with a letter, which Genesis passes on
+  as its control code, as that letter's key with Ctrl held. `trace
+  wayland` logs every request and event.
 - **Waiting, Linux's newer ways** (since part 78; `linux/events.rs`). An
   epoll set notes which descriptors to watch and for what, without
   keeping them open; waiting on it looks at each as `poll` does

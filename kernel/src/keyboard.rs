@@ -588,6 +588,12 @@ pub fn linux_key(key: u8) -> Option<(u32, bool)> {
     if key == 0 {
         return None;
     }
+    // Ctrl and a letter come as its control code (Ctrl+V is 0x16; see
+    // `character`): the letter's key (Ctrl is among the modifiers held).
+    if (1..=26).contains(&key) && !matches!(key, 8 | 9 | 10 | 13) {
+        let letter = key + b'`';
+        return NORMAL.iter().position(|&k| k == letter).map(|code| (code as u32, false));
+    }
     match NORMAL.iter().position(|&k| k == key) {
         Some(code) => Some((code as u32, false)),
         None => SHIFTED.iter().position(|&k| k == key).map(|code| (code as u32, true)),

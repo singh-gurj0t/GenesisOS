@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 
 use spin::Mutex;
 
-use super::super::apps::{Action, App};
+use super::super::apps::{Action, App, Button};
 use super::super::surface::{self, Surface};
 use super::super::theme::palette;
 use super::keymap;
@@ -32,8 +32,8 @@ pub enum Happened {
     Key(u32, u32),
     /// The mouse, at a point in the window's picture.
     Motion(i32, i32),
-    /// The left button went down (true) or up there.
-    Button(i32, i32, bool),
+    /// A button (Linux's number for it) went down (true) or up there.
+    Button(i32, i32, u32, bool),
     /// The wheel turned: rows, positive down.
     Scroll(i32),
     /// The mouse left it.
@@ -226,12 +226,21 @@ impl App for WaylandWindow {
     }
 
     fn click(&mut self, x: i32, y: i32) -> Action {
-        self.window.tell(Happened::Button(x, y, true));
+        self.window.tell(Happened::Button(x, y, super::BUTTON_LEFT, true));
         Action::Nothing
     }
 
     fn mouse_up(&mut self, x: i32, y: i32) -> Action {
-        self.window.tell(Happened::Button(x, y, false));
+        self.window.tell(Happened::Button(x, y, super::BUTTON_LEFT, false));
+        Action::Nothing
+    }
+
+    fn other_button(&mut self, x: i32, y: i32, button: Button, pressed: bool) -> Action {
+        let code = match button {
+            Button::Right => super::BUTTON_RIGHT,
+            Button::Middle => super::BUTTON_MIDDLE,
+        };
+        self.window.tell(Happened::Button(x, y, code, pressed));
         Action::Nothing
     }
 

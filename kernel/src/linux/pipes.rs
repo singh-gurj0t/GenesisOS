@@ -175,6 +175,21 @@ impl Pipe {
         }
     }
 
+    /// Writes what fits now, without waiting or a signal (for the kernel,
+    /// writing to a program): how much went; EPIPE if nobody reads it.
+    pub fn try_write(&self, data: &[u8]) -> Result<usize, Errno> {
+        let mut inner = self.inner.lock();
+        if !inner.reading {
+            return Err(EPIPE);
+        }
+        let count = (SIZE - inner.data.len()).min(data.len());
+        inner.data.extend(&data[..count]);
+        let waiting = core::mem::take(&mut inner.waiting);
+        drop(inner);
+        wake(waiting);
+        Ok(count)
+    }
+
     /// What a reader may take without waiting.
     pub fn available(&self) -> usize {
         self.inner.lock().data.len()

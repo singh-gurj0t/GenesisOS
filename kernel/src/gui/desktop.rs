@@ -40,7 +40,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use super::anim::{self, Spring, lerp};
-use super::apps::{self, Action, App, Kind, NewWindow};
+use super::apps::{self, Action, App, Button, Kind, NewWindow};
 use super::client;
 use super::cursor;
 use super::icons::{Icon, Symbol};
@@ -1485,9 +1485,17 @@ impl Desktop {
             let was_down = self.buttons & mouse::LEFT_BUTTON != 0;
             let down = event.buttons & mouse::LEFT_BUTTON != 0;
             let right_pressed = event.buttons & mouse::RIGHT_BUTTON != 0 && self.buttons & mouse::RIGHT_BUTTON == 0;
+            let right_released = event.buttons & mouse::RIGHT_BUTTON == 0 && self.buttons & mouse::RIGHT_BUTTON != 0;
+            let middle = (event.buttons ^ self.buttons) & mouse::MIDDLE_BUTTON != 0;
             self.buttons = event.buttons;
             if right_pressed {
                 self.right_click(x, y);
+            }
+            if right_released {
+                self.other_button(x, y, Button::Right, false);
+            }
+            if middle {
+                self.other_button(x, y, Button::Middle, event.buttons & mouse::MIDDLE_BUTTON != 0);
             }
             if down && !was_down {
                 self.click(x, y);
@@ -2126,6 +2134,21 @@ impl Desktop {
         items
     }
 
+    /// The right or middle button went down or up over a window's content:
+    /// the window hears.
+    fn other_button(&mut self, x: i32, y: i32, button: Button, pressed: bool) {
+        if self.lock.is_some() || self.start.open {
+            return;
+        }
+        if let Some(index) = self.windows.iter().rposition(|w| w.contains(x, y))
+            && self.windows[index].content_contains(x, y)
+        {
+            let (cx, cy) = self.windows[index].content_point(x, y);
+            let action = self.windows[index].app.other_button(cx, cy, button, pressed);
+            self.apply(index, action);
+        }
+    }
+
     /// The right mouse button: a menu of what can be done with whatever is
     /// under the pointer.
     fn right_click(&mut self, x: i32, y: i32) {
@@ -2142,8 +2165,9 @@ impl Desktop {
         } else if inside(self.bar_rect(), x, y) || inside(self.island_rect(), x, y) {
             return;
         } else if let Some(window) = self.windows.iter().rev().find(|w| w.contains(x, y)) {
+            // On its content: the app's (a Linux program's menu, say).
             if y >= window.y + TITLE_HEIGHT {
-                return; // apps don't have menus of their own yet
+                return self.other_button(x, y, Button::Right, true);
             }
             items = self.window_menu(window.id);
         } else if let Some(index) = self.shelf_at(x, y) {

@@ -239,15 +239,16 @@ picture.
   socket sent over itself (or over one it holds) is let go of only when
   Genesis restarts: Linux finds and frees those.
 - **Linux programs' windows, with gaps.** A Wayland program's window is
-  on the desktop: the user can resize and close it, type in it and use
-  the mouse there, but only its left button and wheel; each key is
-  pressed and let go at once (a key held repeats as Genesis repeats it,
-  but a game can't tell it's held), the keymap is the US one (typing in
-  Hindi or Punjabi doesn't reach it), and there's no clipboard or
-  dragging between them. Its menus (popups) close as they open, and it's
-  drawn as it comes: no transparency (alpha is ignored), no scaling, and
-  subsurfaces aren't drawn (a terminal's search box, say). Programs made
-  only for X11 don't run (there's no Xwayland). Holes can't be punched in
+  on the desktop: the user can resize and close it, type in it, use the
+  mouse there, and copy and paste text with Genesis's clipboard; but
+  each key is pressed and let go at once (a key held repeats as Genesis
+  repeats it, but a game can't tell it's held), the keymap is the US one
+  (typing in Hindi or Punjabi doesn't reach it), the clipboard holds
+  text only (no pictures, no files), and nothing is dragged between
+  windows. Its menus (popups) close as they open, the window itself is
+  drawn without transparency (its own alpha is ignored; its subsurfaces'
+  counts), and there's no scaling. Programs made only for X11 don't run
+  (there's no Xwayland). Holes can't be punched in
   shared memory (`fallocate`), which `foot` notes and does without.
 - **Pseudo-terminals, mostly.** Terminal apps (`foot`) run shells on
   them, with Linux's line editing and Ctrl+C; but `/proc/self/fd` isn't
