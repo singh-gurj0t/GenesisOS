@@ -217,14 +217,37 @@ const STACK_SLOTS: usize = crate::scheduler::MAX_THREADS + 64;
 /// Which thread stack slots are taken, one bit each.
 static USED_STACK_SLOTS: Mutex<[u64; STACK_SLOTS / 64]> = Mutex::new([0; STACK_SLOTS / 64]);
 
+/// How many stacks of threads that ended are kept for the next ones.
+const MAX_SPARE_STACKS: usize = 8;
+
+/// Those stacks: their slots (still taken), and how many there are. To
+/// unmap one, every core is interrupted, even one asleep, and waited for:
+/// a program that starts others one after another did that for each. They
+/// go every few seconds (`free_spare_stacks`).
+static SPARE_STACKS: Mutex<([usize; MAX_SPARE_STACKS], usize)> = Mutex::new(([0; MAX_SPARE_STACKS], 0));
+
+/// Unmaps the stacks kept for threads to come.
+pub fn free_spare_stacks() {
+    let (slots, count) = core::mem::replace(&mut *SPARE_STACKS.lock(), ([0; MAX_SPARE_STACKS], 0));
+    slots[..count].iter().for_each(|&slot| KernelStack { slot }.unmap());
+}
+
 /// A thread's kernel stack, with an unmapped guard page below it. Freed
-/// when dropped, which must not happen while it is in use.
+/// (or kept for another thread) when dropped, which must not happen while
+/// it is in use.
 pub struct KernelStack {
     slot: usize,
 }
 
 impl KernelStack {
     pub fn new() -> Option<KernelStack> {
+        {
+            let (slots, count) = &mut *SPARE_STACKS.lock();
+            if let Some(last) = count.checked_sub(1) {
+                *count = last;
+                return Some(KernelStack { slot: slots[last] });
+            }
+        }
         let slot = {
             let mut used = USED_STACK_SLOTS.lock();
             let slot = (0..STACK_SLOTS).find(|&s| used[s / 64] & (1 << (s % 64)) == 0)?;
@@ -232,9 +255,17 @@ impl KernelStack {
             slot
         };
         let stack = KernelStack { slot };
-        // On failure, dropping `stack` unmaps whatever did get mapped.
-        map_new_pages(stack.bottom(), THREAD_STACK_SIZE / PAGE_SIZE)?;
+        if map_new_pages(stack.bottom(), THREAD_STACK_SIZE / PAGE_SIZE).is_none() {
+            // (Nothing is left mapped.)
+            core::mem::forget(stack);
+            Self::free_slot(slot);
+            return None;
+        }
         Some(stack)
+    }
+
+    fn free_slot(slot: usize) {
+        USED_STACK_SLOTS.lock()[slot / 64] &= !(1 << (slot % 64));
     }
 
     fn bottom(&self) -> u64 {
@@ -244,10 +275,8 @@ impl KernelStack {
     pub fn top(&self) -> u64 {
         self.bottom() + THREAD_STACK_SIZE
     }
-}
 
-impl Drop for KernelStack {
-    fn drop(&mut self) {
+    fn unmap(self) {
         let mut frames = alloc::vec::Vec::new();
         for page in (self.bottom()..self.top()).step_by(PAGE_SIZE as usize) {
             frames.extend(unmap_page(page));
@@ -257,7 +286,20 @@ impl Drop for KernelStack {
         for frame in frames {
             free_frame(frame);
         }
-        USED_STACK_SLOTS.lock()[self.slot / 64] &= !(1 << (self.slot % 64));
+        Self::free_slot(self.slot);
+        core::mem::forget(self);
+    }
+}
+
+impl Drop for KernelStack {
+    fn drop(&mut self) {
+        let kept = {
+            let (slots, count) = &mut *SPARE_STACKS.lock();
+            slots.get_mut(*count).map(|slot| *slot = self.slot).map(|()| *count += 1).is_some()
+        };
+        if !kept {
+            KernelStack { slot: self.slot }.unmap();
+        }
     }
 }
 

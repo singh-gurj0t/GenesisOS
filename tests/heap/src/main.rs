@@ -149,6 +149,7 @@ mod memory {
     pub fn flush_everywhere(_: u64, _: u64) {}
     pub fn free_frame(_: u64) {}
     pub fn shrink_caches(_: u64) {}
+    pub fn free_spare_stacks() {}
 }
 
 /// The same numbers every run, for each thread.

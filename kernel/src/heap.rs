@@ -297,11 +297,13 @@ pub fn stats() -> Stats {
     Stats { mapped: heap.mapped - heap.released + large, used: heap.used.saturating_sub(kept) + large }
 }
 
-/// Starts giving long free stretches' pages back every few seconds.
+/// Starts giving long free stretches' pages back every few seconds (and
+/// the stacks kept for threads to come).
 pub fn start_trimming() {
     if let Some(thread) = scheduler::spawn("heap trimming", |_| loop {
         scheduler::sleep(5_000);
         trim();
+        memory::free_spare_stacks();
     }, 0) {
         scheduler::detach(thread);
     }
