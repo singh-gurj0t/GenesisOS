@@ -22,6 +22,7 @@ mod inotify;
 mod locks;
 mod memfd;
 mod memory;
+mod oom;
 mod paths;
 mod peer;
 mod pipes;
@@ -42,7 +43,7 @@ pub use events::{Counter, Epoll, Timer};
 pub use pty::{Master as PtyMaster, Slave as PtySlave};
 pub use locks::opening_closed as unlock_opening;
 pub use memfd::{Refused, SharedMemory};
-pub use memory::{InitialArea, PROT_READ, PROT_WRITE, Pages, prot_of_segment};
+pub use memory::{Filled, InitialArea, PROT_READ, PROT_WRITE, Pages, prot_of_segment};
 pub use paths::{find_program, program_at, seen};
 pub use pipes::{PipeReader, PipeWriter};
 pub use sockets::Socket;
@@ -714,20 +715,33 @@ pub fn read_loader(path: &[u8]) -> Result<process::Program, &'static str> {
 /// A Linux program touched memory at `address` that it has but hadn't used
 /// yet, or wrote to a page it shares with a copy of itself (the page
 /// fault's `error` code says how): its page is given now (its own copy).
-/// Returns whether it was, for the program to go on.
-pub fn fill_on_fault(address: u64, error: u64) -> bool {
+/// Returns whether it was, for the program to go on. With no memory left
+/// for it, another program is ended to make room; NoMemory if it's this one
+/// itself (see `oom`).
+pub fn fill_on_fault(address: u64, error: u64) -> Filled {
     const THERE: u64 = 1;
     const WRITE: u64 = 2;
     const USER: u64 = 4;
     const FETCH: u64 = 16;
     if error & THERE != 0 && error & WRITE == 0 {
-        return false;
+        return Filled::No;
     }
-    let Some(process) = scheduler::current_process() else { return false };
-    let Some(state) = &process.linux else { return false };
-    // (The kernel's own fault, in the middle of a system call, which may
-    // hold the locks reading a file takes: only pages already cached.)
-    memory::fill(&process, &state.memory, address, error & WRITE != 0, error & FETCH != 0, error & USER != 0)
+    let Some(process) = scheduler::current_process() else { return Filled::No };
+    let Some(state) = &process.linux else { return Filled::No };
+    let touch = memory::Touch { write: error & WRITE != 0, fetch: error & FETCH != 0 };
+    // The kernel's own fault, in the middle of a system call, which may hold
+    // the locks reading a file takes: only pages already cached. And it
+    // waits for no memory: it takes some of what's left for the kernel (the
+    // call had checked the page was there: this is rare).
+    if error & USER == 0 {
+        return memory::fill(&process, &state.memory, address, touch, false, true);
+    }
+    loop {
+        let filled = memory::fill(&process, &state.memory, address, touch, true, false);
+        if filled != Filled::NoMemory || !oom::make_room(&process, false) {
+            return filled;
+        }
+    }
 }
 
 /// The same, for a system call about to read (or `write`) the program's
@@ -735,7 +749,22 @@ pub fn fill_on_fault(address: u64, error: u64) -> bool {
 pub fn fill_for_call(page: u64, write: bool) -> bool {
     let Some(process) = scheduler::current_process() else { return false };
     let Some(state) = &process.linux else { return false };
-    memory::fill(&process, &state.memory, page, write, false, true)
+    let touch = memory::Touch { write, fetch: false };
+    let mut reserve = false;
+    loop {
+        match memory::fill(&process, &state.memory, page, touch, true, reserve) {
+            Filled::Yes => return true,
+            Filled::No => return false,
+            // (The call may hold what another program needs to end: it waits
+            // only if there's none of the kernel's own to spare either.)
+            Filled::NoMemory if !reserve => {
+                oom::short();
+                reserve = true;
+            }
+            Filled::NoMemory if oom::make_room(&process, true) => {}
+            Filled::NoMemory => return false,
+        }
+    }
 }
 
 /// Linux's numbers for the system calls answered here (x86-64).

@@ -79,7 +79,7 @@ const PLENTY: Pace = Pace { rests: 19, round_rest: 10_000, longest_rest: 120_000
 const LESS: Pace = Pace { rests: 9, round_rest: 2_000, longest_rest: 15_000, only_idle: false, eager: false };
 const SHORT: Pace = Pace { rests: 1, round_rest: 200, longest_rest: 2_000, only_idle: false, eager: true };
 /// A program waits for memory.
-const WAITED_FOR: Pace = Pace { rests: 0, ..SHORT };
+const WAITED_FOR: Pace = Pace { rests: 0, round_rest: 0, longest_rest: 0, ..SHORT };
 /// A program asked for it (`madvise`).
 const ASKED_FOR: Pace = Pace { round_rest: 100, longest_rest: 100, ..LESS };
 
@@ -98,8 +98,13 @@ fn pace() -> &'static Pace {
     }
 }
 
-/// A program waits for memory, till a round is done.
+/// A program waits for memory, till a round is done; how many were done so,
+/// and when the last was (in ticks).
 static WANTED: AtomicBool = AtomicBool::new(false);
+static WANTED_ROUNDS: AtomicU64 = AtomicU64::new(0);
+static LAST_WANTED: AtomicU64 = AtomicU64::new(0);
+/// How long after such a round another isn't worth waiting for.
+const WANTED_AGAIN: u64 = 10 * crate::interrupts::TIMER_HZ;
 /// How many rounds are still to be done soon, as a program asked.
 static ASKED: AtomicU64 = AtomicU64::new(0);
 /// The thread, to wake it early (plus one; 0 before it's there).
@@ -138,6 +143,33 @@ pub fn stats() -> Stats {
 /// come soon (what stayed the same is known only with the second).
 pub fn asked() {
     ASKED.store(3, Relaxed);
+    wake();
+}
+
+/// A program waits for memory: a round is wanted at once, with no rests.
+/// Returns what to ask `had` with whether it's been done.
+pub fn want() -> u64 {
+    let done = WANTED_ROUNDS.load(SeqCst);
+    if done > 0 && crate::interrupts::ticks() < LAST_WANTED.load(SeqCst) + WANTED_AGAIN {
+        return done;
+    }
+    WANTED.store(true, SeqCst);
+    wake();
+    done + 1
+}
+
+pub fn had(round: u64) -> bool {
+    WANTED_ROUNDS.load(SeqCst) >= round
+}
+
+/// The round that was wanted is done, or there's nothing to do one with.
+fn done_as_wanted() {
+    LAST_WANTED.store(crate::interrupts::ticks(), SeqCst);
+    WANTED_ROUNDS.fetch_add(1, SeqCst);
+    WANTED.store(false, SeqCst);
+}
+
+fn wake() {
     if let Some(thread) = THREAD.load(Relaxed).checked_sub(1) {
         scheduler::wake(thread as usize);
     }
@@ -174,18 +206,20 @@ fn work() {
         }
         let Some(this) = &mut round else {
             // Nothing to look at (or no memory for its notes, just now).
-            WANTED.store(false, Relaxed);
+            if WANTED.load(SeqCst) {
+                done_as_wanted();
+            }
             pause = 0;
             rest(2_000);
             continue;
         };
-        let (before, wanted) = (SAVED.load(Relaxed), WANTED.load(Relaxed));
+        let (before, wanted) = (SAVED.load(Relaxed), WANTED.load(SeqCst));
         for program in &programs {
             this.look_through(program);
         }
         this.finish();
         if wanted {
-            WANTED.store(false, Relaxed);
+            done_as_wanted();
         }
         let _ = ASKED.try_update(Relaxed, Relaxed, |rounds| rounds.checked_sub(1));
         // Rests get longer while rounds find next to nothing new.

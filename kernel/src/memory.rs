@@ -599,8 +599,7 @@ pub fn flush_program(tables: u64, start: u64, pages: u64) {
 
 /// How much RAM programs can't take: the kernel's own, for its heap and
 /// its work, so a program using all it can doesn't bring it down.
-fn reserved_frames() -> u64 {
-    let total = FRAMES.lock().total;
+fn reserve_of(total: u64) -> u64 {
     (total / 32).clamp((16 << 20) / PAGE_SIZE, (256 << 20) / PAGE_SIZE)
 }
 
@@ -608,9 +607,24 @@ fn reserved_frames() -> u64 {
 /// them must be more than the kernel's reserve. Pages no program needs go
 /// back first, if that's what it takes.
 pub fn room_for_program(pages: u64) -> bool {
-    let reserved = reserved_frames();
-    let wanted = pages.saturating_add(reserved);
-    let free = FRAMES.lock().free;
+    room_beside(pages, 1)
+}
+
+/// The same for a Linux program, which leaves as much again: they take what
+/// they touch until there's none left (see linux/oom.rs), and Genesis's own
+/// programs and its desktop are to go on meanwhile.
+pub fn room_for_linux(pages: u64) -> bool {
+    room_beside(pages, 2)
+}
+
+/// Whether there's room for `pages` pages beside `reserves` times the
+/// kernel's reserve.
+fn room_beside(pages: u64, reserves: u64) -> bool {
+    let (free, total) = {
+        let frames = FRAMES.lock();
+        (frames.free, frames.total)
+    };
+    let wanted = pages.saturating_add(reserve_of(total) * reserves);
     if free >= wanted {
         return true;
     }

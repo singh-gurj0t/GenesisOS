@@ -536,6 +536,23 @@ against test vectors at every boot.
   kernel heap's allocations and lock waits, in the cycle counter's host
   time), so prefixes were made off, on, on, off in one boot, the
   counters read in the same typed line as the `wine` command.
+- Equal pages (`linuxtest`'s `merging.rs`): pages that two processes have
+  the same become one (the counts in `/sys/kernel/mm/ksm` go up, free
+  memory too), and stay as they were for the other after a write from
+  either, by the program or by a system call; then for four seconds
+  threads write, unmap, protect and fork while the merging runs flat out,
+  each page's contents checked after every write (`linuxtest merge
+  SECONDS` for longer).
+- Shared memory with no name: `MAP_SHARED|MAP_ANONYMOUS` written by a
+  child and a grandchild and seen by the parent, a private mapping beside
+  it not, a futex in it waking another process, and its memory free again
+  once all are gone (`linuxtest shared` does only the shared memory).
+- Memory running out (`oom.rs`): three children in turn take more than
+  there is, by touching it, by system calls filling it, and as shared
+  memory; each ends by SIGKILL, the terminal says which and why, and
+  another child, which holds a quarter of what was free, goes on with it
+  unchanged. Then one alone, which comes to the most that one may have
+  (`linuxtest oom N` for N times).
 - .NET programs, the same way (`-Memory 2G`, but with
   `WINEDLLOVERRIDES="mshtml="`, or none runs): Wine Mono first
   (`wine msiexec /i wine-mono-11.3.0-x86.msi /qn`, its download OK'd

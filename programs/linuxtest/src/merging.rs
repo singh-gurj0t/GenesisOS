@@ -50,7 +50,12 @@ pub fn looked_once() {
     sys(MUNMAP, &[page, PAGE]);
 }
 
-fn rounds() -> u64 {
+/// How long the kernel has been looking for them, on a processor.
+pub fn worked_ms() -> u64 {
+    number(c"/sys/kernel/mm/ksm/genesis_microseconds") / 1000
+}
+
+pub fn rounds() -> u64 {
     number(c"/sys/kernel/mm/ksm/full_scans")
 }
 
@@ -73,7 +78,7 @@ fn pattern(page: u64, i: u64) -> u64 {
     (page + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (i << 32 | 0x5EED)
 }
 
-fn fill(at: u64, pages: u64) {
+pub fn fill(at: u64, pages: u64) {
     for page in 0..pages {
         for i in 0..512 {
             word(at + page * PAGE + i * 8).store(pattern(page, i), SeqCst);
@@ -82,7 +87,7 @@ fn fill(at: u64, pages: u64) {
 }
 
 /// How many words aren't as `fill` left them.
-fn wrong(at: u64, pages: u64) -> u64 {
+pub fn wrong(at: u64, pages: u64) -> u64 {
     (0..pages).map(|page| (0..512).filter(|&i| word(at + page * PAGE + i * 8).load(SeqCst) != pattern(page, i)).count() as u64).sum()
 }
 

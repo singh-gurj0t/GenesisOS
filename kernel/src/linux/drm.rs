@@ -266,6 +266,11 @@ impl Pages for Mapped {
     fn share_page(&self, page: u64) -> Option<u64> {
         self.buffer.share_page(page.checked_sub(self.first)?)
     }
+
+    /// (Where the buffer ends in the node, as pages are counted from there.)
+    fn size(&self) -> u64 {
+        self.first * PAGE_SIZE + self.buffer.size()
+    }
 }
 
 /// The buffer to map at `offset` of the node.

@@ -394,8 +394,8 @@ picture.
     `chrome.dll` is 303 MB, and its parts don't start at whole pages in the
     file, so Wine can't map them, which would share them between the
     processes: it reads them all into each. Chrome is then ended, or waits
-    for good for the process it lost, and any other program that touches
-    new memory may be ended too. It hasn't been tried with more;
+    for good for the process it lost. It hasn't been tried with more, nor
+    since equal pages are kept once, which is meant for just this;
   - always with `--no-sandbox`: Chrome's sandbox, which keeps a page that
     breaks into Chrome from the rest of the computer, hasn't been tried
     under Wine here. Without it, and all the more in one process (which
@@ -548,6 +548,17 @@ picture.
     do) changes under it: Linux refuses that (ETXTBSY).
   - The cache gives pages back only when memory runs short, in no
     particular order (not the least used first).
+- **There's no swap.** When memory runs out, the Linux program that has the
+  most is ended, unsaved work and all, as on Linux without swap. Which one
+  can't be chosen (no `oom_score_adj`), and one program can't have more
+  than three quarters of the memory.
+- **Equal pages are kept once, whoever's they are.** Linux programs' pages
+  with the same contents become one (see [Linux
+  programs](architecture.md#linux-programs)), and writing to such a page
+  takes a little longer, so a program could find out by timing it that
+  some other has a page it guessed. All Linux programs are the same user's
+  here, and may read each other's memory anyway. Linux merges only what a
+  program offers; Genesis can't be told to leave a program's alone.
 - **Memory taken away during a call, mostly as Linux.** If a thread
   unmaps (or protects) memory another thread's system call is using, the
   call fails with EFAULT, as on Linux, but: a write to a file, a socket

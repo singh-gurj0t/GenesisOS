@@ -58,6 +58,9 @@ const HEAP: Range<u64> = process::HEAP_AREA..process::HEAP_AREA + (1 << 30);
 const MAX_AREAS: usize = 65_530;
 /// How much of a file is read at a time into the memory it's mapped to.
 const PIECE: usize = 256 * 1024;
+/// How many pages of a file are read at once, at most, to have one (see
+/// fs/cache.rs).
+const READ_AT_ONCE: u64 = 16;
 
 /// What a mapping shows (see `Areas::mappings`): shared memory, or a
 /// file's pages in the page cache (fs/cache.rs).
@@ -73,6 +76,9 @@ pub trait Pages: Send + Sync {
         self.share_page(page)
     }
 
+    /// How many bytes there are.
+    fn size(&self) -> u64;
+
     /// Whether it may never be written through a mapping (a file opened
     /// only to read): mapped shared, it can't be made writable.
     fn read_only(&self) -> bool {
@@ -83,6 +89,35 @@ pub trait Pages: Send + Sync {
 impl Pages for SharedMemory {
     fn share_page(&self, page: u64) -> Option<u64> {
         SharedMemory::share_page(self, page)
+    }
+
+    fn size(&self) -> u64 {
+        SharedMemory::size(self)
+    }
+}
+
+/// How memory with no page there yet, or only one to read, was touched.
+#[derive(Clone, Copy)]
+pub struct Touch {
+    pub write: bool,
+    /// To run it.
+    pub fetch: bool,
+}
+
+/// What came of it (see `fill`).
+#[derive(Clone, Copy, PartialEq)]
+pub enum Filled {
+    /// There's a page there now.
+    Yes,
+    /// It may not be used so.
+    No,
+    /// It may, but there's no memory left for its page.
+    NoMemory,
+}
+
+impl From<bool> for Filled {
+    fn from(yes: bool) -> Filled {
+        if yes { Filled::Yes } else { Filled::No }
     }
 }
 
@@ -700,28 +735,28 @@ pub fn mincore(process: &Process, areas: &Mutex<Areas>, address: u64, len: u64, 
     Ok(0)
 }
 
-/// The program (if `fetch`, running there; `write`, writing) or a system
-/// call for it touched memory at `address` that has no page: if it's in an
-/// area that may be used so, a page goes there (zero-filled, or shared
-/// memory's or a file's). Returns whether there's a page there now. A
-/// file's page that has to be read from its drive first (`may_read`) is
-/// read with the areas' lock let go, as that may take a while.
-pub fn fill(process: &Process, areas: &Mutex<Areas>, address: u64, write: bool, fetch: bool, may_read: bool) -> bool {
+/// The program or a system call for it touched memory at `address` that has
+/// no page: if it's in an area that may be used so, a page goes there
+/// (zero-filled, or shared memory's or a file's). A file's page that has to
+/// be read from its drive first (`may_read`) is read with the areas' lock let
+/// go, as that may take a while. `reserve`: with some of the memory that's
+/// left for the kernel, if there's no other.
+pub fn fill(process: &Process, areas: &Mutex<Areas>, address: u64, touch: Touch, may_read: bool, reserve: bool) -> Filled {
     let page = address / PAGE_SIZE * PAGE_SIZE;
     // A page read for the mapping (by number): its frame, with a share.
     let mut read: Option<(u32, u64)> = None;
     let mut reads = 0;
     let filled = loop {
         let held = areas.lock();
-        let Some((_, area)) = held.at(page) else { break false };
-        if area.busy || area.prot == 0 || (write && area.prot & PROT_WRITE == 0) || (fetch && area.prot & PROT_EXEC == 0) {
-            break false;
+        let Some((_, area)) = held.at(page) else { break Filled::No };
+        if area.busy || area.prot == 0 || (touch.write && area.prot & PROT_WRITE == 0) || (touch.fetch && area.prot & PROT_EXEC == 0) {
+            break Filled::No;
         }
         // Shared memory's page or a file's, unless that's past its end.
         if let Some(id) = area.shared
             && process.linux_page(page).is_none()
         {
-            let Some(mapping) = held.mappings.get(&id) else { break false };
+            let Some(mapping) = held.mappings.get(&id) else { break Filled::No };
             let index = page.wrapping_sub(mapping.origin) / PAGE_SIZE;
             let frame = match read.take() {
                 Some((from, frame)) if from == id => Some(frame),
@@ -736,7 +771,7 @@ pub fn fill(process: &Process, areas: &Mutex<Areas>, address: u64, write: bool, 
             let Some(frame) = frame else {
                 reads += 1;
                 if !may_read || reads > 3 {
-                    break false;
+                    break Filled::No;
                 }
                 // Read, with the lock let go; then all again, the area
                 // perhaps changed meanwhile.
@@ -747,20 +782,26 @@ pub fn fill(process: &Process, areas: &Mutex<Areas>, address: u64, write: bool, 
                         read = Some((id, frame));
                         continue;
                     }
-                    None => break false,
+                    None if index >= pages.size().div_ceil(PAGE_SIZE) => break Filled::No,
+                    // (It would be there, but for memory to read it into.)
+                    None if !memory::room_for_program(READ_AT_ONCE) => break Filled::NoMemory,
+                    // Memory came free only just now, or it can't be read:
+                    // tried again, to know.
+                    None => continue,
                 }
             };
             if !mapping.private {
-                break process.linux_share(page, &[frame], flags_for(area.prot)).is_ok();
+                break process.linux_share(page, &[frame], flags_for(area.prot), reserve);
             }
             // Mapped private: their page, read-only, until it's written
             // (then copied: see `Process::linux_fill`, below).
-            if process.linux_share(page, &[frame], (flags_for(area.prot) & !WRITABLE) | COPY_ON_WRITE).is_err() {
-                break false;
+            let shared = process.linux_share(page, &[frame], (flags_for(area.prot) & !WRITABLE) | COPY_ON_WRITE, reserve);
+            if shared != Filled::Yes {
+                break shared;
             }
         }
         // (The lock stays held, so the area can't go meanwhile.)
-        break process.linux_fill(page, flags_for(area.prot), write);
+        break process.linux_fill(page, flags_for(area.prot), touch.write, reserve);
     };
     if let Some((_, frame)) = read {
         memory::release_frame(frame);
@@ -775,7 +816,7 @@ pub fn fill(process: &Process, areas: &Mutex<Areas>, address: u64, write: bool, 
 pub fn copy(process: &Process, areas: &Mutex<Areas>, address: u64, bytes: &mut [u8], write: bool) -> bool {
     // (Once more if its own threads change the page between the two.)
     for _ in 0..4 {
-        if !fill(process, areas, address, write, false, true) {
+        if fill(process, areas, address, Touch { write, fetch: false }, true, true) != Filled::Yes {
             // Being changed just now, or nothing to use there.
             if !areas.lock().at(address).is_some_and(|(_, area)| area.busy) {
                 return false;

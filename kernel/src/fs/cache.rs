@@ -376,6 +376,10 @@ impl crate::linux::Pages for Mapped {
         self.file.load(page, &self.claim)
     }
 
+    fn size(&self) -> u64 {
+        Mapped::size(self)
+    }
+
     fn read_only(&self) -> bool {
         true
     }

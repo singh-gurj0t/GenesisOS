@@ -23,7 +23,7 @@ use spin::Once;
 use crate::files::FileTable;
 use crate::fs::cache::Mapped;
 use crate::gdt::{USER_CODE, USER_DATA};
-use crate::linux::InitialArea;
+use crate::linux::{Filled, InitialArea};
 use crate::gui::client::{self, AppWindow};
 use crate::memory::{self, KernelFrames};
 use crate::scheduler::{self, ThreadId};
@@ -314,14 +314,22 @@ impl Process {
     /// Checks the program may have `pages` more pages of memory: no more
     /// than three quarters of the computer's, leaving the kernel its own.
     fn may_have(&self, pages: u64) -> Result<(), &'static str> {
-        let share = memory::stats().total / PAGE_SIZE / 4 * 3;
-        if self.own_pages.load(Relaxed) + self.window_pages.load(Relaxed) + pages > share {
+        if self.memory() / PAGE_SIZE + pages > memory::stats().total / PAGE_SIZE / 4 * 3 {
             return Err("a program can have at most three quarters of the computer's memory");
         }
-        if !memory::room_for_program(pages) {
-            return Err(OUT_OF_MEMORY);
-        }
-        Ok(())
+        let room = if self.linux.is_some() { memory::room_for_linux(pages) } else { memory::room_for_program(pages) };
+        if room { Ok(()) } else { Err(OUT_OF_MEMORY) }
+    }
+
+    /// Whether it has all the memory that one program may.
+    pub fn has_its_share(&self) -> bool {
+        self.memory() / PAGE_SIZE + 1 > memory::stats().total / PAGE_SIZE / 4 * 3
+    }
+
+    /// Whether a page that a Linux program touched may be given to it: also
+    /// (`reserve`) one of those left for the kernel and Genesis's programs.
+    fn may_touch(&self, reserve: bool) -> bool {
+        !self.has_its_share() && if reserve { memory::room_for_program(1) } else { memory::room_for_linux(1) }
     }
 
     /// Gives the program a block of `bytes` of zero-filled memory of its
@@ -470,19 +478,19 @@ impl Process {
 
     /// Maps `frames` (memory it shares: see linux/memfd.rs, which took a
     /// share of each for it) one page after another from `start` on, where
-    /// nothing is, with `flags`. On failure the shares not used go back,
-    /// and the pages mapped stay, for the caller to take back.
-    pub(crate) fn linux_share(&self, start: u64, frames: &[u64], flags: u64) -> Result<(), &'static str> {
+    /// nothing is, with `flags`. On failure (no memory) the shares not used
+    /// go back, and the pages mapped stay, for the caller to take back.
+    pub(crate) fn linux_share(&self, start: u64, frames: &[u64], flags: u64, reserve: bool) -> Filled {
         // (Shared, unless it's to be copied once written: then it's as a
         // page shared with a copy of the program after `fork`.)
         let flags = if flags & COPY_ON_WRITE != 0 { flags } else { flags | SHARED };
-        let mut result = self.may_have(frames.len() as u64);
+        let mut result = if self.may_touch(reserve) { Filled::Yes } else { Filled::NoMemory };
         let mut space = self.memory.lock();
         let mut mapped = 0;
-        if result.is_ok() {
+        if result == Filled::Yes {
             for (i, &frame) in frames.iter().enumerate() {
                 if paging::map(&mut KernelFrames, space.tables, start + i as u64 * PAGE_SIZE, frame, flags, false).is_none() {
-                    result = Err(OUT_OF_MEMORY);
+                    result = Filled::NoMemory;
                     break;
                 }
                 space.pages += 1;
@@ -534,18 +542,18 @@ impl Process {
     /// there if there's none yet (memory it has but hadn't used); a page it
     /// shares with a copy of itself (see `linux_fork_memory`) becomes its
     /// own, copied if the other still has it. Returns whether it may go on.
-    pub(crate) fn linux_fill(&self, page: u64, flags: u64, write: bool) -> bool {
+    pub(crate) fn linux_fill(&self, page: u64, flags: u64, write: bool, reserve: bool) -> Filled {
         let mut space = self.memory.lock();
         let Some((frame, existing)) = paging::lookup(&KernelFrames, space.tables, page) else {
-            let there = self.may_have(1).is_ok() && space.set_page(page, flags, &mut Vec::new()).is_some();
+            let there = self.may_touch(reserve) && space.set_page(page, flags, &mut Vec::new()).is_some();
             self.own_pages.store(space.pages, Relaxed);
-            return there;
+            return if there { Filled::Yes } else { Filled::NoMemory };
         };
         if !write || existing & COPY_ON_WRITE == 0 {
-            return !write || existing & WRITABLE != 0;
+            return Filled::from(!write || existing & WRITABLE != 0);
         }
         let own = if memory::is_shared(frame) {
-            let Some(copy) = self.may_have(1).ok().and_then(|()| memory::allocate_frame()) else { return false };
+            let Some(copy) = self.may_touch(reserve).then(memory::allocate_frame).flatten() else { return Filled::NoMemory };
             unsafe { core::ptr::copy_nonoverlapping(memory::phys_to_virt(frame) as *const u8, memory::phys_to_virt(copy) as *mut u8, PAGE_SIZE as usize) };
             copy
         } else {
@@ -561,7 +569,7 @@ impl Process {
         if own != frame {
             memory::release_frame(frame);
         }
-        true
+        Filled::Yes
     }
 
     /// Copies `bytes` from the program's memory at `address` (or there, if

@@ -509,6 +509,11 @@ pub fn send_to_thread(pid: u32, tid: u32, signal: u32) -> Result<(), Errno> {
     Ok(())
 }
 
+/// Whether the process at `slot` has been sent SIGKILL.
+pub fn killed(slot: usize) -> bool {
+    SIGNALS[slot].pending.load(SeqCst) & signals::bit(SIGKILL) != 0
+}
+
 /// Whether the process at `slot` would ignore `signal`.
 fn ignores(slot: usize, signal: u32) -> bool {
     let bit = signals::bit(signal);

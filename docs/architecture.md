@@ -191,12 +191,14 @@ Inside `kernel/src/`:
 | `sync.rs` | The kernel's locks (`Mutex`): who waits for one lets other threads run (see [Waiting for a lock](#waiting-for-a-lock)) |
 | `vectors.rs` | Each app thread's vector registers (x87, SSE, AVX), saved and loaded on every switch with XSAVE (or FXSAVE) |
 | `process.rs` | Apps: address spaces, the program loader, entering user mode, apps' blocks of memory of their own (given back to the computer when freed, forgotten only by the cores running the app), and how much memory an app may have |
+| `process/merge.rs` | Linux programs' equal pages, found by a thread of the kernel's and kept once (see [Linux programs](#linux-programs)) |
 | `syscall.rs` | System calls, the only way apps can reach the kernel (a Linux program's go to `linux.rs`) |
 | `usercopy.rs` | The kernel's only way into an app's memory: copies to it and from it, and one atomic change (for `futex`), whose page faults fail the call instead of stopping Genesis (see [An app's memory in a system call](#an-apps-memory-in-a-system-call)) |
 | `linux.rs` | Linux programs: starting one as Linux does (its arguments, environment and auxiliary vector on its stack) and answering Linux's system calls with Genesis's files, memory, time and futexes (see [Linux programs](#linux-programs)) |
 | `linux/memory.rs` | A Linux program's memory: its areas (`mmap`, `munmap`, `mprotect`, `mremap`, `brk`), each page given when it's first touched (`mincore` says which have been) |
 | `linux/memfd.rs` | Memory shared by its descriptor (`memfd_create`) or by a name in `/dev/shm` (`shm_open`): pages, made as they're touched, that every program mapping them (MAP_SHARED), and the desktop, see the same |
 | `linux/inotify.rs` | Hearing what's done to files (inotify): Linux's calls and records for what `fs/watch.rs` tells |
+| `linux/oom.rs` | Memory running out: which Linux program is ended to make room, and saying so |
 | `linux/events.rs` | Waiting Linux's newer ways: on many files at once (epoll), and on a counter (eventfd) or a timer (timerfd) |
 | `linux/pty.rs` | Pseudo-terminals (`/dev/ptmx`, `/dev/pts/N`): a terminal app's shell's terminal, with Linux's line editing |
 | `linux/paths.rs` | Where a Linux program's files are: Genesis's drives, and every other top folder in `/data/linux`; symbolic links followed |
@@ -544,6 +546,38 @@ Linux program:
   Where it costs next to nothing, programs start about as fast either way
   (the timings move with the build machine's load more than that), but
   Wine's processes take a quarter of the memory.
+- **Equal pages are kept once** (`process/merge.rs`). Programs that read
+  the same file into memory of their own (Wine does with every Windows DLL
+  whose parts don't start at whole pages in the file, Chrome's 303 MB one
+  among them) have the same pages, each its own; and many pages are all
+  zeros. A thread of the kernel's looks for those, as Linux's KSM does, but
+  in every Linux program, not only where one asked. A page that hasn't
+  changed since the last round (its checksum is kept, and the CPU's
+  "dirty" bit says it wasn't written) and may have an equal is
+  write-protected in every program that has it, every core forgets it
+  could write there, and only then is it compared, whole, with the one
+  kept: a checksum only says which to compare. Equal, it's replaced by the
+  one kept, read-only and copy-on-write, as after `fork`; a write by the
+  program or a system call gives it a page of its own. Never pages of
+  files, shared memory, or ones a device or the kernel uses.
+  It costs little: with half the memory free, a twentieth of one core, and
+  only when no thread waits for one; more as memory gets short, and as
+  much as it takes when a program waits for memory. Rounds that found
+  little come less and less often, and pages that keep changing are
+  skipped. `mem` and `/sys/kernel/mm/ksm` say what it has saved, as of the
+  last round. With Wine's Notepad open twice in a VM with 1 GB, 738 MB is
+  free instead of 714; with four, 674 instead of 632. The thread itself
+  ran for 0.2 s in all meanwhile. Whether programs start any slower hasn't
+  been measured.
+- **Memory running out** (`linux/oom.rs`). Linux programs are promised
+  more memory than there may be, and take it as they touch it. When a page
+  can't be had, what only the page cache holds goes first, then a round is
+  made for equal pages, while the program waits. If that isn't enough, the
+  Linux program with the most memory is ended with SIGKILL, as on Linux,
+  and it's said, on the terminal and in the log, which and why. They leave
+  twice the kernel's reserve, so the desktop and Genesis's own apps, which
+  are never ended for it, have some to go on with. One program may have
+  three quarters of the memory: one that reaches that is ended itself.
 - **Where its files are** (`linux/paths.rs`). Genesis's drives are where
   they are (`/data`); every other top folder (`/bin`, `/lib`, `/usr`)
   is in `/data/linux`, where a Linux system's files are unpacked (`/` lists
@@ -691,7 +725,11 @@ Linux program:
   `linux/memfd.rs`). Shared memory (`memfd_create`) is pages it keeps,
   a share of each taken by every program that maps them (MAP_SHARED):
   marked SHARED in its page tables (bit 11, Genesis's own), so `fork`
-  keeps them shared and writable, never copied. The desktop's Wayland
+  keeps them shared and writable, never copied. Memory mapped
+  `MAP_SHARED|MAP_ANONYMOUS` is the same with no descriptor: a program
+  and the copies it makes of itself have it in common. A futex in shared
+  memory is known by where it is in the computer's memory, not by program
+  and address, so one program's wakes another's. The desktop's Wayland
   server is a kernel thread listening on `/run/wayland-0` (a Unix socket
   the kernel owns), which reads every program's requests without waiting
   on any (it notes itself on their sockets, and sleeps until one has

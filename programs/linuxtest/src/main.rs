@@ -22,8 +22,9 @@
 //! open at once, renaming them, and locks on them (see sharing.rs);
 //! sound, as alsa-lib plays it (see sound.rs); the clock and sleeps (see
 //! time.rs); what's saved on the drive (see saving.rs); inotify (see
-//! watching.rs); processor time, and locks left behind (see usage.rs); and
-//! equal pages of several programs, kept once (see merging.rs).
+//! watching.rs); processor time, and locks left behind (see usage.rs);
+//! equal pages of several programs, kept once (see merging.rs); and memory
+//! running out (see oom.rs).
 //! It ends with `linuxtest: PASS` or `linuxtest: FAIL`.
 //!
 //! `linuxtest [words...]` prints its arguments too; `linuxtest child N`
@@ -40,6 +41,7 @@ use core::fmt::{self, Write};
 #[path = "../../../user/src/mem.rs"]
 mod mem;
 mod merging;
+mod oom;
 mod saving;
 mod segments;
 mod sharing;
@@ -314,8 +316,9 @@ extern "C" fn start(stack: *const u64) -> ! {
     // `linuxtest saves &`, copies made in the shell, then `linuxtest copies
     // N`; `linuxtest races N`; `linuxtest killed N`; `linuxtest crowd N`; and
     // `linuxtest full` (see sharing.rs). `linuxtest merge SECONDS` (see
-    // merging.rs); `linuxtest shared` (`shared_memory`).
-    if argc >= 2 && ["saves", "copies", "races", "killed", "crowd", "full", "merge", "shared"].contains(&args[1]) {
+    // merging.rs); `linuxtest oom N` (see oom.rs); `linuxtest shared`
+    // (`shared_memory`).
+    if argc >= 2 && ["saves", "copies", "races", "killed", "crowd", "full", "merge", "oom", "shared"].contains(&args[1]) {
         let times = args.get(2).and_then(|n| n.parse().ok()).unwrap_or(1);
         match args[1] {
             "saves" => sharing::saves(),
@@ -324,6 +327,7 @@ extern "C" fn start(stack: *const u64) -> ! {
             "killed" => sharing::killed_waiting(times),
             "crowd" => (0..times).for_each(|_| sharing::crowd()),
             "shared" => shared_memory(),
+            "oom" => (0..times).for_each(|_| oom::run()),
             "merge" => {
                 merging::equal_pages();
                 merging::under_threads(times as u64);
@@ -400,6 +404,7 @@ extern "C" fn start(stack: *const u64) -> ! {
     memory_taken_away();
     merging::equal_pages();
     merging::under_threads(4);
+    oom::run();
     sound::run();
     wakeups::run(300, 2);
     finish();
@@ -2096,7 +2101,8 @@ fn page_cache() {
     let mut info = [0u64; 14];
     sys(SYSINFO, &[info.as_mut_ptr() as u64]);
     let reserve = (info[4] / 32).clamp(16 * MIB, 256 * MIB);
-    let half = (info[5].saturating_sub(reserve) + 32 * MIB) / 2 / 4096 * 4096;
+    // (A Linux program leaves the kernel's reserve twice.)
+    let half = (info[5].saturating_sub(2 * reserve) + 32 * MIB) / 2 / 4096 * 4096;
     let touch = |at: u64| {
         if (at as i64) <= 0 {
             return false;

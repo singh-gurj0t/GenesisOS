@@ -11,6 +11,7 @@ use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::cpu::{self, DescriptorTablePointer};
+use crate::linux::Filled;
 use crate::{apic, console, gdt, keyboard, memory, scheduler, smp, time};
 
 /// A thousand ticks a second: sleeps and the desktop's frames can be timed
@@ -234,15 +235,17 @@ extern "sysv64" fn dispatch(frame: &mut InterruptFrame) {
         // the copy stops there, and the call fails.
         PAGE_FAULT if frame.cs & 3 == 0 && in_user_copy(frame) => user_copy_fault(frame),
         // A Linux program touching memory it has but hadn't used yet: the
-        // page is given now (see linux/memory.rs), and it goes on.
-        PAGE_FAULT if frame.cs & 3 == 3 && scheduler::is_linux() && linux_page_given(frame) => {}
+        // page is given now (see linux/memory.rs), and it goes on; or, with
+        // no memory left, it's the one that was ended for it. A fault of its
+        // own is as any other, below.
+        PAGE_FAULT if frame.cs & 3 == 3 && scheduler::is_linux() => match linux_page_given(frame) {
+            Filled::Yes => {}
+            Filled::NoMemory => stop_if_ended(frame),
+            Filled::No => linux_fault(frame),
+        },
         // A Linux program's own fault, which it handles (SIGSEGV and so
         // on: Wine makes Windows' exceptions of them): its handler runs.
-        0..32 if frame.cs & 3 == 3 && scheduler::is_linux() => {
-            if !linux_fault_handled(frame) {
-                exception(frame);
-            }
-        }
+        0..32 if frame.cs & 3 == 3 && scheduler::is_linux() => linux_fault(frame),
         0..32 => exception(frame),
         TIMER => {
             // Every core has a timer; only the first one's are counted.
@@ -313,6 +316,14 @@ fn user_copy_fault(frame: &mut InterruptFrame) {
     }
 }
 
+/// A Linux program's own fault: its handler runs, if it has one, else it
+/// ends.
+fn linux_fault(frame: &mut InterruptFrame) {
+    if !linux_fault_handled(frame) {
+        exception(frame);
+    }
+}
+
 /// Whether a Linux program's fault goes to its signal handler (made to run
 /// now, from `frame`): see `linux::fault_to_handler`.
 fn linux_fault_handled(frame: &mut InterruptFrame) -> bool {
@@ -344,8 +355,8 @@ fn to_handler(frame: &mut InterruptFrame, deliver: impl FnOnce(&mut crate::linux
 }
 
 /// Whether a Linux program's page fault was at memory it has but hadn't
-/// used yet, now given a page.
-fn linux_page_given(frame: &InterruptFrame) -> bool {
+/// used yet, now given a page (or there was none left, and it's to end).
+fn linux_page_given(frame: &InterruptFrame) -> Filled {
     let address = cpu::read_cr2();
     // From user mode, the thread holds no kernel locks: it may wait for the
     // program's with interrupts on (another of its threads, interrupted,
@@ -370,7 +381,7 @@ fn linux_page_given_to_kernel(frame: &InterruptFrame) -> bool {
     cpu::enable_interrupts();
     let given = crate::linux::fill_on_fault(address, frame.error_code);
     cpu::disable_interrupts();
-    given
+    given == Filled::Yes
 }
 
 /// A program that was ended ("End task"), or a Linux program sent a signal

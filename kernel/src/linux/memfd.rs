@@ -124,7 +124,7 @@ impl SharedMemory {
         if let Some(&frame) = inner.frames.get(&page) {
             return Some(frame);
         }
-        let frame = memory::allocate_zeroed_frame()?;
+        let frame = memory::room_for_program(1).then(memory::allocate_zeroed_frame)??;
         inner.frames.insert(page, frame);
         Some(frame)
     }
