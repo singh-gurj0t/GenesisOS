@@ -1625,7 +1625,7 @@ impl<'a> Engine<'a> {
     /// Whether a box shows something of its own (a picture, a field), not
     /// what's inside it.
     fn replaced_block(&self, id: Id) -> bool {
-        id < self.parts && (self.images.contains_key(&id) || self.fields.contains_key(&id) || matches!(self.name(id), "svg" | "video" | "iframe" | "canvas" | "embed" | "object"))
+        id < self.parts && (self.images.contains_key(&id) || self.fields.contains_key(&id) || matches!(self.name(id), "svg" | "video" | "audio" | "iframe" | "canvas" | "embed" | "object"))
     }
 
     /// A replaced element laid out as a block, at (x, y).
@@ -1829,11 +1829,24 @@ impl<'a> Engine<'a> {
             self.shift(marks, end, -edges.border[3] - edges.padding[3], -edges.border[0] - edges.padding[0]);
             return Some((cw, chh, marks, end, chh));
         }
-        if matches!(self.name(id), "svg" | "video" | "iframe" | "canvas" | "embed" | "object") {
+        if matches!(self.name(id), "svg" | "video" | "audio" | "iframe" | "canvas" | "embed" | "object") {
             // Room kept, at the size the page gives (or the default
-            // 300 by 150); nothing drawn yet.
+            // 300 by 150; a video's own size once known, and an audio's
+            // controls' 300 by 54); the browser draws videos in it.
             let attr = |key: &str| self.tree.attribute(id, key).and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok());
-            let default = if self.name(id) == "svg" { (attr("width").unwrap_or(0.0), attr("height").unwrap_or(0.0)) } else { (attr("width").unwrap_or(300.0), attr("height").unwrap_or(150.0)) };
+            let own = self.tree.media_sizes.get(&id).map(|&(w, h)| (w as f32, h as f32));
+            let default = match self.name(id) {
+                "svg" => (attr("width").unwrap_or(0.0), attr("height").unwrap_or(0.0)),
+                "audio" => (300.0, 54.0),
+                "video" => match (attr("width"), attr("height"), own) {
+                    (Some(w), Some(h), _) => (w, h),
+                    (Some(w), None, Some((vw, vh))) => (w, w * vh / vw.max(1.0)),
+                    (None, Some(h), Some((vw, vh))) => (h * vw / vh.max(1.0), h),
+                    (None, None, Some(size)) => size,
+                    (w, h, _) => (w.unwrap_or(300.0), h.unwrap_or(150.0)),
+                },
+                _ => (attr("width").unwrap_or(300.0), attr("height").unwrap_or(150.0)),
+            };
             let ratio = b.aspect_ratio.or_else(|| (default.1 > 0.0).then(|| default.0 / default.1));
             let (w, h) = match (css_w, css_h) {
                 (Some(w), Some(h)) => (w, h),

@@ -109,9 +109,14 @@ picture.
   (Wikipedia's search box, say) loses them when that script needs more than
   Genesis has. `localStorage` lasts while the page is open, `alert` shows
   in the status bar, and `confirm` answers no.
-- YouTube is read from its data instead, but its videos don't play there:
-  YouTube's own player needs far more of the web than Browser has; see
-  [Video in Genesis](video.md).
+- YouTube is read from its data instead, and its videos don't play there:
+  pages' own `<video>`s play, but YouTube's own player (Alt+R loads its
+  page as served) needs far more of the web than Browser has: scripts over
+  1 MB, and more of the platform; see [Video in web
+  pages](media.md#youtube).
+- Media in pages: one element's sound at a time, no posters or captions,
+  and `<video src>` downloads front to back (see [Video in web
+  pages](media.md#phase-2-in-browser)).
 - Pictures are PNG, JPEG, GIF (the first frame), WebP and SVG files; SVG
   written into the page itself (`<svg>` elements) isn't drawn.
 - Forms' tick boxes and lists send what the page set, and can't be changed

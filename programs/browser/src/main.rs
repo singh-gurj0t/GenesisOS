@@ -32,6 +32,7 @@ extern crate alloc;
 
 mod downloads;
 mod loader;
+mod player;
 mod random;
 mod saved;
 mod scriptnet;
@@ -220,6 +221,8 @@ enum Route {
     Picture(String),
     /// A page that turned out to be a file to keep.
     Download,
+    /// A media element's resource (`<video src>`), for the page's media.
+    Media { element: genesis_media::ElementId, generation: u32 },
 }
 
 /// A style sheet being fetched for a page: its address, the sheet once
@@ -393,6 +396,13 @@ struct Tab {
     /// Its page was laid out with Genesis's fonts (so it's drawn with them;
     /// otherwise in the desktop's faces).
     text: bool,
+    /// The page's `<video>`s and `<audio>`s being played, and the fetches
+    /// of their resources.
+    players: player::Players,
+    media_jobs: Vec<(genesis_media::ElementId, JobId)>,
+    /// A YouTube page is shown as served (its own scripts and layout)
+    /// rather than read from its data: Alt+R on it asks for that.
+    youtube_as_served: bool,
 }
 
 /// Finding words on the page (Ctrl+F).
@@ -625,7 +635,8 @@ fn main() {
                         continue;
                     }
                     let current = browser.current;
-                    if browser.tabs[current].run_timers() {
+                    let moved = browser.media();
+                    if browser.tabs[current].run_timers() || moved {
                         browser.draw();
                     } else if browser.tabs.iter().any(Tab::loading) && now.saturating_sub(browser.drawn_at) >= 100 {
                         // (The spinner turns.)
@@ -975,6 +986,9 @@ impl Tab {
             reader: false,
             timings: Timings::default(),
             text: false,
+            players: player::Players::default(),
+            media_jobs: Vec::new(),
+            youtube_as_served: false,
         }
     }
 
@@ -1072,6 +1086,9 @@ impl Tab {
             }
             History::Reload | History::First => {}
         }
+        self.players.silence();
+        self.players = player::Players::default();
+        self.media_jobs.clear();
         self.scripts = None;
         self.sheets = Vec::new();
         self.tree = None;
@@ -1202,6 +1219,15 @@ impl Tab {
 
     /// Switches between the page's own layout and a reader view.
     fn toggle_reader(&mut self) {
+        // A YouTube page read from its data: load it as served instead
+        // (or back again).
+        if self.url.as_ref().is_some_and(|u| youtube::is_youtube(u.host())) && (self.youtube_as_served || self.scripts.is_none() && self.tree.is_none()) {
+            self.youtube_as_served = !self.youtube_as_served;
+            self.reader = false;
+            self.status = String::from(if self.youtube_as_served { "YouTube as served: its own page and scripts (Alt+R for Browser's reading of it)" } else { "YouTube read from its data (Alt+R for the page as served)" });
+            self.reload();
+            return;
+        }
         self.reader = !self.reader;
         let rendered = match (&self.scripts, &self.tree) {
             (Some(scripts), _) => Some(render(&scripts.page.borrow().tree, &self.sheets, &self.env, self.reader)),
@@ -1337,8 +1363,138 @@ impl Browser {
         let tab = &self.tabs[self.current];
         self.tabs.iter().any(|t| t.loading() || !t.picture_jobs.is_empty() || t.pictures_changed || t.scripts.as_ref().is_some_and(Scripts::network_busy))
             || tab.next_timer.is_some()
+            || tab.scripts.as_ref().is_some_and(Scripts::media_active)
             || self.downloads.going() > 0
             || !self.net.inbox.is_empty()
+    }
+
+    /// The shown tab's media: fetches started and stopped, decoders and
+    /// sound fed, the clock moved. Returns whether to draw again.
+    fn media(&mut self) -> bool {
+        let current = self.current;
+        let uid = self.tabs[current].uid;
+        let Some(scripts) = &mut self.tabs[current].scripts else { return false };
+        let fetches = scripts.take_media_fetches();
+        for fetch in fetches {
+            match fetch {
+                genesis_web::media::Fetch::Start { element, url, generation } => {
+                    let job = self.net.submit(Job::get(&url, loader::Kind::Stream, 1), uid, Route::Media { element, generation });
+                    self.tabs[current].media_jobs.push((element, job));
+                }
+                genesis_web::media::Fetch::Cancel(element) => {
+                    let tab = &mut self.tabs[current];
+                    for (_, job) in tab.media_jobs.iter().filter(|(e, _)| *e == element) {
+                        self.net.cancel(*job);
+                    }
+                    tab.media_jobs.retain(|(e, _)| *e != element);
+                }
+            }
+        }
+        let tab = &mut self.tabs[current];
+        let Some(scripts) = &mut tab.scripts else { return false };
+        let pictures = tab.players.update(scripts);
+        let playing = tab.players.playing(scripts);
+        let shows = tab.after_scripts();
+        // While playing, the controls' clock moves too.
+        pictures || shows || playing && genesis::uptime_ms().saturating_sub(self.drawn_at) >= 250
+    }
+
+    /// The page's media elements that show something: their node, model
+    /// handle, whether a video, whether with controls, the layer they're
+    /// drawn in, and their content box in the window.
+    fn media_boxes(&self) -> Vec<(dom::NodeId, genesis_media::ElementId, bool, bool, u32, Rect)> {
+        let page = self.page_rect();
+        let tab = &self.tabs[self.current];
+        let Some(scripts) = &tab.scripts else { return Vec::new() };
+        let page_ref = scripts.page.borrow();
+        let host = &page_ref.media;
+        let mut out = Vec::new();
+        for (node, e) in host.all() {
+            let Some(frame) = tab.page.frame(node) else { continue };
+            let video = host.media.is_video(e);
+            let controls = host.media.controls(e);
+            if !video && !controls {
+                continue;
+            }
+            let x = frame.x + frame.border[3] + frame.padding[3];
+            let y = frame.y + frame.border[0] + frame.padding[0];
+            let w = frame.width - frame.border[1] - frame.border[3] - frame.padding[1] - frame.padding[3];
+            let h = frame.height - frame.border[0] - frame.border[2] - frame.padding[0] - frame.padding[2];
+            if w < 1.0 || h < 1.0 {
+                continue;
+            }
+            let px = |v: f32| if v >= 0.0 { (v + 0.5) as i32 } else { (v - 0.5) as i32 };
+            let rect = Rect::new(px(x), page.y - tab.scroll + px(y), px(w), px(h));
+            out.push((node, e, video, controls, frame.layer, rect));
+        }
+        out
+    }
+
+    /// The element shown full screen (the page asked, or its controls'
+    /// button): the video at or in it.
+    fn fullscreen_video(&self) -> Option<(dom::NodeId, genesis_media::ElementId)> {
+        let scripts = self.tabs[self.current].scripts.as_ref()?;
+        let node = scripts.fullscreen()?;
+        let page = scripts.page.borrow();
+        let host = &page.media;
+        host.all().into_iter().find(|&(n, e)| host.media.is_video(e) && (n == node || page.tree.contains(node, n)))
+    }
+
+    /// A click on a media element's controls (or full screen). Returns
+    /// whether it was one (and the page shouldn't have it).
+    fn media_click(&mut self, x: i32, y: i32) -> bool {
+        let full = self.fullscreen_video();
+        let hit = match full {
+            Some((_, e)) => {
+                let (w, h) = (self.ui.width(), self.ui.height());
+                player::control_at(x, y, 0, 0, w, h, true).map(|c| (e, c, Rect::new(0, 0, w, h), true, true))
+            }
+            None => self
+                .media_boxes()
+                .into_iter()
+                .filter(|b| b.3)
+                .find_map(|(_, e, video, _, _, r)| player::control_at(x, y, r.x, r.y, r.w, r.h, video).map(|c| (e, c, r, video, false))),
+        };
+        let Some((e, control, r, video, is_full)) = hit else { return false };
+        let tab = &mut self.tabs[self.current];
+        let Some(scripts) = &mut tab.scripts else { return false };
+        scripts.media_user_activation();
+        {
+            let mut host = scripts.media();
+            let m = &mut host.media;
+            match control {
+                player::Control::PlayPause | player::Control::Picture => {
+                    if m.paused(e) {
+                        let _ = m.play(e);
+                    } else {
+                        m.pause(e);
+                    }
+                }
+                player::Control::Bar => {
+                    let t = player::bar_time(x, r.x, r.w, video, m.duration(e));
+                    m.set_current_time(e, t);
+                }
+                player::Control::Mute => {
+                    let muted = m.muted(e);
+                    m.set_muted(e, !muted);
+                }
+                player::Control::Fullscreen => {}
+            }
+        }
+        if control == player::Control::Fullscreen {
+            if is_full {
+                scripts.exit_fullscreen();
+            } else {
+                let node = scripts.media().node(e);
+                if let Some(node) = node {
+                    scripts.request_fullscreen(node);
+                }
+            }
+        }
+        scripts.media_pump();
+        tab.after_scripts();
+        // A click on the picture itself still goes to the page.
+        control != player::Control::Picture || is_full
     }
 
     fn new_uid(&mut self) -> u64 {
@@ -1553,6 +1709,44 @@ impl Browser {
         let shown = index == self.current;
         let env = self.tabs[index].env;
         match route {
+            Route::Media { element, generation } => {
+                let tab = &mut self.tabs[index];
+                let Some(scripts) = &mut tab.scripts else {
+                    self.net.loader.cancel(id);
+                    return false;
+                };
+                let more = {
+                    let mut host = scripts.media();
+                    let m = &mut host.media;
+                    match event {
+                        E::Head { status, .. } if status >= 400 => {
+                            m.feed_failed(element, generation, &format!("the server answered {status}"));
+                            false
+                        }
+                        E::Head { .. } => true,
+                        E::Data(bytes) => m.feed(element, generation, &bytes),
+                        E::Done(body) => {
+                            if let Some(body) = body {
+                                m.feed(element, generation, &body);
+                            }
+                            m.feed_end(element, generation);
+                            false
+                        }
+                        E::Failed(problem) => {
+                            m.feed_failed(element, generation, &problem);
+                            false
+                        }
+                        _ => true,
+                    }
+                };
+                if more {
+                    self.net.routes.insert(id, (uid, Route::Media { element, generation }));
+                } else {
+                    tab.media_jobs.retain(|(_, job)| *job != id);
+                }
+                scripts.media_pump();
+                return tab.after_scripts() && shown;
+            }
             Route::Page => {
                 if self.tabs[index].load.as_ref().is_none_or(|load| load.job != Some(id)) {
                     return false;
@@ -1805,7 +1999,8 @@ impl Browser {
             return false;
         }
         let now = genesis::uptime_ms();
-        let youtube = youtube::is_youtube(load.url.host());
+        let youtube = youtube::is_youtube(load.url.host()) && !self.tabs[index].youtube_as_served;
+        let Some(load) = &mut self.tabs[index].load else { return false };
         if !load.complete {
             if !load.is_html() || youtube || load.status >= 400 {
                 return false;
@@ -1849,7 +2044,7 @@ impl Browser {
                 return true;
             }
             let text = decode_text(&load.body, load.header("content-type").unwrap_or(""));
-            if let Some(document) = youtube::read(&load.url, &text) {
+            if let Some(document) = youtube.then(|| youtube::read(&load.url, &text)).flatten() {
                 self.finish(index, document, None, None, None);
                 return true;
             }
@@ -2375,6 +2570,10 @@ impl Browser {
                 let over = if on_page(x, y) { layout::node_at(&tab.page, x, y - page.y + tab.scroll) } else { None };
                 tab.hover(over);
             }
+            // Full screen: the video's controls take every click.
+            Event::MouseDown { x, y } if self.fullscreen_video().is_some() => {
+                self.media_click(x, y);
+            }
             Event::MouseDown { x, y } if y < TABS => {
                 if self.new_tab.contains((x, y)) {
                     self.open_tab(None);
@@ -2394,6 +2593,12 @@ impl Browser {
             }
             Event::MouseDown { x, y } if on_page(x, y) => {
                 self.ui.focus(PAGE);
+                if let Some(scripts) = &mut self.tabs[self.current].scripts {
+                    scripts.media_user_activation();
+                }
+                if self.media_click(x, y) {
+                    return;
+                }
                 let tab = &mut self.tabs[self.current];
                 let (x, y) = (x, y - page.y + tab.scroll);
                 let link = layout::link_at(&tab.page, x, y).map(|link| tab.document.links[link].clone());
@@ -2499,7 +2704,13 @@ impl Browser {
         // Esc: away with the suggestions, or the find bar; else stop
         // loading.
         if self.ui.take_key(keys::ESCAPE) {
-            if self.typing && self.ui.focused() == Some(ADDRESS) {
+            if self.fullscreen_video().is_some() {
+                let tab = &mut self.tabs[self.current];
+                if let Some(scripts) = &mut tab.scripts {
+                    scripts.exit_fullscreen();
+                }
+                tab.after_scripts();
+            } else if self.typing && self.ui.focused() == Some(ADDRESS) {
                 self.typing = false;
             } else if self.find.open {
                 self.close_find();
@@ -2680,10 +2891,18 @@ impl Browser {
             window.fill_rect(page.x, page.y, page.w, page.h, page_background);
         }
         window.set_clip(page.x, page.y, page.w, page.h);
+        // The page's videos (and audios' controls), drawn in their layers.
+        let media_boxes = {
+            let tab = &self.tabs[current];
+            if tab.scripts.is_some() { self.media_boxes() } else { Vec::new() }
+        };
+        let tab = &mut self.tabs[current];
+        let window = self.ui.window();
+        window.set_clip(page.x, page.y, page.w, page.h);
         // The page's layers, in the order CSS paints them (later ones over
         // earlier ones: positioned boxes, z-index), each cut off where its
         // boxes cut it off (`overflow`).
-        for layer in &tab.page.layers {
+        for (layer_index, layer) in tab.page.layers.iter().enumerate() {
             match layer.clip {
                 Some(clip) => {
                     let (x0, y0) = (clip.x.max(page.x), (top + clip.y).max(page.y));
@@ -2724,6 +2943,21 @@ impl Browser {
                         window.draw_pixels(placed.x, y, *w as usize, *h as usize, pixels);
                     }
                     _ => window.fill_round_rect(placed.x, y, placed.width, placed.height, 6, p.field),
+                }
+            }
+            for &(_, e, video, controls, layer_of, r) in &media_boxes {
+                if layer_of as usize != layer_index || r.y + r.h < page.y || r.y > page.bottom() {
+                    continue;
+                }
+                if video {
+                    window.fill_rect(r.x, r.y, r.w, r.h, Color(0, 0, 0));
+                    if let Some((pixels, w, h)) = tab.players.picture(e, r.w.max(1) as usize, r.h.max(1) as usize) {
+                        window.draw_pixels(r.x + (r.w - w as i32) / 2, r.y + (r.h - h as i32) / 2, w, h, pixels);
+                    }
+                }
+                if controls && let Some(scripts) = &tab.scripts {
+                    let host = scripts.media();
+                    player::draw_controls(window, &host.media, e, r.x, r.y, r.w, r.h, video);
                 }
             }
             // What the find bar found: all of it, and the one gone to
@@ -3060,9 +3294,30 @@ impl Browser {
             self.ui.window().set_title(&title);
             self.title = title;
         }
+        // A video full screen goes over everything.
+        self.paint_fullscreen();
         let started = genesis::cycles();
         self.ui.present();
         self.timing.present += genesis::cycles() - started;
+    }
+
+    /// A video shown full screen: the picture over the whole window, and
+    /// its controls.
+    fn paint_fullscreen(&mut self) {
+        let Some((_, e)) = self.fullscreen_video() else { return };
+        let (w, h) = (self.ui.width(), self.ui.height());
+        let current = self.current;
+        let window = self.ui.window();
+        window.reset_clip();
+        window.fill_rect(0, 0, w, h, Color(0, 0, 0));
+        let tab = &mut self.tabs[current];
+        if let Some((pixels, pw, ph)) = tab.players.picture(e, w as usize, h as usize) {
+            window.draw_pixels((w - pw as i32) / 2, (h - ph as i32) / 2, pw, ph, pixels);
+        }
+        if let Some(scripts) = &tab.scripts {
+            let host = scripts.media();
+            player::draw_controls(window, &host.media, e, 0, 0, w, h, true);
+        }
     }
 
     /// The find bar, at the top right of the page.

@@ -195,6 +195,11 @@ impl Media {
         }
     }
 
+    /// Whether a MediaSource is still there.
+    pub fn has_source(&self, s: SourceId) -> bool {
+        self.sources.get(s.0 as usize).is_some_and(|x| x.is_some())
+    }
+
     /// `mediaSource.readyState`.
     pub fn source_state(&self, s: SourceId) -> SourceState {
         self.src(s).state

@@ -75,6 +75,8 @@ pub struct Page {
     pub(crate) cookies_changed: bool,
     /// The page's layout as scripts see it (see `crate::geometry`).
     pub(crate) geometry: crate::geometry::State,
+    /// `<video>`, `<audio>` and MediaSources (see `crate::media`).
+    pub media: crate::media::MediaHost,
 }
 
 impl Page {
@@ -127,7 +129,9 @@ impl Scripts {
     /// attributes (`onclick="..."`).
     pub fn wanted(tree: &Tree) -> bool {
         tree.nodes.iter().any(|node| match &node.data {
-            Data::Element { name, attributes } => name == "script" || attributes.iter().any(|(k, _)| k.starts_with("on")),
+            Data::Element { name, attributes } => {
+                name == "script" || name == "video" || name == "audio" || attributes.iter().any(|(k, _)| k.starts_with("on"))
+            }
             _ => false,
         })
     }
@@ -150,6 +154,7 @@ impl Scripts {
             jar: None,
             cookies_changed: false,
             geometry: crate::geometry::State::default(),
+            media: crate::media::MediaHost::default(),
         }));
         let mut interp = Interp::new();
         interp.hold_timers = true;
@@ -259,6 +264,7 @@ impl Scripts {
         let now = self.interp.queue.time;
         self.interp.run_ready(now);
         crate::network::find_new_scripts(&mut self.interp, &self.page);
+        crate::media::pump(&mut self.interp, &self.page);
     }
 
     /// Runs the timers due by `now` (milliseconds since the page opened).
@@ -266,6 +272,7 @@ impl Scripts {
     pub fn tick(&mut self, now: f64) -> Option<f64> {
         let next = self.interp.run_ready(now);
         crate::network::find_new_scripts(&mut self.interp, &self.page);
+        crate::media::pump(&mut self.interp, &self.page);
         next.or_else(|| self.next_timer())
     }
 
@@ -415,14 +422,15 @@ pub(crate) fn wrap(page: &Shared, id: NodeId) -> Value {
     if let Some(Some(object)) = p.wrappers.get(id) {
         return Value::Object(object.clone());
     }
-    let proto = {
+    let media = crate::media::proto_for(&mut p, id);
+    let proto = media.unwrap_or_else(|| {
         let protos = p.protos.as_ref().expect("the page's prototypes");
         match p.tree.nodes[id].data {
             Data::Document => protos.document.clone(),
             Data::Element { .. } => protos.element.clone(),
             Data::Text(_) => protos.text.clone(),
         }
-    };
+    });
     let object = Obj::new(Some(proto), Kind::Host(id));
     if p.wrappers.len() <= id {
         p.wrappers.resize(id + 1, None);
@@ -962,6 +970,7 @@ fn install(i: &mut Interp, page: &Shared) {
     constructor(i, "Document", &document, illegal);
     crate::fetch::install(i, page);
     crate::geometry::install(i, page);
+    crate::media::install(i, page);
 }
 
 fn install_node(i: &mut Interp, node: &Obj) {

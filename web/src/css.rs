@@ -1514,7 +1514,8 @@ fn defaults(style: &mut Style, tree: &Tree, node: NodeId, name: &str) {
     // A dialog that isn't open, and what's in a closed `<details>` but its
     // summary, aren't shown.
     let in_closed_details = name != "summary" && tree.parent(node).is_some_and(|p| tree.name(p) == Some("details") && tree.attribute(p, "open").is_none());
-    let closed = name == "dialog" && tree.attribute(node, "open").is_none() || in_closed_details;
+    // An `<audio>` without controls shows nothing.
+    let closed = name == "dialog" && tree.attribute(node, "open").is_none() || in_closed_details || name == "audio" && tree.attribute(node, "controls").is_none();
     // Which way its text runs (`dir`), as browsers' own style sheet says.
     match tree.attribute(node, "dir").map(|d| d.trim().to_ascii_lowercase()) {
         Some(d) if d == "rtl" => style.rtl = true,
@@ -1591,7 +1592,7 @@ fn defaults(style: &mut Style, tree: &Tree, node: NodeId, name: &str) {
         },
         Display::Inline => match name {
             "td" | "th" => Kind::Cell,
-            "img" | "input" | "button" | "select" | "textarea" | "video" | "iframe" | "canvas" | "svg" => Kind::InlineBlock,
+            "img" | "input" | "button" | "select" | "textarea" | "video" | "audio" | "iframe" | "canvas" | "svg" => Kind::InlineBlock,
             _ => Kind::Inline,
         },
     };
