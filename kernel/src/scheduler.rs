@@ -40,7 +40,7 @@ use crate::process::{self, Process};
 use crate::smp::{self, Cpu};
 use crate::sync::Mutex;
 use crate::vectors::{self, VectorState};
-use crate::{cpu, gdt, interrupts, syscall};
+use crate::{cpu, gdt, interrupts, syscall, time};
 
 pub type ThreadId = usize;
 
@@ -86,9 +86,9 @@ pub struct Thread {
     cpu: usize,
     /// For an idle thread: the one core it belongs to.
     idle_for: Option<usize>,
-    /// Timer ticks it was running when they came: its share of the
-    /// processor, in milliseconds.
-    cpu_ticks: u64,
+    /// How long it has had a processor (its turn now not counted yet: see
+    /// `count_turn`).
+    ran: Ran,
     /// When it started, in ticks.
     started: u64,
     /// A program thread's vector registers, while another thread runs on
@@ -133,6 +133,34 @@ impl Thread {
     }
 }
 
+/// How long something has had a processor: in all, in nanoseconds, counted
+/// as threads take turns; and how many timer ticks found it in its program's
+/// own code, and in the kernel, by which that's shared out between the two.
+/// (As Linux does. To count each way in and out would cost every call.)
+#[derive(Clone, Copy, Default)]
+pub struct Ran {
+    pub time: u64,
+    pub program_ticks: u64,
+    pub kernel_ticks: u64,
+}
+
+impl Ran {
+    /// In the program's own code, and in the kernel, in nanoseconds.
+    pub fn split(&self) -> (u64, u64) {
+        let ticks = self.program_ticks as u128 + self.kernel_ticks as u128;
+        let kernel = (self.time as u128 * self.kernel_ticks as u128).checked_div(ticks).unwrap_or(0) as u64;
+        (self.time - kernel, kernel)
+    }
+}
+
+impl core::ops::AddAssign for Ran {
+    fn add_assign(&mut self, other: Ran) {
+        self.time += other.time;
+        self.program_ticks += other.program_ticks;
+        self.kernel_ticks += other.kernel_ticks;
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct ThreadInfo {
     pub id: ThreadId,
@@ -143,8 +171,8 @@ pub struct ThreadInfo {
     pub state: State,
     /// The core it's running on, if it's running.
     pub cpu: Option<usize>,
-    /// How long it has had a processor, in timer ticks (milliseconds).
-    pub cpu_ticks: u64,
+    /// How long it has had a processor.
+    pub ran: Ran,
     /// When it started, in ticks.
     pub started: u64,
     /// The memory its program has, in bytes (0 for the kernel's threads).
@@ -152,9 +180,9 @@ pub struct ThreadInfo {
     /// It's a core's idle thread (which runs when nothing else needs to).
     pub idle: bool,
     /// A thread a program started for itself, besides its first. Its first
-    /// stands for the whole program in `snapshot`: its `cpu_ticks` include
-    /// those of the others (and of those that have ended), and `threads`
-    /// counts them.
+    /// stands for the whole program in `snapshot`: its `ran` includes that
+    /// of the others (and of those that have ended), and `threads` counts
+    /// them.
     pub worker: bool,
     /// For a program's first thread, in `snapshot`: how many threads the
     /// program has, and how many of them are running or ready to.
@@ -329,7 +357,7 @@ impl Scheduler {
             program: t.process.is_some(),
             state: t.state,
             cpu: (t.state == State::Running).then_some(t.cpu),
-            cpu_ticks: t.cpu_ticks,
+            ran: self.ran(t),
             started: t.started,
             // (Only counters are read: nothing here takes another lock.)
             memory: t.process.as_ref().map_or(0, |p| p.memory()),
@@ -339,6 +367,30 @@ impl Scheduler {
             busy_threads: matches!(t.state, State::Running | State::Ready) as usize,
             program_id: program_of(t),
         })
+    }
+
+    /// How long `thread` has had a processor, up to now.
+    fn ran(&self, thread: &Thread) -> Ran {
+        let mut ran = thread.ran;
+        // (Turns change with the scheduler locked: this one goes on.)
+        if thread.state == State::Running
+            && let Some(cpu) = smp::cpu(thread.cpu)
+        {
+            ran.time += time::nanoseconds().saturating_sub(cpu.counted.load(Relaxed));
+        }
+        ran
+    }
+
+    /// Counts the time since that was last done as had by the thread that
+    /// runs on `cpu`, the core this runs on.
+    fn count_turn(&mut self, cpu: &Cpu) {
+        let now = time::nanoseconds();
+        let ran = now.saturating_sub(cpu.counted.load(Relaxed));
+        cpu.counted.store(now, Relaxed);
+        let current = cpu.current.load(Relaxed);
+        self.thread(current).ran.time += ran;
+        let of_core = if current == cpu.idle.load(Relaxed) { &cpu.idle_time } else { &cpu.busy_time };
+        of_core.fetch_add(ran, Relaxed);
     }
 
     /// Picks what `cpu` should run next, round-robin. `None` means keep
@@ -358,6 +410,7 @@ impl Scheduler {
             return None;
         }
 
+        self.count_turn(cpu);
         cpu.slice_left.store(TIME_SLICE, Relaxed);
         if still_running {
             self.change(current, |old| old.state = State::Ready);
@@ -454,7 +507,7 @@ pub fn init() {
         on_cpu: AtomicBool::new(true),
         cpu: 0,
         idle_for: None,
-        cpu_ticks: 0,
+        ran: Ran::default(),
         started: 0,
         vectors: None,
         worker: false,
@@ -495,7 +548,7 @@ pub fn add_idle(cpu_index: usize, stack: KernelStack) -> Option<ThreadId> {
         on_cpu: AtomicBool::new(true),
         cpu: cpu_index,
         idle_for: Some(cpu_index),
-        cpu_ticks: 0,
+        ran: Ran::default(),
         started: interrupts::ticks(),
         vectors: None,
         worker: false,
@@ -552,7 +605,7 @@ fn new_thread(
         on_cpu: AtomicBool::new(false),
         cpu: 0,
         idle_for: None,
-        cpu_ticks: 0,
+        ran: Ran::default(),
         started: interrupts::ticks(),
         vectors,
         worker: false,
@@ -656,6 +709,10 @@ pub fn replace_process(process: Arc<Process>, tables: u64, name: &str) -> Option
             let thread = scheduler.thread(smp::current().current.load(Relaxed));
             thread.name = name_bytes(name);
             thread.address_space = tables;
+            // (The same process, to Linux: what it's had stays counted.)
+            if let Some(old) = &thread.process {
+                process.add_ended(old.ended());
+            }
             thread.linux = process.linux.is_some();
             thread.process.replace(process)
         };
@@ -1076,6 +1133,7 @@ pub fn exit(code: i64) -> ! {
     let switch = {
         let mut scheduler = SCHEDULER.lock();
         let current = smp::current().current.load(Relaxed);
+        scheduler.count_turn(smp::current());
         scheduler.set_futex(current, None);
         let (detached, waiter) = scheduler.change(current, |thread| {
             thread.state = State::Exited { code };
@@ -1083,7 +1141,7 @@ pub fn exit(code: i64) -> ! {
                 && let Some(process) = &thread.process
             {
                 // Its share of the processor stays counted for its program.
-                process.add_ended_ticks(core::mem::take(&mut thread.cpu_ticks));
+                process.add_ended(core::mem::take(&mut thread.ran));
                 // Its program is ending, so nobody will join it.
                 if process.killed() {
                     thread.detached = true;
@@ -1329,7 +1387,7 @@ pub fn snapshot() -> Vec<ThreadInfo> {
                     return false;
                 }
                 if !info.worker && let Some(process) = scheduler.threads[id].as_ref().and_then(|t| t.process.as_ref()) {
-                    info.cpu_ticks += process.ended_ticks();
+                    info.ran += process.ended();
                 }
                 infos.push(info);
             }
@@ -1345,7 +1403,7 @@ pub fn snapshot() -> Vec<ThreadInfo> {
     for at in 0..infos.len() {
         let info = infos[at];
         if info.worker && let Some(&first) = firsts.get(&info.program_id) {
-            infos[first].cpu_ticks += info.cpu_ticks;
+            infos[first].ran += info.ran;
             infos[first].threads += 1;
             infos[first].busy_threads += info.busy_threads;
         }
@@ -1360,18 +1418,47 @@ pub fn program_info(id: ThreadId) -> Option<ThreadInfo> {
         let scheduler = SCHEDULER.lock();
         let first = scheduler.threads.get(id)?.as_ref()?;
         let mut info = scheduler.info(id)?;
-        info.cpu_ticks += first.process.as_ref()?.ended_ticks();
+        info.ran += first.process.as_ref()?.ended();
         for other in (0..MAX_THREADS).filter(|&other| other != id) {
             if scheduler.threads[other].as_ref().is_some_and(|t| t.worker && program_of(t) == info.program_id)
                 && let Some(other) = scheduler.info(other)
             {
-                info.cpu_ticks += other.cpu_ticks;
+                info.ran += other.ran;
                 info.threads += 1;
                 info.busy_threads += other.busy_threads;
             }
         }
         Some(info)
     })
+}
+
+/// How long thread `id` has had a processor.
+pub fn thread_ran(id: ThreadId) -> Option<Ran> {
+    cpu::without_interrupts(|| {
+        let scheduler = SCHEDULER.lock();
+        scheduler.threads.get(id)?.as_ref().map(|thread| scheduler.ran(thread))
+    })
+}
+
+/// How long each running core has been busy (not running its idle thread),
+/// and idle, in nanoseconds.
+pub fn core_times() -> Vec<(Ran, u64)> {
+    // (Room for them is made before the lock is taken.)
+    let mut times = Vec::with_capacity(smp::MAX_CPUS);
+    cpu::without_interrupts(|| {
+        let _turns = SCHEDULER.lock();
+        for cpu in smp::cpus() {
+            let mut busy = Ran { time: cpu.busy_time.load(Relaxed), program_ticks: cpu.program_ticks.load(Relaxed), kernel_ticks: cpu.kernel_ticks.load(Relaxed) };
+            let mut idle = cpu.idle_time.load(Relaxed);
+            let so_far = time::nanoseconds().saturating_sub(cpu.counted.load(Relaxed));
+            match cpu.current.load(Relaxed) == cpu.idle.load(Relaxed) {
+                true => idle += so_far,
+                false => busy.time += so_far,
+            }
+            times.push((busy, idle));
+        }
+    });
+    times
 }
 
 /// Every running core and the thread it's running, all at one moment.
@@ -1386,19 +1473,17 @@ pub fn cores() -> [Option<(&'static Cpu, Option<ThreadInfo>)>; smp::MAX_CPUS] {
     })
 }
 
-/// Called on every timer tick, with interrupts off.
-pub fn tick(now: u64) {
+/// Called on every timer tick, with interrupts off. `in_program`: it found
+/// this core in a program's own code, not in the kernel.
+pub fn tick(now: u64, in_program: bool) {
     let cpu = smp::current();
     let current = cpu.current.load(Relaxed);
-    // Whatever is running when the tick comes gets it: over a second, that
-    // shares the time out fairly. Ticks the idle thread gets are idle time.
-    cpu.ticks.fetch_add(1, Relaxed);
     if current != cpu.idle.load(Relaxed) {
-        cpu.busy_ticks.fetch_add(1, Relaxed);
+        if in_program { &cpu.program_ticks } else { &cpu.kernel_ticks }.fetch_add(1, Relaxed);
     }
     let mut scheduler = SCHEDULER.lock();
     if let Some(thread) = scheduler.threads[current].as_deref_mut() {
-        thread.cpu_ticks += 1;
+        *if in_program { &mut thread.ran.program_ticks } else { &mut thread.ran.kernel_ticks } += 1;
     }
     if scheduler.next_due <= now {
         // Those whose time has come; `change` finds the next one's again.
@@ -1443,6 +1528,7 @@ pub fn on_interrupt_exit() {
 /// Becomes this core's idle thread. For cores other than the first, whose
 /// startup code turns into their idle thread.
 pub fn run_idle() -> ! {
+    smp::current().counted.store(time::nanoseconds(), Relaxed);
     cpu::enable_interrupts();
     idle_loop(0);
     unreachable!()
@@ -1466,7 +1552,6 @@ fn idle_loop(_: usize) {
             yield_now();
             continue;
         }
-        cpu.slept_at.store(interrupts::ticks(), Relaxed);
         crate::apic::stop_tick();
         cpu.tick_stopped.store(true, SeqCst);
         cpu.sleeping.store(true, SeqCst);
@@ -1485,12 +1570,10 @@ fn ready_waiting() -> bool {
 }
 
 /// A core woken from tickless idle starts its tick again (before it runs
-/// anything, so time slices go on), and counts the time asleep as idle.
+/// anything, so time slices go on).
 fn resume_tick(cpu: &smp::Cpu) {
     if cpu.tick_stopped.swap(false, SeqCst) {
         crate::apic::start_tick();
-        let slept = interrupts::ticks().saturating_sub(cpu.slept_at.load(Relaxed));
-        cpu.ticks.fetch_add(slept, Relaxed);
     }
 }
 

@@ -264,6 +264,7 @@ pub(super) fn readiness(file: &Shared) -> (bool, bool, bool) {
             return (readable, writable, false);
         }
         OpenFile::Timer(timer) => return (timer.readiness().0, false, false),
+        OpenFile::Watcher(watcher) => return (watcher.ready(), false, false),
         OpenFile::Epoll(epoll) => return (super::events::epoll_ready(epoll), false, false),
         OpenFile::PtyMaster(master) => return master.0.master_readiness(),
         OpenFile::PtySlave(slave) => return slave.0.slave_readiness(),
@@ -299,6 +300,10 @@ pub(super) fn watch(file: &Shared, waiting: &mut Waiting) -> bool {
     let pipe = match &*file.lock() {
         OpenFile::Counter(counter) => {
             counter.watch();
+            None
+        }
+        OpenFile::Watcher(watcher) => {
+            watcher.wait();
             None
         }
         OpenFile::Timer(timer) => {

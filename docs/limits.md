@@ -461,6 +461,15 @@ picture.
   of the screen, a second screen for full-screen programs. Not the mouse,
   pasting, or characters two columns wide; Page Up and Page Down scroll
   Genesis's terminal rather than reaching the program.
+- **What's done to files is heard of** (inotify), whoever did it, but not
+  what another computer does on a drive they share, and what's done to a
+  file through shared memory only once it's saved. fanotify and `dnotify`
+  aren't there.
+- **Processor time is shared between a program and the kernel by the
+  timer's interrupts**, 1,000 a second, as on Linux: how much of a short
+  program's was which is a guess, its sum isn't. `getrusage` tells no more
+  than the times (memory, page faults and switches are 0), and a load
+  average isn't kept (`/proc/loadavg` says 0).
 - **Files are Genesis's.** A file opened for reading and writing at once (or
   to write into as it is) is read whole when it's opened, so at most 128
   MiB, and written back when the last that writes to it closes it, if

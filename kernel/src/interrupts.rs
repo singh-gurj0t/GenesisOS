@@ -254,7 +254,7 @@ extern "sysv64" fn dispatch(frame: &mut InterruptFrame) {
             if smp::current().index == 0 {
                 crate::linux::ring_alarms(now);
             }
-            scheduler::tick(now);
+            scheduler::tick(now, frame.cs & 3 == 3);
             scheduler::on_interrupt_exit();
             stop_if_ended(frame);
         }

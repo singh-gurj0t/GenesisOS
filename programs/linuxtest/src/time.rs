@@ -35,6 +35,11 @@ fn read_ns(clock: u64) -> u64 {
     time[0] * 1_000_000_000 + time[1]
 }
 
+/// The steady clock, in nanoseconds.
+pub fn now() -> u64 {
+    read_ns(CLOCK_MONOTONIC)
+}
+
 /// How fast the counter goes, in kHz, if the processor (leaf 0x15) or the
 /// virtual machine it's in (leaf 0x40000010, as VMware's) says: not by
 /// Genesis's clock, which is what's checked.

@@ -18,6 +18,7 @@
 
 mod drm;
 mod events;
+mod inotify;
 mod locks;
 mod memfd;
 mod memory;
@@ -104,6 +105,8 @@ pub struct State {
     /// How many threads it has: counted as each is made (before it runs)
     /// and as it ends.
     threads: core::sync::atomic::AtomicUsize,
+    /// The processor time it was last told it has had (see `times_of`).
+    times_told: Mutex<processes::Times>,
 }
 
 impl State {
@@ -122,6 +125,7 @@ impl State {
             exec: Mutex::new(None),
             first_gone: core::sync::atomic::AtomicBool::new(false),
             threads: core::sync::atomic::AtomicUsize::new(1),
+            times_told: Mutex::new(processes::Times::NONE),
         }
     }
 
@@ -199,6 +203,7 @@ pub fn thread_starts(id: ThreadId, thread: &NewThread) {
 pub fn thread_ending(code: i64, first: bool) {
     let here = scheduler::current();
     let me = &threads::THREADS[here];
+    threads::leave_locks();
     let clear = me.clear_tid.swap(0, core::sync::atomic::Ordering::SeqCst);
     let process = scheduler::current_process();
     let ending = process.as_ref().is_none_or(|process| process.killed());
@@ -252,7 +257,8 @@ fn ending_process(code: i64) {
     let mapped = state.memory.lock().take_files();
     drop(mapped);
     locks::ended(processes::entry(state.slot).pid);
-    processes::end(state.slot, status);
+    let times = times_of(state);
+    processes::end(state.slot, status, times);
 }
 
 pub use signals::{UserRegisters, take_full_return};
@@ -649,6 +655,7 @@ pub fn call(number: u64, args: [u64; 6], registers: &mut Registers) -> u64 {
     if let Some(exec) = exec {
         // The new program starts afresh: at its entry point, on its new
         // stack, every register but those zero.
+        threads::leave_locks();
         let (entry, stack) = process::finish_exec(exec);
         processes::execed(slot);
         threads::current().clear_tid.store(0, core::sync::atomic::Ordering::SeqCst);
@@ -888,6 +895,7 @@ mod nr {
     pub const PPOLL: u64 = 271;
     pub const UNSHARE: u64 = 272;
     pub const SET_ROBUST_LIST: u64 = 273;
+    pub const GET_ROBUST_LIST: u64 = 274;
     pub const UTIMENSAT: u64 = 280;
     pub const ACCEPT4: u64 = 288;
     pub const DUP3: u64 = 292;
@@ -911,6 +919,10 @@ mod nr {
     pub const TIMERFD_SETTIME: u64 = 286;
     pub const TIMERFD_GETTIME: u64 = 287;
     pub const FALLOCATE: u64 = 285;
+    pub const INOTIFY_INIT: u64 = 253;
+    pub const INOTIFY_ADD_WATCH: u64 = 254;
+    pub const INOTIFY_RM_WATCH: u64 = 255;
+    pub const INOTIFY_INIT1: u64 = 294;
     pub const EXECVEAT: u64 = 322;
     pub const STATX: u64 = 332;
     pub const RSEQ: u64 = 334;
@@ -1010,6 +1022,10 @@ fn answer(process: &Arc<Process>, state: &State, number: u64, [a1, a2, a3, a4, a
             OpenFile::Timer(timer) => timer.get_time(a2),
             _ => Err(EINVAL),
         },
+        nr::INOTIFY_INIT => inotify::create(process, 0),
+        nr::INOTIFY_INIT1 => inotify::create(process, a1),
+        nr::INOTIFY_ADD_WATCH => inotify::add(process, a1, a2, a3 as u32),
+        nr::INOTIFY_RM_WATCH => inotify::remove(process, a1, a2 as i32),
         nr::FALLOCATE => {
             // (Growing memory shared by its descriptor: mode 0.)
             let file = file(process, a1)?;
@@ -1143,15 +1159,15 @@ fn answer(process: &Arc<Process>, state: &State, number: u64, [a1, a2, a3, a4, a
         nr::READLINK => readlink(process, AT_FDCWD, a1, a2, a3),
         nr::READLINKAT => readlink(process, a1 as i64, a2, a3, a4),
         // FAT has no owners or permissions, and keeps no access times.
-        nr::FCHMOD | nr::FCHOWN => file(process, a1).map(|_| 0),
-        nr::CHMOD | nr::CHOWN => exists(process, &path_at(process, AT_FDCWD, a1)?),
-        nr::LCHOWN => exists(process, &link_at(process, AT_FDCWD, a1)?),
-        nr::FCHMODAT => exists(process, &path_at(process, a1 as i64, a2)?),
-        nr::FCHOWNAT => exists(process, &path_at_with(process, a1 as i64, a2, a5 & AT_SYMLINK_NOFOLLOW == 0)?),
+        nr::FCHMOD | nr::FCHOWN => set_attributes_of(process, a1),
+        nr::CHMOD | nr::CHOWN => set_attributes(process, &path_at(process, AT_FDCWD, a1)?),
+        nr::LCHOWN => set_attributes(process, &link_at(process, AT_FDCWD, a1)?),
+        nr::FCHMODAT => set_attributes(process, &path_at(process, a1 as i64, a2)?),
+        nr::FCHOWNAT => set_attributes(process, &path_at_with(process, a1 as i64, a2, a5 & AT_SYMLINK_NOFOLLOW == 0)?),
         // (A program that sets a time on a file that isn't there, `touch`
         // say, then makes it.)
-        nr::UTIMENSAT if a2 == 0 => file(process, a1).map(|_| 0),
-        nr::UTIMENSAT => exists(process, &path_at_with(process, a1 as i64, a2, a4 & AT_SYMLINK_NOFOLLOW == 0)?),
+        nr::UTIMENSAT if a2 == 0 => set_attributes_of(process, a1),
+        nr::UTIMENSAT => set_attributes(process, &path_at_with(process, a1 as i64, a2, a4 & AT_SYMLINK_NOFOLLOW == 0)?),
         nr::UMASK => Ok(0o022),
         nr::FSYNC | nr::FDATASYNC => save(&file(process, a1)?),
         // (It never fails, as on Linux; `syncfs` does. Every drive's done
@@ -1275,14 +1291,23 @@ fn answer(process: &Arc<Process>, state: &State, number: u64, [a1, a2, a3, a4, a
         nr::GETGROUPS => Ok(0),
         nr::CAPGET => capabilities(a1, a2, false),
         nr::CAPSET => capabilities(a1, a2, true),
-        nr::SET_ROBUST_LIST => Ok(0),
+        nr::SET_ROBUST_LIST if a2 != ROBUST_LIST_HEAD => Err(EINVAL),
+        nr::SET_ROBUST_LIST => {
+            threads::current().robust_list.store(a1, core::sync::atomic::Ordering::SeqCst);
+            Ok(0)
+        }
+        nr::GET_ROBUST_LIST => {
+            let thread = if a1 == 0 { scheduler::current() } else { threads::find(a1 as u32).ok_or(ESRCH)? };
+            put(a2, &threads::THREADS[thread].robust_list.load(core::sync::atomic::Ordering::SeqCst))?;
+            put(a3, &ROBUST_LIST_HEAD).map(|()| 0)
+        }
         nr::FORK => fork(process, state, registers, 0, 0, 0),
         nr::VFORK => fork(process, state, registers, CLONE_VFORK, 0, 0),
         nr::CLONE => fork(process, state, registers, a1, a2, a3),
         nr::EXECVE => execve(process, state, AT_FDCWD, a1, a2, a3),
         nr::EXECVEAT => execve(process, state, a1 as i64, a2, a3, a4),
         nr::WAIT4 => wait4(state, a1 as i64, a2, a3, a4),
-        nr::WAITID => waitid(state, a1, a2, a3, a4),
+        nr::WAITID => waitid(state, a1, a2, a3, a4, a5),
         nr::RT_SIGACTION => signals::sigaction(state, a1, a2, a3, a4),
         nr::RT_SIGPROCMASK => signals::sigprocmask(state, a1, a2, a3, a4),
         nr::RT_SIGPENDING => put(a1, &signals::pending(state.slot)).map(|()| 0),
@@ -1317,12 +1342,14 @@ fn answer(process: &Arc<Process>, state: &State, number: u64, [a1, a2, a3, a4, a
         nr::SYSINFO => sysinfo(a1),
         nr::GETRLIMIT => rlimit(a1, 0, a2),
         nr::PRLIMIT64 => rlimit(a2, a3, a4),
-        nr::GETRUSAGE => usercopy::zero(a2, 144).map_err(errno).map(|()| 0),
+        nr::GETRUSAGE => getrusage(state, a1 as i32, a2),
         nr::TIMES => {
+            // (In hundredths of a second, as Linux's.)
             if a1 != 0 {
-                usercopy::zero(a1, 32).map_err(errno)?;
+                let (own, children) = (times_of(state), processes::entry(state.slot).children);
+                put(a1, &[own.user, own.system, children.user, children.system].map(|time| time / HUNDREDTH))?;
             }
-            Ok(interrupts::ticks() / 10)
+            Ok(time::nanoseconds() / HUNDREDTH)
         }
         // Which core the thread is on (it may move at once), and its memory's
         // node: all is one node here.
@@ -1376,11 +1403,11 @@ fn answer(process: &Arc<Process>, state: &State, number: u64, [a1, a2, a3, a4, a
             Ok(0)
         }
         nr::CLOCK_GETTIME => {
-            let now = clock(a1)?;
+            let now = clock(state, a1)?;
             put(a2, &[now / SECOND, now % SECOND]).map(|()| 0)
         }
         nr::CLOCK_GETRES => {
-            clock(a1)?;
+            clock(state, a1)?;
             if a2 != 0 {
                 put(a2, &[0, if time::is_steady() { 1 } else { MILLISECOND }])?;
             }
@@ -1401,7 +1428,7 @@ fn answer(process: &Arc<Process>, state: &State, number: u64, [a1, a2, a3, a4, a
             // TIMER_ABSTIME: until then, by that clock.
             match a2 & 1 {
                 0 => sleep(state, nanoseconds_of(wait), a4),
-                _ => sleep(state, nanoseconds_of(wait).saturating_sub(clock(a1)?), 0),
+                _ => sleep(state, nanoseconds_of(wait).saturating_sub(clock(state, a1)?), 0),
             }
         }
         nr::POLL => pipes::poll(process, state.slot, a1, a2, milliseconds(a3)),
@@ -1471,6 +1498,9 @@ const AT_FDCWD: i64 = -100;
 const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
 /// The user programs run as (FAT has no owners; this one owns everything).
 const USER_ID: u64 = 1000;
+
+/// How big the head of a thread's list of locks is (`set_robust_list`).
+const ROBUST_LIST_HEAD: u64 = 24;
 
 /// A value from the program's memory (plain numbers: any bytes are one).
 fn get<T: Copy>(address: u64) -> Result<T, Errno> {
@@ -1638,6 +1668,7 @@ fn described(file: &OpenFile) -> String {
         OpenFile::Epoll(_) => String::from("anon_inode:[eventpoll]"),
         OpenFile::Counter(_) => String::from("anon_inode:[eventfd]"),
         OpenFile::Timer(_) => String::from("anon_inode:[timerfd]"),
+        OpenFile::Watcher(_) => String::from("anon_inode:inotify"),
         OpenFile::SoundControl => String::from(sound::CONTROL),
         OpenFile::SoundPcm(_) => String::from(sound::PLAYBACK),
         OpenFile::RenderNode(_) => String::from(drm::NODE),
@@ -1686,6 +1717,7 @@ enum Kind {
     Socket(Arc<Socket>),
     Counter(Arc<Counter>),
     Timer(Arc<Timer>),
+    Watcher(Arc<fs::watch::Watcher>),
     /// A pseudo-terminal: its master end (true), or its terminal.
     Pty(Arc<pty::Pty>, bool),
     /// A sound stream, or (none) the sound card's control device.
@@ -1702,6 +1734,7 @@ fn kind(file: &Shared) -> Kind {
         OpenFile::Socket(socket) => Kind::Socket(socket.clone()),
         OpenFile::Counter(counter) => Kind::Counter(counter.clone()),
         OpenFile::Timer(timer) => Kind::Timer(timer.clone()),
+        OpenFile::Watcher(watcher) => Kind::Watcher(watcher.clone()),
         OpenFile::PtyMaster(master) => Kind::Pty(master.0.clone(), true),
         OpenFile::PtySlave(slave) => Kind::Pty(slave.0.clone(), false),
         OpenFile::SoundControl => Kind::Sound(None),
@@ -1777,6 +1810,7 @@ fn read(process: &Process, state: &State, descriptor: u64, address: u64, len: u6
         Kind::Socket(socket) => sockets::read(&socket, state.slot, &mut buffer, nonblocking),
         Kind::Counter(counter) => counter.read(&mut buffer, nonblocking, state.slot).map(|n| n as u64),
         Kind::Timer(timer) => timer.read(&mut buffer, nonblocking, state.slot).map(|n| n as u64),
+        Kind::Watcher(watcher) => inotify::read(&watcher, &mut buffer, nonblocking, state.slot).map(|n| n as u64),
         Kind::Pty(pty, true) => pty.master_read(&mut buffer, nonblocking, state.slot).map(|n| n as u64),
         Kind::Pty(pty, false) => pty.slave_read(&mut buffer, nonblocking, state.slot).map(|n| n as u64),
         // A playback stream isn't read; the card's control device has no
@@ -1924,6 +1958,7 @@ fn write(process: &Process, state: &State, descriptor: u64, address: u64, len: u
         Kind::Socket(socket) => sockets::write(&socket, state.slot, data, nonblocking),
         Kind::Counter(counter) => counter.write(data, nonblocking, state.slot).map(|n| n as u64),
         Kind::Timer(_) => Err(EINVAL),
+        Kind::Watcher(_) => Err(EBADF),
         Kind::Pty(pty, true) => pty.master_write(data).map(|n| n as u64),
         Kind::Pty(pty, false) => pty.slave_write(data, nonblocking, state.slot).map(|n| n as u64),
         Kind::Sound(Some(pcm)) => pcm.write(data, nonblocking, state.slot),
@@ -2352,6 +2387,35 @@ fn execve(process: &Arc<Process>, state: &State, folder: i64, path: u64, argv: u
 const WNOHANG: u64 = 1;
 const WNOWAIT: u64 = 0x0100_0000;
 
+/// The processor time the process has had so far.
+fn times_of(state: &State) -> processes::Times {
+    let ran = scheduler::program_info(processes::entry(state.slot).thread).map(|info| info.ran).unwrap_or_default();
+    state.times_told.lock().follow(ran)
+}
+
+/// Fills in a `struct rusage`: the processor time (the rest isn't kept).
+fn put_usage(address: u64, times: processes::Times) -> Result<(), Errno> {
+    let mut usage = [0u64; 18];
+    for (i, time) in [times.user, times.system].into_iter().enumerate() {
+        usage[i * 2..i * 2 + 2].copy_from_slice(&[time / SECOND, time % SECOND / 1000]);
+    }
+    put(address, &usage)
+}
+
+/// `getrusage`: for the process, its children that ended, or this thread.
+fn getrusage(state: &State, who: i32, address: u64) -> Result<u64, Errno> {
+    let times = match who {
+        0 => times_of(state),
+        -1 => processes::entry(state.slot).children,
+        1 => {
+            let (user, system) = scheduler::thread_ran(scheduler::current()).unwrap_or_default().split();
+            processes::Times { user, system }
+        }
+        _ => return Err(EINVAL),
+    };
+    put_usage(address, times).map(|()| 0)
+}
+
 /// `wait4`: waits for a child (`pid`: that one, -1 any, 0 one in the same
 /// process group, below -1 one in that group) to end, and tells how (its
 /// wait status, at `status`). WNOHANG: doesn't wait (0 if none has ended).
@@ -2364,14 +2428,14 @@ fn wait4(state: &State, pid: i64, status: u64, options: u64, usage: u64) -> Resu
     };
     loop {
         match processes::collect(state.slot, which, false)? {
-            Some((pid, how)) => {
+            Some(child) => {
                 if status != 0 {
-                    put(status, &how)?;
+                    put(status, &child.status)?;
                 }
                 if usage != 0 {
-                    usercopy::zero(usage, 144).map_err(errno)?;
+                    put_usage(usage, child.times)?;
                 }
-                return Ok(pid as u64);
+                return Ok(child.pid as u64);
             }
             None if options & WNOHANG != 0 => return Ok(0),
             None => {}
@@ -2388,7 +2452,7 @@ fn wait4(state: &State, pid: i64, status: u64, options: u64, usage: u64) -> Resu
 
 /// `waitid`: the same, told as a `siginfo` (at `info`); WNOWAIT leaves the
 /// child to be asked about again.
-fn waitid(state: &State, kind: u64, id: u64, info: u64, options: u64) -> Result<u64, Errno> {
+fn waitid(state: &State, kind: u64, id: u64, info: u64, options: u64, usage: u64) -> Result<u64, Errno> {
     let which = match kind {
         0 => processes::Which::Any,
         1 => processes::Which::Pid(id as u32),
@@ -2397,7 +2461,10 @@ fn waitid(state: &State, kind: u64, id: u64, info: u64, options: u64) -> Result<
     };
     loop {
         match processes::collect(state.slot, which, options & WNOWAIT != 0)? {
-            Some((pid, how)) => {
+            Some(processes::Ended { pid, status: how, times }) => {
+                if usage != 0 {
+                    put_usage(usage, times)?;
+                }
                 if info != 0 {
                     let mut record = [0u8; 128];
                     let (code, value) = if how & 0x7F == 0 { (1u32, how >> 8 & 0xFF) } else { (2, how & 0x7F) };
@@ -2587,6 +2654,7 @@ fn open_now(process: &Process, asked: &str, flags: u64) -> Result<Option<u64>, E
             }
             // (Before it's listed: if it's moved just then, it isn't found.)
             let follows = fs::follow_folder(&path);
+            fs::watch::done(follows.as_ref().map(fs::Claim::id), fs::watch::OPENED | fs::watch::FOLDER);
             let mut entries = vec![dot(".", &path), dot("..", &path)];
             // (Genesis's own folder on a data drive is out of reach, so it
             // isn't listed either.)
@@ -2689,6 +2757,27 @@ fn dot(name: &str, _folder: &str) -> fs::Listed {
 /// 0 if there's a file or folder at `path`.
 fn exists(process: &Process, path: &str) -> Result<u64, Errno> {
     if fs::exists(path) || special_exists(path) || proc_node(process, path, true).is_some() { Ok(0) } else { Err(ENOENT) }
+}
+
+/// Whether what Genesis makes up at `path` is a folder.
+fn is_folder(process: &Process, path: &str) -> bool {
+    matches!(path, "/" | "/dev/shm" | "/dev/pts" | "/dev/snd") || matches!(proc_node(process, path, true), Some(procfs::Node::Folder(_)))
+}
+
+/// The owner, permissions or times of what's at `path` are set: FAT keeps
+/// none, so nothing changes, but who watches it is told.
+fn set_attributes(process: &Process, path: &str) -> Result<u64, Errno> {
+    exists(process, path)?;
+    fs::watch::attributes_set(path);
+    Ok(0)
+}
+
+/// The same, for an open file.
+fn set_attributes_of(process: &Process, descriptor: u64) -> Result<u64, Errno> {
+    if let Some(path) = file(process, descriptor)?.lock().place() {
+        fs::watch::attributes_set(&path);
+    }
+    Ok(0)
 }
 
 fn make_dir(path: &str) -> Result<u64, Errno> {
@@ -2891,7 +2980,7 @@ fn getdents(process: &Process, descriptor: u64, address: u64, size: u64) -> Resu
     let mut buffer = vec![0; size as usize];
     let file = file(process, descriptor)?;
     let mut file = file.lock();
-    let place = file.place();
+    let (place, claim) = (file.place(), file.claim());
     let OpenFile::Folder { entries, next, .. } = &mut *file else {
         return Err(ENOTDIR);
     };
@@ -2918,6 +3007,9 @@ fn getdents(process: &Process, descriptor: u64, address: u64, size: u64) -> Resu
         *next += 1;
     }
     usercopy::write(address, &buffer[..used]).map_err(errno)?;
+    if used > 0 {
+        fs::watch::done(claim, fs::watch::READ | fs::watch::FOLDER);
+    }
     Ok(used as u64)
 }
 
@@ -3055,6 +3147,7 @@ fn fstat(process: &Process, descriptor: u64, buffer: u64) -> Result<u64, Errno> 
         OpenFile::Epoll(epoll) => stat_record(0o600, 0, 0, Arc::as_ptr(epoll) as u64, 0),
         OpenFile::Counter(counter) => stat_record(0o600, 0, 0, Arc::as_ptr(counter) as u64, 0),
         OpenFile::Timer(timer) => stat_record(0o600, 0, 0, Arc::as_ptr(timer) as u64, 0),
+        OpenFile::Watcher(watcher) => stat_record(0o600, 0, 0, Arc::as_ptr(watcher) as u64, 0),
         OpenFile::PtyMaster(_) => stat_record(0o020666, 0, 0, 10, 0x502),
         OpenFile::PtySlave(slave) => stat_record(0o020620, 0, 0, 0x8800 + slave.0.number as u64, 0x8800 + slave.0.number as u64),
         OpenFile::SoundControl => stat_record(0o020666, 0, 0, inode(sound::CONTROL), sound::CONTROL_DEVICE),
@@ -3110,6 +3203,7 @@ fn ioctl(process: &Process, state: &State, descriptor: u64, request: u64, argume
         Kind::Sound(Some(pcm)) => pcm.ioctl(request, argument, file.status() & O_NONBLOCK as u32 != 0, state.slot),
         Kind::Sound(None) => sound::control_ioctl(request, argument),
         Kind::RenderNode(client) => drm::ioctl(&client, process, state.slot, request, argument),
+        Kind::Watcher(watcher) if request == FIONREAD => put(argument, &(inotify::available(&watcher) as u32)).map(|()| 0),
         Kind::Pipe(pipe) if request == FIONREAD => put(argument, &(pipe.available() as u32)).map(|()| 0),
         Kind::Socket(socket) if request == FIONREAD => put(argument, &(sockets::available(&socket) as u32)).map(|()| 0),
         _ => Err(ENOTTY),
@@ -3198,25 +3292,61 @@ fn nanoseconds_of([seconds, nanos]: [u64; 2]) -> u64 {
     seconds.saturating_mul(SECOND).saturating_add(nanos)
 }
 
+/// What Linux counts processor time in for `times` and /proc.
+const HUNDREDTH: u64 = SECOND / 100;
+
 /// A wait given in milliseconds, in nanoseconds: none if it's negative.
 fn milliseconds(wait: u64) -> Option<u64> {
     (wait as i32 >= 0).then_some(wait as i32 as u64 * MILLISECOND)
 }
 
 /// What Linux's clock number `which` says, in nanoseconds.
-fn clock(which: u64) -> Result<u64, Errno> {
+fn clock(state: &State, which: u64) -> Result<u64, Errno> {
     match which {
         // CLOCK_REALTIME, its coarse kind, and the one that would wake the
         // computer.
         0 | 5 | 8 => Ok(rtc::nanoseconds()),
-        // Monotonic, raw, coarse; and processor time (not kept per program
-        // yet: time since starting does).
-        1..=4 | 6 => Ok(time::nanoseconds()),
+        // Monotonic, raw, coarse.
+        1 | 4 | 6 => Ok(time::nanoseconds()),
+        // The process's processor time, and the thread's.
+        2 => Ok(processor_time(state, state.slot, 2)),
+        3 => Ok(scheduler::thread_ran(scheduler::current()).unwrap_or_default().time),
         // CLOCK_BOOTTIME, which goes on while the computer sleeps, and the
         // one that would wake it.
         7 | 9 => Ok(time::with_sleep()),
+        // Another's (`clock_getcpuclockid`, `pthread_getcpuclockid`): its
+        // number (0: one's own), all bits turned, then whether that's a
+        // thread's, and which kind: both, the program's own code only, or
+        // both counted to the nanosecond (as all are here).
+        _ if (which as i32) < 0 && which & 3 != 3 => {
+            let number = !(which as i32 >> 3) as u32;
+            let (of_thread, kind) = (which & 4 != 0, which & 3);
+            let thread = match number {
+                0 => scheduler::current(),
+                _ => threads::find(number).ok_or(EINVAL)?,
+            };
+            let slot = threads::slot_of(thread).ok_or(EINVAL)?;
+            match of_thread {
+                true if slot != state.slot => Err(EINVAL),
+                true => {
+                    let ran = scheduler::thread_ran(thread).unwrap_or_default();
+                    Ok(if kind == 1 { ran.split().0 } else { ran.time })
+                }
+                false => Ok(processor_time(state, slot, kind)),
+            }
+        }
         _ => Err(EINVAL),
     }
+}
+
+/// How long the process at `slot` has had a processor (`kind` 1: in its own
+/// code).
+fn processor_time(state: &State, slot: usize, kind: u64) -> u64 {
+    if slot == state.slot && kind == 1 {
+        return times_of(state).user;
+    }
+    let ran = scheduler::program_info(processes::entry(slot).thread).map(|info| info.ran).unwrap_or_default();
+    if kind == 1 { ran.split().0 } else { ran.time }
 }
 
 /// `membarrier`: every core running the program sees its memory as this
@@ -3253,7 +3383,7 @@ fn futex(state: &State, address: u64, operation: u64, value: u64, timeout: u64, 
                 let wait = nanoseconds_of(get(timeout)?);
                 // WAIT_BITSET's time is when, not how long.
                 match operation & 0x7F {
-                    9 => Some(wait.saturating_sub(clock(if operation & 256 != 0 { 0 } else { 1 })?)),
+                    9 => Some(wait.saturating_sub(clock(state, if operation & 256 != 0 { 0 } else { 1 })?)),
                     _ => Some(wait),
                 }
             };

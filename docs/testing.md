@@ -202,7 +202,13 @@ against test vectors at every boot.
   threads (two sharing memory, joined as `pthread_join` does, a futex
   between them, `tgkill` to one, `exit_group` from one, a process going on
   after its first thread ends, `fork` from a thread, `execve` with another
-  running), signals to a thread as soon as `clone` returns (100 times), and
+  running), locks a thread or a program leaves behind when it ends
+  (`set_robust_list`: marked, and who waits woken), processor time (a busy
+  200 ms and a slept one tell apart in every place it's told, a child's
+  counted once it's waited for, two threads' added up), inotify (what's
+  done to a file and a folder, in order; by another process, through `poll`,
+  `epoll` and a read that waits), signals to a thread as soon as `clone`
+  returns (100 times), and
   to a busy one (500 to one that only calculates,
   every register it uses as it was, and one its handler blocked coming as
   that returns), memory taken away from a thread's system call by another
@@ -238,6 +244,10 @@ against test vectors at every boot.
   closed and moved over another, without and with `fsync`, then changes a
   database of 256 KiB, 4 MiB and 32 MiB 200 times, as SQLite does (a
   journal, a page, `fsync` after each).
+- What Genesis's own programs do to files, heard by a Linux one:
+  `linuxtest watch &`, then in the shell a folder and a file whose names
+  start with `told` are made, written, moved and deleted, `told-last` last;
+  it says each as it hears it, and whether any was missing.
 - Shared libraries: Alpine's mini root filesystem and Debian's `libc6`
   and `hello` packages (also kept outside the repository) are served the
   same way, the Debian ones repacked on the build machine as one tar of

@@ -19,9 +19,11 @@
 //! calculates too; exit_group from a
 //! thread; a process going on after its first thread has ended; fork from
 //! a thread; exec while other threads run; files several programs have
-//! open at once, renaming them, and locks on them (see sharing.rs); and
-//! sound, as alsa-lib plays it (see sound.rs). It ends with
-//! `linuxtest: PASS` or `linuxtest: FAIL`.
+//! open at once, renaming them, and locks on them (see sharing.rs);
+//! sound, as alsa-lib plays it (see sound.rs); the clock and sleeps (see
+//! time.rs); what's saved on the drive (see saving.rs); inotify (see
+//! watching.rs); and processor time, and locks left behind (see usage.rs).
+//! It ends with `linuxtest: PASS` or `linuxtest: FAIL`.
 //!
 //! `linuxtest [words...]` prints its arguments too; `linuxtest child N`
 //! (what its exec check runs) just ends with code N.
@@ -41,7 +43,9 @@ mod segments;
 mod sharing;
 mod sound;
 mod time;
+mod usage;
 mod wakeups;
+mod watching;
 
 // Linux's system call numbers (x86-64).
 const READ: u64 = 0;
@@ -327,6 +331,11 @@ extern "C" fn start(stack: *const u64) -> ! {
         if args[1] == "clock" { time::measure(number.unwrap_or(60)) } else { saving::measure(number.unwrap_or(200)) }
         finish();
     }
+    // `linuxtest watch &`, then files changed in the shell (see watching.rs).
+    if argc >= 2 && args[1] == "watch" {
+        watching::others();
+        finish();
+    }
     // `linuxtest saved make`, the computer stopped as if the power went, and
     // `linuxtest saved check` once it's started again (see saving.rs).
     if argc >= 3 && args[1] == "saved" {
@@ -361,6 +370,8 @@ extern "C" fn start(stack: *const u64) -> ! {
     sharing::clock();
     time::run();
     saving::run();
+    watching::run();
+    usage::run();
     descriptors_and_parents();
     folders();
     the_rest();

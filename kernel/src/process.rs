@@ -67,8 +67,9 @@ pub struct Process {
     /// next thread (until the program ends), so another thread can't pull
     /// memory out from under a system call.
     thread_stacks: Mutex<[Option<ThreadId>; MAX_STARTED_THREADS]>,
-    /// Timer ticks its threads that have ended had on a processor.
-    ended_ticks: AtomicU64,
+    /// What its threads that have ended had of a processor (see
+    /// `scheduler::Ran`).
+    ended: [AtomicU64; 3],
     /// Its HTTP(S) streams, and connections kept open for its next
     /// requests; closed when it ends.
     pub streams: Mutex<crate::net::stream::Streams>,
@@ -195,14 +196,17 @@ impl Process {
         self.killed.load(Relaxed)
     }
 
-    /// Counts processor time (in ticks) of a thread of the program that has
-    /// ended. (Only a counter: safe under the scheduler's lock.)
-    pub fn add_ended_ticks(&self, ticks: u64) {
-        self.ended_ticks.fetch_add(ticks, Relaxed);
+    /// Counts the processor time of a thread of the program that has ended.
+    /// (Only counters: safe under the scheduler's lock.)
+    pub fn add_ended(&self, ran: scheduler::Ran) {
+        for (counter, more) in self.ended.iter().zip([ran.time, ran.program_ticks, ran.kernel_ticks]) {
+            counter.fetch_add(more, Relaxed);
+        }
     }
 
-    pub fn ended_ticks(&self) -> u64 {
-        self.ended_ticks.load(Relaxed)
+    pub fn ended(&self) -> scheduler::Ran {
+        let [time, program_ticks, kernel_ticks] = self.ended.each_ref().map(|counter| counter.load(Relaxed));
+        scheduler::Ran { time, program_ticks, kernel_ticks }
     }
 
     /// Starts another thread in the program, at `entry` with `arg` in its
@@ -1250,7 +1254,7 @@ impl Process {
             last_error: Mutex::new(String::new()),
             window_pages: AtomicU64::new(0),
             thread_stacks: Mutex::new([None; MAX_STARTED_THREADS]),
-            ended_ticks: AtomicU64::new(0),
+            ended: [const { AtomicU64::new(0) }; 3],
             streams: Mutex::new(crate::net::stream::Streams::default()),
         }
     }

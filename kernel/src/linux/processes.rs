@@ -24,6 +24,45 @@ pub const INIT: u32 = 1;
 /// Linux's highest process number, after which they start again.
 const MAX_PID: u32 = 4_194_304;
 
+/// Processor time, in nanoseconds: in a program's own code, and in the
+/// kernel for it.
+#[derive(Clone, Copy, Default)]
+pub struct Times {
+    pub user: u64,
+    pub system: u64,
+}
+
+impl Times {
+    pub const NONE: Times = Times { user: 0, system: 0 };
+
+    /// Goes on to what `ran` says, and returns it. Neither kind is ever less
+    /// than before, though they're shared out by the ticks there have been
+    /// (as on Linux).
+    pub fn follow(&mut self, ran: scheduler::Ran) -> Times {
+        if ran.time > self.user + self.system {
+            let system = ran.split().1.max(self.system).min(ran.time - self.user);
+            *self = Times { user: ran.time - system, system };
+        }
+        *self
+    }
+}
+
+impl core::ops::Add for Times {
+    type Output = Times;
+
+    fn add(self, other: Times) -> Times {
+        Times { user: self.user + other.user, system: self.system + other.system }
+    }
+}
+
+/// A child that has ended.
+pub struct Ended {
+    pub pid: u32,
+    pub status: u32,
+    /// Its processor time, and its own children's.
+    pub times: Times,
+}
+
 #[derive(Clone, Copy)]
 pub struct Entry {
     /// 0 for a free entry.
@@ -34,6 +73,10 @@ pub struct Entry {
     pub thread: ThreadId,
     /// It has ended: how (its wait status), for its parent to collect.
     pub ended: Option<u32>,
+    /// The processor time it had, once it has ended; and that of its
+    /// children that ended and were collected (and of theirs).
+    pub times: Times,
+    pub children: Times,
     /// Its children are forgotten as they end (it ignores SIGCHLD).
     reaps: bool,
     /// A parent waiting, after `vfork`, for this child to run another
@@ -46,7 +89,7 @@ pub struct Entry {
     pub death_signal: u8,
 }
 
-const FREE: Entry = Entry { pid: 0, parent: 0, group: 0, session: 0, thread: 0, ended: None, reaps: false, vfork_parent: 0, execed: false, death_signal: 0 };
+const FREE: Entry = Entry { pid: 0, parent: 0, group: 0, session: 0, thread: 0, ended: None, times: Times::NONE, children: Times::NONE, reaps: false, vfork_parent: 0, execed: false, death_signal: 0 };
 
 static TABLE: Mutex<[Entry; MAX_PROCESSES]> = Mutex::new([FREE; MAX_PROCESSES]);
 static NEXT_PID: AtomicU32 = AtomicU32::new(2);
@@ -263,11 +306,12 @@ pub fn execed(slot: usize) {
     }
 }
 
-/// The process at `slot` has ended, as `status` says (a wait status). Its
+/// The process at `slot` has ended, as `status` says (a wait status),
+/// having had `times` of the processor. Its
 /// children become INIT's (and those that have ended are forgotten); its
 /// parent is sent SIGCHLD and woken (to collect it), or, if it doesn't ask
 /// (INIT, or a parent that ignores SIGCHLD), it's forgotten.
-pub fn end(slot: usize, status: u32) {
+pub fn end(slot: usize, status: u32, times: Times) {
     let mut woken = ThreadSet::new();
     // Children that asked to be told: their threads, to look.
     let mut nudged = ThreadSet::new();
@@ -302,6 +346,7 @@ pub fn end(slot: usize, status: u32) {
                     table[slot] = FREE;
                 } else {
                     table[slot].ended = Some(status);
+                    table[slot].times = times;
                 }
                 post(parent, SIGCHLD);
                 // (Whichever of its threads waits for it.)
@@ -327,10 +372,11 @@ pub enum Which {
     Group(u32),
 }
 
-/// A child of the process at `slot` that `which` matches and has ended: its
-/// number and wait status, and it's forgotten (unless `keep`). `Ok(None)`
-/// if such children are there but none has ended; ECHILD if none are.
-pub fn collect(slot: usize, which: Which, keep: bool) -> Result<Option<(u32, u32)>, Errno> {
+/// A child of the process at `slot` that `which` matches and has ended, and
+/// it's forgotten, its processor time counted as its parent's children's
+/// (unless `keep`). `Ok(None)` if such children are there but none has
+/// ended; ECHILD if none are.
+pub fn collect(slot: usize, which: Which, keep: bool) -> Result<Option<Ended>, Errno> {
     with(|table| {
         let me = table[slot].pid;
         let matches = |entry: &Entry| {
@@ -349,11 +395,12 @@ pub fn collect(slot: usize, which: Which, keep: bool) -> Result<Option<(u32, u32
             }
             any = true;
             if let Some(status) = entry.ended {
-                let pid = entry.pid;
+                let child = Ended { pid: entry.pid, status, times: entry.times + entry.children };
                 if !keep {
                     *entry = FREE;
+                    table[slot].children = table[slot].children + child.times;
                 }
-                return Ok(Some((pid, status)));
+                return Ok(Some(child));
             }
         }
         if any { Ok(None) } else { Err(ECHILD) }

@@ -93,7 +93,9 @@ pub fn call(process: &Process, number: u64, target: u64, a2: u64, a3: u64, a4: u
             if has_none {
                 return Err(EPERM);
             }
-            set(&target, name, value, a5)
+            set(&target, name, value, a5)?;
+            fs::watch::attributes_set(&place);
+            Ok(0)
         }
         1 => {
             let name = name(a2)?;
@@ -119,7 +121,9 @@ pub fn call(process: &Process, number: u64, target: u64, a2: u64, a3: u64, a4: u
             if has_none {
                 return Err(EPERM);
             }
-            remove(&target, &name)
+            remove(&target, &name)?;
+            fs::watch::attributes_set(&place);
+            Ok(0)
         }
     }
 }

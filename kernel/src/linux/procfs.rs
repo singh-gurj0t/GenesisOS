@@ -8,10 +8,11 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::Ordering::Relaxed;
 
-use super::{State, drm, processes};
+use super::processes::Times;
+use super::{HUNDREDTH, State, drm, processes};
 use crate::memory as ram;
+use crate::sync::Mutex;
 use crate::{fs, interrupts, rtc, scheduler, smp};
 
 /// What's at a path in /proc.
@@ -72,14 +73,17 @@ pub fn lookup(state: &State, path: &str, follow: bool) -> Option<Node> {
             return Some(Node::Folder(entries));
         }
         "stat" => format!(
-            "{} ({}) {} {} {} {} 0 -1 0 0 0 0 0 {} 0 0 0 20 0 {} 0 {} {} {} 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 {} 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
+            "{} ({}) {} {} {} {} 0 -1 0 0 0 0 0 {} {} {} {} 20 0 {} 0 {} {} {} 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 {} 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
             entry.pid,
             seen.name,
             seen.state,
             entry.parent,
             entry.group,
             entry.session,
-            seen.ticks / 10,
+            seen.times.user / HUNDREDTH,
+            seen.times.system / HUNDREDTH,
+            entry.children.user / HUNDREDTH,
+            entry.children.system / HUNDREDTH,
             seen.threads,
             seen.started / 10,
             seen.memory,
@@ -114,8 +118,9 @@ struct Seen {
     exe: String,
     command: String,
     state: char,
-    /// Its time on a processor, and when it started, in milliseconds.
-    ticks: u64,
+    /// Its time on a processor.
+    times: Times,
+    /// When it started, in milliseconds.
     started: u64,
     memory: u64,
     core: usize,
@@ -124,7 +129,7 @@ struct Seen {
 
 fn see(entry: &processes::Entry) -> Seen {
     let threads = super::processes::slot_of(entry.pid).map_or(1, |slot| super::threads::count(slot).max(1));
-    let mut seen = Seen { name: String::new(), exe: String::new(), command: String::new(), state: 'Z', ticks: 0, started: 0, memory: 0, core: 0, threads };
+    let mut seen = Seen { name: String::new(), exe: String::new(), command: String::new(), state: 'Z', times: entry.times, started: 0, memory: 0, core: 0, threads };
     if entry.ended.is_some() {
         return seen;
     }
@@ -134,15 +139,14 @@ fn see(entry: &processes::Entry) -> Seen {
             scheduler::State::Exited { .. } => 'Z',
             _ => 'S',
         };
-        let ms = |ticks: u64| ticks * 1000 / interrupts::TIMER_HZ;
-        seen.ticks = ms(info.cpu_ticks);
-        seen.started = ms(info.started);
+        seen.started = info.started * 1000 / interrupts::TIMER_HZ;
         seen.memory = info.memory;
         seen.core = info.cpu.unwrap_or(0);
     }
     if let Some(process) = scheduler::process_of(entry.thread)
         && let Some(state) = &process.linux
     {
+        seen.times = super::times_of(state);
         seen.name = state.name.clone();
         seen.exe = state.exe.clone();
         // Its arguments, as Linux keeps them: each ending with NUL.
@@ -211,7 +215,11 @@ fn file(name: &str) -> Option<String> {
             (stats.free + cached) / 1024,
             cached / 1024
         ),
-        "uptime" => format!("{}.{:02} 0.00\n", ms / 1000, ms % 1000 / 10),
+        // (And how long its processors were idle, together.)
+        "uptime" => {
+            let idle = scheduler::core_times().iter().map(|(_, idle)| idle).sum::<u64>() / HUNDREDTH;
+            format!("{}.{:02} {}.{:02}\n", ms / 1000, ms % 1000 / 10, idle / 100, idle % 100)
+        }
         "version" => format!("Linux version 6.6.0-genesis (Genesis OS {})\n", crate::OS_VERSION.trim_start_matches('v')),
         "loadavg" => {
             let all = processes::all();
@@ -222,24 +230,23 @@ fn file(name: &str) -> Option<String> {
             (0..cores).map(|i| format!("processor\t: {i}\nvendor_id\t: GenuineIntel\nmodel name\t: x86-64\n\n")).collect()
         }
         "mounts" => mounts(),
-        // How long each processor has been busy and idle, in hundredths of
-        // a second.
+        // How long each processor has been busy, in programs' own code and in
+        // the kernel, and idle, in hundredths of a second.
         "stat" => {
-            let hundredths = |ticks: u64| ticks * 100 / interrupts::TIMER_HZ;
+            static TOLD: Mutex<[Times; smp::MAX_CPUS]> = Mutex::new([Times::NONE; smp::MAX_CPUS]);
             let mut lines = String::new();
-            let (mut busy, mut all) = (0, 0);
-            for (i, cpu) in smp::cpus().filter(|cpu| cpu.online.load(Relaxed)).enumerate() {
-                let (b, t) = (cpu.busy_ticks.load(Relaxed), cpu.ticks.load(Relaxed));
-                lines.push_str(&format!("cpu{i} {} 0 0 {} 0 0 0 0 0 0\n", hundredths(b), hundredths(t.saturating_sub(b))));
-                busy += b;
-                all += t;
+            let mut all = [0; 3];
+            for (i, (busy, idle)) in scheduler::core_times().into_iter().enumerate() {
+                let Times { user, system } = TOLD.lock()[i].follow(busy);
+                let [user, system, idle] = [user, system, idle].map(|time| time / HUNDREDTH);
+                lines.push_str(&format!("cpu{i} {user} 0 {system} {idle} 0 0 0 0 0 0\n"));
+                all = [all[0] + user, all[1] + system, all[2] + idle];
             }
+            let [user, system, idle] = all;
             let processes = processes::all();
             let running = processes.iter().filter(|e| e.ended.is_none() && see(e).state == 'R').count();
             format!(
-                "cpu  {} 0 0 {} 0 0 0 0 0 0\n{lines}intr 0\nctxt 0\nbtime {}\nprocesses {}\nprocs_running {}\nprocs_blocked 0\n",
-                hundredths(busy),
-                hundredths(all.saturating_sub(busy)),
+                "cpu  {user} 0 {system} {idle} 0 0 0 0 0 0\n{lines}intr 0\nctxt 0\nbtime {}\nprocesses {}\nprocs_running {}\nprocs_blocked 0\n",
                 rtc::milliseconds().saturating_sub(ms) / 1000,
                 processes.len(),
                 running.max(1)

@@ -14,6 +14,7 @@ use crate::sync::Mutex;
 use crate::{storage, vault};
 
 pub mod cache;
+pub mod watch;
 
 pub type Result<T> = core::result::Result<T, &'static str>;
 
@@ -68,6 +69,7 @@ pub fn unmount_disk(name: &str) {
     });
     for source in gone {
         cache::forget_drive(&source);
+        watch::drive_gone(&source);
     }
 }
 
@@ -752,7 +754,11 @@ impl FileReader {
     /// Reads from `offset` into `buffer`; returns how many bytes it read,
     /// which is 0 at the end of the file.
     pub fn read_at(&mut self, offset: u64, buffer: &mut [u8]) -> Result<usize> {
-        self.held(|reader| reader.read_now(offset, buffer))
+        let count = self.held(|reader| reader.read_now(offset, buffer))?;
+        if count > 0 {
+            watch::done(self.claim(), watch::READ);
+        }
+        Ok(count)
     }
 
     /// Does `f`, which reads it, with the contents it has on the drive now:
@@ -892,7 +898,10 @@ fn writer_on(mount: &Mount, inner: &str, append: bool) -> Result<FileWriter> {
     match mount.volume.stat(inner) {
         Ok(entry) if entry.is_dir => return Err("there's a folder with that name"),
         Ok(_) => {}
-        Err(_) => mount.volume.create(inner)?,
+        Err(_) => {
+            mount.volume.create(inner)?;
+            watch::done_on(mount, inner, watch::MADE);
+        }
     }
     let seal = vault::applies(&mount.name, inner) && vault::enabled();
     let fresh = |mount: &Mount| -> Result<FileWriter> {
@@ -1024,6 +1033,7 @@ impl FileWriter {
             None => part.raw.write(data)?,
         }
         self.size += data.len() as u64;
+        watch::done(self.claim(), watch::CHANGED);
         Ok(())
     }
 
@@ -1139,6 +1149,7 @@ pub fn open_edit(path: &str, start: Start) -> Result<FileEditor> {
         Start::Emptied => Vec::new(),
         Start::New => {
             mount.volume.create(&inner)?;
+            watch::done_on(&mount, &inner, watch::MADE);
             Vec::new()
         }
     };
@@ -1367,6 +1378,7 @@ fn may_move(in_use: &[InUse], mount: &Mount, inner: &str, held: &[u64]) -> bool 
 fn follow(in_use: &mut [InUse], from: &str, mount: &Arc<Mount>, inner: &str) {
     let to = use_key(mount, inner);
     cache::follow(from, &to);
+    watch::follow(from, &to);
     // (A key is its path in small letters, as long as that: what's past the
     // folder in one is in the other.)
     let moved = |key: &mut String, at: &mut String| {
@@ -1389,6 +1401,9 @@ fn follow(in_use: &mut [InUse], from: &str, mount: &Arc<Mount>, inner: &str) {
     }
 }
 
+/// The start of the name of a file moved `aside`: a number follows.
+const HIDDEN: &str = ".genesis-replaced-";
+
 /// Where the file at `inner` on `mount` goes when it's deleted or replaced
 /// while programs have it open, for them to go on using it (as Linux's do a
 /// file without a name): a hidden name of its own, at the top of its drive
@@ -1399,16 +1414,11 @@ fn aside(mount: &Mount, inner: &str) -> String {
         Some((folder, _)) if vault::applies(&mount.name, inner) != vault::applies(&mount.name, "x") => folder,
         _ => "",
     };
-    hidden(mount, folder, "replaced")
-}
-
-/// A hidden name for a file in `folder` on `mount` that nothing there has
-/// (one could be left from before the power went).
-fn hidden(mount: &Mount, folder: &str, what: &str) -> String {
     loop {
         let id = NEXT_USE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        let path = format!("{folder}/.genesis-{what}-{id}");
+        let path = format!("{folder}/{HIDDEN}{id}");
         let path = path.trim_start_matches('/');
+        // (One could be left from before the power went.)
         if mount.volume.stat(path).is_err() {
             return String::from(path);
         }
@@ -1441,6 +1451,7 @@ pub fn move_aside(path: &str, held: Option<u64>) -> Result<()> {
         }
         let aside = aside(&mount, &inner);
         mount.volume.move_entry(&inner, &aside)?;
+        watch::unlinked(&mount, &inner, false);
         follow(&mut in_use, &key, &mount, &aside);
         leave_aside(&mount, aside);
         return Ok(());
@@ -1489,6 +1500,7 @@ pub fn move_open(from: &str, to: &str, held: &[u64]) -> Result<()> {
     }
     from_mount.volume.move_entry(&from_inner, &to_inner)?;
     follow(&mut in_use, &from_key, &to_mount, &to_inner);
+    watch::moved((&from_mount, &from_inner), (&to_mount, &to_inner), None);
     Ok(())
 }
 
@@ -1514,11 +1526,25 @@ pub fn replace(from: &str, to: &str, held: [Option<u64>; 2]) -> Result<()> {
     // (Closed since, or not: then it's to be kept for them.)
     let aside = (theirs.is_none() && in_use.iter().any(|u| u.key == to_key)).then(|| aside(&to_mount, &to_inner));
     from_mount.volume.replace(&from_inner, &to_inner, aside.as_deref())?;
-    if let Some(aside) = aside {
-        follow(&mut in_use, &to_key, &to_mount, &aside);
-        leave_aside(&to_mount, aside);
-    }
+    let kept = aside.is_some();
+    let replaced = match aside {
+        Some(aside) => {
+            let key = use_key(&to_mount, &aside);
+            follow(&mut in_use, &to_key, &to_mount, &aside);
+            leave_aside(&to_mount, aside);
+            key
+        }
+        None => {
+            let key = watch::nameless();
+            watch::follow(&to_key, &key);
+            key
+        }
+    };
     follow(&mut in_use, &from_key, &to_mount, &to_inner);
+    watch::moved((&from_mount, &from_inner), (&to_mount, &to_inner), Some(&replaced));
+    if !kept {
+        watch::gone(&replaced);
+    }
     Ok(())
 }
 
@@ -1559,7 +1585,10 @@ pub fn read_prefix(path: &str, most: usize) -> Result<Vec<u8>> {
 pub fn write(path: &str, contents: &[u8]) -> Result<()> {
     let (mount, inner) = resolve_for_change(path)?;
     let _changing = claim(&mount, &inner, Use::Changing)?;
-    write_on(&mount, &inner, contents)
+    let made = mount.volume.stat(&inner).is_err();
+    write_on(&mount, &inner, contents)?;
+    watch::written(&mount, &inner, made);
+    Ok(())
 }
 
 fn write_on(mount: &Mount, inner: &str, contents: &[u8]) -> Result<()> {
@@ -1665,9 +1694,12 @@ fn write_marked(path: &str, contents: &[u8]) -> Result<()> {
     let (mount, inner) = resolve_for_change(path)?;
     let _changing = claim(&mount, &inner, Use::Changing)?;
     write_on(&mount, &inner, contents)?;
-    mount.volume.mark_system(&inner).inspect_err(|_| {
+    if let Err(problem) = mount.volume.mark_system(&inner) {
         let _ = remove_at(&mount, &inner);
-    })
+        return Err(problem);
+    }
+    watch::done_on(&mount, &inner, watch::MADE);
+    Ok(())
 }
 
 /// The start of a marked file, once whoever is just replacing it has.
@@ -1830,12 +1862,22 @@ pub fn seal_kept(path: &str) -> Result<()> {
 /// caller has claimed, and what's kept with it.
 fn remove_at(mount: &Mount, inner: &str) -> Result<()> {
     let _still = COMPANIONS.lock();
-    mount.volume.remove(inner)
+    let folder = mount.volume.stat(inner).is_ok_and(|entry| entry.is_dir);
+    mount.volume.remove(inner)?;
+    watch::unlinked(mount, inner, folder);
+    watch::gone(&use_key(mount, inner));
+    Ok(())
 }
 
 pub fn make_dir(path: &str) -> Result<()> {
     let (mount, inner) = resolve_for_change(path)?;
-    mount.volume.make_dir(&inner)
+    make_dir_on(&mount, &inner)
+}
+
+fn make_dir_on(mount: &Mount, inner: &str) -> Result<()> {
+    mount.volume.make_dir(inner)?;
+    watch::done_on(mount, inner, watch::MADE | watch::FOLDER);
+    Ok(())
 }
 
 pub fn remove(path: &str) -> Result<()> {
@@ -1864,6 +1906,7 @@ pub fn rename(path: &str, new_name: &str) -> Result<()> {
     mount.volume.rename(&inner, new_name)?;
     // (Nothing in it is open, but folders may be.)
     follow(&mut in_use, &key, &mount, &new_inner);
+    watch::moved((&mount, &inner), (&mount, &new_inner), None);
     Ok(())
 }
 
@@ -1890,6 +1933,7 @@ pub fn move_to(from: &str, to: &str) -> Result<()> {
         from_mount.volume.move_entry(&from_inner, &to_inner)?;
         // (Nothing in it is open, but folders may be.)
         follow(&mut in_use, &use_key(&from_mount, &from_inner), &to_mount, &to_inner);
+        watch::moved((&from_mount, &from_inner), (&to_mount, &to_inner), None);
         return Ok(());
     }
     let moved = copy_within(from, to, 0, true).and_then(|()| remove_all_within(from, 0));
@@ -1980,13 +2024,14 @@ fn copy_within(from: &str, to: &str, depth: usize, ours: bool) -> Result<()> {
         }
         cache::forget(&to_mount, &to_inner);
         copied?;
+        watch::written(&to_mount, &to_inner, false);
         return copy_kept(from, to);
     }
     if to.starts_with(from) && to[from.len()..].starts_with('/') {
         return Err("a folder can't be copied into itself");
     }
     let (to_mount, to_inner) = resolve_for_change(to)?;
-    to_mount.volume.make_dir(&to_inner)?;
+    make_dir_on(&to_mount, &to_inner)?;
     for entry in list(from)? {
         copy_within(&child(from, &entry.name)?, &child(to, &entry.name)?, depth + 1, ours)?;
     }

@@ -18,7 +18,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::SeqCst};
 
-use crate::fs;
+use crate::fs::{self, watch};
 use crate::sync::Mutex;
 
 pub type Result<T> = core::result::Result<T, &'static str>;
@@ -77,6 +77,9 @@ pub enum OpenFile {
     Epoll(Arc<crate::linux::Epoll>),
     Counter(Arc<crate::linux::Counter>),
     Timer(Arc<crate::linux::Timer>),
+    /// Files and folders watched for what's done to them (see
+    /// linux/inotify.rs).
+    Watcher(Arc<watch::Watcher>),
     /// A pseudo-terminal's master end, and its terminal (see linux/pty.rs).
     PtyMaster(crate::linux::PtyMaster),
     PtySlave(crate::linux::PtySlave),
@@ -98,7 +101,7 @@ impl OpenFile {
     pub fn open(path: &str, mode: u64) -> Result<OpenFile> {
         match mode {
             READ => OpenFile::open_to_read(path),
-            WRITE | APPEND => Ok(OpenFile::Writing(Stream::new(fs::open_write(path, mode == APPEND)?))),
+            WRITE | APPEND => Ok(OpenFile::Writing(Stream::new(fs::open_write(path, mode == APPEND)?)).opened()),
             _ => Err("unknown open mode"),
         }
     }
@@ -109,12 +112,19 @@ impl OpenFile {
         share_or(path, false, || {
             Ok(OpenFile::Reading { file: fs::open_read(path)?, position: 0 })
         })
+        .map(OpenFile::opened)
+    }
+
+    /// (Told to who watches it.)
+    fn opened(self) -> OpenFile {
+        watch::done(self.claim(), watch::OPENED);
+        self
     }
 
     /// Opens the file at the absolute `path`, which is there, to read and
     /// change anywhere in: with whoever else has it open.
     pub fn edit(path: &str) -> Result<OpenFile> {
-        share_or(path, true, || Ok(OpenFile::editing(Edited::new(fs::open_edit(path, fs::Start::AsItIs)?), true)))
+        share_or(path, true, || Ok(OpenFile::editing(Edited::new(fs::open_edit(path, fs::Start::AsItIs)?), true))).map(OpenFile::opened)
     }
 
     /// Opens the file at `path`, which is there, to write from its start
@@ -123,18 +133,18 @@ impl OpenFile {
     pub fn open_to_write(path: &str, append: bool) -> Result<OpenFile> {
         let start = if append { fs::Start::AsItIs } else { fs::Start::Emptied };
         let opened = share_or(path, true, || OpenFile::start_writing(path, start))?;
-        if let OpenFile::Editing { file, .. } = &opened
-            && !append
-        {
-            file.set_size(0)?;
+        match &opened {
+            _ if append => {}
+            OpenFile::Editing { file, .. } => file.set_size(0)?,
+            _ => watch::done(opened.claim(), watch::CHANGED),
         }
-        Ok(opened)
+        Ok(opened.opened())
     }
 
     /// Makes the file at `path`, and opens it to write from its start.
     /// `fs::THERE`, if there's one by now.
     pub fn make(path: &str) -> Result<OpenFile> {
-        fs::patiently(&[path], || OpenFile::start_writing(path, fs::Start::New))
+        fs::patiently(&[path], || OpenFile::start_writing(path, fs::Start::New)).map(OpenFile::opened)
     }
 
     fn start_writing(path: &str, start: fs::Start) -> Result<OpenFile> {
@@ -267,7 +277,7 @@ impl OpenFile {
             OpenFile::Screen | OpenFile::Caught(_) => Err("the screen can't be read"),
             OpenFile::Keyboard => Err("the keyboard is read with is_keyboard and read_key"),
             OpenFile::Closed => Err("that file isn't open"),
-            OpenFile::PipeIn(_) | OpenFile::PipeOut(_) | OpenFile::Socket(_) | OpenFile::Epoll(_) | OpenFile::Counter(_) | OpenFile::Timer(_) | OpenFile::PtyMaster(_) | OpenFile::PtySlave(_) | OpenFile::SoundControl | OpenFile::SoundPcm(_) | OpenFile::RenderNode(_) => {
+            OpenFile::PipeIn(_) | OpenFile::PipeOut(_) | OpenFile::Socket(_) | OpenFile::Epoll(_) | OpenFile::Counter(_) | OpenFile::Timer(_) | OpenFile::Watcher(_) | OpenFile::PtyMaster(_) | OpenFile::PtySlave(_) | OpenFile::SoundControl | OpenFile::SoundPcm(_) | OpenFile::RenderNode(_) => {
                 Err("a pipe is read and written by Linux's calls")
             }
         }
@@ -310,7 +320,7 @@ impl OpenFile {
             }
             OpenFile::Keyboard | OpenFile::Piped { .. } => Err("the keyboard can't be written to"),
             OpenFile::Closed => Err("that file isn't open"),
-            OpenFile::PipeIn(_) | OpenFile::PipeOut(_) | OpenFile::Socket(_) | OpenFile::Epoll(_) | OpenFile::Counter(_) | OpenFile::Timer(_) | OpenFile::PtyMaster(_) | OpenFile::PtySlave(_) | OpenFile::SoundControl | OpenFile::SoundPcm(_) | OpenFile::RenderNode(_) => {
+            OpenFile::PipeIn(_) | OpenFile::PipeOut(_) | OpenFile::Socket(_) | OpenFile::Epoll(_) | OpenFile::Counter(_) | OpenFile::Timer(_) | OpenFile::Watcher(_) | OpenFile::PtyMaster(_) | OpenFile::PtySlave(_) | OpenFile::SoundControl | OpenFile::SoundPcm(_) | OpenFile::RenderNode(_) => {
                 Err("a pipe is read and written by Linux's calls")
             }
         }
@@ -380,11 +390,29 @@ impl OpenFile {
     /// Closes the file: one being written becomes its new contents; one
     /// changed is written back.
     pub fn close(&mut self) -> Result<()> {
-        match core::mem::replace(self, OpenFile::Closed) {
+        let claim = self.claim();
+        let what = match self {
+            OpenFile::Writing(_) => watch::CLOSED_WRITTEN,
+            OpenFile::Editing { file, .. } if file.writes() => watch::CLOSED_WRITTEN,
+            OpenFile::Folder { .. } => watch::CLOSED | watch::FOLDER,
+            _ => watch::CLOSED,
+        };
+        // (Told once its contents are there, unless it goes for good then.)
+        let mut place = watch::place(claim);
+        if claim.is_some_and(fs::claimed_goes)
+            && let Some(place) = place.take()
+        {
+            place.tell(what);
+        }
+        let closed = match core::mem::replace(self, OpenFile::Closed) {
             OpenFile::Writing(mut file) => file.let_go(),
             OpenFile::Editing { mut file, .. } => file.let_go(),
             _ => Ok(()),
+        };
+        if let Some(place) = place {
+            place.tell(what);
         }
+        closed
     }
 }
 
@@ -462,16 +490,20 @@ pub fn read_start(path: &str, most: u64) -> Result<Vec<u8>> {
         }
     }
     data.truncate(done);
+    let _ = file.close();
     Ok(data)
 }
 
 /// The page cache's handle on the file at `path`, for a program's loader:
 /// None if it can't be cached (someone has it open to write, say).
 pub fn cached(path: &str) -> Result<Option<Arc<fs::cache::Mapped>>> {
-    match OpenFile::open_to_read(path)? {
-        OpenFile::Reading { file, .. } => Ok(fs::cache::map(&file)),
-        _ => Ok(None),
-    }
+    let mut opened = OpenFile::open_to_read(path)?;
+    let mapped = match &opened {
+        OpenFile::Reading { file, .. } => fs::cache::map(file),
+        _ => None,
+    };
+    let _ = opened.close();
+    Ok(mapped)
 }
 
 /// Whether a program has the file at `path` open, or mapped, to write to it.
@@ -957,12 +989,20 @@ impl Edited {
     pub fn read_at(&self, offset: u64, buffer: &mut [u8]) -> usize {
         // (Only one of the two runs.)
         let buffer = core::cell::RefCell::new(buffer);
-        self.with(|memory| memory.read_at(offset, &mut buffer.borrow_mut()), |editor| editor.read_at(offset, &mut buffer.borrow_mut()))
+        let count = self.with(|memory| memory.read_at(offset, &mut buffer.borrow_mut()), |editor| editor.read_at(offset, &mut buffer.borrow_mut()));
+        if count > 0 {
+            watch::done(Some(self.claim), watch::READ);
+        }
+        count
     }
 
     /// Writes `data` at `offset` (past the end: zeros between).
     pub fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
-        self.with(|memory| memory.write_at(offset, data).map_err(|_| "there isn't enough memory to change that file"), |editor| editor.write_at(offset, data))
+        let count = self.with(|memory| memory.write_at(offset, data).map_err(|_| "there isn't enough memory to change that file"), |editor| editor.write_at(offset, data))?;
+        if count > 0 {
+            watch::done(Some(self.claim), watch::CHANGED);
+        }
+        Ok(count)
     }
 
     /// Writes `data` on its end, wherever that is now (O_APPEND: two
@@ -976,7 +1016,9 @@ impl Edited {
 
     /// Makes it `size` long: cut, or zeros added.
     pub fn set_size(&self, size: u64) -> Result<()> {
-        self.with(|memory| memory.resize(size).map_err(|_| "there isn't enough memory to change that file"), |editor| editor.set_size(size))
+        self.with(|memory| memory.resize(size).map_err(|_| "there isn't enough memory to change that file"), |editor| editor.set_size(size))?;
+        watch::done(Some(self.claim), watch::CHANGED);
+        Ok(())
     }
 
     /// Writes it to the drive, if it was changed (and isn't deleted, with

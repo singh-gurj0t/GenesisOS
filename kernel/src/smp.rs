@@ -48,20 +48,24 @@ pub struct Cpu {
     /// Not zero while the running thread mustn't lose its turn (see
     /// `scheduler::stay`), which is then taken as soon as it may.
     pub staying: AtomicU32,
-    /// Tickless idle: asleep with its tick stopped, since `slept_at`
-    /// (ticks); `sleeping` until someone wakes it, `tick_stopped` until it
-    /// starts its tick again; what its MWAIT watches.
+    /// Tickless idle: asleep with its tick stopped; `sleeping` until someone
+    /// wakes it, `tick_stopped` until it starts its tick again; what its
+    /// MWAIT watches.
     pub sleeping: AtomicBool,
     pub tick_stopped: AtomicBool,
-    pub slept_at: AtomicU64,
     pub wake_word: AtomicU64,
     /// The thread this core is switching away from, whose `on_cpu` flag is
     /// cleared once its registers are safely saved.
     pub previous: AtomicPtr<AtomicBool>,
-    /// Timer ticks this core has had, and how many found it busy (not
-    /// running its idle thread): together, how busy it is.
-    pub ticks: AtomicU64,
-    pub busy_ticks: AtomicU64,
+    /// How long this core has been busy (not running its idle thread), and
+    /// idle, in nanoseconds, up to when that was last counted
+    /// (`time::nanoseconds`); and how many ticks found it busy, in a
+    /// program's own code and in the kernel. (See `scheduler::Ran`.)
+    pub busy_time: AtomicU64,
+    pub idle_time: AtomicU64,
+    pub counted: AtomicU64,
+    pub program_ticks: AtomicU64,
+    pub kernel_ticks: AtomicU64,
     /// Where the program thread this core runs keeps its vector registers
     /// while it isn't running, or null for a kernel thread (see `vectors`).
     pub vector_state: AtomicPtr<u8>,
@@ -97,11 +101,13 @@ impl Cpu {
             staying: AtomicU32::new(0),
             sleeping: AtomicBool::new(false),
             tick_stopped: AtomicBool::new(false),
-            slept_at: AtomicU64::new(0),
             wake_word: AtomicU64::new(0),
             previous: AtomicPtr::new(null_mut()),
-            ticks: AtomicU64::new(0),
-            busy_ticks: AtomicU64::new(0),
+            busy_time: AtomicU64::new(0),
+            idle_time: AtomicU64::new(0),
+            counted: AtomicU64::new(0),
+            program_ticks: AtomicU64::new(0),
+            kernel_ticks: AtomicU64::new(0),
             vector_state: AtomicPtr::new(null_mut()),
             address_space: AtomicU64::new(0),
             fs_base: AtomicU64::new(0),
@@ -130,6 +136,11 @@ pub fn current() -> &'static Cpu {
     let cpu: u64;
     unsafe { asm!("mov {}, gs:[0]", out(reg) cpu, options(nostack, readonly, preserves_flags)) };
     unsafe { &*(cpu as *const Cpu) }
+}
+
+/// Core `index`, if it's there.
+pub fn cpu(index: usize) -> Option<&'static Cpu> {
+    unsafe { CPUS.get(index)?.load(Acquire).as_ref() }
 }
 
 /// Every core that is running.

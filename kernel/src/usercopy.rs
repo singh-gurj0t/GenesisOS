@@ -120,19 +120,6 @@ pub fn write(address: u64, from: &[u8]) -> Result<()> {
     }
 }
 
-/// Fills `len` bytes of the program's memory at `address` with zeros.
-pub fn zero(address: u64, len: u64) -> Result<()> {
-    const ZEROS: [u8; 256] = [0; 256];
-    check_user_memory(address, len, true)?;
-    let mut done = 0;
-    while done < len {
-        let piece = (len - done).min(ZEROS.len() as u64);
-        write(address + done, &ZEROS[..piece as usize])?;
-        done += piece;
-    }
-    Ok(())
-}
-
 /// Swaps the 32-bit word at `address` (aligned) for `new` if it's
 /// `expected`; returns the word found there (`expected` if it swapped).
 pub fn exchange(address: u64, expected: u32, new: u32) -> Result<u32> {

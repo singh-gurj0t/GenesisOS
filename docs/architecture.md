@@ -196,6 +196,7 @@ Inside `kernel/src/`:
 | `linux.rs` | Linux programs: starting one as Linux does (its arguments, environment and auxiliary vector on its stack) and answering Linux's system calls with Genesis's files, memory, time and futexes (see [Linux programs](#linux-programs)) |
 | `linux/memory.rs` | A Linux program's memory: its areas (`mmap`, `munmap`, `mprotect`, `mremap`, `brk`), each page given when it's first touched (`mincore` says which have been) |
 | `linux/memfd.rs` | Memory shared by its descriptor (`memfd_create`) or by a name in `/dev/shm` (`shm_open`): pages, made as they're touched, that every program mapping them (MAP_SHARED), and the desktop, see the same |
+| `linux/inotify.rs` | Hearing what's done to files (inotify): Linux's calls and records for what `fs/watch.rs` tells |
 | `linux/events.rs` | Waiting Linux's newer ways: on many files at once (epoll), and on a counter (eventfd) or a timer (timerfd) |
 | `linux/pty.rs` | Pseudo-terminals (`/dev/ptmx`, `/dev/pts/N`): a terminal app's shell's terminal, with Linux's line editing |
 | `linux/paths.rs` | Where a Linux program's files are: Genesis's drives, and every other top folder in `/data/linux`; symbolic links followed |
@@ -210,7 +211,7 @@ Inside `kernel/src/`:
 | `linux/procfs.rs` | `/proc`, made up as it's read: a folder for each process, how busy the processors are; and of `/sys`, which processors there are |
 | `linux/tls.rs` | A Linux program's thread-local segments (`set_thread_area`, `get_thread_area`), which Wine's 32-bit side finds each thread's TEB through: only data segments, as Linux allows |
 | `linux/xattr.rs` | Extended attributes, kept in a file beside each file that has them |
-| `linux/threads.rs` | A Linux program's threads: each one's number, the signals it blocks and those sent to it alone, the word cleared when it ends |
+| `linux/threads.rs` | A Linux program's threads: each one's number, the signals it blocks and those sent to it alone, the word cleared when it ends, and the locks it leaves behind (`set_robust_list`) |
 | `linux/sound.rs` | Sound for Linux programs: ALSA's devices (`/dev/snd/controlC0`, `/dev/snd/pcmC0D0p`), its rules for a stream's parameters, and each stream played as a queue in Genesis's mixer |
 | `shell.rs` | The `genesis>` command line |
 
@@ -931,6 +932,23 @@ Linux program:
   they wait. A futex wait woken by something else returns 0, as Linux
   allows (EINTR only for a signal: a C library's semaphore gives up on
   EINTR).
+- **Hearing what's done to files** (inotify; `fs/watch.rs`,
+  `linux/inotify.rs`). Whoever changes a file says so, where it's done: `fs`
+  for names (made, moved, deleted) and for what's written whole, `files`
+  for files open in programs. So a Linux program hears what Genesis's own
+  do too. Watches are kept by place, as claims are, and follow what's moved;
+  a deleted file's last until it's closed. Each watcher has the events it
+  hasn't read (16,384, then it's told some were lost), the same one twice in
+  a row once. Genesis's hidden files aren't told of. With nothing watched it
+  costs a look at a number.
+- **Processor time** (`scheduler.rs`). As a thread's turn ends, how long it
+  was is added to what it has had, by `time.rs`; the turn that's still going
+  on is added when it's asked for. Between the program's own code and the
+  kernel it's shared by where the timer's interrupts found it, as Linux
+  does it. A thread that ends leaves its to its process, and a process its
+  own and its children's to the parent that waits for it. `clock_gettime`,
+  `getrusage`, `times`, `wait4` and /proc tell it; Task Manager shows the
+  same.
 - **Pseudo-terminals** (since part 78; `linux/pty.rs`). `/dev/ptmx` makes
   one; what its master writes is typed on its terminal (`/dev/pts/N`) as
   the terminal's settings say, Linux's line discipline as Genesis's own
