@@ -21,7 +21,7 @@ use crate::engine::{self, Kind};
 pub use crate::ggtt::Room;
 use crate::ggtt::PAGE;
 use crate::regs::*;
-use crate::{Hardware, forcewake, ggtt, ppgtt};
+use crate::{Hardware, forcewake, ggtt, ppgtt, sleep};
 
 // The pages, in order.
 const STATUS: u64 = 0;
@@ -98,11 +98,15 @@ pub fn run(hw: &mut impl Hardware, room: Room, setup: Option<Setup>) -> Outcome 
         lines.push(format!("Forcewake: the {} domain didn't wake: {}", domain.name(), problem.text()));
         return Outcome { lines, drew: false, setup };
     }
+    let naps = hw.sleeps();
+    if naps {
+        sleep::unpark(hw);
+    }
     lines.push(format!("Blitter before: {}", engine_state(hw)));
     let setup = match setup.or_else(|| give_pages(hw, room, &mut lines)) {
         Some(setup) => setup,
         None => {
-            forcewake::put_render_and_gt(hw);
+            let_go(hw, naps);
             return Outcome { lines, drew: false, setup: None };
         }
     };
@@ -155,8 +159,16 @@ pub fn run(hw: &mut impl Hardware, room: Room, setup: Option<Setup>) -> Outcome 
         lines.push(format!("Way out: {}", engine::reset(hw, Kind::Blitter).text("blitter")));
         false
     };
-    forcewake::put_render_and_gt(hw);
+    let_go(hw, naps);
     Outcome { lines, drew, setup: Some(setup) }
+}
+
+/// Lets the chip sleep, and tells it to if it `naps`.
+fn let_go(hw: &mut impl Hardware, naps: bool) {
+    if naps {
+        sleep::park(hw);
+    }
+    forcewake::put_render_and_gt(hw);
 }
 
 /// Gives the blitter memory, and GGTT entries for the pages it reaches

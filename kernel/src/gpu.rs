@@ -6,10 +6,12 @@
 //!
 //! It stays out of the way: at boot Genesis only reads the chip's PCI
 //! configuration (for the hardware report). Its registers are read when
-//! `gpu` is typed, only `gpu blit` and `gpu render` give its engines work,
-//! and only `gpu flip` and `gpu screen on` (see [`screen`]) change what the
-//! display shows: where in memory it finds its picture, and nothing else
-//! about it. The NVIDIA card some laptops also have is never touched.
+//! `gpu` is typed (`power` reads one: how long it slept), only `gpu blit`
+//! and `gpu render` give its engines work, only `gpu flip` and `gpu screen
+//! on` (see [`screen`]) change what the display shows: where in memory it
+//! finds its picture, and nothing else about it; and only `gpu sleep on` has
+//! it sleep between jobs. The NVIDIA card some laptops also have is never
+//! touched.
 
 use alloc::format;
 use alloc::string::String;
@@ -20,7 +22,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering
 
 use genesis_gpu::sim::Ram;
 use genesis_gpu::writes::{self, Command};
-use genesis_gpu::{Hardware, blit, engine, ggtt, ids, info, regs};
+use genesis_gpu::{Hardware, blit, engine, ggtt, ids, info, regs, sleep};
 
 use crate::gui::surface::Surface;
 use crate::sync::Mutex;
@@ -34,15 +36,19 @@ const REGISTERS: u64 = 2 << 20;
 /// The GGTT's entries: the second half of BAR0.
 const GGTT_ENTRIES: u64 = 8 << 20;
 
-/// What `gpu`, `gpu blit`, `gpu render` and `gpu flip` found last, for the
-/// hardware report.
-static LAST: Mutex<[Vec<String>; 4]> = Mutex::new([const { Vec::new() }; 4]);
+/// What `gpu`, `gpu blit`, `gpu render`, `gpu flip` and `gpu sleep on` (or
+/// `off`) found last, for the hardware report.
+static LAST: Mutex<[Vec<String>; 5]> = Mutex::new([const { Vec::new() }; 5]);
 /// The pages the blitter was given, kept until restart.
 static SETUP: Mutex<Option<blit::Setup>> = Mutex::new(None);
 /// One user of the chip at a time.
 static CHIP: Mutex<()> = Mutex::new(());
 /// The desktop has the chip, to show its frames.
 static SHOWING: AtomicBool = AtomicBool::new(false);
+
+/// The GT's sleep between jobs, once it was turned on, and whether it was.
+static SLEEP: Mutex<Option<sleep::Sleep>> = Mutex::new(None);
+static SLEEPS: AtomicBool = AtomicBool::new(false);
 
 /// For [`interrupted`]: where the registers are mapped, while the chip
 /// interrupts (0 otherwise); that it did; and the thread waiting for that.
@@ -171,6 +177,10 @@ impl Hardware for Chip {
             0 => self.delay(micros),
             millis => scheduler::sleep(millis),
         }
+    }
+
+    fn sleeps(&self) -> bool {
+        SLEEPS.load(Relaxed)
     }
 
     fn wait_interrupt(&mut self, micros: u64) -> bool {
@@ -383,6 +393,72 @@ pub fn probe() -> Vec<String> {
     LAST.lock()[0] = found.clone();
     lines.extend(found);
     lines
+}
+
+/// `gpu sleep on` and `gpu sleep off`: has the GT sleep between jobs (RC6),
+/// and has it as the firmware left it again.
+pub fn set_sleep(on: bool) -> Vec<String> {
+    let (device, platform) = match chip() {
+        Ok(found) => found,
+        Err(why) => return vec![why],
+    };
+    let _only = CHIP.lock();
+    if let Some(busy) = busy() {
+        return vec![busy];
+    }
+    let mut sleeps = SLEEP.lock();
+    if on == sleeps.is_some() {
+        return vec![String::from(if on { "It sleeps between jobs already ('gpu sleep' says how much)." } else { "It's as the firmware left it already." })];
+    }
+    let facts = pci_facts(&device);
+    let mut lines = vec![format!("{}'s graphics: {}.", platform.name, if on { "having it sleep between jobs (RC6)" } else { "putting its sleep back as the firmware left it" })];
+    let Some(mut hw) = open(&facts, Command::Sleep, &mut lines) else { return lines };
+    *sleeps = match sleeps.take() {
+        None => sleep::turn_on(&mut hw, &platform, &mut lines),
+        Some(sleep) => sleep.turn_off(&mut hw, &mut lines),
+    };
+    SLEEPS.store(sleeps.is_some(), Relaxed);
+    lines.extend(hw.refusals());
+    lines.push(String::from(match (on, sleeps.is_some()) {
+        (true, true) => "It sleeps between jobs from now on, till 'gpu sleep off' or a restart.",
+        (true, false) => "It isn't on: the lines above say why.",
+        (false, false) => "It's as the firmware left it.",
+        (false, true) => "It couldn't be put back: the lines above say why.",
+    }));
+    LAST.lock()[4] = lines.clone();
+    lines
+}
+
+/// `gpu sleep`: how much of the last second it slept. (The counter always
+/// answers, so whoever else uses the chip doesn't matter.)
+pub fn say_sleep() -> Vec<String> {
+    if let Err(why) = chip() {
+        return vec![why];
+    }
+    let before = slept();
+    scheduler::sleep(1000);
+    vec![before.and_then(|before| slept_since(&before)).unwrap_or_else(|| String::from("Its registers are switched off: not touching it."))]
+}
+
+/// The GT's counter of its sleep at one moment.
+pub struct Slept {
+    count: u32,
+    micros: u64,
+}
+
+/// That now, for `power`. `None` without a chip the driver knows, or if it
+/// doesn't answer. Wakes nothing and writes nothing.
+pub fn slept() -> Option<Slept> {
+    let (device, _) = chip().ok()?;
+    let mut hw = open(&pci_facts(&device), Command::Read, &mut Vec::new())?;
+    let count = sleep::count(&mut hw);
+    (count != u32::MAX).then(|| Slept { count, micros: hw.micros() })
+}
+
+/// How much of the time since `before` it slept, in words.
+pub fn slept_since(before: &Slept) -> Option<String> {
+    let now = slept()?;
+    Some(sleep::line(SLEEPS.load(Relaxed), sleep::slept(before.count, now.count), now.micros.saturating_sub(before.micros)))
 }
 
 /// `gpu blit`: stage 2. Runs a test on the blitter.

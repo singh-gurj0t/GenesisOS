@@ -13,8 +13,10 @@
 //! its state made anew; if even the reset fails, nothing more is run, and
 //! no memory the engine could still reach is given back.
 //!
-//! The chip is kept awake from [`Gt::start`] to [`Gt::stop`]: an engine
-//! that sleeps would lose what it was set to.
+//! The chip is kept awake from [`Gt::start`] to [`Gt::stop`], unless its
+//! sleep was turned on ([`sleep`]): then it's woken for each job and told to
+//! sleep after it, and keeps what the engines were set to meanwhile. Each
+//! time it's looked at whether it did.
 
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -28,7 +30,7 @@ use crate::ggtt::{PAGE, Room};
 use crate::interrupts::Interrupts;
 use crate::regs::*;
 use crate::vm::Vm;
-use crate::{Hardware, forcewake, ggtt, node, ppgtt, settings};
+use crate::{Hardware, forcewake, ggtt, node, ppgtt, settings, sleep};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -404,6 +406,9 @@ pub struct Gt {
     /// To wait by, if they're on.
     pub interrupts: Option<Interrupts>,
     keep_pictures: bool,
+    /// The chip sleeps between jobs, and how many now need it awake.
+    naps: bool,
+    awake: u32,
     /// A reset failed: nothing more is run, or given back.
     dead: bool,
 }
@@ -442,7 +447,23 @@ impl Gt {
             forcewake::put_render_and_gt(hw);
             return None;
         };
-        let mut gt = Gt { window, engines: Vec::new(), contexts: BTreeMap::new(), next: 1, next_id: 1, nothing, interrupts: None, keep_pictures: false, dead: false };
+        let naps = hw.sleeps();
+        if naps {
+            sleep::unpark(hw);
+        }
+        let mut gt = Gt {
+            window,
+            engines: Vec::new(),
+            contexts: BTreeMap::new(),
+            next: 1,
+            next_id: 1,
+            nothing,
+            interrupts: None,
+            keep_pictures: false,
+            naps,
+            awake: 1,
+            dead: false,
+        };
         lines.push(format!("GGTT: {window_pages} unused entries from {:#x} (they said {:#x})", gt.window.first as u64 * PAGE, gt.window.before));
         if let Some(fault) = take_fault(hw) {
             lines.push(format!("There had been {fault}"));
@@ -455,7 +476,36 @@ impl Gt {
                 return None;
             }
         }
+        if naps {
+            gt.rest(hw);
+        }
         Some(gt)
+    }
+
+    /// Has the chip awake till [`Gt::rest`]. (Without naps it always is.)
+    fn wake(&mut self, hw: &mut impl Hardware) -> Result<(), String> {
+        if self.awake == 0 {
+            forcewake::get_render_and_gt(hw).map_err(|(domain, problem)| format!("the {} domain didn't wake: {}", domain.name(), problem.text()))?;
+            sleep::unpark(hw);
+        }
+        self.awake += 1;
+        Ok(())
+    }
+
+    /// Lets it sleep, if nothing else needs it awake.
+    fn rest(&mut self, hw: &mut impl Hardware) {
+        self.awake -= 1;
+        if self.awake == 0 {
+            sleep::park(hw);
+            forcewake::put_render_and_gt(hw);
+        }
+    }
+
+    /// Whether the engine still knows what it was set to, after the chip
+    /// slept.
+    fn remembers(&self, hw: &mut impl Hardware, which: usize) -> bool {
+        let engine = &self.engines[which];
+        !self.naps || hw.read(engine.kind.base() + RING_HWS_PGA) == engine.status.ggtt
     }
 
     fn start_engine(&mut self, hw: &mut impl Hardware, kind: Kind, lines: &mut Vec<String>) -> Result<(), String> {
@@ -602,9 +652,18 @@ impl Gt {
         let commands = ring_commands(&context, work);
         let result = if commands.len() as u32 * 4 > RING_SIZE / 2 {
             refuse("too many commands for its ring")
+        } else if let Err(why) = self.wake(hw) {
+            Err(Stuck { why, recovered: false })
         } else {
-            self.submit(hw, which, &mut context, &commands);
-            self.finish(hw, which, &context, timeout).map_err(|why| self.recover(hw, which, &mut context, why))
+            let result = if self.remembers(hw, which) {
+                self.submit(hw, which, &mut context, &commands);
+                self.finish(hw, which, &context, timeout).map_err(|why| self.recover(hw, which, &mut context, why))
+            } else {
+                let name = context.kind.name();
+                Err(Stuck { why: format!("the {name} forgot what it was set to while the chip slept: 'gpu sleep off' keeps it awake"), recovered: false })
+            };
+            self.rest(hw);
+            result
         };
         self.contexts.insert(number, context);
         result
@@ -752,7 +811,7 @@ impl Gt {
     /// `mmio_invalidate_full`): after unbinding pages, and before giving
     /// them back. Whether they said they had.
     pub fn forget(&mut self, hw: &mut impl Hardware) -> bool {
-        if self.dead {
+        if self.dead || self.wake(hw).is_err() {
             return false;
         }
         for engine in &self.engines {
@@ -760,7 +819,9 @@ impl Gt {
         }
         // Wa_2207587034.
         hw.write(COUNTERS_TLB_INVALIDATE, 1);
-        self.engines.iter().all(|engine| hw.wait(engine.kind.tlb_invalidate(), 4000, |value| value & 1 == 0).1)
+        let forgot = self.engines.iter().all(|engine| hw.wait(engine.kind.tlb_invalidate(), 4000, |value| value & 1 == 0).1);
+        self.rest(hw);
+        forgot
     }
 
     /// Whether a reset failed, and with it everything.
@@ -791,6 +852,10 @@ impl Gt {
         if let Some(interrupts) = self.interrupts.take() {
             interrupts.stop(hw);
         }
+        if let Err(why) = self.wake(hw) {
+            lines.push(format!("Stopping the engines: {why}. What they had is kept: restart the computer before trying the GPU again"));
+            return false;
+        }
         for engine in 0..self.engines.len() {
             let kind = self.engines[engine].kind;
             let how = reset(hw, kind);
@@ -817,6 +882,9 @@ impl Gt {
                 self.dead = true;
                 lines.push(String::from("The engines didn't say that they forgot their memory: it's kept till the computer is restarted"));
             }
+        }
+        if self.naps {
+            sleep::park(hw);
         }
         forcewake::put_render_and_gt(hw);
         !self.dead
@@ -943,6 +1011,9 @@ impl<H: Hardware> Hardware for Driver<H> {
     }
     fn wait_interrupt(&mut self, micros: u64) -> bool {
         self.chip.wait_interrupt(micros)
+    }
+    fn sleeps(&self) -> bool {
+        self.chip.sleeps()
     }
     fn what_ran(&mut self) -> Option<String> {
         self.chip.what_ran()

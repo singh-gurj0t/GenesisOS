@@ -6,6 +6,8 @@
 //! (`intel_uncore.c`), an acknowledgement that doesn't come within 50 ms is
 //! kicked with a second "fallback" bit, up to ten times.
 
+use alloc::vec::Vec;
+
 use crate::Hardware;
 use crate::regs::*;
 
@@ -196,6 +198,32 @@ pub fn get_render_and_gt(hw: &mut impl Hardware) -> Result<[Woken; 2], (Domain, 
 pub fn put_render_and_gt(hw: &mut impl Hardware) {
     put(hw, Domain::Render);
     put(hw, Domain::Gt);
+}
+
+/// Every domain of a chip with the video decode and enhancement engines
+/// `video` and `video_enhance` (bit n: engine n): i915's FORCEWAKE_ALL.
+pub fn all(video: u8, video_enhance: u8) -> Vec<Domain> {
+    let present = |mask: u8| (0..8).filter(move |n| mask & 1 << n != 0);
+    [Domain::Gt, Domain::Render].into_iter().chain(present(video).map(Domain::Video)).chain(present(video_enhance).map(Domain::VideoEnhance)).collect()
+}
+
+/// Wakes all of `domains`, or none.
+pub fn get_each(hw: &mut impl Hardware, domains: &[Domain]) -> Result<Vec<Woken>, (Domain, Problem)> {
+    let mut woken = Vec::new();
+    for (n, &domain) in domains.iter().enumerate() {
+        match get(hw, domain) {
+            Ok(how) => woken.push(how),
+            Err(problem) => {
+                put_each(hw, &domains[..n]);
+                return Err((domain, problem));
+            }
+        }
+    }
+    Ok(woken)
+}
+
+pub fn put_each(hw: &mut impl Hardware, domains: &[Domain]) {
+    domains.iter().rev().for_each(|&domain| put(hw, domain));
 }
 
 impl Problem {

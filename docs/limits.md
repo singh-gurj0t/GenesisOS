@@ -44,6 +44,9 @@ picture.
   second, so the platform may not reach its deepest state (S0ix):
   `battery` says how much of the sleep it did. USB, the disks and sound aren't put into low-power states, the
   touchpad isn't powered down (only not read), and there's no hibernation.
+- **Intel's graphics sleep between jobs only if the firmware left them so**,
+  or once `gpu sleep on` is typed, which hasn't been tried on a real chip and
+  doesn't outlast a restart. Their speed stays what the firmware left.
 - **Saving power on battery is new and untried on the laptop**, and its
   savings are estimates until measured there (`power 60` measures).
   Wi-Fi dozes between beacons, NVMe drives enter their low-power states
@@ -371,11 +374,12 @@ picture.
     adapters is empty (there's no netlink), so programs that look for one
     find none.
 - **The GPU shows the desktop only when asked** (`gpu screen on`), which
-  hasn't been tried on a real chip. While it does, the chip never sleeps,
-  its speed stays what the firmware left, only the laptop's own panel (pipe
-  A) is shown, and a second screen the firmware mirrored it to keeps the
-  picture it had. It only copies finished frames: the drawing is still
-  the processor's. After sleep it stays off till asked for again.
+  hasn't been tried on a real chip. While it does, the chip sleeps only
+  after `gpu sleep on`, its speed stays what the firmware left, only the
+  laptop's own panel (pipe A) is shown, and a second screen the firmware
+  mirrored it to keeps the picture it had. It only copies finished frames:
+  the drawing is still the processor's. After sleep it stays off till
+  asked for again.
 - **3D is drawn by the processor.** OpenGL (Linux and Windows programs)
   and Direct3D 9 (Windows programs) work through Mesa's llvmpipe, which
   does the GPU's work on the processor's cores. That's enough for small

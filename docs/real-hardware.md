@@ -235,7 +235,7 @@ each, so what it said is on the stick even if the next one hangs.
 
 | | Type | What it does | What should appear |
 |---|---|---|---|
-| 1 | `gpu` | Only reads, after waking the chip | `Forcewake: woke ...`, 64 EUs (on the i7-12650H), and the screen on pipe A's plane 1, at the address Genesis draws at. The screen doesn't change |
+| 1 | `gpu` | Only reads, for a second or two, after waking the chip | `Forcewake: woke ...`, 64 EUs (on the i7-12650H), how much it slept (RC6), and the screen on pipe A's plane 1, at the address Genesis draws at. The screen doesn't change |
 | 2 | `gpu blit` | The blitter fills a small picture in memory | `The blitter works.` The screen doesn't change |
 | 3 | `gpu render` | The render engine and the blitter each run a small job, then one that never ends, are reset, and run the small one again | `Both engines work, and come back from work that never ends.` The screen doesn't change |
 | 4 | `gpu flip` | Shows 120 pictures through the GPU, then goes back | A white line goes down the screen once, smoothly, in a second or two (120 pictures at the panel's speed); then `Page flips work.` and how many times the processor was interrupted (about 240; 0 means it managed without) |
@@ -425,3 +425,38 @@ about half, and nothing else running; let it sit for two minutes first.
 Bring back `genesis\hardware-report.txt` (its Power and Wi-Fi sections)
 and a photo of each `power 60`. The first step's numbers alone are worth
 having: nobody has measured what Genesis draws yet.
+
+### Trying the graphics chip's sleep
+
+The processor's package only reaches its deep idle states (PC8, PC10)
+while the graphics chip sleeps as well (RC6). Nobody has looked yet
+whether the Victus's firmware leaves that on. `gpu sleep on` turns it on,
+as Linux does, but it has only met the simulated chip so far: it stays off
+until it's typed, and after every restart. Do it after `gpu` (step 1 of
+[Trying the graphics commands](#trying-the-graphics-commands)) went well,
+on battery as above, with your work saved, and type `report` after each
+step.
+
+1. `gpu`. The line "The GT slept (RC6) ...% of 1.0 s" says how much it
+   sleeps as the firmware left it, and the one after how that's set. If
+   it's nearly 100% already, the firmware left it on: the rest is still
+   worth doing, but won't save much.
+2. `power 60`: the package's watts and its states, and the "Intel
+   graphics" line, as they are now.
+3. `gpu sleep on`. After about a third of a second it should say "Told to
+   sleep, the GT slept 19x of 200 ms", "It woke in N us when asked, and
+   still knew what it was set to", "Let go, it slept 9x of 100 ms by
+   itself", and "It sleeps between jobs from now on". The screen doesn't
+   change. If something isn't right it says what, and puts the firmware's
+   settings back by itself.
+4. `power 60` again: "Intel graphics" should now say nearly 100%, and the
+   package's watts and states are what this is about.
+5. If `gpu render` worked before: `gpu render`, which should say the same as
+   then, now with the chip asleep between its jobs. If `gpu screen on` did,
+   that too: everything looks as before, and after its 15 seconds
+   `gpu sleep` should still say it sleeps.
+6. `gpu sleep off`: "It's as the firmware left it".
+
+If it says to restart the computer, do that before trying anything else.
+If the laptop stops responding, hold the power button till it's off:
+nothing was saved, and the next start is as before. Say which step it was.

@@ -10,6 +10,7 @@
 //!   registers are used, and which domain each register needs.
 //! - [`info`]: stage 1, reading what the chip is (fuses, clocks, power,
 //!   what the display shows).
+//! - [`sleep`]: the GT's sleep between jobs (RC6), turned on as i915 does.
 //! - [`ggtt`], [`ppgtt`]: the chip's global page table, and a context's
 //!   own 4-level one.
 //! - [`context`], [`commands`]: a copy engine's context image, and the
@@ -57,6 +58,7 @@ pub mod regs;
 pub mod screen;
 pub mod settings;
 pub mod sim;
+pub mod sleep;
 pub mod vm;
 pub mod writes;
 
@@ -107,6 +109,13 @@ pub trait Hardware {
     /// again (see [`interrupts`]).
     fn wait_interrupt(&mut self, micros: u64) -> bool {
         self.rest(micros);
+        false
+    }
+
+    /// Whether the GT may sleep when it's left alone, as [`sleep`] set it up
+    /// to: then whoever gives it work wakes it first, and tells it to sleep
+    /// after.
+    fn sleeps(&self) -> bool {
         false
     }
 

@@ -2,7 +2,9 @@
 //! (`node`) to answer from while no real chip runs programs' work. Its
 //! registers sleep unless their forcewake domain is awake (reading 0 and
 //! dropping writes, as the real chip does); masked registers, forcewake
-//! acknowledgements, ring stopping and resets behave as i915 expects.
+//! acknowledgements, ring stopping and resets behave as i915 expects. Its GT
+//! sleeps (RC6) when that's set up and nothing keeps it awake, counts how
+//! long, and takes a while to wake.
 //!
 //! It has a render engine and a blitter. Each takes a context through its
 //! execlist submit queue, loads it from the context's image (walking the
@@ -260,6 +262,17 @@ pub struct Sim<R: Ram> {
     pub no_blanks: bool,
     /// Interrupts get lost on the way.
     pub lose_interrupts: bool,
+    /// Whether RC6 was turned on, as the driver is told ([`Hardware::sleeps`]).
+    pub sleeps: bool,
+    /// The GT never sleeps when it's told to, or only by its timers.
+    pub sleepless: bool,
+    pub sleeps_by_timers_only: bool,
+    /// It forgets its registers as it sleeps: the firmware gave it no memory
+    /// to keep them in.
+    pub forgetful: bool,
+    /// A register that stays as it is, whatever is written (0: none).
+    pub stubborn: u32,
+    nap: Nap,
     pub runs: u32,
     pub resets: u32,
     display: Display,
@@ -282,6 +295,47 @@ pub struct Sim<R: Ram> {
     /// it wouldn't tell of).
     pub errors: Vec<String>,
 }
+
+/// The GT's sleep (RC6).
+#[derive(Default)]
+struct Nap {
+    /// When it fell asleep, or will, if nothing comes in between.
+    from: Option<u64>,
+    /// How long it slept before that, in microseconds.
+    slept: u64,
+    /// It's waking, till then: nobody has seen it awake yet.
+    waking: Option<u64>,
+    /// The firmware's values of what has to do with it, if it left it on.
+    firmware: Vec<(u32, u32)>,
+}
+
+/// How long the GT takes to wake, and to fall asleep once it's told to and
+/// let go, in microseconds.
+const WAKE_US: u64 = 100;
+const DOZE_US: u64 = 50;
+
+/// What must be set before the GT may sleep, as i915 sets it...
+const SLEEP_MUST_HAVE: &[(u32, u32)] = &[
+    (0xA09C, 54 << 16 | 85),
+    (0xA0A0, 150),
+    (0xA0A8, 125_000),
+    (0xA0AC, 25),
+    (0x2054, 10),
+    (0x2_2054, 10),
+    (0x1C_0054, 10),
+    (0x1D_0054, 10),
+    (0x1C_8054, 10),
+    (0xC3E4, 10),
+    (0xA0B0, 0),
+    (0xA0B8, 50_000),
+    (0xA0C4, 60),
+    (0xA0C8, 60),
+];
+/// ...and which of its parts may lose their power alone: render, media, its
+/// sampler, and both halves of video decode engines 0 and 2.
+const SLEEP_GATING: u32 = 0x19F;
+/// The domains there are, all to be awake as that's set.
+const DOMAINS: [Domain; 5] = [Domain::Gt, Domain::Render, Domain::Video(0), Domain::Video(2), Domain::VideoEnhance(0)];
 
 /// What the simulated screen does.
 #[derive(Default)]
@@ -313,6 +367,9 @@ const MASKED_OF_ENGINE: &[u32] = &[RING_PSMI_CTL, RING_MI_MODE, RING_CMD_CCTL, R
 const MASKED: &[u32] = &[
     FORCEWAKE_GT,
     FORCEWAKE_RENDER,
+    forcewake_video(0),
+    forcewake_video(2),
+    forcewake_video_enhance(0),
     CS_DEBUG_MODE1,
     CS_DEBUG_MODE2,
     FF_SLICE_CS_CHICKEN1,
@@ -325,6 +382,28 @@ const MASKED: &[u32] = &[
     ROW_CHICKEN4,
     SAMPLER_MODE,
 ];
+
+/// Where a power domain is asked to be awake.
+fn request_of(domain: Domain) -> u32 {
+    match domain {
+        Domain::Gt => FORCEWAKE_GT,
+        Domain::Render => FORCEWAKE_RENDER,
+        Domain::Video(n) => forcewake_video(n),
+        Domain::VideoEnhance(n) => forcewake_video_enhance(n),
+    }
+}
+
+/// The domain whose acknowledgement `register` is.
+fn acknowledges(register: u32) -> Option<Domain> {
+    match register {
+        FORCEWAKE_ACK_GT => Some(Domain::Gt),
+        FORCEWAKE_ACK_RENDER => Some(Domain::Render),
+        0x0D50 => Some(Domain::Video(0)),
+        0x0D58 => Some(Domain::Video(2)),
+        0x0D70 => Some(Domain::VideoEnhance(0)),
+        _ => None,
+    }
+}
 
 /// What a write of `value` leaves in a register that said `before`.
 fn written(register: u32, before: u32, value: u32) -> u32 {
@@ -475,6 +554,12 @@ impl<R: Ram> Sim<R> {
             reject_blits: false,
             no_blanks: false,
             lose_interrupts: false,
+            sleeps: false,
+            sleepless: false,
+            sleeps_by_timers_only: false,
+            forgetful: false,
+            stubborn: 0,
+            nap: Nap::default(),
             runs: 0,
             resets: 0,
             display: Display::default(),
@@ -507,6 +592,13 @@ impl<R: Ram> Sim<R> {
             (MISCCPCTL, 0b11),
             (GARBCNTL, 0x4_0080),
             (WM_CHICKEN2, 0x8000),
+            // Where the GT's registers are kept while it sleeps, and some of
+            // what was set for that.
+            (RC6_LOCATION, 1),
+            (RC6_CONTEXT_BASE, STOLEN as u32 + 0x10_0000),
+            (RC_IDLE_HYSTERESIS, 0x19),
+            (RENDER_BASE + RING_MAX_IDLE, 0x80),
+            (BLITTER_BASE + RING_MAX_IDLE, 0x80),
             // Interrupts the firmware may have left on, and kept out.
             (0xC_400C, 0x200),
             (PIPE_A_MASK, u32::MAX),
@@ -572,6 +664,101 @@ impl<R: Ram> Sim<R> {
     /// How often the screen went over to another picture.
     pub fn flips(&self) -> u32 {
         self.display.flips
+    }
+
+    // Sleep.
+
+    /// Has the firmware leave RC6 on, with settings of its own.
+    pub fn leave_sleeping(&mut self) {
+        let mut values: Vec<(u32, u32)> = SLEEP_MUST_HAVE.iter().map(|&(register, value)| (register, value / 2 + 1)).collect();
+        values.extend([(POWER_GATING, 0b11), (RC_STATE, 0), (RC_CONTROL, 1 << 31 | 1 << 27 | 1 << 18)]);
+        self.registers.extend(values.iter().copied());
+        self.nap.firmware = values;
+        self.nap();
+    }
+
+    /// How long after nothing keeps it awake the GT sleeps, if it does, by
+    /// what its registers say.
+    fn dozes_off_after(&self) -> Option<u64> {
+        let control = self.raw(RC_CONTROL);
+        if control & 1 << 18 == 0 || self.sleepless || self.render.stuck || self.blitter.stuck || DOMAINS.iter().any(|&domain| self.requested(domain)) {
+            None
+        } else if control & 1 << 31 != 0 {
+            Some(self.raw(RC6_THRESHOLD) as u64 * 128 / 100)
+        } else {
+            (self.raw(RC_STATE) >> 16 & 7 == 4 && !self.sleeps_by_timers_only).then_some(DOZE_US)
+        }
+    }
+
+    /// Has it fall asleep or wake, after a register that says which was
+    /// written.
+    fn nap(&mut self) {
+        let now = self.ram.micros();
+        match (self.nap.from, self.dozes_off_after()) {
+            (None, Some(after)) => self.nap.from = Some(now + after),
+            (Some(from), None) => {
+                self.nap.from = None;
+                if now > from {
+                    self.nap.slept += now - from;
+                    self.nap.waking = Some(now + WAKE_US);
+                    if self.forgetful {
+                        let forcewake = DOMAINS.map(request_of);
+                        self.registers.retain(|&register, _| forcewake.contains(&register) || forcewake::domain_of(register).is_none());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// How long the GT has slept, and whether it does now.
+    fn slept(&mut self) -> (u64, bool) {
+        let now = self.ram.micros();
+        let since = self.nap.from.map_or(0, |from| now.saturating_sub(from));
+        (self.nap.slept + since, since > 0)
+    }
+
+    /// Looks a write over that has to do with sleep: nothing a real chip
+    /// would tell of.
+    fn check_sleep(&mut self, register: u32, value: u32) {
+        let firmware = |register: u32, value: u32| self.nap.firmware.iter().any(|&its| its == (register, value));
+        let before = self.raw(register);
+        let on = self.raw(RC_CONTROL) & 1 << 18 != 0;
+        let mut wrong = Vec::new();
+        match register {
+            RC_CONTROL if value != 0 && !firmware(register, value) => {
+                if !matches!(value, 0x4_0000 | 0x8804_0000) {
+                    wrong.push(format!("RC_CONTROL set to {value:#x}, which i915 never does here"));
+                }
+                if !on {
+                    for &(register, value) in SLEEP_MUST_HAVE.iter().chain(&[(POWER_GATING, SLEEP_GATING)]) {
+                        if self.raw(register) != value && register != self.stubborn {
+                            wrong.push(format!("RC6 turned on with register {register:#x} at {:#x}, not {value:#x}", self.raw(register)));
+                        }
+                    }
+                }
+            }
+            RC_STATE if value != 0 && !firmware(register, value) => {
+                if value != 4 << 16 || self.raw(RC_CONTROL) != 1 << 18 {
+                    wrong.push(format!("RC_STATE set to {value:#x} with RC_CONTROL {:#x}", self.raw(RC_CONTROL)));
+                }
+            }
+            POWER_GATING if value != 0 && !firmware(register, value) => {
+                if self.raw(MEDIA_IDLE_HYSTERESIS) != 60 || self.raw(RENDER_IDLE_HYSTERESIS) != 60 {
+                    wrong.push(String::from("parts let lose their power before how long they must be idle is set"));
+                }
+            }
+            RC_CONTROL | RC_STATE | POWER_GATING => {}
+            _ if on && before != value => wrong.push(format!("register {register:#x} changed while RC6 is on")),
+            _ if self.raw(POWER_GATING) != 0 && before != value => wrong.push(format!("register {register:#x} changed while parts may lose their power")),
+            _ => {}
+        }
+        // (Between jobs, the engines' two domains are enough.)
+        let between = matches!(register, RC_CONTROL | RC_STATE) && on;
+        if !between && !DOMAINS.iter().all(|&domain| self.awake(domain)) {
+            wrong.push(format!("register {register:#x} set, of the GT's sleep, while some of it may be asleep"));
+        }
+        wrong.into_iter().for_each(|wrong| self.wrong(wrong));
     }
 
     // Time, and interrupts.
@@ -671,18 +858,19 @@ impl<R: Ram> Sim<R> {
         self.display.shown.contains(&page) || self.display.next.as_ref().is_some_and(|(_, pages)| pages.contains(&page))
     }
 
+    /// Whether `domain` was asked to be awake.
+    fn requested(&self, domain: Domain) -> bool {
+        DOMAINS.contains(&domain) && self.raw(request_of(domain)) & (FORCEWAKE_KERNEL | FORCEWAKE_KERNEL_FALLBACK) != 0
+    }
+
+    /// Whether it is. (From sleep, that's once it has said so.)
     fn awake(&self, domain: Domain) -> bool {
-        let request = match domain {
-            Domain::Gt => FORCEWAKE_GT,
-            Domain::Render => FORCEWAKE_RENDER,
-            _ => return false,
-        };
-        self.raw(request) & (FORCEWAKE_KERNEL | FORCEWAKE_KERNEL_FALLBACK) != 0
+        self.requested(domain) && self.nap.waking.is_none()
     }
 
     fn reachable(&self, register: u32) -> bool {
         // The forcewake registers themselves always answer.
-        register == FORCEWAKE_GT || register == FORCEWAKE_RENDER || forcewake::domain_of(register).is_none_or(|domain| self.awake(domain))
+        DOMAINS.iter().any(|&domain| request_of(domain) == register) || forcewake::domain_of(register).is_none_or(|domain| self.awake(domain))
     }
 
     fn raw(&self, register: u32) -> u32 {
@@ -1159,6 +1347,9 @@ impl<R: Ram> Sim<R> {
         if self.engine(base).stuck {
             return self.wrong(String::from("a context submitted to an engine that's stuck"));
         }
+        if self.raw(RC_CONTROL) & (1 << 31 | 1 << 18) == 1 << 18 {
+            self.wrong(String::from("a context submitted while the GT is told to sleep"));
+        }
         if self.hang {
             self.engine(base).stuck = true;
             return;
@@ -1390,16 +1581,24 @@ impl<R: Ram> Hardware for Sim<R> {
         if self.absent {
             return u32::MAX;
         }
-        match offset {
-            FORCEWAKE_ACK_GT | FORCEWAKE_ACK_RENDER => {
-                let request = if offset == FORCEWAKE_ACK_GT { FORCEWAKE_GT } else { FORCEWAKE_RENDER };
-                let mut ack = self.raw(request) & 0xFFFF;
-                if self.forcewake_dead {
-                    ack = 0;
-                } else if self.withheld.contains(&request) {
-                    ack &= !FORCEWAKE_KERNEL;
-                }
+        if let Some(domain) = acknowledges(offset) {
+            let request = request_of(domain);
+            let ack = self.raw(request) & 0xFFFF;
+            if self.nap.waking.is_some_and(|until| self.ram.micros() >= until) {
+                self.nap.waking = None;
+            }
+            return if self.forcewake_dead || self.nap.waking.is_some() {
+                0
+            } else if self.withheld.contains(&request) {
+                ack & !FORCEWAKE_KERNEL
+            } else {
                 ack
+            };
+        }
+        match offset {
+            RC6_RESIDENCY => (self.slept().0 * 1000 / 1280) as u32,
+            GT_CORE_STATUS => {
+                if self.slept().1 { 3 } else { 0 }
             }
             RPSTAT1 => {
                 if self.awake(Domain::Gt) {
@@ -1436,11 +1635,14 @@ impl<R: Ram> Hardware for Sim<R> {
 
     fn write(&mut self, offset: u32, value: u32) {
         self.wrote.insert(offset);
-        if self.absent || !self.reachable(offset) {
+        if self.absent || !self.reachable(offset) || offset == self.stubborn {
             return;
         }
         let value = written(offset, self.raw(offset), value);
-        if offset == FORCEWAKE_GT || offset == FORCEWAKE_RENDER {
+        if SLEEP_MUST_HAVE.iter().any(|&(register, _)| register == offset) || matches!(offset, RC_CONTROL | RC_STATE | POWER_GATING) {
+            self.check_sleep(offset, value);
+        }
+        if DOMAINS.iter().any(|&domain| request_of(domain) == offset) {
             let before = self.raw(offset);
             if value & FORCEWAKE_KERNEL != 0 && before & FORCEWAKE_KERNEL == 0 && self.forcewake_drops > 0 {
                 self.forcewake_drops -= 1;
@@ -1514,6 +1716,9 @@ impl<R: Ram> Hardware for Sim<R> {
         let (base, of_engine) = (offset & !0xFFF, offset & 0xFFF);
         if !matches!(base, RENDER_BASE | BLITTER_BASE) {
             self.registers.insert(offset, value);
+            if matches!(offset, RC_CONTROL | RC_STATE) || DOMAINS.iter().any(|&domain| request_of(domain) == offset) {
+                self.nap();
+            }
             return self.tell();
         }
         match of_engine {
@@ -1552,6 +1757,10 @@ impl<R: Ram> Hardware for Sim<R> {
 
     fn micros(&mut self) -> u64 {
         self.pass()
+    }
+
+    fn sleeps(&self) -> bool {
+        self.sleeps
     }
 
     fn rest(&mut self, micros: u64) {

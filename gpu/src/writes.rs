@@ -20,6 +20,8 @@ pub enum Command {
     Engines,
     /// `gpu flip` and `gpu screen on`: the blitter, and page flips.
     Screen,
+    /// `gpu sleep on` and `gpu sleep off`: the GT's sleep between jobs.
+    Sleep,
 }
 
 pub struct Write {
@@ -37,16 +39,40 @@ const fn write(register: u32, count: u32, name: &'static str, what: &'static str
 
 use Command::*;
 
-const ALL: &[Command] = &[Read, Blit, Engines, Screen];
+const ALL: &[Command] = &[Read, Blit, Engines, Screen, Sleep];
 const WORK: &[Command] = &[Blit, Engines, Screen];
 const DRIVER: &[Command] = &[Engines, Screen];
 const RENDER: &[Command] = &[Engines];
 const SCREEN: &[Command] = &[Screen];
+const SLEEP: &[Command] = &[Sleep];
+const WORK_AND_SLEEP: &[Command] = &[Blit, Engines, Screen, Sleep];
 
 pub const WRITES: &[Write] = &[
     // Awake or not.
     write(FORCEWAKE_GT, 1, "FORCEWAKE_GT_GEN9", "keeps the GT awake, then lets it sleep", ALL),
     write(FORCEWAKE_RENDER, 1, "FORCEWAKE_RENDER_GEN9", "the same for the render domain", ALL),
+    write(forcewake_video(0), 1, "FORCEWAKE_MEDIA_VDBOX_GEN11(0)", "the same for video decode engine 0", SLEEP),
+    write(forcewake_video(2), 1, "FORCEWAKE_MEDIA_VDBOX_GEN11(2)", "the same for video decode engine 2", SLEEP),
+    write(forcewake_video_enhance(0), 1, "FORCEWAKE_MEDIA_VEBOX_GEN11(0)", "the same for the video enhancement engine", SLEEP),
+    // The GT's sleep (RC6). The commands that give engines work write these
+    // two only after `gpu sleep on`.
+    write(RC_CONTROL, 1, "GEN6_RC_CONTROL", "whether the GT sleeps when idle, and by its timers or at once (before and after work, if `gpu sleep on` was typed)", WORK_AND_SLEEP),
+    write(RC_STATE, 1, "GEN6_RC_STATE", "tells it to sleep (after work, if `gpu sleep on` was typed)", WORK_AND_SLEEP),
+    write(RC6_WAKE_RATE_LIMIT, 1, "GEN6_RC6_WAKE_RATE_LIMIT", "when its timers find it idle enough", SLEEP),
+    write(MEDIA_WAKE_RATE_LIMIT, 1, "GEN10_MEDIA_WAKE_RATE_LIMIT", "the same", SLEEP),
+    write(RC_EVALUATION_INTERVAL, 1, "GEN6_RC_EVALUATION_INTERVAL", "the same", SLEEP),
+    write(RC_IDLE_HYSTERESIS, 1, "GEN6_RC_IDLE_HYSTERSIS", "the same", SLEEP),
+    write(RC_SLEEP, 1, "GEN6_RC_SLEEP", "the same", SLEEP),
+    write(RC6_THRESHOLD, 1, "GEN6_RC6_THRESHOLD", "the same", SLEEP),
+    write(GUC_MAX_IDLE_COUNT, 1, "GUC_MAX_IDLE_COUNT", "how long its small processor is idle before it says so", SLEEP),
+    write(RENDER_BASE + RING_MAX_IDLE, 1, "RING_MAX_IDLE(RENDER_RING_BASE)", "the same for the render engine", SLEEP),
+    write(BLITTER_BASE + RING_MAX_IDLE, 1, "RING_MAX_IDLE(BLT_RING_BASE)", "the same for the blitter", SLEEP),
+    write(video_base(0) + RING_MAX_IDLE, 1, "RING_MAX_IDLE(GEN11_BSD_RING_BASE)", "the same for video decode engine 0", SLEEP),
+    write(video_base(2) + RING_MAX_IDLE, 1, "RING_MAX_IDLE(GEN11_BSD3_RING_BASE)", "the same for video decode engine 2", SLEEP),
+    write(video_enhance_base(0) + RING_MAX_IDLE, 1, "RING_MAX_IDLE(GEN11_VEBOX_RING_BASE)", "the same for the video enhancement engine", SLEEP),
+    write(MEDIA_IDLE_HYSTERESIS, 1, "GEN9_MEDIA_PG_IDLE_HYSTERESIS", "how long the media part is idle before it loses its power", SLEEP),
+    write(RENDER_IDLE_HYSTERESIS, 1, "GEN9_RENDER_PG_IDLE_HYSTERESIS", "the same for the render part", SLEEP),
+    write(POWER_GATING, 1, "GEN9_PG_ENABLE", "which parts may lose their power alone", SLEEP),
     // The chip's settings.
     write(pat_index(0), 8, "GEN12_PAT_INDEX", "what the eight cache settings of page tables mean", WORK),
     write(global_mocs(0), 64, "GEN12_GLOBAL_MOCS", "what the cache settings of commands mean", DRIVER),
@@ -139,18 +165,25 @@ pub fn allowed(command: Command, register: u32) -> bool {
 mod tests {
     use super::*;
     use crate::sim::{CachedRam, Sim};
-    use crate::{Hardware, blit, engine, ggtt, ids, info, screen};
+    use crate::{Hardware, blit, engine, ggtt, ids, info, screen, sleep};
     use alloc::collections::BTreeSet;
     use alloc::vec::Vec;
 
     const ROOM: ggtt::Room = ggtt::Room { from: 512 << 20, size: 4 << 30 };
 
     /// All `command` writes: with everything as it should be, with nothing
-    /// as the driver wants it, and with work that never ends.
+    /// as the driver wants it, with work that never ends, and after `gpu
+    /// sleep on`.
     fn wrote(command: Command) -> BTreeSet<u32> {
         let mut all = BTreeSet::new();
-        for (unsettled, hang) in [(false, false), (true, false), (false, true)] {
+        for (unsettled, hang, sleeps) in [(false, false, false), (true, false, false), (false, true, false), (false, false, true)] {
             let mut sim = Sim::new();
+            if sleeps && command != Sleep {
+                let platform = ids::lookup(sim.pci().device).unwrap();
+                assert!(sleep::turn_on(&mut sim, &platform, &mut Vec::new()).is_some());
+                sim.sleeps = true;
+                sim.wrote.clear();
+            }
             sim.set_screen(320, 100);
             if unsettled {
                 for register in [MCR_SELECTOR, GARBCNTL, RING_FAULT].into_iter().chain(OTHER_INTERRUPTS) {
@@ -173,6 +206,10 @@ mod tests {
             Screen => {
                 let (screen, picture) = (sim.screen(), sim.allocate(40).unwrap());
                 screen::try_out(sim, ROOM, &pci, &screen, picture, true, &mut Vec::new());
+            }
+            Sleep => {
+                let on = sleep::turn_on(sim, &ids::lookup(pci.device).unwrap(), &mut Vec::new()).unwrap();
+                assert!(on.turn_off(sim, &mut Vec::new()).is_none());
             }
         }
     }

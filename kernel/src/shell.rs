@@ -59,7 +59,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("touchpad", "Say how the touchpad was found (or why not)"),
     ("wifi", "Say which Wi-Fi card this PC has; 'wifi start' tries starting its firmware (AX211)"),
     ("bluetooth", "Say what Bluetooth is doing; 'start' turns it on (Intel's controllers, on USB), 'find' lists the devices around, 'pair NAME' pairs with one, 'forget NAME' forgets it, 'off' turns it off; 'simulate' tries it with a simulated controller ('type TEXT' types on its keyboard, 'move X Y' moves its mouse)"),
-    ("gpu", "Say what Intel graphics this PC has, reading its registers; 'gpu blit' tries its blitter (an engine) on a test picture, 'gpu render' its render engine too, 'gpu flip' shows pictures by it for a moment, 'gpu screen on' the desktop, for 15 seconds unless 'gpu screen keep' follows; 'gpu node on' shows Linux programs a simulated one, 'gpu calls' what they asked it"),
+    ("gpu", "Say what Intel graphics this PC has, reading its registers; 'gpu blit' tries its blitter (an engine) on a test picture, 'gpu render' its render engine too, 'gpu flip' shows pictures by it for a moment, 'gpu screen on' the desktop, for 15 seconds unless 'gpu screen keep' follows; 'gpu sleep on' has it sleep between jobs, to save power ('off' again; 'gpu sleep' says how much it does); 'gpu node on' shows Linux programs a simulated one, 'gpu calls' what they asked it"),
     ("battery", "Show the battery and charger, and what the firmware's AML did (Fn keys, the power button, the lid, sleeping)"),
     ("power", "Show where the power goes: the battery's drain, the processor's watts and idle states, and which devices are awake; 'power 60' measures over a minute; 'power gpu off' turns the discrete graphics off ('on' again)"),
     ("standby", "Say how this PC sleeps; 'standby 10' sleeps now for 10 seconds, 'standby now' until the lid opens or the power button's pressed"),
@@ -527,6 +527,21 @@ fn execute(line: &str, cwd: &mut String) {
         "gpu" if rest.trim() == "render" => {
             println!("Trying the GPU's render engine and blitter...");
             crate::gpu::render().iter().for_each(|line| println!("  {line}"));
+        }
+        "gpu" if rest.trim().starts_with("sleep") => {
+            let lines = match rest.trim()[5..].trim() {
+                "" => crate::gpu::say_sleep(),
+                "on" => {
+                    println!("Having the GPU sleep between jobs, and looking whether it does...");
+                    crate::gpu::set_sleep(true)
+                }
+                "off" => crate::gpu::set_sleep(false),
+                _ => {
+                    println!("Type 'gpu sleep on', 'gpu sleep off' or 'gpu sleep'.");
+                    return;
+                }
+            };
+            lines.iter().for_each(|line| println!("  {line}"));
         }
         "gpu" if rest.trim() == "flip" => {
             println!("Showing pictures by the GPU for a second or two: a white line goes down the screen...");

@@ -62,10 +62,52 @@ pub const DSS_ENABLE: u32 = 0x913C;
 /// GEN11_GT_VEBOX_VDBOX_DISABLE: video decode engines fused off (bits
 /// 7:0), video enhancement ones (bits 19:16).
 pub const VIDEO_DISABLE: u32 = 0x9140;
-/// GEN6_RC_CONTROL and GEN6_RC_STATE: the GT's power saving (RC6).
+
+// The GT's sleep between jobs, RC6 (see `sleep`).
+
+/// GEN6_RC_CONTROL: which sleep there is (RC6), whether the chip goes there
+/// by its own timers, and how those count (GEN6_RC_CTL_EI_MODE(1)).
 pub const RC_CONTROL: u32 = 0xA090;
 pub const RC_CONTROL_RC6: u32 = 1 << 18;
+pub const RC_CONTROL_TIMERS: u32 = 1 << 31;
+pub const RC_CONTROL_BY_INTERVAL: u32 = 1 << 27;
+/// GEN6_RC_STATE: where to go without the timers (RC_SW_TARGET_STATE: 4 is
+/// RC6).
 pub const RC_STATE: u32 = 0xA094;
+pub const RC_STATE_RC6: u32 = 4 << 16;
+/// GEN6_RC6_WAKE_RATE_LIMIT, GEN10_MEDIA_WAKE_RATE_LIMIT,
+/// GEN6_RC_EVALUATION_INTERVAL, GEN6_RC_IDLE_HYSTERSIS, GEN6_RC_SLEEP and
+/// GEN6_RC6_THRESHOLD: when the timers find the GT idle enough (in units of
+/// 1.28 us).
+pub const RC6_WAKE_RATE_LIMIT: u32 = 0xA09C;
+pub const MEDIA_WAKE_RATE_LIMIT: u32 = 0xA0A0;
+pub const RC_EVALUATION_INTERVAL: u32 = 0xA0A8;
+pub const RC_IDLE_HYSTERESIS: u32 = 0xA0AC;
+pub const RC_SLEEP: u32 = 0xA0B0;
+pub const RC6_THRESHOLD: u32 = 0xA0B8;
+/// GUC_MAX_IDLE_COUNT: the same for the chip's own small processor.
+pub const GUC_MAX_IDLE_COUNT: u32 = 0xC3E4;
+/// GEN9_MEDIA_PG_IDLE_HYSTERESIS and GEN9_RENDER_PG_IDLE_HYSTERESIS: how
+/// long the media and render parts are idle before they alone lose power,
+/// and GEN9_PG_ENABLE: which may (bit 0 render, 1 media, 2 the media
+/// sampler, then two for each video decode engine).
+pub const MEDIA_IDLE_HYSTERESIS: u32 = 0xA0C4;
+pub const RENDER_IDLE_HYSTERESIS: u32 = 0xA0C8;
+pub const POWER_GATING: u32 = 0xA210;
+pub const POWER_GATING_RENDER: u32 = 1 << 0;
+pub const POWER_GATING_MEDIA: u32 = 1 << 1;
+pub const POWER_GATING_MEDIA_SAMPLER: u32 = 1 << 2;
+pub const fn power_gating_video(n: u32) -> u32 {
+    0b11 << (3 + 2 * n)
+}
+/// RC6_LOCATION and RC6_CTX_BASE: where the firmware has the chip keep its
+/// registers while it sleeps. Always on.
+pub const RC6_LOCATION: u32 = 0x0D40;
+pub const RC6_CONTEXT_BASE: u32 = 0x0D48;
+/// GEN6_GT_CORE_STATUS: how deep the GT sleeps now (bits 2:0). Always on.
+pub const GT_CORE_STATUS: u32 = 0x13_8060;
+/// GEN6_GT_GFX_RC6: how long it has slept, in units of 1.28 us. Always on.
+pub const RC6_RESIDENCY: u32 = 0x13_8108;
 /// GEN12_RPSTAT1: the speed the GT runs at now (bits 19:11, in 50/3 MHz).
 /// Always on.
 pub const RPSTAT1: u32 = 0x13_81B4;
@@ -255,6 +297,14 @@ pub const OTHER_INTERRUPTS: [u32; 10] = [0x4_444C, 0x4_446C, 0x4_447C, 0xC_400C,
 
 pub const RENDER_BASE: u32 = 0x0_2000;
 pub const BLITTER_BASE: u32 = 0x2_2000;
+/// GEN11_BSD_RING_BASE and GEN11_VEBOX_RING_BASE, and the next ones': video
+/// decode engine n's and video enhancement engine n's.
+pub const fn video_base(n: u8) -> u32 {
+    0x1C_0000 + (n as u32 / 2) * 0x1_0000 + (n as u32 % 2) * 0x4000
+}
+pub const fn video_enhance_base(n: u8) -> u32 {
+    0x1C_8000 + n as u32 * 0x1_0000
+}
 
 /// The engines' classes, in a context's descriptor.
 pub const RENDER_ENGINE_CLASS: u32 = 0;
@@ -268,6 +318,8 @@ pub const RING_START: u32 = 0x38;
 pub const RING_CTL: u32 = 0x3C;
 pub const RING_VALID: u32 = 1;
 pub const RING_PSMI_CTL: u32 = 0x50;
+/// How long it's idle before it says so.
+pub const RING_MAX_IDLE: u32 = 0x54;
 pub const WAIT_FOR_EVENT_POWER_DOWN_DISABLE: u32 = 1 << 7;
 pub const RC_SEMAPHORE_IDLE_MESSAGE_DISABLE: u32 = 1 << 12;
 pub const RING_ACTHD_UDW: u32 = 0x5C;

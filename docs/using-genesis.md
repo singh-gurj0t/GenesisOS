@@ -577,7 +577,11 @@ commands:
   ends, to see that they come back from it. `gpu flip` shows a second
   or two of pictures by it, and `gpu screen on` has it show the desktop, for 15
   seconds unless `gpu screen keep` is typed; `gpu screen off` ends that,
-  and `gpu screen` says how it goes. Nothing uses the GPU otherwise: see
+  and `gpu screen` says how it goes. `gpu sleep on` has the chip sleep
+  between jobs, which saves power, till `gpu sleep off` or a restart, and
+  `gpu sleep` says how much of the last second it slept (see [Trying the
+  graphics chip's sleep](real-hardware.md#trying-the-graphics-chips-sleep)).
+  Nothing uses the GPU otherwise: see
   [Graphics](architecture.md#graphics-the-gpu), and [how to try
   these](real-hardware.md#trying-the-graphics-commands) on a real PC.
   `gpu node on` shows Linux programs a *simulated* GPU, to see what their
@@ -589,9 +593,10 @@ commands:
 - `power` shows where the power goes: the battery's drain in watts and
   how long that leaves, the processor's watts (package, cores, graphics,
   and the whole platform) and how much of the time its package and a core
-  spent idle in each state, over two seconds (`power 60`: a minute), and
-  each device's power state and link power saving. The hardware report has
-  the same, since it was last written.
+  spent idle in each state, over two seconds (`power 60`: a minute), how
+  much of it Intel's graphics slept, and each device's power state and link
+  power saving. The hardware report has the same, but for the graphics,
+  since it was last written.
 - `report` saves the hardware report (also saved by itself at every start)
   to `/data/genesis/hardware-report.txt`: the boot log, every device, the
   disks, the network and the touchpad search, for reading on another PC.

@@ -176,13 +176,18 @@ pub fn devices() -> Vec<String> {
     lines
 }
 
-/// `power`: the battery now, the counters over `seconds`, and the devices.
+/// `power`: the battery now, the counters over `seconds`, how long Intel's
+/// graphics slept meanwhile, and the devices.
 pub fn measure(seconds: u64) -> Vec<String> {
+    let graphics = crate::gpu::slept();
     let before = sample();
     scheduler::sleep(seconds.clamp(1, 600) * 1000);
     let after = sample();
+    let graphics = graphics.and_then(|before| crate::gpu::slept_since(&before));
     let mut lines = alloc::vec![battery_line(), processor_line()];
     lines.extend(between(&before, &after));
+    // (The package goes deepest only while its graphics sleep.)
+    lines.extend(graphics.map(|line| format!("  Intel graphics: {line}.")));
     lines.push(String::from("Devices:"));
     lines.extend(devices().into_iter().map(|d| format!("  {d}")));
     lines

@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use crate::forcewake::{self, Domain};
 use crate::ids::{self, Platform};
 use crate::regs::*;
-use crate::{Hardware, ggtt};
+use crate::{Hardware, ggtt, sleep};
 
 /// What the PCI configuration space says.
 #[derive(Clone, Copy, Debug, Default)]
@@ -91,6 +91,11 @@ pub fn fuses(platform: &Platform, slice_enable: u32, dss_enable: u32, eu_disable
         video: platform.video & !(video_disable as u8),
         video_enhance: platform.video_enhance & !((video_disable >> 16) as u8 & 0xF),
     }
+}
+
+/// Reads them. The GT must be awake.
+pub fn read_fuses(hw: &mut impl Hardware, platform: &Platform) -> Fuses {
+    fuses(platform, hw.read(SLICE_ENABLE), hw.read(DSS_ENABLE), hw.read(EU_DISABLE), hw.read(VIDEO_DISABLE))
 }
 
 fn engines(fuses: &Fuses) -> String {
@@ -191,8 +196,11 @@ fn display(hw: &mut impl Hardware, pci: &Pci, screen: Option<Screen>) -> String 
     text
 }
 
-/// Reads the chip, waking the GT and render domains meanwhile. Returns
-/// what it found, line by line.
+/// How long [`read`] watches whether the GT sleeps, in microseconds.
+const WATCH_US: u64 = 1_000_000;
+
+/// Reads the chip, waking the GT and render domains meanwhile, after a
+/// second of watching whether it slept. Returns what it found, line by line.
 pub fn read(hw: &mut impl Hardware, pci: &Pci, platform: &Platform, screen: Option<Screen>) -> Vec<String> {
     let mut lines = Vec::new();
     // Always on: clocks, and the display.
@@ -205,6 +213,10 @@ pub fn read(hw: &mut impl Hardware, pci: &Pci, platform: &Platform, screen: Opti
         crystal(rpm)
     ));
     lines.push(display(hw, pci, screen));
+    // (Before anything wakes it.)
+    let (slept, micros) = sleep::watch(hw, WATCH_US);
+    let line = sleep::line(hw.sleeps(), slept, micros);
+    let depth = sleep::depth(hw.read(GT_CORE_STATUS));
 
     // Woken: fuses and power saving.
     let woken = match forcewake::get_render_and_gt(hw) {
@@ -219,8 +231,8 @@ pub fn read(hw: &mut impl Hardware, pci: &Pci, platform: &Platform, screen: Opti
             return lines;
         }
     };
-    let fuses = fuses(platform, hw.read(SLICE_ENABLE), hw.read(DSS_ENABLE), hw.read(EU_DISABLE), hw.read(VIDEO_DISABLE));
-    let (rc_control, rc_state) = (hw.read(RC_CONTROL), hw.read(RC_STATE));
+    let fuses = read_fuses(hw, platform);
+    let [rc_control, rc_state, gating, threshold] = [RC_CONTROL, RC_STATE, POWER_GATING, RC6_THRESHOLD].map(|register| hw.read(register));
     let awake = speed_now(hw.read(RPSTAT1));
     forcewake::put_render_and_gt(hw);
     let after = [Domain::Gt, Domain::Render].map(|domain| domain.peek(hw));
@@ -241,9 +253,12 @@ pub fn read(hw: &mut impl Hardware, pci: &Pci, platform: &Platform, screen: Opti
         ids::marketing_name(fuses.eus)
     ));
     lines.push(format!("Engines: {}", engines(&fuses)));
+    lines.push(format!("{line}; it was {depth} before waking it, and runs at {awake} MHz while awake"));
+    let [location, base] = [RC6_LOCATION, RC6_CONTEXT_BASE].map(|register| hw.read(register));
     lines.push(format!(
-        "Power saving: RC6 {} (RC_CONTROL {rc_control:#010x}, RC_STATE {rc_state:#010x}); {awake} MHz while awake",
-        if rc_control & RC_CONTROL_RC6 != 0 { "on" } else { "off" }
+        "RC6 is {} (RC_CONTROL {rc_control:#010x}, RC_STATE {rc_state:#010x}, PG_ENABLE {gating:#x}, RC6_THRESHOLD {threshold}); the memory for it is at {:#x} (RC6_LOCATION {location:#x})",
+        sleep::mode(rc_control, rc_state),
+        base & !0xF
     ));
     lines.push(format!("GGTT: {}", ggtt::summary(hw, ggtt::size(pci.gmch_control))));
     lines
@@ -290,8 +305,15 @@ mod tests {
         assert!(text.contains("pipe A, 1920 x 1080 (transcoder A on)"), "{text}");
         assert!(text.contains("Genesis draws there"), "{text}");
         assert!(text.contains("100 to 1400 MHz"), "{text}");
+        assert!(text.contains("The GT slept (RC6) 0.0% of 1.0 s (as the firmware left it") && text.contains("RC6 is off"), "{text}");
         // Forcewake was given back.
         assert_eq!(sim.read(FORCEWAKE_GT) & FORCEWAKE_KERNEL, 0);
         assert_eq!(sim.read(FORCEWAKE_RENDER) & FORCEWAKE_KERNEL, 0);
+        // And one whose firmware lets it sleep.
+        let mut sim = Sim::new();
+        sim.leave_sleeping();
+        let text = read(&mut sim, &pci, &platform, Some(screen)).join("\n");
+        let share = text.split("The GT slept (RC6) ").nth(1).and_then(|rest| rest.split('.').next()?.parse::<u32>().ok());
+        assert!(share.is_some_and(|share| share >= 80) && text.contains("RC6 is on, by the chip's timers"), "{text}");
     }
 }

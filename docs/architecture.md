@@ -1376,8 +1376,8 @@ simulated one.
   (PAT and MOCS), i915's workarounds for this chip and for each engine
   (each named by its number where it's set), and which registers a
   program's batches may use. Each is read back; what didn't take is said.
-  The chip is kept awake while engines run, as one that sleeps loses all
-  this.
+  The chip is kept awake while engines run, as one that sleeps would lose
+  all this, unless its sleep was turned on ([below](#sleeping-between-jobs)).
 - **A context** ([`context`](../gpu/src/context.rs)) is what an engine
   keeps of a program between its batches: a page of its own, then its
   registers and state (14 pages on the render engine, 2 on the blitter),
@@ -1420,6 +1420,34 @@ they're invalidated; a context image, a ring or a command that isn't as
 the chip needs it is an error; so are a reset without the steps before it
 (it takes the engine's settings with it), and memory given back that an
 engine or the display may still look at. It doesn't draw.
+
+### Sleeping between jobs
+
+The GT (the engines, their caches and most of their registers) can go
+without power while it has nothing to do: RC6. The chip keeps what it was
+set to in memory the firmware set aside, and the processor's package
+reaches its own deep idle states only then. [`sleep`](../gpu/src/sleep.rs)
+does what i915's `gen11_rc6_enable`, `intel_rc6_park` and
+`intel_rc6_unpark` do. It's written and waiting for a laptop test, so it's
+off until `gpu sleep on`, and until then the driver only reads how the
+firmware left it.
+
+- **Turning it on**: every part of the chip is woken (the GT, the render
+  engine, each video engine the fuses say is there), and what the firmware
+  had is written down. Then RC6 goes off, how long the parts must be idle is
+  set, and which of them may lose their power alone. At last the GT is told
+  to sleep, and let go.
+- **Looking whether it works**: the counter of how long it slept
+  (`GEN6_GT_GFX_RC6`, in units of 1.28 us) must go up; it must wake when
+  asked, and still know what it was set to; and it must sleep again once
+  it's let go. If not, the firmware's settings go back.
+- **With work**: before an engine gets any, the GT is woken and left to its
+  own timers; once no engine has any, it's told to sleep at once and let
+  go. After each nap the driver checks that the engine still has its status
+  page, and gives it nothing if it doesn't.
+
+`gpu` and `power` say how much the GT slept: that counter always answers
+and wakes nothing. Nothing reads it before one of them is typed.
 
 ### The desktop on the screen by the GPU
 
