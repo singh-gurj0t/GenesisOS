@@ -557,7 +557,10 @@ fn execute(line: &str, cwd: &mut String) {
         "usb" => match crate::usb::describe() {
             None => println!("No USB controller found (Genesis knows xHCI controllers)."),
             Some(lines) if lines.is_empty() => println!("Nothing is plugged into the USB ports."),
-            Some(lines) => lines.iter().for_each(|line| println!("  {line}")),
+            Some(lines) => {
+                lines.iter().for_each(|line| println!("  {line}"));
+                println!("{}", crate::usb::attention());
+            }
         },
         "ping" => ping(rest),
         "dns" => match crate::net::resolve(rest) {

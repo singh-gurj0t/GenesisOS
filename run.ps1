@@ -248,7 +248,9 @@ try {
     if ($Hub) { $usbPort = @{ kbd = ',port=1.1'; mouse = ',port=1.2'; stick = ',port=1.3' } }
     $bootIndex = if ($Hub) { '' } else { ',bootindex=0' }
     if ($Usb) {
-        $qemuArgs += '-device', 'qemu-xhci,id=xhci,p2=8,p3=8'
+        # (With MSI, as Intel's controllers interrupt; QEMU's own way is MSI-X
+        # only, which Genesis doesn't use.)
+        $qemuArgs += '-device', 'qemu-xhci,id=xhci,p2=8,p3=8,msi=on'
         if ($Hub) { $qemuArgs += '-device', 'usb-hub,bus=xhci.0,port=1' }
         $qemuArgs += '-device', "usb-kbd,bus=xhci.0$($usbPort.kbd)", '-device', "usb-mouse,bus=xhci.0$($usbPort.mouse)"
         # A phone sharing its connection: a USB network device (QEMU's

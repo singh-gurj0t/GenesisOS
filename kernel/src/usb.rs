@@ -349,6 +349,15 @@ static BLUETOOTH_VENDOR: AtomicU32 = AtomicU32::new(0);
 /// Each drive's id, and the disk it became (such as "usb0").
 static DRIVE_NAMES: Mutex<Vec<(u32, String)>> = Mutex::new(Vec::new());
 
+/// How Genesis hears from the controllers, for `usb`.
+pub fn attention() -> String {
+    let controllers = CONTROLLERS.lock();
+    let interrupting = controllers.iter().filter(|controller| controller.interrupts).count();
+    let looked_at = controllers.iter().map(Controller::patience).min().unwrap_or(0);
+    drop(controllers);
+    format!("Controllers that interrupt when there's news: {interrupting} ({} times so far). Looked at every {looked_at} ms besides.", INTERRUPTS.load(Ordering::Relaxed))
+}
+
 /// What's plugged into each USB port, in words; `None` if there's no USB
 /// controller.
 pub fn describe() -> Option<Vec<String>> {
@@ -754,8 +763,10 @@ impl Controller {
             self.event_next = 0;
             self.event_cycle = !self.event_cycle;
         }
-        // Tell it how far we've read (and clear "event handler busy").
-        write64(self.runtime + ERDP, (self.events + self.event_next as u64 * 16) | 1 << 3);
+        // Tell it how far we've read (and clear "event handler busy": if it
+        // interrupts, once all are taken, in `heard`, as it would for the
+        // next one at once).
+        write64(self.runtime + ERDP, (self.events + self.event_next as u64 * 16) | (!self.interrupts as u64) << 3);
         Some(event)
     }
 
@@ -1823,12 +1834,14 @@ impl Controller {
 
     /// Handles whatever happened since last time.
     fn poll(&mut self) {
-        if self.interrupts {
-            self.heard();
-        }
         let mut events = core::mem::take(&mut self.deferred);
         while let Some(event) = self.next_event() {
             events.push(event);
+        }
+        // (With all of them taken: told before, it would interrupt again for
+        // those still there.)
+        if self.interrupts {
+            self.heard();
         }
         for event in events {
             match (event[3] >> 10) & 0x3F {
