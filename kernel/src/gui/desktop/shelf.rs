@@ -40,11 +40,14 @@ pub struct Shelf {
     last_click: Option<(usize, u64)>,
     /// Shown or hidden (from the desktop's menu).
     pub shown: bool,
+    /// Where the button went down on an icon, while it's held: moving far
+    /// enough picks it up to drag it.
+    pub press: Option<(usize, i32, i32)>,
 }
 
 impl Shelf {
     pub fn new() -> Shelf {
-        Shelf { items: Vec::new(), selected: None, last_click: None, shown: true }
+        Shelf { items: Vec::new(), selected: None, last_click: None, shown: true, press: None }
     }
 }
 
@@ -120,6 +123,7 @@ impl Desktop {
         let index = self.shelf_at(x, y);
         let double = index.is_some() && self.shelf.last_click.is_some_and(|(last, at)| Some(last) == index && now - at <= DOUBLE_CLICK);
         self.shelf.last_click = index.map(|i| (i, now));
+        self.shelf.press = index.filter(|_| !double).map(|i| (i, x, y));
         if self.shelf.selected != index {
             self.shelf.selected = index;
             self.damage(self.shelf_reach());

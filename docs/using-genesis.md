@@ -405,6 +405,18 @@ ball, and **C** to start over.
 - By keyboard: arrow keys to move, Enter to open, Backspace to go up a
   folder; **Ctrl+N** new folder, **F2** rename, **Ctrl+X** cut,
   **Ctrl+C** copy, **Ctrl+V** paste, **Delete** delete, **Esc** cancels.
+- **Drag and drop.** Drag a file or folder (from Files, or an icon off the
+  desktop) and let go:
+  - on a folder (a row in Files, a place in its sidebar, a folder or
+    drive icon on the desktop), or anywhere in a Files window to put it in
+    the folder that window shows;
+  - on the desktop, to put it in the Desktop folder (`/data/Desktop`);
+  - on Notes, Photos or Video, or their dock icons, to open it there.
+
+  On the same drive it's moved; onto another drive (or from the Genesis
+  drive, which can't change) it's copied, and holding **Ctrl** copies it
+  anywhere, as "name (copy)" if the name's taken. A label by the pointer
+  says what letting go will do, or why it can't; **Esc** puts it back.
 
 ![Files, with its toolbar for organizing](files-organize.png)
 

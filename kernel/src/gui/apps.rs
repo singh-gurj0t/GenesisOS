@@ -22,6 +22,9 @@ pub enum Action {
     Repaint,
     /// Open another window.
     Open(NewWindow),
+    /// The user started dragging the file or folder at this path out of
+    /// the window: the desktop carries it from here.
+    Carry(String),
 }
 
 /// Something that runs in a window.
@@ -98,7 +101,132 @@ pub trait App: Send {
     fn is_program(&self) -> bool {
         false
     }
+
+    /// The folder something dropped at (x, y) would go into, if the window
+    /// shows folders (Files).
+    fn drop_folder(&self, _x: i32, _y: i32) -> Option<String> {
+        None
+    }
+
+    /// Something being dragged is over the window at (x, y), or has left
+    /// it (None): show where it would land.
+    fn carry_over(&mut self, _at: Option<(i32, i32)>) -> Action {
+        Action::Nothing
+    }
+
+    /// Whether a file dropped on the window opens in it (its program asked
+    /// for them).
+    fn takes_files(&self) -> bool {
+        false
+    }
+
+    /// The file at `path` was dropped at (x, y); only if `takes_files`.
+    fn dropped(&mut self, _path: &str, _x: i32, _y: i32) {}
+
+    /// Files were moved or copied by dragging: look again. `note` says
+    /// what happened, for the window they were dropped on.
+    fn files_changed(&mut self, _note: Option<&str>) {}
 }
+
+/// What dropping something does: where it goes, and whether it's copied
+/// there rather than moved.
+pub struct CarryPlan {
+    pub target: String,
+    pub copy: bool,
+}
+
+/// A folder's name as the user knows it: its last part, or the drive's.
+fn place_name(folder: &str) -> String {
+    match folder.trim_end_matches('/').rsplit('/').next() {
+        Some("data") if folder.trim_end_matches('/') == "/data" => String::from("Data"),
+        Some("boot") if folder.trim_end_matches('/') == "/boot" => String::from("Genesis"),
+        Some(name) if !name.is_empty() => String::from(name),
+        _ => String::from("All drives"),
+    }
+}
+
+/// What dropping `source` into `folder` would do: move it there on the same
+/// drive, or copy it onto another drive (or from one that can't be
+/// changed), or anywhere when `copy` (Ctrl held). None if it would stay
+/// where it is; the reason if it can't go there.
+pub fn plan_carry(source: &str, folder: &str, copy: bool) -> Result<Option<CarryPlan>, String> {
+    let name = source.rsplit('/').next().unwrap_or(source);
+    let parent = match source.rsplit_once('/') {
+        Some(("", _)) | None => "/",
+        Some((parent, _)) => parent,
+    };
+    let drive = |path: &str| path.trim_start_matches('/').split('/').next().unwrap_or("").to_ascii_lowercase();
+    let inside = |path: &str| {
+        path.eq_ignore_ascii_case(source)
+            || (path.len() > source.len() && path.as_bytes()[..source.len()].eq_ignore_ascii_case(source.as_bytes()) && path.as_bytes()[source.len()] == b'/')
+    };
+    if inside(folder) {
+        return if folder.eq_ignore_ascii_case(source) { Ok(None) } else { Err(String::from("A folder can't go inside itself")) };
+    }
+    if !fs::writable(folder) {
+        return Err(format!("Nothing can be put in {}", place_name(folder)));
+    }
+    let copy = copy || drive(source) != drive(folder) || !fs::writable(parent);
+    let here = parent.eq_ignore_ascii_case(folder);
+    if here && !copy {
+        return Ok(None);
+    }
+    let mut target = fs::absolute(folder, name);
+    if fs::exists(&target) {
+        if !copy {
+            return Err(format!("{} has a {name} already", place_name(folder)));
+        }
+        let (stem, extension) = match name.rfind('.') {
+            Some(dot) if dot > 0 && !fs::is_dir(source) => (&name[..dot], &name[dot..]),
+            _ => (name, ""),
+        };
+        let mut number = 1;
+        loop {
+            let tried = if number == 1 { format!("{stem} (copy){extension}") } else { format!("{stem} (copy {number}){extension}") };
+            target = fs::absolute(folder, &tried);
+            if !fs::exists(&target) {
+                break;
+            }
+            number += 1;
+            if number > 99 {
+                return Err(format!("{} has too many copies of {name}", place_name(folder)));
+            }
+        }
+    }
+    Ok(Some(CarryPlan { target, copy }))
+}
+
+/// What `plan` will do, said before it's done: "Move to Pictures".
+pub fn plan_hint(plan: &CarryPlan) -> String {
+    let folder = plan.target.rsplit_once('/').map_or("/", |(folder, _)| if folder.is_empty() { "/" } else { folder });
+    format!("{} to {}", if plan.copy { "Copy" } else { "Move" }, place_name(folder))
+}
+
+/// Moves or copies `source` as `plan` says. Says what happened.
+pub fn carry(source: &str, plan: &CarryPlan) -> Result<String, String> {
+    let name = plan.target.rsplit('/').next().unwrap_or(&plan.target);
+    let folder = plan.target.rsplit_once('/').map_or("/", |(folder, _)| if folder.is_empty() { "/" } else { folder });
+    let done = if plan.copy { fs::copy(source, &plan.target) } else { fs::move_to(source, &plan.target) };
+    match done {
+        Ok(()) => Ok(format!("{} {name} to {}.", if plan.copy { "Copied" } else { "Moved" }, place_name(folder))),
+        Err(problem) => Err(format!("Couldn't {} {name}: {problem}.", if plan.copy { "copy" } else { "move" })),
+    }
+}
+
+/// Opens the file at `path` in `program` (one that takes a file to open,
+/// as Notes and Photos do). Says what happened.
+pub fn open_with(program: &str, path: &str) -> Result<String, String> {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let folder = path.rsplit_once('/').map_or("/", |(folder, _)| if folder.is_empty() { "/" } else { folder });
+    let module = process::find(program).ok_or_else(|| format!("{program} isn't installed"))?;
+    let id = process::spawn(program, process::module_file(module), path, folder).map_err(|problem| format!("Couldn't start {program}: {problem}"))?;
+    scheduler::detach(id);
+    Ok(format!("Opening {name}"))
+}
+
+/// How far (in pixels, across plus down) the mouse moves with the button
+/// held before a click on something becomes dragging it.
+const CARRY_DISTANCE: i32 = 6;
 
 /// A card with a thin border, for grouping things.
 fn card(surface: &mut Surface, x: i32, y: i32, w: i32, h: i32) {
@@ -158,11 +286,13 @@ struct FilesWindow {
     /// The folder view's own picture, drawn beside the sidebar.
     inner: Surface,
     hovered_place: Option<usize>,
+    /// The place something dragged is over.
+    drop_place: Option<usize>,
 }
 
 impl FilesWindow {
     fn new(path: &str) -> FilesWindow {
-        FilesWindow { files: Files::new(path), inner: Surface::new(1, 1), hovered_place: None }
+        FilesWindow { files: Files::new(path), inner: Surface::new(1, 1), hovered_place: None, drop_place: None }
     }
 
     /// The places: a name, an icon and a folder each.
@@ -213,7 +343,10 @@ impl App for FilesWindow {
             .map(|(i, _)| i);
         for (index, (name, icon, _)) in places.iter().enumerate() {
             let y = 44 + index as i32 * PLACE_ROW;
-            if current == Some(index) {
+            if self.drop_place == Some(index) {
+                surface.round_rect(8, y + 2, PLACES_WIDTH - 16, PLACE_ROW - 4, SMALL_RADIUS, p.accent, 46, corners::ALL);
+                surface.round_outline(8, y + 2, PLACES_WIDTH - 16, PLACE_ROW - 4, SMALL_RADIUS, p.accent, 255);
+            } else if current == Some(index) {
                 surface.round_rect(8, y + 2, PLACES_WIDTH - 16, PLACE_ROW - 4, SMALL_RADIUS, p.hover, if p.dark { 40 } else { 24 }, corners::ALL);
             } else if self.hovered_place == Some(index) {
                 surface.round_rect(8, y + 2, PLACES_WIDTH - 16, PLACE_ROW - 4, SMALL_RADIUS, p.hover, if p.dark { 20 } else { 12 }, corners::ALL);
@@ -279,6 +412,34 @@ impl App for FilesWindow {
 
     fn title(&mut self) -> Option<String> {
         self.files.title()
+    }
+
+    fn drop_folder(&self, x: i32, y: i32) -> Option<String> {
+        if x >= PLACES_WIDTH {
+            return self.files.drop_folder(x - PLACES_WIDTH, y);
+        }
+        let places = FilesWindow::places();
+        match FilesWindow::place_at(y, places.len()) {
+            Some(index) => Some(places[index].2.clone()),
+            None => Some(self.files.path.clone()),
+        }
+    }
+
+    fn carry_over(&mut self, at: Option<(i32, i32)>) -> Action {
+        let places = FilesWindow::places();
+        let place = at.filter(|&(x, _)| x < PLACES_WIDTH).and_then(|(_, y)| FilesWindow::place_at(y, places.len())).filter(|&i| places[i].2 != "/");
+        let changed = place != self.drop_place;
+        self.drop_place = place;
+        let inner = at.filter(|&(x, _)| x >= PLACES_WIDTH).map(|(x, y)| (x - PLACES_WIDTH, y));
+        match self.files.carry_over(inner) {
+            Action::Nothing if changed => Action::Repaint,
+            action => action,
+        }
+    }
+
+    fn files_changed(&mut self, note: Option<&str>) {
+        self.drop_place = None;
+        self.files.files_changed(note);
     }
 }
 
@@ -424,6 +585,11 @@ struct Files {
     confirm_delete: bool,
     /// The window's width, as of the last paint (for finding the buttons).
     last_width: i32,
+    /// Where the button went down on an entry, while it's held: moving far
+    /// enough from there picks the entry up to drag it.
+    pressed: Option<(usize, i32, i32)>,
+    /// The folder something dragged is over.
+    drop_row: Option<usize>,
 }
 
 /// What was copied or cut, for pasting into another folder (or another
@@ -485,6 +651,8 @@ impl Files {
             renaming: None,
             confirm_delete: false,
             last_width: 0,
+            pressed: None,
+            drop_row: None,
         };
         files.load();
         files
@@ -999,7 +1167,10 @@ impl App for Files {
         self.visible = ((footer - list_top) / FILES_ROW).max(1) as usize;
         for (index, entry) in self.entries.iter().enumerate().skip(self.first).take(self.visible) {
             let y = list_top + (index - self.first) as i32 * FILES_ROW;
-            if index == self.selected {
+            if Some(index) == self.drop_row {
+                surface.round_rect(6, y + 2, width - 20, FILES_ROW - 4, SMALL_RADIUS, palette().accent, 46, corners::ALL);
+                surface.round_outline(6, y + 2, width - 20, FILES_ROW - 4, SMALL_RADIUS, palette().accent, 255);
+            } else if index == self.selected {
                 surface.fill_round_rect(6, y + 2, width - 20, FILES_ROW - 4, SMALL_RADIUS, palette().selected);
                 surface.fill_round_rect(6, y + 9, 3, FILES_ROW - 18, 1, palette().accent);
             } else if Some(index) == self.hovered {
@@ -1069,10 +1240,59 @@ impl App for Files {
                 return self.open(&entry);
             }
         }
+        // (Drives, in "All drives", stay where they are.)
+        self.pressed = (self.renaming.is_none() && self.path != "/").then_some((index, x, y));
         Action::Repaint
     }
 
+    fn mouse_up(&mut self, _x: i32, _y: i32) -> Action {
+        self.pressed = None;
+        Action::Nothing
+    }
+
+    fn drop_folder(&self, _x: i32, y: i32) -> Option<String> {
+        if let Some(index) = self.entry_at(y)
+            && self.entries[index].is_dir
+        {
+            return Some(fs::absolute(&self.path, &self.entries[index].name));
+        }
+        Some(self.path.clone())
+    }
+
+    fn carry_over(&mut self, at: Option<(i32, i32)>) -> Action {
+        let row = at.and_then(|(_, y)| self.entry_at(y)).filter(|&i| self.entries[i].is_dir);
+        if row == self.drop_row {
+            return Action::Nothing;
+        }
+        self.drop_row = row;
+        Action::Repaint
+    }
+
+    fn files_changed(&mut self, note: Option<&str>) {
+        let (first, name) = (self.first, self.entries.get(self.selected).map(|e| e.name.clone()));
+        let status = self.status.take();
+        self.load();
+        if let Some(name) = name
+            && let Some(index) = self.entries.iter().position(|e| e.name.eq_ignore_ascii_case(&name))
+        {
+            self.selected = index;
+        }
+        self.first = first.min(self.entries.len().saturating_sub(self.visible));
+        self.drop_row = None;
+        self.status = note.map(String::from).or(status);
+    }
+
     fn mouse_move(&mut self, x: i32, y: i32) -> Action {
+        // Held on an entry and moved: picked up.
+        if let Some((index, px, py)) = self.pressed
+            && (x - px).abs() + (y - py).abs() > CARRY_DISTANCE
+        {
+            self.pressed = None;
+            self.last_click = None;
+            if let Some(entry) = self.entries.get(index) {
+                return Action::Carry(fs::absolute(&self.path, &entry.name));
+            }
+        }
         let hovered = self.entry_at(y);
         let button = if y < FILES_TOOLBAR {
             self.buttons(self.last_width)

@@ -72,6 +72,8 @@ const AUDIO_PENDING: u64 = 48;
 const AUDIO_FLUSH: u64 = 49;
 const NET_STREAM_WRITE: u64 = 50;
 const INPUT_PIPED: u64 = 51;
+const WINDOW_TAKE_FILES: u64 = 52;
+const WINDOW_DROPPED: u64 = 53;
 
 /// Returned for calls that fail; LAST_ERROR then says why.
 const ERROR: u64 = u64::MAX;
@@ -316,6 +318,24 @@ fn process_call(process: &Arc<Process>, number: u64, [a1, a2, a3, a4, a5]: [u64;
             let title = format!("{}", LossyText(user_bytes(a2, a3.min(256))?));
             process.window(a1)?.set_title(&title);
             Ok(0)
+        }
+        // (window): the program opens files dropped on the window (it gets
+        // a Drop event for each)
+        WINDOW_TAKE_FILES => {
+            process.window(a1)?.take_files();
+            Ok(0)
+        }
+        // (window, buffer, capacity): how long the first dropped file's
+        // path is (0 if none); copied, and forgotten, only if it fits
+        WINDOW_DROPPED => {
+            let window = process.window(a1)?;
+            window.with_dropped(|path| match path {
+                None => (Ok(0), false),
+                Some(path) => {
+                    let fits = path.len() as u64 <= a3;
+                    (copy_out(path.as_bytes(), a2, a3, false), fits)
+                }
+            })
         }
         // (window, on)
         WINDOW_GUARD_CLOSE => {

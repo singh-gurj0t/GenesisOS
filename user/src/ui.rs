@@ -301,7 +301,7 @@ impl Ui {
             Event::Key(key) => self.key = Some(key),
             Event::Scroll(rows) => self.scroll = rows,
             Event::SettingsChanged => self.palette = theme::system(),
-            Event::Close | Event::Resize { .. } => {}
+            Event::Close | Event::Resize { .. } | Event::Drop { .. } => {}
         }
     }
 

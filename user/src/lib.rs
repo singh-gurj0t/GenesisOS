@@ -83,6 +83,8 @@ mod call {
     pub const AUDIO_FLUSH: u64 = 49;
     pub const NET_STREAM_WRITE: u64 = 50;
     pub const INPUT_PIPED: u64 = 51;
+    pub const WINDOW_TAKE_FILES: u64 = 52;
+    pub const WINDOW_DROPPED: u64 = 53;
 }
 
 pub mod cpu;

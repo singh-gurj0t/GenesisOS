@@ -136,6 +136,10 @@ picture.
 
 - **Photos reads only EXIF's orientation**, to show a phone photo the
   right way up; the date, place and camera aren't shown yet.
+- **Drag and drop carries one thing at a time** (Files selects only one),
+  and only files: not text between apps. Browser doesn't open dropped
+  files yet; Notes, Photos and Video do. A big copy happens while you
+  wait, with no progress shown.
 - **Zip archives only unpack**: Files can't make one yet, and encrypted
   archives, ones over 4 GB (ZIP64) and compression other than DEFLATE
   (bzip2, LZMA) aren't read.

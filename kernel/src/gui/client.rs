@@ -45,6 +45,11 @@ const CLOSE: u32 = 6;
 const SETTINGS_CHANGED: u32 = 7;
 /// The user resized the window: `x` and `y` hold its new width and height.
 const RESIZE: u32 = 8;
+/// A file was dropped on the window at (`x`, `y`); its path is read with
+/// `take_dropped`.
+const DROP: u32 = 9;
+/// Dropped files' paths waiting for a program that isn't reading them.
+const MAX_DROPPED: usize = 16;
 
 /// Something that happened to a window, as the program receives it.
 #[repr(C)]
@@ -128,6 +133,10 @@ struct State {
     /// ticks), until the program picks up the request: one that hasn't
     /// after a few seconds is hung.
     close_asked: Option<u64>,
+    /// The program opens files dropped on its window.
+    takes_files: bool,
+    /// The paths of files dropped on it that it hasn't read yet.
+    dropped: VecDeque<String>,
 }
 
 /// Windows programs created that the desktop hasn't put on screen yet.
@@ -227,6 +236,22 @@ impl AppWindow {
     /// to save, say).
     pub fn guard_close(&self, on: bool) {
         self.state.lock().guard_close = on;
+    }
+
+    /// The program opens files dropped on the window.
+    pub fn take_files(&self) {
+        self.state.lock().takes_files = true;
+    }
+
+    /// Runs `f` on the path of the file dropped on the window first, of
+    /// those not read yet; it's forgotten if `f` says so.
+    pub fn with_dropped<T>(&self, f: impl FnOnce(Option<&str>) -> (T, bool)) -> T {
+        let mut state = self.state.lock();
+        let (result, done) = f(state.dropped.front().map(String::as_str));
+        if done {
+            state.dropped.pop_front();
+        }
+        result
     }
 
     /// Closes the window from the program's side.
@@ -407,6 +432,21 @@ impl App for ProcessWindow {
 
     fn is_program(&self) -> bool {
         true
+    }
+
+    fn takes_files(&self) -> bool {
+        self.window.state.lock().takes_files
+    }
+
+    fn dropped(&mut self, path: &str, x: i32, y: i32) {
+        {
+            let mut state = self.window.state.lock();
+            if state.dropped.len() == MAX_DROPPED {
+                state.dropped.pop_front();
+            }
+            state.dropped.push_back(String::from(path));
+        }
+        self.window.push(Event::new(DROP, 0, x, y));
     }
 
     /// The user clicked the close button: the window goes at once, unless

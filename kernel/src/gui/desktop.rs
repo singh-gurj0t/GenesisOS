@@ -26,6 +26,7 @@
 //! the part of the screen that changed is drawn again.
 
 mod bar;
+mod carry;
 mod dock;
 mod island;
 mod overview;
@@ -179,6 +180,8 @@ enum Drag {
     Volume,
     /// Dragging a slider in Control Center.
     Panel(popup::Slider),
+    /// Carrying a file or folder (see `carry`).
+    Carry,
 }
 
 struct Window {
@@ -486,6 +489,8 @@ pub struct Desktop {
     cursor: (i32, i32),
     buttons: u8,
     dragging: Option<Drag>,
+    /// The file or folder being dragged, while it is.
+    carried: Option<carry::Carried>,
     /// When the last key or mouse movement came (in ticks), and the
     /// brightness to go back to if the screen was dimmed since.
     last_input: u64,
@@ -605,6 +610,7 @@ impl Desktop {
             cursor: (width / 2, height / 2),
             buttons: 0,
             dragging: None,
+            carried: None,
             last_input: 0,
             dimmed_from: None,
             last_title_click: None,
@@ -826,6 +832,7 @@ impl Desktop {
     /// Puts the windows programs opened on screen, in front.
     fn adopt_new_windows(&mut self) {
         for new_window in client::take_new() {
+            self.cancel_carry();
             self.dragging = None;
             self.add(new_window);
         }
@@ -909,7 +916,7 @@ impl Desktop {
     /// Sends typing to the terminal when it's in front, otherwise to us.
     fn route_keyboard(&self) {
         let terminal_in_front = self.focused().is_some_and(|i| self.windows[i].kind == Some(Kind::Terminal));
-        let ours = self.lock.is_some() || self.start.open || self.popup_open() || self.overview_open();
+        let ours = self.lock.is_some() || self.start.open || self.popup_open() || self.overview_open() || self.carried.is_some();
         keyboard::send_to_desktop(ours || !terminal_in_front);
     }
 
@@ -925,6 +932,7 @@ impl Desktop {
         if self.overview.is_some() {
             self.overview = None;
         }
+        self.cancel_carry();
         self.dragging = None;
         self.show_snap_preview(None);
         self.lock = Lock::now();
@@ -946,6 +954,7 @@ impl Desktop {
                 self.damage(content);
             }
             Action::Open(new_window) => self.add(new_window),
+            Action::Carry(path) => self.start_carry(path),
         }
     }
 
@@ -1090,6 +1099,7 @@ impl Desktop {
     fn start_power(&mut self, power: Power) {
         self.open_start(false);
         self.powering = Some((power, self.next_id));
+        self.cancel_carry();
         self.dragging = None;
         for index in (0..self.windows.len()).rev() {
             if self.windows[index].app.close() {
@@ -1198,6 +1208,10 @@ impl Desktop {
             }
             if key == keyboard::WIN_L {
                 self.lock_now();
+                continue;
+            }
+            if key == keyboard::ESCAPE && self.carried.is_some() {
+                self.cancel_carry();
                 continue;
             }
             match key {
@@ -1472,6 +1486,20 @@ impl Desktop {
     }
 
     fn drag_to(&mut self, x: i32, y: i32) {
+        if matches!(self.dragging, Some(Drag::Carry)) {
+            return self.carry_to(x, y);
+        }
+        // Held on a desktop icon and moved: picked up (not a drive).
+        if self.dragging.is_none()
+            && let Some((index, px, py)) = self.shelf.press
+            && (x - px).abs() + (y - py).abs() > carry::CARRY_DISTANCE
+        {
+            self.shelf.press = None;
+            if let Some(item) = self.shelf.items.get(index).filter(|item| item.kind != shelf::ItemKind::Drive) {
+                let path = item.path.clone();
+                return self.start_carry(path);
+            }
+        }
         if matches!(self.dragging, Some(Drag::Volume)) {
             return self.volume_drag(x);
         }
@@ -1520,7 +1548,7 @@ impl Desktop {
                 *width = (right.max(0) as usize).max(min_width).max(MIN_SIZE.0);
                 *height = (bottom.max(0) as usize).max(min_height).max(MIN_SIZE.1);
             }
-            Some(Drag::Content { .. } | Drag::Volume | Drag::Panel(_)) | None => return,
+            Some(Drag::Content { .. } | Drag::Volume | Drag::Panel(_) | Drag::Carry) | None => return,
         }
         let after = self.drag_area(index);
         self.damage(before);
@@ -1542,6 +1570,7 @@ impl Desktop {
     }
 
     fn release(&mut self) {
+        self.shelf.press = None;
         match self.dragging.take() {
             Some(Drag::Resize { width, height }) => {
                 if let Some(index) = self.focused() {
@@ -1567,6 +1596,7 @@ impl Desktop {
                     self.snap(index, Some(snap));
                 }
             }
+            Some(Drag::Carry) => self.drop_carried(),
             Some(Drag::Volume | Drag::Panel(_)) | None => {}
         }
     }
@@ -2154,6 +2184,7 @@ impl Desktop {
             let _time = profile::span(Part::Island);
             self.draw_island();
         }
+        self.draw_carried(area);
         // Switching looks: the last one fading away over the new.
         if let Some(fade) = &self.fade {
             self.frame.mix_part(&fade.from, area, fade.amount());
