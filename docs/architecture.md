@@ -172,7 +172,7 @@ Inside `kernel/src/`:
 | `bluetooth.rs` | Bluetooth: asks Intel's controller what it is, sends it its firmware, starts it and gives it its configuration; then runs the `bluetooth` crate's host on it, on a thread of its own, passes on what's typed and moved, and keeps a picture of it all for the panel (`gui/desktop/bluetooth.rs`) |
 | `block.rs` | Block devices: disks and slices of them (partitions) |
 | `storage.rs` | The disks found, and their partitions (MBR and GPT) |
-| `fat.rs` | The FAT16/FAT32 filesystem: read, write, folders, long names, formatting. Runs of neighbouring clusters are read and written in one go, and the FAT is written a sector at a time (each sector once per change), before what depends on it. The 64 folders used last are kept as they are on the disk (up to 4 MiB), so a path's folders aren't read again for each file. `fat/stream.rs` reads a file a piece at a time (finding its clusters as reading reaches them) and writes one into new clusters that become its contents when it's finished (or saved), so the old contents stay until then; `fat/change.rs` changes pieces of a file where they are, all of them or none. Renaming onto a file that's there switches that file's entry over in one sector's write, so there's a whole file at the name, the old one or the new, whatever fails halfway. Since part 95 a name is looked up where it is in its folder (its long name's UTF-16, or its 8.3 entry), and only the entry found is made: making every entry of the folder, names and all, for each lookup came to half a billion heap allocations, under the volume's lock, while Wine made a new prefix. Looking for free room, it passes by the FAT's sectors it has seen to have none (a bit each, until a cluster in one is freed): reading through them all, a sector at a time, came to a thousand reads for every other save of a small file on a drive with a big program on it |
+| `fat.rs` | The FAT16/FAT32 filesystem: read, write, folders, long names, formatting. Runs of neighbouring clusters are read and written in one go, and the FAT is written a sector at a time (each sector once per change), before what depends on it. The 64 folders used last are kept as they are on the disk (up to 4 MiB), so a path's folders aren't read again for each file, and looked in where they're kept, by a number made of each name once a few have been looked for. The first 64 bytes of the last 4,096 files asked for are kept too, until the file is changed or its clusters are freed: that's where a sealed file says how big it is, and all that a symbolic link holds. `fat/stream.rs` reads a file a piece at a time (finding its clusters as reading reaches them) and writes one into new clusters that become its contents when it's finished (or saved), so the old contents stay until then; `fat/change.rs` changes pieces of a file where they are, all of them or none. Renaming onto a file that's there switches that file's entry over in one sector's write, so there's a whole file at the name, the old one or the new, whatever fails halfway. Since part 95 a name is looked up where it is in its folder (its long name's UTF-16, or its 8.3 entry), and only the entry found is made: making every entry of the folder, names and all, for each lookup came to half a billion heap allocations, under the volume's lock, while Wine made a new prefix. Looking for free room, it passes by the FAT's sectors it has seen to have none (a bit each, until a cluster in one is freed): reading through them all, a sector at a time, came to a thousand reads for every other save of a small file on a drive with a big program on it |
 | `fs.rs` | Mount points: `/boot` (read-only), `/data` (volumes labelled GENESIS), `/disk1`... (anything else, read-only); files read and written a piece at a time (opened or sealed as they go); which files are open or being changed, so none is deleted, replaced or moved under a program reading or writing it (Linux programs may, folders too: the file's users follow it); and what's kept beside a file for it (`Kept`: its attributes) |
 | `accounts.rs` | The user's account: name, and a check value made from the password's salted PBKDF2 |
 | `vault.rs` | Encrypted files: the file key (sealed with a key from the password, opened at sign-in), sealing files in pieces of 64 KiB as they're written and opening them a piece at a time as they're read (each piece's nonce says its number and whether it's the last), and sealing the files already there |
@@ -187,8 +187,8 @@ Inside `kernel/src/`:
 | `net/` | TCP/IP: Ethernet, ARP, IPv4, ICMP, UDP (`mod.rs`, which also switches between a cable and a phone, and sends packets for this computer itself round again: the loopback), DHCP, DNS (answers kept for their lifetime, up to 5 minutes) and TCP with HTTP (GET and POST, and unpacking gzip), and waiting for connections for Linux programs' servers (`tcp.rs`); apps' streaming downloads and the connections kept open for them, up to 6 per server (`stream.rs`), which can also switch to a WebSocket and then carry bytes both ways |
 | `gui/lock.rs` | The lock screen (checking the password on a thread of its own), and making the account the first time |
 | `files.rs` | Each app's open files: keyboard, screen and files on disk, each with a lock of its own so a slow disk doesn't hold up the app's other files |
-| `memory.rs` | Physical memory manager, kernel page tables, kernel stacks. Since part 96, each frame's share count (a Linux program's pages shared with its copy after `fork`, the page cache's with every program mapping them) is an atomic in an array beside the frame bitmap, 2 bytes a frame, not a tree from the kernel heap behind one lock: once the cache kept frames shared, that lock was taken for every page freed, and the heap's every allocation took three times as long while Wine made a prefix |
-| `heap.rs` | Kernel heap, so kernel code can use `Box`, `Vec` and `String`. Big allocations (128 KiB and up: whole-screen pictures, photos, window snapshots) get pages of their own, which go straight back when freed; every few seconds long free stretches give their pages back too, so the heap doesn't stay grown |
+| `memory.rs` | Physical memory manager, kernel page tables, kernel stacks. The lowest free frame is given out first, so memory just freed is used again before memory never used; each core keeps up to 64 free frames, so a page that's touched takes no lock another core wants, and up to 8 stacks of ended threads are kept a few seconds for the next ones. Since part 96, each frame's share count (a Linux program's pages shared with its copy after `fork`, the page cache's with every program mapping them) is an atomic in an array beside the frame bitmap, 2 bytes a frame, not a tree from the kernel heap behind one lock: once the cache kept frames shared, that lock was taken for every page freed, and the heap's every allocation took three times as long while Wine made a prefix |
+| `heap.rs` | Kernel heap, so kernel code can use `Box`, `Vec` and `String`. Each core keeps up to 128 KiB of the blocks up to 16 KiB freed on it, a list for each size, so most allocations take no lock that another core wants. Big allocations (128 KiB and up: whole-screen pictures, photos, window snapshots) get pages of their own, which go straight back when freed; every few seconds what the cores keep goes back and long free stretches give their pages back too, so the heap doesn't stay grown |
 | `bell.rs` | How threads that serve others wait for work: whoever has some rings |
 | `scheduler.rs` | Threads (up to 1024, those ready or due found from bit sets rather than by looking at every thread) and preemptive multitasking; apps' own threads (joining, futexes); since part 93 a "thread cleanup" thread frees threads that ended unwaited-for (a core's idle thread, which did, runs only when nothing else is ready: switched away while it held a lock, such as the kernel heap's, it left every core waiting for it, and Genesis frozen) |
 | `sync.rs` | The kernel's locks (`Mutex`): who waits for one lets other threads run (see [Waiting for a lock](#waiting-for-a-lock)) |
@@ -337,6 +337,36 @@ A page in Chrome took 77 seconds instead of 385 after that, and a hundred
 threads looking up a file at once do about as much in a second as one
 alone, or more, where they did an eighth of it or less (`linuxtest crowd`,
 see [Testing](testing.md)).
+
+### Starting programs, one core or four
+
+Four shells that each started programs one after another got through no
+more of them in a second than one did. Counters in the kernel (how often
+each lock was taken, held and waited for, and how long each step of a start
+took; they aren't in the source) said why, in QEMU with four processors, for
+`ls /bin | wc -l` in BusyBox's `sh`, two programs and 85 files looked at:
+
+- **It read the drive 360 times**, though nothing had changed: a file's
+  first bytes for each `lstat` (they say whether it's a symbolic link or a
+  sealed file) and each program's start. Nine tenths of the time went on
+  that, and the drive's port does one thing at a time, so four shells waited
+  for each other.
+- Behind it, each path's folders were copied to look one name up (1,383
+  copies), the heap's one lock was taken about 26,000 times, whole programs
+  were copied to be started, and each ended thread's stack was unmapped,
+  which every core had to be interrupted for.
+
+So now what a file starts with is kept as its folder is (`fat.rs`), names
+are found in the kept folder itself, a program's file is read through the
+page cache and only as far as its headers, and what every start needs, heap
+blocks, frames and stacks, is mostly at hand on its core. All of that is
+only used while it's true: what's kept of a file goes when it's written,
+renamed or deleted (`tests/fat-starts`, see [Testing](testing.md)). In QEMU
+with the laptop plugged in, a round took 38 ms before and 0.8 ms after, and
+with four shells at once 43 ms and 0.3 ms
+([how it was measured](testing.md#measuring-how-long-programs-take-to-start)).
+With four, the lock waited for most is now the drive's volume's, held for
+each name looked up.
 
 ### Time
 

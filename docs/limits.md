@@ -277,8 +277,11 @@ picture.
   with `fsync` stays.) A file open in a program can't be
   deleted, replaced or moved by another until it's closed, as on Windows
   (Linux programs, Wine's too, may, as on Linux). There's no cache of what
-  was read, but for the files Linux programs map (below): reading a file
-  twice reads the disk twice. Adding to the end of
+  was read, but for the Linux programs that are started, the files they map
+  (below), and the first 64 bytes of up to 4,096 files a drive: reading a
+  file twice reads the disk twice. Those first bytes and the folders kept
+  (up to 4 MiB of them a drive) aren't given back when memory runs short.
+  Adding to the end of
   an encrypted file writes it all again (a piece at a time), so no nonce is
   used twice; so does each `fsync` of one that was changed, however little.
   Files sealed whole by part 68 and before are still opened

@@ -64,6 +64,18 @@ must be there every time, whole: the file as it was, or as it is.
 cargo run --release --manifest-path tests/fat-rename/Cargo.toml --bin fat-save
 ```
 
+`fat-starts` holds the kept first bytes of files (where a symbolic link
+points, how big a sealed file is) to the drive: files are written, changed
+in place, deleted, moved and swapped at random, and after each step every
+one must hold what it should, read through the volume that did it and
+through one opened just then; then the same with other threads reading all
+the while. It counts the reads too: a second look at files nobody changed
+reads nothing.
+
+```powershell
+cargo run --release --manifest-path tests/fat-rename/Cargo.toml --bin fat-starts
+```
+
 ### `tests/fat-lookup`
 
 Name lookups as before (since part 95): `tests/fat-lookup` takes the
@@ -75,12 +87,27 @@ parts missing, out of order or a wrong checksum, non-ASCII names and lone
 surrogates, the volume label, a long name across a cluster's end, full
 folders with no end, and random ones: 3,850 folders, 35,481 entries), and
 asks each for every name in it, in other cases, near misses and names it
-hasn't (452,972 in all). The entry found, or none, must be the same both
-ways, its slots and first cluster too (which deleting, renaming, moving,
-replacing and resizing use), and so must the whole listing:
+hasn't (452,972 in all). The entry found, or none, must be the same as
+before, looked for in place and by the numbers kept for a folder's names,
+its slots and first cluster too (which deleting, renaming, moving, replacing
+and resizing use), and so must the whole listing:
 
 ```powershell
 cargo run --release --manifest-path tests/fat-lookup/Cargo.toml
+```
+
+### `tests/heap`
+
+The kernel's heap (Windows only): `tests/heap` is a program whose own heap
+is the kernel's `heap.rs`. Twelve threads on four "cores" allocate, grow,
+pass to each other and free 360,000 blocks of all sizes, while what the
+cores keep and long free stretches are given back all the time. Every block
+is filled when it's given out and looked at before it's freed, and memory
+given back is really gone, so a block two have, or one used after it's
+freed, ends the test. Nothing may be left in use at the end:
+
+```powershell
+cargo run --release --manifest-path tests/heap/Cargo.toml
 ```
 
 ### `tests/fat-space`
@@ -195,7 +222,8 @@ against test vectors at every boot.
   different cores telling each other the latest; that sleeps are as long as
   asked, by the processor's cycle counter; that the time of day keeps up),
   the terminal, futexes, and processes (`fork` with its memory its own, `wait4`,
-  a pipe between two, `execve` of itself, signal handlers and blocking, a
+  a pipe between two, `execve` of itself and of a program whose headers
+  aren't in its first page, signal handlers and blocking, a
   child ended by a signal, SIGCHLD, a wait cut short by a signal, process
   groups, `vfork`, `poll`, a timer's SIGALRM), `statfs` and `flock`,
   sockets (TCP between two
@@ -725,6 +753,37 @@ run of each:
 Of what's left, 100 a second are the network thread's looks at QEMU's
 network card, which doesn't interrupt Genesis. How many watts any of it
 saves on the laptop **hasn't been measured yet**.
+
+## Measuring how long programs take to start
+
+BusyBox's `sh` starts two programs a round, one loop alone and then four at
+once, with the times taken by this PC's clock as each `echo` reaches the
+serial log:
+
+```sh
+s() { n=0; while [ $n -lt $1 ]; do n=$((n+1)); ls /bin | wc -l > /dev/null; done; }
+echo one; s 3000; echo four; for i in 1 2 3 4; do s 1500 & done; wait; echo over
+```
+
+Leave errors on the screen, and first count what the rounds print
+(`ls /bin | wc -l` into a file, then `sort | uniq -c`): a loop whose
+programs fail is quick too.
+
+In QEMU (512 MB, four processors, the laptop plugged in), before what's
+under [Starting programs](architecture.md#starting-programs-one-core-or-four)
+and after: three runs of each, in turn, each timed three times. It's the
+middle of those nine, with the quickest and the slowest, in ms a round:
+
+| | Before | After |
+|---|---|---|
+| One loop | 37.7 (34.4 to 49.4) | 0.76 (0.69 to 0.87) |
+| Four at once | 42.7 (37.3 to 50.1) | 0.32 (0.26 to 0.35) |
+
+So four loops get through 2.4 times as many rounds a second as one, where
+they got through fewer. These are programs and folders used a moment ago:
+the first start of a program still waits for the drive. Reading a drive's
+registers is slow in a virtual machine, so the laptop should gain less; it
+**hasn't been measured there yet**.
 
 ## Measuring the drives' speed
 
