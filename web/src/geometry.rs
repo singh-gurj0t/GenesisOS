@@ -217,7 +217,7 @@ pub fn measures_in(page: &Page, styles: &Styles, tree: &Tree, node: NodeId, view
     let mut client = [frame.border[3].round(), frame.border[0].round(), client_width.floor().max(0.0), client_height.floor().max(0.0)];
     let mut scroll = [0.0, 0.0, frame.content.0.max(client_width).round(), frame.content.1.max(client_height).round()];
     if let Some(m) = frame.scroller {
-        let (x, y) = page.box_scroll(m);
+        let (x, y) = page.box_scroll(m as usize);
         scroll[0] = x as f32;
         scroll[1] = y as f32;
     } else if !root {
