@@ -186,7 +186,7 @@ Inside `kernel/src/`:
 | `files.rs` | Each app's open files: keyboard, screen and files on disk, each with a lock of its own so a slow disk doesn't hold up the app's other files |
 | `memory.rs` | Physical memory manager, kernel page tables, kernel stacks |
 | `heap.rs` | Kernel heap, so kernel code can use `Box`, `Vec` and `String`. Big allocations (128 KiB and up: whole-screen pictures, photos, window snapshots) get pages of their own, which go straight back when freed; every few seconds long free stretches give their pages back too, so the heap doesn't stay grown |
-| `scheduler.rs` | Threads and preemptive multitasking; apps' own threads (joining, futexes) |
+| `scheduler.rs` | Threads and preemptive multitasking; apps' own threads (joining, futexes); since part 93 a "thread cleanup" thread frees threads that ended unwaited-for (a core's idle thread, which did, runs only when nothing else is ready: switched away while it held a lock, such as the kernel heap's, it left every core waiting for it, and Genesis frozen) |
 | `vectors.rs` | Each app thread's vector registers (x87, SSE, AVX), saved and loaded on every switch with XSAVE (or FXSAVE) |
 | `process.rs` | Apps: address spaces, the program loader, entering user mode, apps' blocks of memory of their own (given back to the computer when freed, forgotten only by the cores running the app), and how much memory an app may have |
 | `syscall.rs` | System calls, the only way apps can reach the kernel (a Linux program's go to `linux.rs`) |

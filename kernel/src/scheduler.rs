@@ -67,7 +67,7 @@ pub struct Thread {
     process: Option<Arc<Process>>,
     /// The thread waiting for this one to exit.
     waiter: Option<ThreadId>,
-    /// Nobody will wait for it, so an idle thread cleans it up.
+    /// Nobody will wait for it, so the cleanup thread frees it.
     detached: bool,
     /// A wake arrived while the thread wasn't blocked.
     wake_pending: bool,
@@ -106,6 +106,12 @@ impl Thread {
     /// Whether any core may start running it now.
     fn can_run(&self) -> bool {
         self.state == State::Ready && self.idle_for.is_none() && !self.on_cpu.load(Acquire)
+    }
+
+    /// Whether it has ended with nobody to wait for it: the cleanup
+    /// thread's to free.
+    fn is_left(&self) -> bool {
+        self.detached && matches!(self.state, State::Exited { .. })
     }
 }
 
@@ -424,7 +430,7 @@ pub fn spawn_worker(process: Arc<Process>, address_space: u64, entry: fn(usize),
     add(thread)
 }
 
-/// Lets thread `id` be cleaned up by an idle thread when it exits, as
+/// Lets thread `id` be freed by the cleanup thread when it exits, as
 /// nobody will `wait` for it.
 pub fn detach(id: ThreadId) {
     cpu::without_interrupts(|| {
@@ -692,7 +698,7 @@ pub fn kill(id: ThreadId) -> Result<String, &'static str> {
 
 /// Makes every thread of `process`, which has been marked ended, stop at
 /// its next chance: those waiting for something are woken to notice, and
-/// the threads it started are left for an idle thread to clean up.
+/// the threads it started are left for the cleanup thread to free.
 fn stop_program(process: &Arc<Process>) {
     let program = Arc::as_ptr(process) as usize;
     cpu::without_interrupts(|| {
@@ -776,11 +782,25 @@ pub fn exit(code: i64) -> ! {
                 thread.detached = true;
             }
         }
+        let detached = thread.detached;
         if let Some(waiter) = thread.waiter
             && let Some(waiter) = scheduler.threads[waiter].as_deref_mut()
             && waiter.state == State::Blocked
         {
             waiter.state = State::Ready;
+        }
+        // Nobody will wait for it: an idle core tells the cleanup thread.
+        // With every core busy none does, and ended threads would take
+        // every slot, so that no program could start: past a few, it's
+        // told here (at each one's end, it would get in the way of the
+        // program waiting for this one).
+        let many = detached && scheduler.threads.iter().flatten().filter(|t| t.is_left()).count() >= MANY_LEFT;
+        if many && let Some(cleanup) = scheduler.threads.get_mut(CLEANUP.load(Relaxed)).and_then(|t| t.as_deref_mut()) {
+            if cleanup.state == State::Blocked {
+                cleanup.state = State::Ready;
+            } else {
+                cleanup.wake_pending = true;
+            }
         }
         scheduler.pick_next(smp::current())
     };
@@ -1080,7 +1100,7 @@ pub fn run_idle() -> ! {
 fn idle_loop(_: usize) {
     let cpu = smp::current();
     loop {
-        clean_up_detached();
+        hand_over_detached();
         // The first core keeps ticking: it keeps the time and wakes
         // sleeping threads (and other cores, for work it can't take).
         if cpu.index == 0 {
@@ -1124,15 +1144,55 @@ fn resume_tick(cpu: &smp::Cpu) {
     }
 }
 
+/// The thread that frees threads that exited with nobody waiting for them
+/// (`start_cleanup`), once there is one.
+static CLEANUP: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
+
+/// How many ended threads may be left before one ending wakes the cleanup
+/// thread itself, rather than leaving that to an idle core.
+const MANY_LEFT: usize = 16;
+
+/// Starts the thread that frees threads that exited with nobody waiting
+/// for them (and with them, often, a Linux program's process: its memory,
+/// files and mappings). Not a core's idle thread, which once did it: an
+/// idle thread runs only when nothing else is ready, so one switched away
+/// while holding a lock (the kernel heap's, freeing) could wait forever
+/// behind the threads waiting for that lock.
+pub fn start_cleanup() {
+    if let Some(thread) = spawn("thread cleanup", |_| loop {
+        clean_up_detached();
+        block();
+    }, 0) {
+        CLEANUP.store(thread, Relaxed);
+        detach(thread);
+    }
+}
+
+/// An idle thread's part: wakes the cleanup thread if a thread is still
+/// left to free, one that was on its way off its core when the cleanup
+/// thread looked (or frees them itself, before there is one, while
+/// starting up).
+fn hand_over_detached() {
+    let cleanup = CLEANUP.load(Relaxed);
+    if cleanup == usize::MAX {
+        clean_up_detached();
+        return;
+    }
+    let left = cpu::without_interrupts(|| {
+        SCHEDULER.lock().threads.iter().flatten().any(|t| t.is_left() && !t.on_cpu.load(Acquire))
+    });
+    if left {
+        wake(cleanup);
+    }
+}
+
 /// Frees threads that exited with nobody waiting for them.
 fn clean_up_detached() {
     let mut finished: [Option<Box<Thread>>; MAX_THREADS] = [const { None }; MAX_THREADS];
     cpu::without_interrupts(|| {
         let mut scheduler = SCHEDULER.lock();
         for (slot, out) in scheduler.threads.iter_mut().zip(finished.iter_mut()) {
-            if slot.as_ref().is_some_and(|t| {
-                t.detached && matches!(t.state, State::Exited { .. }) && !t.on_cpu.load(Acquire)
-            }) {
+            if slot.as_ref().is_some_and(|t| t.is_left() && !t.on_cpu.load(Acquire)) {
                 *out = slot.take();
             }
         }

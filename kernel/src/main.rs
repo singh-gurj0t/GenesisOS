@@ -275,6 +275,7 @@ extern "sysv64" fn _start(raw: *const BootInfo) -> ! {
     laptop::start();
     // The heap gives long free stretches' pages back now and then.
     heap::start_trimming();
+    scheduler::start_cleanup();
     match audio::init(&devices) {
         Some(sound) => ok(format_args!("Sound: {sound}")),
         None => console::warn(format_args!("No sound card found (Genesis knows Intel HD Audio)")),
