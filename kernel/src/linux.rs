@@ -25,7 +25,7 @@ mod memory;
 mod paths;
 mod peer;
 mod pipes;
-mod processes;
+pub(crate) mod processes;
 mod pty;
 mod procfs;
 mod signals;

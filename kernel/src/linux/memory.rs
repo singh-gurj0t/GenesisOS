@@ -612,15 +612,21 @@ pub fn brk(process: &Process, areas: &Mutex<Areas>, wanted: u64) -> u64 {
 
 /// Advice about memory: what isn't a file's may go back (MADV_DONTNEED,
 /// MADV_FREE), coming back as zeros when it's next touched, as on Linux.
-/// Other advice is taken and changes nothing.
+/// Memory others may have the same in (MADV_MERGEABLE) is looked at soon
+/// (all memory is in time: see process/merge.rs). Other advice is taken
+/// and changes nothing.
 pub fn madvise(process: &Process, areas: &Mutex<Areas>, address: u64, len: u64, advice: u64) -> Result<u64, Errno> {
     const DONTNEED: u64 = 4;
     const FREE: u64 = 8;
+    const MERGEABLE: u64 = 12;
     if !address.is_multiple_of(PAGE_SIZE) {
         return Err(EINVAL);
     }
     let end = address.checked_add(whole_pages(len)?).ok_or(EINVAL)?;
     if advice != DONTNEED && advice != FREE {
+        if advice == MERGEABLE {
+            crate::process::merge::asked();
+        }
         return Ok(0);
     }
     let going: Vec<(u64, u64)> = {

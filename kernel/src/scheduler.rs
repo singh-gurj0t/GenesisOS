@@ -1565,7 +1565,7 @@ fn idle_loop(_: usize) {
 }
 
 /// Whether a thread is ready to run that no core is running.
-fn ready_waiting() -> bool {
+pub fn ready_waiting() -> bool {
     cpu::without_interrupts(|| SCHEDULER.lock().waiting().next().is_some())
 }
 

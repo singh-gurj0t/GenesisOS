@@ -209,7 +209,7 @@ unsafe impl GlobalAlloc for KernelHeap {
             // takes: with the heap's lock not held, as giving them back
             // frees some of the heap.)
             let start = memory::allocate_contiguous_unzeroed(pages).or_else(|| {
-                crate::fs::cache::shrink(pages);
+                memory::shrink_caches(pages);
                 memory::allocate_contiguous_unzeroed(pages)
             });
             if let Some(start) = start {
@@ -232,7 +232,7 @@ unsafe impl GlobalAlloc for KernelHeap {
                     return null_mut();
                 }
                 drop(heap);
-                crate::fs::cache::shrink(((size + align) / PAGE) as u64 + 1);
+                memory::shrink_caches(((size + align) / PAGE) as u64 + 1);
                 shrunk = true;
                 heap = self.lock();
             }

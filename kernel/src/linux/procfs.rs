@@ -164,8 +164,10 @@ fn see(entry: &processes::Entry) -> Seen {
 /// What's at `path` in Linux's /sys, of which Genesis makes up only the
 /// processors (`devices/system/cpu`): which are there and online, as
 /// Wine counts them for Windows programs (GetLogicalProcessorInformation
-/// fails without them) and glibc for `sysconf`. And the graphics chip, when
-/// programs see it (see `drm`).
+/// fails without them) and glibc for `sysconf`; how equal pages are kept
+/// once (`kernel/mm/ksm`, where Linux says it of its own: see
+/// process/merge.rs); and the graphics chip, when programs see it (see
+/// `drm`).
 pub fn sys(path: &str) -> Option<Node> {
     let rest = path.strip_prefix("/sys")?.trim_matches('/');
     let folder = |names: &[&str]| Node::Folder(names.iter().map(|name| listed(name, true, false)).collect());
@@ -174,9 +176,12 @@ pub fn sys(path: &str) -> Option<Node> {
     }
     let shown = drm::present();
     Some(match rest {
-        "" if shown => folder(&["dev", "devices"]),
-        "" => folder(&["devices"]),
+        "" if shown => folder(&["dev", "devices", "kernel"]),
+        "" => folder(&["devices", "kernel"]),
         "devices" if shown => folder(&["pci0000:00", "system"]),
+        "kernel" => folder(&["mm"]),
+        "kernel/mm" => folder(&["ksm"]),
+        "kernel/mm/ksm" => Node::Folder(MERGING.iter().map(|name| listed(name, false, false)).collect()),
         "devices" => folder(&["system"]),
         "devices/system" => folder(&["cpu"]),
         "devices/system/cpu" => Node::Folder(["online", "possible", "present"].iter().map(|name| listed(name, false, false)).collect()),
@@ -184,9 +189,24 @@ pub fn sys(path: &str) -> Option<Node> {
             let cores = scheduler::cores().iter().flatten().count().max(1);
             Node::File(if cores == 1 { String::from("0\n") } else { format!("0-{}\n", cores - 1) })
         }
-        _ => return None,
+        _ => {
+            let stats = crate::process::merge::stats();
+            Node::File(format!("{}\n", match rest.strip_prefix("kernel/mm/ksm/")? {
+                "run" => 1,
+                "pages_shared" => stats.kept,
+                "pages_sharing" => stats.saved,
+                "pages_scanned" => stats.read,
+                "full_scans" => stats.rounds,
+                "genesis_microseconds" => stats.time,
+                _ => return None,
+            }))
+        }
     })
 }
+
+/// What /sys/kernel/mm/ksm has: Linux's names, and how long it has all
+/// taken on a processor.
+const MERGING: [&str; 6] = ["run", "pages_shared", "pages_sharing", "pages_scanned", "full_scans", "genesis_microseconds"];
 
 /// Where drives are (`mounts`, which `df` reads): Genesis's drives at
 /// their folders, and the Linux folder (on the data drive) at the top.
@@ -212,7 +232,7 @@ fn file(name: &str) -> Option<String> {
             "MemTotal:       {} kB\nMemFree:        {} kB\nMemAvailable:   {} kB\nBuffers:               0 kB\nCached:         {} kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n",
             stats.total / 1024,
             stats.free / 1024,
-            (stats.free + cached) / 1024,
+            (stats.free + cached + ram::loose_frames() * 4096) / 1024,
             cached / 1024
         ),
         // (And how long its processors were idle, together.)

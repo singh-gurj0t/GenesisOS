@@ -3,7 +3,7 @@
 //! where everything lives.
 
 use core::ops::Range;
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed, Ordering::SeqCst};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed, Ordering::SeqCst};
 
 use common::boot_info::{BootInfo, MemoryKind};
 use common::layout::{KERNEL_STACKS, THREAD_STACKS};
@@ -314,8 +314,15 @@ pub fn free_frame(frame: u64) {
 /// the kernel heap's every allocation and free took three times as long.
 static SHARE_COUNTS: AtomicU64 = AtomicU64::new(0);
 static SHARE_FRAMES: AtomicU64 = AtomicU64::new(0);
-/// Counts past `u16::MAX`: the rest, here (no program gets so far, but one
-/// mapping a file's page that many times mustn't make the count wrap).
+/// In a frame's count: the pages kept once for several programs (see
+/// process/merge.rs) have it too. (Then all the others are counted.)
+const KEPT: u16 = 1 << 15;
+/// The most a count says; the rest are in `MORE_SHARES` (a page of zeros
+/// that many have, or a file's page mapped that many times). It goes below
+/// that again only with that locked.
+const MOST: u16 = KEPT - 1;
+/// Kept frames nobody else has any more.
+static LOOSE: AtomicI64 = AtomicI64::new(0);
 static MORE_SHARES: Mutex<alloc::collections::BTreeMap<u64, u32>> = Mutex::new(alloc::collections::BTreeMap::new());
 
 fn share_count(frame: u64) -> &'static AtomicU16 {
@@ -329,11 +336,19 @@ pub fn share_frame(frame: u64) {
     let count = share_count(frame);
     let mut now = count.load(Acquire);
     loop {
-        if now == u16::MAX {
-            *MORE_SHARES.lock().entry(frame).or_insert(0) += 1;
-            return;
+        if now & MOST == MOST {
+            let mut more = MORE_SHARES.lock();
+            now = count.load(Acquire);
+            if now & MOST == MOST {
+                *more.entry(frame).or_insert(0) += 1;
+                return;
+            }
         }
         match count.compare_exchange_weak(now, now + 1, AcqRel, Acquire) {
+            Ok(KEPT) => {
+                LOOSE.fetch_sub(1, Relaxed);
+                return;
+            }
             Ok(_) => return,
             Err(was) => now = was,
         }
@@ -354,19 +369,79 @@ pub fn release_frame(frame: u64) {
             free_frame(frame);
             return;
         }
-        if now == u16::MAX {
-            let mut more = MORE_SHARES.lock();
-            if let Some(rest) = more.get_mut(&frame) {
+        // (Held till the count has changed.)
+        let mut more = (now & MOST == MOST).then(|| MORE_SHARES.lock());
+        if let Some(more) = &mut more
+            && let Some(rest) = more.get_mut(&frame)
+        {
+            *rest -= 1;
+            if *rest == 0 {
+                more.remove(&frame);
+            }
+            return;
+        }
+        match count.compare_exchange_weak(now, now - 1, AcqRel, Acquire) {
+            Ok(was) => {
+                if was == KEPT + 1 {
+                    LOOSE.fetch_add(1, Relaxed);
+                }
+                return;
+            }
+            Err(was) => now = was,
+        }
+    }
+}
+
+/// Has `frame` kept, if it has just the one holder: it's then shared, and
+/// stays until it's let go of (`let_go`), whoever else releases it.
+pub fn keep_frame(frame: u64) -> bool {
+    share_count(frame).compare_exchange(0, KEPT + 1, AcqRel, Acquire).is_ok()
+}
+
+/// How many have the kept `frame`, besides who keeps it.
+pub fn kept_holders(frame: u64) -> u64 {
+    let count = share_count(frame).load(Acquire) & MOST;
+    let more = if count == MOST { MORE_SHARES.lock().get(&frame).copied().unwrap_or(0) } else { 0 };
+    count as u64 + more as u64
+}
+
+/// How many kept frames nobody else has.
+pub fn loose_frames() -> u64 {
+    LOOSE.load(Relaxed).max(0) as u64
+}
+
+/// Frees the kept `frame` if nobody else has it. Whether it did.
+pub fn let_go_if_loose(frame: u64) -> bool {
+    let loose = share_count(frame).compare_exchange(KEPT, 0, AcqRel, Acquire).is_ok();
+    if loose {
+        LOOSE.fetch_sub(1, Relaxed);
+        free_frame(frame);
+    }
+    loose
+}
+
+/// No longer keeps `frame`: it's freed if nobody else has it, and theirs
+/// alone if they do.
+pub fn let_go(frame: u64) {
+    let count = share_count(frame);
+    while !let_go_if_loose(frame) {
+        // (Held till the count has changed; one of the rest is counted here
+        // then.)
+        let mut more = MORE_SHARES.lock();
+        let now = count.load(Acquire);
+        if now & MOST == 0 {
+            continue;
+        }
+        let rest = if now & MOST == MOST { more.get_mut(&frame) } else { None };
+        let left = if rest.is_some() { MOST } else { (now & MOST) - 1 };
+        if count.compare_exchange(now, left, AcqRel, Acquire).is_ok() {
+            if let Some(rest) = rest {
                 *rest -= 1;
                 if *rest == 0 {
                     more.remove(&frame);
                 }
-                return;
             }
-        }
-        match count.compare_exchange_weak(now, now - 1, AcqRel, Acquire) {
-            Ok(_) => return,
-            Err(was) => now = was,
+            return;
         }
     }
 }
@@ -530,8 +605,8 @@ fn reserved_frames() -> u64 {
 }
 
 /// Whether programs may have `pages` more pages of RAM: what's left after
-/// them must be more than the kernel's reserve. Pages only the page cache
-/// holds go back first, if that's what it takes.
+/// them must be more than the kernel's reserve. Pages no program needs go
+/// back first, if that's what it takes.
 pub fn room_for_program(pages: u64) -> bool {
     let reserved = reserved_frames();
     let wanted = pages.saturating_add(reserved);
@@ -539,8 +614,19 @@ pub fn room_for_program(pages: u64) -> bool {
     if free >= wanted {
         return true;
     }
-    crate::fs::cache::shrink(wanted - free);
+    shrink_caches(wanted - free);
     FRAMES.lock().free >= wanted
+}
+
+/// Frees pages that are only kept in case they're of use: those that were
+/// kept once for several programs, none of which has them any more, and
+/// those only the page cache holds. At least `pages`, if there are that
+/// many. (It allocates nothing, and waits for no lock.)
+pub fn shrink_caches(pages: u64) {
+    let freed = crate::process::merge::shrink(pages);
+    if freed < pages {
+        crate::fs::cache::shrink(pages - freed);
+    }
 }
 
 /// Called on each other core by `flush_everywhere`'s interrupt.

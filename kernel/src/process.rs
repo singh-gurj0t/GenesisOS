@@ -17,7 +17,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering
 use common::boot_info::Module;
 use common::elf::{Elf, PF_EXECUTE, PF_WRITE};
 use common::layout::{PAGE_SIZE, USER_END};
-use common::paging::{self, ADDRESS, BORROWED, COPY_ON_WRITE, NO_EXECUTE, PRESENT, SHARED, USER, WRITABLE};
+use common::paging::{self, ADDRESS, BORROWED, COPY_ON_WRITE, HASHED, NO_EXECUTE, PRESENT, SHARED, USER, WATCHED, WRITABLE};
 use spin::Once;
 
 use crate::files::FileTable;
@@ -30,6 +30,8 @@ use crate::scheduler::{self, ThreadId};
 use crate::sync::Mutex;
 use crate::syscall::Registers;
 use crate::vectors::VectorState;
+
+pub mod merge;
 
 /// A running program.
 pub struct Process {
@@ -445,8 +447,9 @@ impl Process {
         self.may_have(pages)?;
         let mut space = self.memory.lock();
         let (mut changed, mut result) = (false, Ok(()));
+        let mut replaced = Vec::new();
         for (i, piece) in data.chunks(PAGE_SIZE as usize).enumerate() {
-            let Some((frame, was)) = space.set_page(start + i as u64 * PAGE_SIZE, flags) else {
+            let Some((frame, was)) = space.set_page(start + i as u64 * PAGE_SIZE, flags, &mut replaced) else {
                 result = Err(OUT_OF_MEMORY);
                 break;
             };
@@ -461,6 +464,7 @@ impl Process {
         if changed {
             memory::flush_program(tables, start, pages);
         }
+        replaced.into_iter().for_each(memory::release_frame);
         result
     }
 
@@ -533,7 +537,7 @@ impl Process {
     pub(crate) fn linux_fill(&self, page: u64, flags: u64, write: bool) -> bool {
         let mut space = self.memory.lock();
         let Some((frame, existing)) = paging::lookup(&KernelFrames, space.tables, page) else {
-            let there = self.may_have(1).is_ok() && space.set_page(page, flags).is_some();
+            let there = self.may_have(1).is_ok() && space.set_page(page, flags, &mut Vec::new()).is_some();
             self.own_pages.store(space.pages, Relaxed);
             return there;
         };
@@ -552,10 +556,11 @@ impl Process {
         let _ = paging::map(&mut KernelFrames, space.tables, page, own, flags, false);
         let tables = space.tables;
         drop(space);
+        memory::flush_program(tables, page, 1);
+        // (Only now may it be reused: a core could still read it.)
         if own != frame {
             memory::release_frame(frame);
         }
-        memory::flush_program(tables, page, 1);
         true
     }
 
@@ -600,7 +605,8 @@ impl Process {
             }
             let frame = *entry & ADDRESS;
             // Memory shared on purpose stays shared, as it is.
-            let flags = if *entry & SHARED != 0 { *entry & !ADDRESS } else { (*entry & !ADDRESS & !WRITABLE) | COPY_ON_WRITE };
+            let flags = *entry & !(ADDRESS | HASHED | WATCHED);
+            let flags = if flags & SHARED != 0 { flags } else { (flags & !WRITABLE) | COPY_ON_WRITE };
             if paging::map(&mut KernelFrames, copy.tables, page, frame, flags, false).is_none() {
                 failed = true;
                 return;
@@ -818,8 +824,9 @@ impl AddressSpace {
     ///
     /// A page it shares with a copy of the program (after `fork`) becomes
     /// its own first, copied if the other still has it, as the caller may
-    /// write to it.
-    fn set_page(&mut self, page: u64, flags: u64) -> Option<(u64, bool)> {
+    /// write to it. The frame it had before is then in `replaced`, for the
+    /// caller to release once the cores have forgotten it.
+    fn set_page(&mut self, page: u64, flags: u64, replaced: &mut Vec<u64>) -> Option<(u64, bool)> {
         const KEPT: u64 = USER | WRITABLE | NO_EXECUTE | COPY_ON_WRITE;
         let Some((frame, existing)) = paging::lookup(&KernelFrames, self.tables, page) else {
             let frame = memory::allocate_zeroed_frame()?;
@@ -845,7 +852,7 @@ impl AddressSpace {
         }
         paging::unmap(&KernelFrames, self.tables, page)?;
         if own != frame {
-            memory::release_frame(frame);
+            replaced.push(frame);
         }
         if paging::map(&mut KernelFrames, self.tables, page, own, flags, false).is_none() {
             // (Can't happen: its page tables are there.)

@@ -22,7 +22,8 @@
 //! open at once, renaming them, and locks on them (see sharing.rs);
 //! sound, as alsa-lib plays it (see sound.rs); the clock and sleeps (see
 //! time.rs); what's saved on the drive (see saving.rs); inotify (see
-//! watching.rs); and processor time, and locks left behind (see usage.rs).
+//! watching.rs); processor time, and locks left behind (see usage.rs); and
+//! equal pages of several programs, kept once (see merging.rs).
 //! It ends with `linuxtest: PASS` or `linuxtest: FAIL`.
 //!
 //! `linuxtest [words...]` prints its arguments too; `linuxtest child N`
@@ -38,6 +39,7 @@ use core::fmt::{self, Write};
 // file Genesis's library and kernel use).
 #[path = "../../../user/src/mem.rs"]
 mod mem;
+mod merging;
 mod saving;
 mod segments;
 mod sharing;
@@ -311,8 +313,9 @@ extern "C" fn start(stack: *const u64) -> ! {
     }
     // `linuxtest saves &`, copies made in the shell, then `linuxtest copies
     // N`; `linuxtest races N`; `linuxtest killed N`; `linuxtest crowd N`; and
-    // `linuxtest full` (see sharing.rs).
-    if argc >= 2 && ["saves", "copies", "races", "killed", "crowd", "full"].contains(&args[1]) {
+    // `linuxtest full` (see sharing.rs). `linuxtest merge SECONDS` (see
+    // merging.rs).
+    if argc >= 2 && ["saves", "copies", "races", "killed", "crowd", "full", "merge"].contains(&args[1]) {
         let times = args.get(2).and_then(|n| n.parse().ok()).unwrap_or(1);
         match args[1] {
             "saves" => sharing::saves(),
@@ -320,6 +323,10 @@ extern "C" fn start(stack: *const u64) -> ! {
             "races" => sharing::at_once(times),
             "killed" => sharing::killed_waiting(times),
             "crowd" => (0..times).for_each(|_| sharing::crowd()),
+            "merge" => {
+                merging::equal_pages();
+                merging::under_threads(times as u64);
+            }
             _ => sharing::full_drive(),
         }
         finish();
@@ -390,6 +397,8 @@ extern "C" fn start(stack: *const u64) -> ! {
     sharing::crowd();
     sharing::another_programs_memory();
     memory_taken_away();
+    merging::equal_pages();
+    merging::under_threads(4);
     sound::run();
     wakeups::run(300, 2);
     finish();
@@ -2013,8 +2022,10 @@ fn page_cache() {
         if (at as i64) <= 0 {
             return false;
         }
+        // (No two the same, in either: equal pages would be kept once.)
+        let me = sys(GETPID, &[]) as u64;
         for page in (0..half).step_by(4096) {
-            unsafe { *((at + page) as *mut u8) = 1 };
+            unsafe { *((at + page) as *mut u64) = me << 40 | (page + 1) };
         }
         true
     };

@@ -128,25 +128,25 @@ fn flock(fd: i64, how: u64) -> i64 {
 }
 
 /// A pipe for one process to tell another to go on.
-struct Go([i32; 2]);
+pub struct Go([i32; 2]);
 
 impl Go {
-    fn new() -> Go {
+    pub fn new() -> Go {
         let mut ends = [0i32; 2];
         sys(PIPE, &[ends.as_mut_ptr() as u64]);
         Go(ends)
     }
 
-    fn say(&self) {
+    pub fn say(&self) {
         sys(WRITE, &[self.0[1] as u64, b"!".as_ptr() as u64, 1]);
     }
 
-    fn wait(&self) {
+    pub fn wait(&self) {
         let mut byte = [0u8; 1];
         sys(READ, &[self.0[0] as u64, byte.as_mut_ptr() as u64, 1]);
     }
 
-    fn close(&self) {
+    pub fn close(&self) {
         close(self.0[0] as i64);
         close(self.0[1] as i64);
     }

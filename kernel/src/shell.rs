@@ -675,6 +675,16 @@ fn mem() {
     );
     println!("Heap: {} KiB in use, {} KiB mapped", heap.used / KIB, heap.mapped / KIB);
     println!("File cache: {} MiB (pages only it has go back when memory's short)", fs::cache::pages() * memory::PAGE_SIZE / MIB);
+    let equal = process::merge::stats();
+    if equal.kept > 0 {
+        println!(
+            "Equal pages of Linux programs: {} MiB more would be in use, but for {} MiB kept once ({} rounds, {} ms of a processor's time)",
+            equal.saved * memory::PAGE_SIZE / MIB,
+            equal.kept * memory::PAGE_SIZE / MIB,
+            equal.rounds,
+            equal.time / 1000
+        );
+    }
     let stopped = crate::usercopy::STOPPED.load(core::sync::atomic::Ordering::Relaxed);
     if stopped > 0 {
         println!("Copies stopped short by memory their program took away: {stopped}");
