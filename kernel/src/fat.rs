@@ -121,6 +121,9 @@ pub struct Volume {
 struct State {
     cached_sector: Option<u64>,
     cache: [u8; SECTOR_SIZE],
+    /// The cached FAT sector has changes not written out yet
+    /// (`flush_fat`).
+    dirty: bool,
     /// Where to start looking for a free cluster.
     next_free: u32,
 }
@@ -217,7 +220,7 @@ impl Volume {
             root_cluster: if kind == Kind::Fat32 { u32_at(&boot, 44) } else { 0 },
             data_start,
             clusters: clusters as u32,
-            state: Mutex::new(State { cached_sector: None, cache: [0; SECTOR_SIZE], next_free: FIRST_CLUSTER }),
+            state: Mutex::new(State { cached_sector: None, cache: [0; SECTOR_SIZE], dirty: false, next_free: FIRST_CLUSTER }),
             label: String::new(),
         };
         volume.label = volume.read_label(&boot);
@@ -279,6 +282,7 @@ impl Volume {
 
     fn load_fat_sector(&self, state: &mut State, sector: u64) -> Result<()> {
         if state.cached_sector != Some(sector) {
+            self.flush_fat(state)?;
             self.device.read(sector, &mut state.cache)?;
             state.cached_sector = Some(sector);
         }
@@ -294,7 +298,23 @@ impl Volume {
         })
     }
 
-    /// Sets cluster `cluster`'s FAT entry, in every copy of the FAT.
+    /// Writes the cached FAT sector to every copy of the FAT, if it has
+    /// changed since it was read.
+    fn flush_fat(&self, state: &mut State) -> Result<()> {
+        if let (true, Some(sector)) = (state.dirty, state.cached_sector) {
+            for copy in 0..self.fat_count {
+                self.device.write(sector + copy * self.fat_sectors, &state.cache)?;
+            }
+            state.dirty = false;
+        }
+        Ok(())
+    }
+
+    /// Sets cluster `cluster`'s FAT entry, in the cached sector: it reaches
+    /// the disk (every copy of the FAT) when another sector is needed or at
+    /// `flush_fat`, which whoever changes the FAT calls before going on, so
+    /// the FAT is written before anything that depends on it, as before,
+    /// but each sector once rather than once per cluster.
     fn set_next_cluster(&self, state: &mut State, cluster: u32, next: u32) -> Result<()> {
         let (sector, offset) = self.fat_position(cluster);
         self.load_fat_sector(state, sector)?;
@@ -306,9 +326,7 @@ impl Volume {
                 put_u32(&mut state.cache, offset, kept | next);
             }
         }
-        for copy in 0..self.fat_count {
-            self.device.write(sector + copy * self.fat_sectors, &state.cache)?;
-        }
+        state.dirty = true;
         Ok(())
     }
 
@@ -376,6 +394,7 @@ impl Volume {
             checked += 1;
         }
         state.next_free = candidate;
+        self.flush_fat(state)?;
         Ok(chain)
     }
 
@@ -386,7 +405,7 @@ impl Volume {
         if let Some(&first) = clusters.iter().min() {
             state.next_free = state.next_free.min(first);
         }
-        Ok(())
+        self.flush_fat(state)
     }
 
     // Reading and writing clusters.
@@ -408,13 +427,22 @@ impl Volume {
         Ok(())
     }
 
-    /// Writes `data` over the clusters of `chain`, padding with zeros.
+    /// Writes `data` over the clusters of `chain`, padding with zeros,
+    /// merging runs of neighbouring clusters into single writes (as
+    /// `read_clusters` does), so a drive gets few big writes rather than one
+    /// per cluster.
     fn write_clusters(&self, chain: &[u32], data: &[u8]) -> Result<()> {
         let cluster_bytes = self.cluster_bytes();
         let mut padded = vec![0; chain.len() * cluster_bytes];
         padded[..data.len()].copy_from_slice(data);
-        for (cluster, bytes) in chain.iter().zip(padded.chunks(cluster_bytes)) {
-            self.device.write(self.cluster_sector(*cluster), bytes)?;
+        let mut i = 0;
+        while i < chain.len() {
+            let mut run = 1;
+            while i + run < chain.len() && chain[i + run] == chain[i] + run as u32 {
+                run += 1;
+            }
+            self.device.write(self.cluster_sector(chain[i]), &padded[i * cluster_bytes..(i + run) * cluster_bytes])?;
+            i += run;
         }
         Ok(())
     }
@@ -490,6 +518,7 @@ impl Volume {
                 let added = self.allocate_chain(state, 1)?[0];
                 self.write_clusters(&[added], &[])?;
                 self.set_next_cluster(state, last, added)?;
+                self.flush_fat(state)?;
                 *data = self.load_dir(state, data.dir)?;
                 free_slots(data, needed).ok_or("the name is too long")?
             }
@@ -950,12 +979,12 @@ pub fn format(device: &Arc<dyn BlockDevice>, label: &str) -> Result<()> {
     put_u32(&mut info, 492, u32::MAX);
     put_u32(&mut info, 508, 0xAA55_0000);
 
-    // Clear the FATs and the root directory's cluster.
-    let zeros = vec![0; 8 * SECTOR_SIZE];
+    // Clear the FATs and the root directory's cluster, 256 KiB at a time.
+    let zeros = vec![0; 512 * SECTOR_SIZE];
     let mut sector = RESERVED;
     let end = data_start + sectors_per_cluster;
     while sector < end {
-        let count = (end - sector).min(8);
+        let count = (end - sector).min(512);
         device.write(sector, &zeros[..count as usize * SECTOR_SIZE])?;
         sector += count;
     }

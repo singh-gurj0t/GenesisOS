@@ -4,8 +4,8 @@
 //! answers through completion queues, each with a "doorbell" register to
 //! say how far we've got. We set up the admin queues, ask the controller
 //! about itself and its first namespace (the drive's storage), make one
-//! I/O queue pair, then read and write a page at a time through a buffer,
-//! polling for each answer.
+//! I/O queue pair, then read and write through a 256 KiB buffer (or as
+//! much as the drive takes in one command), polling for each answer.
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -36,6 +36,10 @@ const IO_READ: u8 = 0x02;
 /// completions).
 const ENTRIES: u16 = 64;
 const PAGE: usize = 4096;
+/// Pages in the buffer data goes through: 256 KiB a command (less if the
+/// drive says it takes less), rather than a page, as each command costs a
+/// round trip to the drive whatever it carries.
+const BUFFER_PAGES: u64 = 64;
 
 /// One submission queue and the completion queue it answers on.
 struct Queue {
@@ -54,8 +58,13 @@ struct Controller {
     stride: u64,
     admin: Queue,
     io: Queue,
-    /// A page for data on its way to or from the drive.
+    /// Pages for data on its way to or from the drive, in one run, and a
+    /// page listing them after the first (a PRP list) for commands that
+    /// take more than two pages.
     buffer: u64,
+    page_list: u64,
+    /// The most one command moves, in bytes.
+    max_transfer: usize,
 }
 
 pub struct Nvme {
@@ -143,13 +152,26 @@ impl Controller {
         Ok(result)
     }
 
-    /// Reads (or writes) `count` blocks at block `first`, through the buffer.
-    fn transfer(&mut self, write: bool, first: u64, count: u32) -> Result<()> {
+    /// Reads (or writes) `count` blocks of `block_size` bytes at block
+    /// `first`, through the buffer.
+    fn transfer(&mut self, write: bool, first: u64, count: u32, block_size: usize) -> Result<()> {
+        let bytes = count as usize * block_size;
+        // The data's pages: the first, then the second, or a list of all
+        // the rest.
+        let second = if bytes <= PAGE {
+            0
+        } else if bytes <= 2 * PAGE {
+            self.buffer + PAGE as u64
+        } else {
+            self.page_list
+        };
         let mut command = [0u32; 16];
         command[0] = if write { IO_WRITE } else { IO_READ } as u32;
         command[1] = 1; // namespace 1
         command[6] = self.buffer as u32;
         command[7] = (self.buffer >> 32) as u32;
+        command[8] = second as u32;
+        command[9] = (second >> 32) as u32;
         command[10] = first as u32;
         command[11] = (first >> 32) as u32;
         command[12] = count - 1;
@@ -182,7 +204,18 @@ impl Nvme {
             return None;
         }
 
-        let mut controller = Controller { base, stride, admin, io: Queue::new(1)?, buffer: memory::allocate_zeroed_frame()? };
+        // The data buffer: a run of pages, or failing that one; and its
+        // page list.
+        let (buffer, buffer_pages) = match memory::allocate_contiguous(BUFFER_PAGES) {
+            Some(run) => (run, BUFFER_PAGES),
+            None => (memory::allocate_zeroed_frame()?, 1),
+        };
+        let page_list = memory::allocate_zeroed_frame()?;
+        for page in 1..buffer_pages {
+            unsafe { ((memory::phys_to_virt(page_list) + (page - 1) * 8) as *mut u64).write_volatile(buffer + page * PAGE as u64) };
+        }
+        let max_transfer = buffer_pages as usize * PAGE;
+        let mut controller = Controller { base, stride, admin, io: Queue::new(1)?, buffer, page_list, max_transfer };
         let buffer = memory::phys_to_virt(controller.buffer) as *const u8;
         let identify = |controller: &mut Controller, namespace: u32, kind: u32| {
             let mut command = [0u32; 16];
@@ -198,6 +231,13 @@ impl Nvme {
             let bytes = unsafe { core::slice::from_raw_parts(buffer.add(24), 40) };
             String::from(core::str::from_utf8(bytes).unwrap_or("NVMe drive").trim())
         };
+        // The most one command may move (MDTS): 2^n of the smallest page
+        // size it takes, or no limit for 0.
+        let mdts = unsafe { *buffer.add(77) } as u32;
+        let smallest_page = PAGE << ((capabilities >> 48) & 0xF);
+        if mdts > 0 && mdts < 20 {
+            controller.max_transfer = controller.max_transfer.min(smallest_page << mdts).max(PAGE);
+        }
         identify(&mut controller, 1, 0).ok()?;
         let info = unsafe { core::slice::from_raw_parts(buffer, PAGE) };
         let blocks = u64::from_le_bytes(info[0..8].try_into().unwrap());
@@ -239,15 +279,17 @@ impl BlockDevice for Nvme {
         let mut controller = self.controller.lock();
         let page = memory::phys_to_virt(controller.buffer) as *const u8;
         let per_block = self.block_size / SECTOR_SIZE;
+        let per_command = (controller.max_transfer / self.block_size) as u64;
         let mut done = 0;
         while done < buffer.len() {
-            // A page's worth of the drive's blocks, from the one holding
-            // the next sector we want.
+            // A buffer's worth of the drive's blocks, from the one holding
+            // the next sector we want (but no more than are wanted).
             let sector = lba + (done / SECTOR_SIZE) as u64;
             let first_block = sector / per_block as u64;
             let skip = (sector % per_block as u64) as usize * SECTOR_SIZE;
-            let count = ((PAGE / self.block_size) as u64).min(self.blocks - first_block) as u32;
-            controller.transfer(false, first_block, count)?;
+            let wanted = (skip + buffer.len() - done).div_ceil(self.block_size) as u64;
+            let count = per_command.min(wanted).min(self.blocks - first_block) as u32;
+            controller.transfer(false, first_block, count, self.block_size)?;
             let available = count as usize * self.block_size - skip;
             let take = available.min(buffer.len() - done);
             unsafe { core::ptr::copy_nonoverlapping(page.add(skip), buffer[done..].as_mut_ptr(), take) };
@@ -261,20 +303,22 @@ impl BlockDevice for Nvme {
         let mut controller = self.controller.lock();
         let page = memory::phys_to_virt(controller.buffer) as *mut u8;
         let per_block = self.block_size / SECTOR_SIZE;
+        let per_command = (controller.max_transfer / self.block_size) as u64;
         let mut done = 0;
         while done < buffer.len() {
             let sector = lba + (done / SECTOR_SIZE) as u64;
             let first_block = sector / per_block as u64;
             let skip = (sector % per_block as u64) as usize * SECTOR_SIZE;
-            let count = ((PAGE / self.block_size) as u64).min(self.blocks - first_block) as u32;
+            let wanted = (skip + buffer.len() - done).div_ceil(self.block_size) as u64;
+            let count = per_command.min(wanted).min(self.blocks - first_block) as u32;
             let span = count as usize * self.block_size;
             let take = (span - skip).min(buffer.len() - done);
             // Blocks only partly overwritten are read first, to keep the rest.
             if skip != 0 || take < span {
-                controller.transfer(false, first_block, count)?;
+                controller.transfer(false, first_block, count, self.block_size)?;
             }
             unsafe { core::ptr::copy_nonoverlapping(buffer[done..].as_ptr(), page.add(skip), take) };
-            controller.transfer(true, first_block, count)?;
+            controller.transfer(true, first_block, count, self.block_size)?;
             done += take;
         }
         Ok(())
