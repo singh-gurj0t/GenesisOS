@@ -13,6 +13,8 @@
 //!
 //! Everything is for MAC 0, link 0, PHY 0 and station 0.
 
+use crate::ieee80211::Cipher;
+
 /// Commands (group, ID).
 pub const PHY_CONTEXT: (u8, u8) = (0, 0x08);
 pub const RLC_CONFIG: (u8, u8) = (5, 0x08);
@@ -170,19 +172,44 @@ pub fn mac_power() -> [u8; 40] {
 
 // SEC_KEY_CMD key flags.
 const CCMP: u32 = 0x02;
+const TKIP: u32 = 0x03;
 const MULTICAST: u32 = 0x40;
 
-/// SEC_KEY_CMD version 1: a CCMP key for station 0, pairwise (index 0) or
-/// group (`index`); or that key removed.
-pub fn sec_key(action: u32, index: u8, group: bool, key: &[u8]) -> [u8; 80] {
+/// SEC_KEY_CMD version 1: a key for station 0, pairwise (index 0) or
+/// group (`index`), with `cipher`; or that key removed (with the same
+/// flags it was added with, as Linux does).
+///
+/// A TKIP key comes as 802.11 lays it out: the temporal key, then the
+/// authenticator's Michael keys for sending and for receiving. We're the
+/// receiver of the router's sending, so (as wpa_supplicant swaps them for
+/// Linux) the card gets the key with the two swapped, the router's sending
+/// key as ours to receive with, and the router's receiving key as ours to
+/// send with.
+pub fn sec_key(action: u32, index: u8, group: bool, cipher: Cipher, key: &[u8]) -> [u8; 80] {
     let mut bytes = [0u8; 80];
     put32(&mut bytes, 0, action);
     put32(&mut bytes, 4, 1);
     put32(&mut bytes, 8, index as u32);
-    put32(&mut bytes, 12, CCMP | if group { MULTICAST } else { 0 });
+    let kind = match cipher {
+        Cipher::Ccmp => CCMP,
+        Cipher::Tkip => TKIP,
+    };
+    put32(&mut bytes, 12, kind | if group { MULTICAST } else { 0 });
     if action == ADD {
-        let length = key.len().min(32);
-        put(&mut bytes, 16, &key[..length]);
+        match cipher {
+            Cipher::Tkip if key.len() >= 32 => {
+                put(&mut bytes, 16, &key[..16]);
+                put(&mut bytes, 32, &key[24..32]);
+                put(&mut bytes, 40, &key[16..24]);
+                // Michael: to receive with, then to send with.
+                put(&mut bytes, 48, &key[16..24]);
+                put(&mut bytes, 56, &key[24..32]);
+            }
+            _ => {
+                let length = key.len().min(32);
+                put(&mut bytes, 16, &key[..length]);
+            }
+        }
     }
     bytes
 }
@@ -234,12 +261,27 @@ mod tests {
         assert_eq!((u32_at(&mac, 4), u32_at(&mac, 20), mac[36], u16::from_le_bytes([mac[40], mac[41]]), mac[44]), (MODIFY, 0x04, 1, 1, 0x20));
         assert_eq!(mac_modify(&US, Some(1), true)[44], 0);
         assert_eq!(u32_at(&mac_modify(&US, None, false), 20), 0x0C);
-        let pairwise = sec_key(ADD, 0, false, &[7; 16]);
+        let pairwise = sec_key(ADD, 0, false, Cipher::Ccmp, &[7; 16]);
         assert_eq!((u32_at(&pairwise, 4), u32_at(&pairwise, 8), u32_at(&pairwise, 12)), (1, 0, 0x02));
         assert_eq!(&pairwise[16..32], &[7; 16]);
         assert!(pairwise[32..].iter().all(|&b| b == 0));
-        let group = sec_key(ADD, 1, true, &[9; 16]);
+        let group = sec_key(ADD, 1, true, Cipher::Ccmp, &[9; 16]);
         assert_eq!((u32_at(&group, 8), u32_at(&group, 12)), (1, 0x42));
+        // A TKIP group key as 802.11 gives it: the temporal key (1s), the
+        // router's Michael key for sending (2s), then for receiving (3s).
+        let tkip: Vec<u8> = [[1u8; 16].as_slice(), &[2; 8], &[3; 8]].concat();
+        let group = sec_key(ADD, 2, true, Cipher::Tkip, &tkip);
+        assert_eq!((u32_at(&group, 8), u32_at(&group, 12)), (2, 0x43));
+        // As Linux lays out what wpa_supplicant gives it: the Michael keys
+        // swapped, and ours to receive with is the router's for sending.
+        assert_eq!(&group[16..32], &[1; 16]);
+        assert_eq!(&group[32..48], [[3u8; 8], [2; 8]].concat().as_slice());
+        assert_eq!(&group[48..56], &[2; 8]);
+        assert_eq!(&group[56..64], &[3; 8]);
+        assert!(group[64..].iter().all(|&b| b == 0));
+        let removed = sec_key(REMOVE, 2, true, Cipher::Tkip, &[]);
+        assert_eq!((u32_at(&removed, 0), u32_at(&removed, 12)), (REMOVE, 0x43));
+        assert!(removed[16..].iter().all(|&b| b == 0));
         assert_eq!(&mcast_filter(&ROUTER)[3..10], &[1, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60]);
         let mut missed = [0u8; 20];
         missed[4] = 7;

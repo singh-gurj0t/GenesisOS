@@ -97,6 +97,20 @@ pub fn percent(info: &Info, status: &Status) -> Option<u8> {
     Some((remaining * 100 + full / 2).checked_div(full)?.min(100) as u8)
 }
 
+/// The size of a battery's current as its embedded controller holds it (in
+/// mA, a 16-bit two's-complement number, negative while discharging), or
+/// `None` if it reads as unknown (0xFFFF). Some firmware reports a rate in
+/// `_BST` only when a switch is on that nothing turns on (HP's: its
+/// `UPBS` gives the rate only `If (BRTM == 1)`, from `MCUR` through
+/// `ATOW`); this is what that branch reads, so the OS can do it itself.
+pub fn current_size(raw: u64) -> Option<u64> {
+    let raw = raw & 0xFFFF;
+    if raw == 0xFFFF {
+        return None;
+    }
+    Some(if raw & 0x8000 != 0 { (!raw).wrapping_add(1) & 0xFFFF } else { raw })
+}
+
 /// Minutes until empty (discharging) or full (charging), if the rate is
 /// known.
 pub fn minutes_left(info: &Info, status: &Status) -> Option<u64> {
@@ -168,5 +182,19 @@ mod tests {
         let info = Info { full_capacity: Some(400), ..Info::default() };
         assert_eq!(percent(&info, &status), Some(25));
         assert_eq!(minutes_left(&info, &status), None);
+    }
+
+    #[test]
+    fn current_as_the_controller_holds_it() {
+        // Discharging at 1.5 A: negative, in two's complement.
+        assert_eq!(current_size(0xFA24), Some(1500));
+        // Charging at 2 A.
+        assert_eq!(current_size(2000), Some(2000));
+        assert_eq!(current_size(0), Some(0));
+        // Unknown.
+        assert_eq!(current_size(0xFFFF), None);
+        // Only the low 16 bits count (as the firmware's own code masks).
+        assert_eq!(current_size(0x1_FA24), Some(1500));
+        assert_eq!(current_size(0x8000), Some(0x8000));
     }
 }

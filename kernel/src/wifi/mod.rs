@@ -317,6 +317,11 @@ fn run(_: usize) {
     keep(&log);
     set_state(State::On);
     let mut joined: Option<card::Joined> = None;
+    // When the network was joined, and how many of the traffic summaries
+    // (see `TRAFFIC_CHECKS`) the report has had, and where its line is.
+    let mut joined_at = 0;
+    let mut checks_done = 0;
+    let mut traffic_line: Option<usize> = None;
     loop {
         let mut request = REQUESTS.lock().pop_front();
         if let Some(Request::JoinSaved(network)) = request {
@@ -365,6 +370,9 @@ fn run(_: usize) {
                         tell("Wi-Fi", format!("Joined {name}"));
                         set_state(State::Joined(name));
                         joined = Some(now);
+                        joined_at = now_ms();
+                        checks_done = 0;
+                        traffic_line = None;
                     }
                     Err(why) => {
                         *LAST_FAILURE.lock() = Some(format!("Couldn't join {name}: {why}"));
@@ -395,6 +403,25 @@ fn run(_: usize) {
             }
             Some(Request::JoinSaved(_)) | None => {}
         }
+        // A few times soon after joining: how the traffic's going, in the
+        // hardware report (saved to the stick), so a network that gives no
+        // address says why.
+        if let Some(now) = joined.as_ref()
+            && checks_done < TRAFFIC_CHECKS.len()
+            && now_ms() >= joined_at + TRAFFIC_CHECKS[checks_done]
+        {
+            checks_done += 1;
+            let address = if crate::net::with(|net| net.ip() != [0; 4]).unwrap_or(false) { "an address" } else { "no address yet" };
+            let line = format!("{} After {} s: {address}.", running.traffic_line(now), TRAFFIC_CHECKS[checks_done - 1] / 1000);
+            match traffic_line {
+                Some(at) if at < log.len() => log[at] = line,
+                _ => {
+                    traffic_line = Some(log.len());
+                    log.push(line);
+                }
+            }
+            keep(&log);
+        }
         // In a network: frames both ways, every millisecond or so.
         if let Some(now) = joined.as_mut() {
             if let Some(why) = running.service(now) {
@@ -424,6 +451,13 @@ fn run(_: usize) {
         }
         crate::scheduler::sleep(if joined.is_some() { 1 } else { 20 });
     }
+}
+
+/// When, after joining, the hardware report gets the traffic so far (ms).
+const TRAFFIC_CHECKS: [u64; 5] = [5_000, 15_000, 30_000, 60_000, 120_000];
+
+fn now_ms() -> u64 {
+    crate::interrupts::ticks() * 1000 / crate::interrupts::TIMER_HZ
 }
 
 /// Zeroes a password before it's let go.
@@ -472,15 +506,15 @@ fn read_firmware(prefix: &str) -> Option<(String, Vec<u8>)> {
 }
 
 /// Looks at the Wi-Fi cards among `devices`. Returns a line for the boot
-/// log, if there's one.
-pub fn init(devices: &[pci::Device]) -> Option<String> {
+/// log, if there's one, and whether Genesis can drive the card.
+pub fn init(devices: &[pci::Device]) -> Option<(String, bool)> {
     let mut report = Vec::new();
     let mut summary = None;
     for device in devices.iter().filter(|d| (d.class, d.subclass) == (0x02, 0x80)) {
         let place = format!("{:02x}:{:02x}.{}", device.bus, device.slot, device.function);
         let Some(name) = chip::name(device.device).filter(|_| device.vendor == 0x8086) else {
             report.push(format!("{place} ({:04x}:{:04x}): a Wi-Fi card Genesis doesn't know", device.vendor, device.device));
-            summary = summary.or(Some(String::from("a Wi-Fi card Genesis doesn't know; no driver for it yet")));
+            summary = summary.or(Some((String::from("a Wi-Fi card Genesis doesn't know; no driver for it yet"), false)));
             continue;
         };
         let subsystem = (device.read(0x2C) >> 16) as u16;
@@ -501,7 +535,11 @@ pub fn init(devices: &[pci::Device]) -> Option<String> {
             }
             None => report.push(String::from("Its registers couldn't be read (it has no address for them, or didn't answer)")),
         }
-        summary = Some(format!("{name}; no driver for it yet"));
+        // (Genesis drives it when it knows the chip's firmware.)
+        summary = Some(match CARD.lock().is_some() {
+            true => (format!("{name}; turn it on in Control Center's Wi-Fi tile"), true),
+            false => (format!("{name}; no driver for it yet"), false),
+        });
     }
     *REPORT.lock() = report;
     summary

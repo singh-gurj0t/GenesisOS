@@ -181,6 +181,19 @@ impl Interpreter {
         self.objects.contains_key(&normalize(path))
     }
 
+    /// `name` in `scope` or the nearest scope above it that has it (as
+    /// ACPI searches for a single name), if anywhere.
+    pub fn find_up(&self, scope: &str, name: &str) -> Option<String> {
+        let mut scope = normalize(scope);
+        loop {
+            let candidate = if scope == name::ROOT { alloc::format!("{scope}{name}") } else { alloc::format!("{scope}.{name}") };
+            if self.exists(&candidate) {
+                return Some(candidate);
+            }
+            scope = name::parent(&scope)?.into();
+        }
+    }
+
     /// Whether `path` is a device.
     pub fn is_device(&self, path: &str) -> bool {
         matches!(self.objects.get(&normalize(path)), Some(Object::Device))

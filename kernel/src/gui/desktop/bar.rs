@@ -145,7 +145,7 @@ impl Desktop {
         let clip = self.frame.clip_area();
         let (hover, start_open) = (self.hover, self.start.open);
         let name = self.bar_name();
-        let connected = net::with(|net| net.ip() != [0; 4]).unwrap_or(false);
+        let (connected, over_wifi) = net::with(|net| (net.ip() != [0; 4], net.through_wifi())).unwrap_or((false, false));
         let volume = volume_symbol(self.settings.volume);
         let battery = self.battery;
         let frame = &mut self.frame;
@@ -183,7 +183,8 @@ impl Desktop {
             }
             let icon_y = CAPSULE_TOP + (CAPSULE_HEIGHT - STATUS_ICON) / 2;
             let network_color = if connected { p.text } else { p.text_tertiary };
-            icons::symbol(frame, Symbol::Network, status.network.0 + 7, icon_y, STATUS_ICON, network_color);
+            let network_symbol = if over_wifi { Symbol::Wifi } else { Symbol::Network };
+            icons::symbol(frame, network_symbol, status.network.0 + 7, icon_y, STATUS_ICON, network_color);
             icons::symbol(frame, volume, status.volume.0 + 7, icon_y, STATUS_ICON, p.text);
             // A hairline between the icons and the date.
             frame.blend_rect(status.date.0 - 5, CAPSULE_TOP + 8, 1, CAPSULE_HEIGHT - 16, p.text, 60);

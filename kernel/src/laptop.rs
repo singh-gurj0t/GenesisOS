@@ -222,6 +222,8 @@ struct Laptop {
     info: Option<battery::Info>,
     adapters: Vec<String>,
     power_buttons: Vec<String>,
+    /// The embedded controller's device, if there's one.
+    ec: Option<String>,
 }
 
 impl Laptop {
@@ -231,6 +233,21 @@ impl Laptop {
 
     fn integer(&mut self, path: &str) -> Option<u64> {
         self.evaluate(path, &[]).ok()?.integer()
+    }
+
+    /// The battery's rate from its embedded controller's current (`MCUR`),
+    /// converted to milliwatts by the firmware's own `ATOW`, as HP's
+    /// `UPBS` does when its `BRTM` is on (see `battery::current_size`).
+    /// Only reads; `None` if this firmware has no such names.
+    fn rate_from_current(&mut self, battery: &str) -> Option<u64> {
+        let ec = self.ec.clone()?;
+        let mcur = format!("{ec}.MCUR");
+        if !self.aml.exists(&mcur) {
+            return None;
+        }
+        let atow = self.aml.find_up(battery, "ATOW").or_else(|| self.aml.find_up(&ec, "ATOW"))?;
+        let current = battery::current_size(self.integer(&mcur)?)?;
+        self.evaluate(&atow, &[Value::Integer(current)]).ok()?.integer()
     }
 
     fn read_info(&mut self) {
@@ -260,13 +277,18 @@ impl Laptop {
             if self.info.is_none() {
                 self.read_info();
             }
-            let status = match self.evaluate(&format!("{path}._BST"), &[]) {
+            let mut status = match self.evaluate(&format!("{path}._BST"), &[]) {
                 Ok(value) => battery::status(&value),
                 Err(e) => {
                     note(format!("{path}._BST: {e}"));
                     None
                 }
             };
+            // Some firmware keeps the rate to itself (HP's gives it only if
+            // a switch is on that nothing turns on): read it as it would.
+            if let Some(status) = status.as_mut().filter(|s| s.rate.is_none()) {
+                status.rate = self.rate_from_current(&path);
+            }
             let adapter = self.adapters.first().cloned();
             let on_charger = adapter.and_then(|a| self.integer(&format!("{a}._PSR")));
             match (&self.info, status) {
@@ -352,7 +374,7 @@ fn run(_: usize) {
         None => false,
     };
 
-    let mut laptop = Laptop { aml, machine, battery: None, info: None, adapters: Vec::new(), power_buttons: Vec::new() };
+    let mut laptop = Laptop { aml, machine, battery: None, info: None, adapters: Vec::new(), power_buttons: Vec::new(), ec: None };
 
     // The embedded controller: its ports (from _CRS), then _REG says the
     // AML may use it.
@@ -367,6 +389,7 @@ fn run(_: usize) {
             _ => (0x62, 0x66),
         };
         ec::start(data, command);
+        laptop.ec = Some(path.clone());
         note(format!("Embedded controller {path}, ports {data:#x} and {command:#x}"));
         let reg = format!("{path}._REG");
         if laptop.aml.exists(&reg)
