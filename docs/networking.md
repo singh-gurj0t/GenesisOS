@@ -1,0 +1,98 @@
+# Networking
+
+Genesis has its own TCP/IP and its own TLS, and gets online through a
+network cable, a phone's USB tethering, or (new, on Intel's AX211) Wi-Fi.
+[Limits](limits.md#networking-and-tls) says what's basic about it so far,
+and [the firewall](security.md#the-firewall) what it lets in.
+
+## Getting online
+
+Genesis gets an address from the network by itself (DHCP). In the
+terminal, `net` shows the connection, `ping 10.0.2.2` checks the router
+answers, `dns example.com` looks a name up, and `fetch https://example.com`
+downloads a web page. `fetch https://example.com/cat.jpg cat.jpg` saves
+what it downloads.
+
+The network cards it has drivers for are Intel's e1000 (the one QEMU's
+virtual PC has, behind QEMU's built-in router: see [Building and
+running](building-and-running.md#qemu-the-pretend-pc)) and Realtek's
+RTL8111/8168 (the wired network in many laptops). The TCP/IP itself is in
+the kernel's `net/` ([Inside the kernel](architecture.md#inside-the-kernel)).
+
+## HTTPS
+
+HTTPS is Genesis's own TLS: 1.3, or 1.2 for sites that haven't moved on
+(`fetch` says which). It checks the site's certificates up to a trusted
+root, so a site that isn't who it says is refused.
+
+It's in `tls/`: TLS 1.3 and 1.2 and their cryptography, all our own: SHA-2,
+HMAC, HKDF and the TLS 1.2 PRF, PBKDF2 (for Genesis's passwords, with the
+processor's SHA instructions where it has them), AES-GCM,
+ChaCha20-Poly1305, key exchange on X25519, P-256 and P-384, RSA and ECDSA
+(P-256, P-384) signature checks, X.509 certificates and chains, and the
+trusted roots (`tls/roots`, exported by `tools/export-roots.ps1`).
+[Testing](testing.md#tests-on-the-build-machine) says how it's checked.
+
+## Phone tethering
+
+To get online without a cable, Genesis can use a phone's connection (its
+Wi-Fi or mobile data), through the phone's USB tethering. Plug the phone in with a USB cable, and turn on **USB tethering** (Android:
+*Settings → Network & internet → Hotspot & tethering → USB tethering*).
+Genesis finds it within a second or two, says *"Phone sharing its
+connection (USB, RNDIS) connected"*, and gets an address from it; `net`
+then says *Link: through the phone's Wi-Fi or mobile data*. Android phones
+speak RNDIS; phones and USB network adapters that speak CDC Ethernet work
+too. With a network cable in as well, the cable is used and the phone kept
+in reserve: unplug the cable and Genesis switches to the phone by itself.
+(iPhones use a protocol of Apple's own, which Genesis doesn't speak yet.)
+
+`.\run.ps1 -Tether` tries this in QEMU: no network card, online through a
+USB network device instead.
+
+## Wi-Fi
+
+### The Wi-Fi panel
+
+On PCs with an AX211, Control Center's network tile is Wi-Fi: it turns
+Wi-Fi on and opens the Wi-Fi panel: a switch, the network Wi-Fi is in, and
+the networks around (strongest first, each with its signal and a lock if it
+has a password), and Scan. Click one and it opens in place: what it is, the
+password (8 to 63 characters, shown as dots and wiped from memory once
+used) and Connect; the network Wi-Fi is in opens to Disconnect. Joining
+says how it went in the island. Networks joined are remembered (**Saved**):
+their passwords go in Genesis's keychain, sealed with a key made from your
+password, and after a scan Wi-Fi joins the strongest one it knows by
+itself. At sign-in it turns itself on to do that, unless you last turned it
+off. A saved network opens to Connect (no password) and **Forget**.
+
+### The `wifi` command
+
+`wifi` says which Wi-Fi card the PC has, which firmware file it would run,
+whether that's on the boot drive, and what it and its radio settings hold.
+On an AX211, `wifi start` (or a click on Control Center's Wi-Fi tile)
+starts the card with its firmware and radio settings, sets the firmware up
+as a station, scans the 2.4 and 5 GHz channels, lists the networks it heard
+(name, channel, security, signal), writes down each step (in the hardware
+report too), and stops the card again. [Genesis on a real
+PC](real-hardware.md#trying-wifi-start) has more on trying it.
+
+### How it's built
+
+- **`wifi/`** is Wi-Fi's hardware-free half: which Intel Wi-Fi card a PC
+  has (from its PCI ID and its own registers), which firmware file that
+  chip runs, reading such a file and its radio settings (`.pnvm`), the
+  memory layouts for starting an AX210-family card, commands to its
+  firmware and what it sends back (`transport`), setting it up and scanning
+  (`setup`, `scan`), sending frames (`tx`), joining a network and what the
+  firmware is told along the way (`join`, `station`), 802.11 frames
+  (`ieee80211`), and WPA2-Personal: SHA-1, the passphrase into keys, AES
+  key wrap and the 4-way handshake (`sha1`, `wpa`).
+- **The kernel's `wifi/`** runs the card on a thread of its own (see
+  [Inside the kernel](architecture.md#inside-the-kernel)).
+- **`firmware/`** is for Intel's Wi-Fi firmware for the AX211, from
+  linux-firmware ([`firmware/README.md`](../firmware/README.md) says where
+  from, its hashes and its licence). The build copies it to
+  `genesis\firmware`.
+
+The passwords for saved networks are kept by the kernel's keychain
+(`keychain.rs`); [Security](security.md) says how Genesis keeps secrets.
