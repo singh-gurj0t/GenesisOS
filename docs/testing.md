@@ -104,6 +104,26 @@ ends there.
 [Smooth drawing](architecture.md#smooth-drawing) for what they show and the
 figures so far.
 
+## Measuring the drives' speed
+
+`diskbench /data 32` in the terminal writes a 32 MB file in a folder on a
+GENESIS drive (16 MB if no size is given, at most 256), reads it back,
+checks every byte, says how fast each went, and deletes it. In QEMU
+(release build, 16 MB, on drives formatted by Genesis, 4 KiB clusters):
+
+| Drive | Writing | Reading |
+|---|---|---|
+| USB stick, SuperSpeed (`-Usb`, plugged in through QEMU's monitor) | 134 MB/s | 883 MB/s |
+| USB stick behind QEMU's full speed hub | 129 MB/s | 763 MB/s |
+| NVMe (`-Nvme`) | 205 MB/s | 932 MB/s |
+| SATA (the 128 MB test disk) | 62 MB/s | 284 MB/s |
+
+Before USB drives and NVMe moved more than a page per command, and FAT
+wrote its table once per cluster, those were 8, 9 and 2 MB/s writing and
+42, 84 and 250 MB/s reading. QEMU doesn't hold a drive to its real speed,
+so these show the overhead left, not what a real stick does: run
+`diskbench` on the laptop for that.
+
 ## Test data and where it comes from
 
 In the repository:

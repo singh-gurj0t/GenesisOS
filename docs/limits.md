@@ -23,9 +23,13 @@ picture.
 - **USB hubs are only tested in QEMU**, whose hub is a full speed one.
   High speed (USB 2) and SuperSpeed (USB 3) hubs follow the specification
   but haven't met real hardware yet.
-- **USB drives are read 4 KiB at a time**, with the controller polled, so
-  big copies are slow. Drives with 4 KiB sectors, and USB card readers with
-  several slots, aren't supported yet.
+- **USB drives take one command at a time**, each up to 120 KiB (as Linux
+  asks of USB 2 drives) or 256 KiB at SuperSpeed, with the controller
+  polled rather than interrupting, so nothing overlaps. In QEMU a stick
+  reads at hundreds of MB/s and writes at over 100 MB/s; real sticks are
+  slower, and untested at these sizes. Drives are spoken to the older way
+  (bulk-only transport), not USB Attached SCSI. Drives with 4 KiB sectors,
+  and USB card readers with several slots, aren't supported yet.
 - **The battery and the firmware's keys are new**, and so far tried in
   QEMU (which has no battery: its tables load, and the power button
   works) and against the Victus's own tables on the build machine, not on
@@ -37,7 +41,8 @@ picture.
   Intel's DSP firmware) and no headphone-jack switching: speakers and
   headphones play together.
 - **The disk drivers wait by polling.** It holds the disk's lock for the
-  whole transfer instead of sleeping until the disk interrupts.
+  whole transfer instead of sleeping until the disk interrupts, and NVMe
+  has one command in flight at a time (each up to 256 KiB).
 - **Untested outside Genesis.** The FAT32 that Genesis writes hasn't been
   opened with another OS's tools yet.
 - **The mouse must be captured in QEMU.** The PS/2 mouse reports movement,

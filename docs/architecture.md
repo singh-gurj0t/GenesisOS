@@ -155,11 +155,11 @@ Inside `kernel/src/`:
 | `gui/client.rs` | Windows for apps: pixels shared with the app (resized with the window), and the events sent to it |
 | `pci.rs` | Finds devices on the PCI bus |
 | `ahci.rs` | SATA disk driver (AHCI): reads and writes sectors by DMA |
-| `nvme.rs` | NVMe SSD driver: admin and I/O queues, reading and writing a page at a time |
-| `usb.rs` | USB through xHCI: finding devices (and noticing them come and go), boot-protocol keyboards and mice, USB sticks and drives (SCSI over bulk-only transport), hubs (up to five deep), and phones sharing their connection (RNDIS and CDC Ethernet) |
+| `nvme.rs` | NVMe SSD driver: admin and I/O queues, reading and writing up to 256 KiB a command (through a list of pages; less if the drive says), one at a time |
+| `usb.rs` | USB through xHCI: finding devices (and noticing them come and go), boot-protocol keyboards and mice, USB sticks and drives (SCSI over bulk-only transport, up to 256 KiB a command), hubs (up to five deep), and phones sharing their connection (RNDIS and CDC Ethernet) |
 | `block.rs` | Block devices: disks and slices of them (partitions) |
 | `storage.rs` | The disks found, and their partitions (MBR and GPT) |
-| `fat.rs` | The FAT16/FAT32 filesystem: read, write, folders, long names, formatting |
+| `fat.rs` | The FAT16/FAT32 filesystem: read, write, folders, long names, formatting. Runs of neighbouring clusters are read and written in one go, and the FAT is written a sector at a time (each sector once per change), before what depends on it |
 | `fs.rs` | Mount points: `/boot` (read-only), `/data` (volumes labelled GENESIS), `/disk1`... (anything else, read-only) |
 | `accounts.rs` | The user's account: name, and a check value made from the password's salted PBKDF2 |
 | `vault.rs` | Encrypted files: the file key (sealed with a key from the password, opened at sign-in), sealing files as they're written and opening them as they're read, and sealing the files already there |
