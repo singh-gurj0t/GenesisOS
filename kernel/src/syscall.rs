@@ -19,7 +19,7 @@ use crate::gdt::{KERNEL_CODE, USER32_CODE};
 use crate::gui::client::{self, Event};
 use crate::gui::settings;
 use crate::process::Process;
-use crate::{accounts, audio, clipboard, console, cpu, files, fs, interrupts, keyboard, memory, rtc, scheduler, smp, usercopy};
+use crate::{accounts, audio, clipboard, console, cpu, files, fs, interrupts, keyboard, memory, rtc, scheduler, smp, time, usercopy};
 
 // System call numbers; they must match user/src/lib.rs.
 const EXIT: u64 = 0;
@@ -296,8 +296,8 @@ fn call(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {
         // value. 0 when woken by FUTEX_WAKE, 1 if the word held something
         // else, 2 when the time ran out (or the wait was interrupted).
         FUTEX_WAIT => {
-            let timeout = (a3 != u64::MAX).then_some(a3);
-            match scheduler::futex_wait(a1, a2 as u32, timeout) {
+            let until = (a3 != u64::MAX).then(|| time::tick_after(a3.saturating_mul(time::MILLISECOND)));
+            match scheduler::futex_wait(a1, a2 as u32, until) {
                 Ok(scheduler::FutexWait::Woken) => 0,
                 Ok(scheduler::FutexWait::Changed) => 1,
                 Ok(scheduler::FutexWait::TimedOut) => 2,

@@ -715,16 +715,19 @@ fn tagged_line(color: Color, tag: &str, message: fmt::Arguments) {
 /// When the kernel started, by the processor's cycle counter.
 static STARTED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// Milliseconds since the kernel started: by the cycle counter where the
-/// processor says how fast it counts (Intel's from 2015 on), else by the
-/// timer once it's running (0 before).
+/// Milliseconds since the kernel started: by the cycle counter, once it's
+/// known how fast that counts (see `time`) or where the processor says about
+/// how fast (Intel's from 2015 on), else by the timer once it's running (0
+/// before).
 fn since_start_ms() -> u64 {
-    let (max_leaf, ..) = crate::cpu::cpuid(0);
-    let mhz = if max_leaf >= 0x16 { (crate::cpu::cpuid(0x16).0 & 0xFFFF) as u64 } else { 0 };
-    if mhz > 0 {
-        return crate::cpu::cycles().saturating_sub(STARTED.load(Relaxed)) / mhz / 1000;
+    let says = || {
+        let base_mhz = if crate::cpu::cpuid(0).0 >= 0x16 { crate::cpu::cpuid(0x16).0 & 0xFFFF } else { 0 };
+        (base_mhz > 0).then_some(base_mhz as u64 * 1_000_000)
+    };
+    match crate::time::rate().or_else(says) {
+        Some(rate) => crate::cpu::cycles().saturating_sub(STARTED.load(Relaxed)) / (rate / 1000),
+        None => crate::interrupts::ticks() * 1000 / crate::interrupts::TIMER_HZ,
     }
-    crate::interrupts::ticks() * 1000 / crate::interrupts::TIMER_HZ
 }
 
 /// Prints a notice from the system in `color`, keeping it for the hardware

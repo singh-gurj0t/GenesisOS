@@ -62,6 +62,7 @@ mod smp;
 mod storage;
 mod sync;
 mod syscall;
+mod time;
 mod touchpad;
 mod usb;
 mod usercopy;
@@ -176,6 +177,12 @@ extern "sysv64" fn _start(raw: *const BootInfo) -> ! {
         madt.cpus.len(),
         madt.io_apics.len()
     ));
+    match time::init() {
+        Ok(time::Rate::Said(by)) => ok(format_args!("Time is counted by the processor's cycle counter: {}, as {by} says", mhz(time::rate()))),
+        Ok(time::Rate::Measured(by)) => ok(format_args!("Time is counted by the processor's cycle counter: {}, measured against {by}", mhz(time::rate()))),
+        Err(why) => console::warn(format_args!("Time is counted by the first core's timer, and may run slow: {why}")),
+    }
+    rtc::start();
     let apic = apic::init();
     ok(format_args!(
         "Interrupts now go through the APIC{}; legacy PIC switched off",
@@ -234,6 +241,9 @@ extern "sysv64" fn _start(raw: *const BootInfo) -> ! {
         };
         ok(format_args!("Idle cores but the first stop their tick and sleep {how}"));
     }
+    if let Some(apart) = time::apart() {
+        console::warn(format_args!("The cores' cycle counters don't agree (by up to {apart} ns): made up for, so time goes on evenly"));
+    }
     if started + 1 < madt.cpus.len() {
         console::warn(format_args!("{} CPU cores didn't start", madt.cpus.len() - 1 - started));
     }
@@ -287,6 +297,9 @@ extern "sysv64" fn _start(raw: *const BootInfo) -> ! {
     } else {
         console::warn(format_args!("Password hashing failed its self-test"));
     }
+    if let Some((rate, off)) = time::measure_again() {
+        ok(format_args!("The cycle counter's rate, measured again: {} ({off:+} millionths)", mhz(Some(rate))));
+    }
     ok(format_args!("Starting the desktop"));
     report::start();
 
@@ -295,6 +308,12 @@ extern "sysv64" fn _start(raw: *const BootInfo) -> ! {
     gui::splash::finish();
     gui::start();
     shell::run()
+}
+
+/// "2688.000 MHz".
+fn mhz(rate: Option<u64>) -> alloc::string::String {
+    let kilohertz = (rate.unwrap_or(0) + 500) / 1000;
+    alloc::format!("{}.{:03} MHz", kilohertz / 1000, kilohertz % 1000)
 }
 
 #[panic_handler]

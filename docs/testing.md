@@ -90,6 +90,24 @@ without failing reads as they were:
 cargo run --release --manifest-path tests/fat-space/Cargo.toml
 ```
 
+### `tests/clock`
+
+The clock: `tests/clock` takes the kernel's own `time.rs` and `rtc.rs` and
+puts them on a computer that's made up, whose timers take from 1 to 4,000
+microseconds to read, and which is held up now and then for up to 60 ms, as
+a virtual machine on a busy or a slow PC is. The rate found for the cycle
+counter must be within a hundredth at first, and measured again five
+seconds later, as close as the timer's readings allow; and the time and the
+date and time must be true, and never go back: also on four cores at once whose counters are
+up to 100 ms apart, while the rate is set anew all the time; after a sleep
+through which the counter stood still or began again; and with a clock chip
+a little fast or slow. Each case is run five times, with other luck (half a
+minute in all):
+
+```powershell
+cargo run --release --manifest-path tests/clock/Cargo.toml
+```
+
 ### `media/`
 
 Test clips cut into DASH-style segments (and rewritten as fragmented MP4)
@@ -152,8 +170,10 @@ against test vectors at every boot.
   to change, being written, mapped shared, with a file in it open) and what
   `rename` refuses, extended attributes (set on an open new file, listed,
   moved and gone with their file, a folder's, a link's), symbolic links,
-  the Linux folder, time, the
-  terminal, futexes, and processes (`fork` with its memory its own, `wait4`,
+  the Linux folder, time (that it never goes back, for four threads on
+  different cores telling each other the latest; that sleeps are as long as
+  asked, by the processor's cycle counter; that the time of day keeps up),
+  the terminal, futexes, and processes (`fork` with its memory its own, `wait4`,
   a pipe between two, `execve` of itself, signal handlers and blocking, a
   child ended by a signal, SIGCHLD, a wait cut short by a signal, process
   groups, `vfork`, `poll`, a timer's SIGALRM), `statfs` and `flock`,
@@ -186,6 +206,12 @@ against test vectors at every boot.
   repository, in `%LOCALAPPDATA%\genesis-os\linux`) can be served to
   QEMU and fetched onto the test disk (`fetch http://10.0.2.2:8077/busybox
   /data/busybox`).
+- The clock's error: `linuxtest clock 60` says the time, its own and by the
+  cycle counter, before and after 15 seconds doing nothing, 60 with a busy
+  thread on every core, and 30 with two on each, and how long sleeps of
+  10 ms took meanwhile; then what asking for the time costs. QEMU hides how
+  fast the counter goes, so the build machine's clock is what it's held
+  against: note when each line reaches `serial.log`.
 - Shared libraries: Alpine's mini root filesystem and Debian's `libc6`
   and `hello` packages (also kept outside the repository) are served the
   same way, the Debian ones repacked on the build machine as one tar of
@@ -356,9 +382,8 @@ against test vectors at every boot.
   the key: 301 of them for the 10.7 s between its down and up, where
   `repeat_info` makes it 306); Bounce shows "blowing →" while an arrow
   is held, and stops when a click moves focus away; Notes types as
-  before. The guest's clock runs slow in headless runs, and unevenly
-  (slowest when idle), so check counts against `trace keys`' times, not
-  real seconds.
+  before. (The guest's clock ran slow and unevenly in headless runs then,
+  so counts were checked against `trace keys`' times, not real seconds.)
 - Sound (Linux's, ALSA's): `linuxtest` checks the control device (the
   card, its one stream, none to record), a stream's version and name,
   the status page refused (ENXIO, so alsa-lib uses SYNC_PTR), parameters
@@ -430,8 +455,8 @@ against test vectors at every boot.
   back (at 512 MiB: 64 MiB cached, 28 MiB left after 390 MiB taken).
   `mem` and `grep Cached /proc/meminfo` say how big the cache is. Its
   figures (QEMU, `-Memory 2G`), taken by a watcher on the build machine
-  noting when each line reaches `serial.log` (the guest's clock runs
-  slow, so `time` in the guest says less): a new Wine prefix (`rm -rf
+  noting when each line reaches `serial.log` (the guest's clock ran
+  slow then, so `time` in the guest said less): a new Wine prefix (`rm -rf
   /data/.wine; time wine cmd /c echo hi`), `wine cmd` again, `wine
   notepad &` until its window's first picture (`wayland: shown PID WxH`
   on the serial port), `foot &` likewise, and Wine's memory from
@@ -461,8 +486,8 @@ against test vectors at every boot.
   Mono: the window works, the console stops for good at the garbage
   collector's busy threads ([the limits](limits.md) say why). Time them
   by the build machine's clock (have the script fetch an address from a
-  server there at each step, and log when): the guest's runs slow when
-  it's idle. With Mono, five runs of each, the build machine about half
+  server there at each step, and log when): the guest's ran slow when
+  it was idle, before it went by the cycle counter. With Mono, five runs of each, the build machine about half
   busy: the console 9.3 seconds in all (9.1 to 10.1), its first line
   after 4.1 (3.0 to 4.5), and 73 MiB; the window shown after 4.8 seconds
   (4.7 to 5.9) with Wine's desktop up already, 8.8 (8.0 to 13) without,
@@ -482,7 +507,7 @@ against test vectors at every boot.
   then each Windows one under Wine with one cube and 400 (Wine's
   desktop started first). Each says how many frames a second it drew,
   timed by the cycle counter at `CYCLE_MHZ` (QEMU hides the CPUID leaves
-  that give its rate, and the guest's clock runs slow); `gltest` and
+  that give its rate, and the guest's clock ran slow); `gltest` and
   `wgltest` also check a pixel is the cube's. The host's processor load
   goes into `host-load.csv`, as other sessions' builds and VMs skew the
   rates.

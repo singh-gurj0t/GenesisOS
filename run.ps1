@@ -223,7 +223,9 @@ try {
     # Platform when it's there, many times faster than emulating one; QEMU
     # falls back to emulating it if not.
     $accelerators = if ($Software) { @('-accel', 'tcg') } else { @('-accel', 'whpx,kernel-irqchip=off', '-accel', 'tcg') }
-    $cpu = if ($CpuFeatures) { "qemu64,-svm,$CpuFeatures" } else { 'qemu64,-svm' }
+    # (invtsc: its cycle counter is as steady as the PC's, which Genesis
+    # counts the time by. An emulated one isn't.)
+    $cpu = 'qemu64,-svm' + $(if ($Software) { '' } else { ',+invtsc' }) + $(if ($CpuFeatures) { ",$CpuFeatures" } else { '' })
     $qemuArgs = $accelerators + @(
         '-machine', 'q35', '-cpu', $cpu, '-m', $Memory, '-smp', "$Cpus", '-rtc', 'base=localtime',
         # Networking: an Intel e1000 card behind QEMU's built-in router

@@ -699,17 +699,29 @@ impl Controller {
         Some(event)
     }
 
-    /// Waits for an event that `wanted` accepts, keeping the others for later.
+    /// Waits a second for an event that `wanted` accepts, keeping the others
+    /// for later.
     fn wait_event(&mut self, wanted: impl Fn(&[u32; 4]) -> bool) -> Option<[u32; 4]> {
-        let until = interrupts::ticks() + interrupts::TIMER_HZ;
-        while interrupts::ticks() < until {
+        self.wait_event_for(1, wanted)
+    }
+
+    /// The same, for as many seconds: but no longer than one if something
+    /// is plugged in or pulled out meanwhile, which may be what's waited for.
+    fn wait_event_for(&mut self, seconds: u64, wanted: impl Fn(&[u32; 4]) -> bool) -> Option<[u32; 4]> {
+        let started = interrupts::ticks();
+        loop {
+            // (Looked at before the event, not after: this core may not have
+            // run for a while in between, in a virtual machine.)
+            let waited = interrupts::ticks() - started;
+            let changed = || self.deferred.iter().any(|event| (event[3] >> 10) & 0x3F == PORT_STATUS_CHANGE);
+            let out_of_time = waited >= seconds * interrupts::TIMER_HZ || waited >= interrupts::TIMER_HZ && changed();
             match self.next_event() {
                 Some(event) if wanted(&event) => return Some(event),
                 Some(event) => self.deferred.push(event),
+                None if out_of_time => return None,
                 None => core::hint::spin_loop(),
             }
         }
-        None
     }
 
     /// Runs a command; returns the completion event if it succeeded.
@@ -1626,14 +1638,14 @@ impl Controller {
     }
 
     /// One bulk transfer for drive `index`: `length` bytes at `buffer`, in
-    /// or out. Returns how many bytes moved.
+    /// or out, within so many seconds. Returns how many bytes moved.
     ///
     /// A TRB's buffer may not cross a 64 KiB boundary, so a long transfer
     /// is a chain of TRBs, each up to the next boundary, each saying how
     /// many packets are left after it (TD Size). The last asks for an
     /// event when it's done; every one for an event if a short packet
     /// ends the transfer there.
-    fn bulk(&mut self, index: usize, inward: bool, buffer: u64, length: u32) -> Option<u32> {
+    fn bulk(&mut self, index: usize, inward: bool, buffer: u64, length: u32, seconds: u64) -> Option<u32> {
         const MOST: usize = 8;
         let drive = &mut self.drives[index];
         let (slot, endpoint) = (drive.slot, if inward { drive.in_endpoint } else { drive.out_endpoint });
@@ -1659,7 +1671,7 @@ impl Controller {
         }
         let pieces = &pieces[..count];
         write32(self.doorbells + slot as u64 * 4, endpoint as u32);
-        let event = self.wait_event(|e| {
+        let event = self.wait_event_for(seconds, |e| {
             (e[3] >> 10) & 0x3F == TRANSFER_EVENT && (e[3] >> 24) as u8 == slot && pieces.iter().any(|p| p.0 == (e[0] as u64 | (e[1] as u64) << 32))
         })?;
         let address = event[0] as u64 | (event[1] as u64) << 32;
@@ -1675,6 +1687,10 @@ impl Controller {
     /// A SCSI command for drive `index`, wrapped for bulk-only transport,
     /// with `length` bytes of data in (or out of) the drive's data page.
     fn scsi(&mut self, index: usize, command: &[u8], inward: bool, length: u32) -> Option<()> {
+        // (Reading, writing, or writing out its cache may take a drive many
+        // seconds, now and then: Linux waits as long.)
+        let sectors = matches!(command.first(), Some(0x28 | 0x2A));
+        let seconds = if sectors || command.first() == Some(&0x35) { 30 } else { 1 };
         let drive = &mut self.drives[index];
         drive.tag = drive.tag.wrapping_add(1);
         let (tag, wrappers, data) = (drive.tag, drive.wrappers, drive.data);
@@ -1686,16 +1702,15 @@ impl Controller {
         wrapper[14] = command.len() as u8;
         wrapper[15..15 + command.len()].copy_from_slice(command);
         unsafe { core::ptr::copy_nonoverlapping(wrapper.as_ptr(), memory::phys_to_virt(wrappers) as *mut u8, 31) };
-        self.bulk(index, false, wrappers, 31)?;
+        self.bulk(index, false, wrappers, 31, seconds)?;
         if length > 0 {
-            self.bulk(index, inward, data, length)?;
+            self.bulk(index, inward, data, length, seconds)?;
         }
         // The status: "USBS", the same tag, and 0 for done. Reading and
         // writing sectors must also have moved everything (nothing left
         // over), or old data would pass for what was asked.
-        self.bulk(index, true, wrappers + 64, 13)?;
+        self.bulk(index, true, wrappers + 64, 13, seconds)?;
         let status = unsafe { core::slice::from_raw_parts(memory::phys_to_virt(wrappers + 64) as *const u8, 13) };
-        let sectors = matches!(command.first(), Some(0x28 | 0x2A));
         let complete = !sectors || status[8..12] == [0; 4];
         (status[0..4] == *b"USBS" && status[4..8] == tag.to_le_bytes() && status[12] == 0 && complete).then_some(())
     }

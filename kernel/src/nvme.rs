@@ -87,6 +87,10 @@ fn write64(address: u64, value: u64) {
     unsafe { (address as *mut u64).write_volatile(value) }
 }
 
+/// How long a command may take: a drive writing out its cache may need
+/// seconds (Linux waits as long).
+const COMMAND_MS: u64 = 30_000;
+
 fn wait(ms: u64, done: impl Fn() -> bool) -> bool {
     let until = interrupts::ticks() + ms * interrupts::TIMER_HZ / 1000 + 1;
     while interrupts::ticks() < until {
@@ -136,7 +140,7 @@ impl Controller {
 
         let entry = memory::phys_to_virt(queue.completions) + queue.head as u64 * 16;
         let phase = queue.phase;
-        if !wait(5000, || (read32(entry + 12) >> 16) & 1 == phase as u32) {
+        if !wait(COMMAND_MS, || (read32(entry + 12) >> 16) & 1 == phase as u32) {
             return Err("the NVMe drive didn't answer");
         }
         let (result, status) = (read32(entry), read32(entry + 12) >> 17);

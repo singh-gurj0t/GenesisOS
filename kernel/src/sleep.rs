@@ -17,7 +17,8 @@
 //!
 //! What Genesis can't do yet keeps the platform from its deepest states:
 //! there's no graphics driver to put the display engine into its own
-//! low-power states, and the first core keeps its timer ticking. So the
+//! low-power states, and the first core keeps its timer ticking (its
+//! threads run on, so all of Genesis's time goes on: see `time::woke`). So the
 //! log says how much of the sleep the processor package spent in its
 //! deepest idle (PC10) and the platform in S0ix, from the counters the
 //! firmware's LPIT names.

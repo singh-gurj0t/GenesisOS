@@ -17,7 +17,7 @@ use super::{EAGAIN, EBADF, EFAULT, EINTR, EINVAL, EPIPE, ERESTART, Errno, get, p
 use crate::files::{OpenFile, Shared};
 use crate::process::Process;
 use crate::scheduler::{self, ThreadId};
-use crate::interrupts;
+use crate::{interrupts, time};
 
 /// How much a pipe holds before a writer waits.
 const SIZE: usize = 64 * 1024;
@@ -337,9 +337,10 @@ pub(super) fn watch(file: &Shared, waiting: &mut Waiting) -> bool {
     false
 }
 
-/// The tick a wait of `ms` milliseconds (if given) ends at.
-pub fn deadline(ms: Option<u64>) -> Option<u64> {
-    ms.map(|ms| interrupts::ticks().saturating_add(ms.saturating_mul(interrupts::TIMER_HZ).div_ceil(1000)))
+/// The tick a wait of so many nanoseconds (if given) ends at: not before
+/// they've passed.
+pub fn deadline(wait: Option<u64>) -> Option<u64> {
+    wait.map(time::tick_after)
 }
 
 /// Waits until `check` finds something ready (returning how many), the
@@ -388,12 +389,12 @@ const POLLRDNORM: u16 = 0x40;
 const POLLWRNORM: u16 = 0x100;
 
 /// `poll`: waits for any of `count` descriptors (Linux's `pollfd`s at
-/// `address`) to be ready as each asks, for up to `ms` milliseconds.
-pub fn poll(process: &Process, slot: usize, address: u64, count: u64, ms: Option<u64>) -> Result<u64, Errno> {
+/// `address`) to be ready as each asks, for up to `wait` nanoseconds.
+pub fn poll(process: &Process, slot: usize, address: u64, count: u64, wait: Option<u64>) -> Result<u64, Errno> {
     if count > crate::files::MAX_OPEN as u64 * 4 {
         return Err(EINVAL);
     }
-    let until = deadline(ms);
+    let until = deadline(wait);
     wait_for(slot, until, |mut waiting| {
         let watching = waiting.is_some();
         let mut ready = 0;
@@ -433,9 +434,9 @@ pub fn poll(process: &Process, slot: usize, address: u64, count: u64, ms: Option
 
 /// `select`: waits for any of the descriptors below `count` in the sets at
 /// `read`, `write` and `except` (bits in 64-bit words; any may be absent)
-/// to be ready, for up to `ms` milliseconds, then leaves just the ready
+/// to be ready, for up to `wait` nanoseconds, then leaves just the ready
 /// ones in the sets.
-pub fn select(process: &Process, slot: usize, count: u64, read: u64, write: u64, except: u64, ms: Option<u64>) -> Result<u64, Errno> {
+pub fn select(process: &Process, slot: usize, count: u64, read: u64, write: u64, except: u64, wait: Option<u64>) -> Result<u64, Errno> {
     if count > 1024 {
         return Err(EINVAL);
     }
@@ -454,7 +455,7 @@ pub fn select(process: &Process, slot: usize, count: u64, read: u64, write: u64,
             return Err(EBADF);
         }
     }
-    let until = deadline(ms);
+    let until = deadline(wait);
     let mut found = (alloc::vec![0u64; words], alloc::vec![0u64; words]);
     let ready = wait_for(slot, until, |mut waiting| {
         let mut ready = 0;

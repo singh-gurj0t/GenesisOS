@@ -23,6 +23,7 @@ use crate::sync::Mutex;
 use super::processes::{self, Target};
 use super::signals::{self, SIGINT, SIGQUIT, SIGTSTP, SIGWINCH};
 use super::{EAGAIN, EINVAL, ENOTTY, EPERM, ERESTART, Errno, get, put};
+use crate::time::MILLISECOND;
 use crate::{console, interrupts, keyboard, scheduler};
 
 // Linux's terminal settings (`struct termios`): its flags, and which
@@ -385,7 +386,7 @@ pub fn read(buffer: &mut [u8], nonblocking: bool, slot: usize) -> Result<usize, 
             if time == 0 {
                 return Ok(0);
             }
-            let deadline = *until.get_or_insert_with(|| super::pipes::deadline(Some(time as u64 * 100)).unwrap_or(0));
+            let deadline = *until.get_or_insert_with(|| super::pipes::deadline(Some(time as u64 * 100 * MILLISECOND)).unwrap_or(0));
             if deadline <= interrupts::ticks() {
                 return Ok(0);
             }

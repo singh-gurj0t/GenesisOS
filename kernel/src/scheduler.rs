@@ -1237,15 +1237,12 @@ pub enum FutexWait {
 
 /// Waits while the 32-bit word at `address` in the current program's
 /// memory holds `expected`, until `futex_wake` for that address wakes it,
-/// `timeout` milliseconds pass (if given), or the program is ended. The
+/// it's the tick `until` (if given), or the program is ended. The
 /// word is checked, and the wait begins, under the scheduler's lock, which
 /// `futex_wake` takes too, so a wake can't slip in between and be lost.
 /// The word is read through the direct map (`read_word`), so another
 /// thread unmapping it meanwhile can't fault the kernel.
-pub fn futex_wait(address: u64, expected: u32, timeout: Option<u64>) -> Result<FutexWait, &'static str> {
-    let until = timeout.map(|ms| {
-        interrupts::ticks().saturating_add(ms.saturating_mul(interrupts::TIMER_HZ).div_ceil(1000))
-    });
+pub fn futex_wait(address: u64, expected: u32, until: Option<u64>) -> Result<FutexWait, &'static str> {
     let early = cpu::without_interrupts(|| {
         let switch = {
             let mut scheduler = SCHEDULER.lock();
@@ -1455,8 +1452,8 @@ fn idle_loop(_: usize) {
     let cpu = smp::current();
     loop {
         hand_over_detached();
-        // The first core keeps ticking: it keeps the time and wakes
-        // sleeping threads (and other cores, for work it can't take).
+        // The first core keeps ticking: it wakes sleeping threads (and
+        // other cores, for work it can't take).
         if cpu.index == 0 {
             cpu::enable_interrupts_and_wait();
             continue;

@@ -11,7 +11,7 @@ use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::cpu::{self, DescriptorTablePointer};
-use crate::{apic, console, gdt, keyboard, memory, scheduler, smp};
+use crate::{apic, console, gdt, keyboard, memory, scheduler, smp, time};
 
 /// A thousand ticks a second: sleeps and the desktop's frames can be timed
 /// to the millisecond, fast enough for a 144 Hz display.
@@ -82,8 +82,15 @@ pub fn stop_other_cores() {
 }
 static BREAKPOINTS: AtomicU64 = AtomicU64::new(0);
 
-/// Timer ticks since interrupts were turned on (`TIMER_HZ` per second).
+/// The time since startup in ticks, `TIMER_HZ` a second: by the cycle
+/// counter, whether or not a core took its timer's interrupts (see `time`).
 pub fn ticks() -> u64 {
+    if time::is_steady() { time::nanoseconds() / (time::SECOND / TIMER_HZ) } else { interrupts_counted() }
+}
+
+/// How many timer interrupts the first core has taken: the time, where the
+/// cycle counter can't tell it.
+pub fn interrupts_counted() -> u64 {
     TICKS.load(Ordering::Relaxed)
 }
 
@@ -238,11 +245,11 @@ extern "sysv64" fn dispatch(frame: &mut InterruptFrame) {
         }
         0..32 => exception(frame),
         TIMER => {
-            // Every core has a timer; only the first one keeps the time.
+            // Every core has a timer; only the first one's are counted.
             if smp::current().index == 0 {
                 TICKS.fetch_add(1, Ordering::Relaxed);
             }
-            let now = TICKS.load(Ordering::Relaxed);
+            let now = ticks();
             apic::end_of_interrupt();
             if smp::current().index == 0 {
                 crate::linux::ring_alarms(now);

@@ -70,6 +70,7 @@ use crate::scheduler::ThreadId;
 use crate::sync::Mutex;
 use crate::syscall::{Registers, check_user_memory};
 use crate::memory as ram;
+use crate::time::{self, MILLISECOND, SECOND};
 use crate::{console, cpu, fs, interrupts, random, rtc, scheduler, usercopy};
 
 use signals::Outcome;
@@ -980,21 +981,21 @@ fn answer(process: &Arc<Process>, state: &State, number: u64, [a1, a2, a3, a4, a
         nr::EPOLL_CREATE => events::create(process, 0),
         nr::EPOLL_CREATE1 => events::create(process, a1),
         nr::EPOLL_CTL => events::control(process, a1, a2, a3, a4),
-        nr::EPOLL_WAIT => events::wait(process, state.slot, a1, a2, a3, (a4 as i32 >= 0).then_some(a4 as i32 as u64)),
+        nr::EPOLL_WAIT => events::wait(process, state.slot, a1, a2, a3, milliseconds(a4)),
         // (With the signals blocked while it waits, if it says: a program
         // keeps SIGCHLD blocked but while it waits, say.)
         nr::EPOLL_PWAIT => {
             if a5 != 0 {
                 signals::suspend_mask(state, a5)?;
             }
-            events::wait(process, state.slot, a1, a2, a3, (a4 as i32 >= 0).then_some(a4 as i32 as u64))
+            events::wait(process, state.slot, a1, a2, a3, milliseconds(a4))
         }
         nr::EPOLL_PWAIT2 => {
-            let ms = if a4 == 0 { None } else { get::<[u64; 2]>(a4).map(|[s, n]| Some(s.saturating_mul(1000).saturating_add(n.div_ceil(1_000_000))))? };
+            let wait = if a4 == 0 { None } else { Some(nanoseconds_of(get(a4)?)) };
             if a5 != 0 {
                 signals::suspend_mask(state, a5)?;
             }
-            events::wait(process, state.slot, a1, a2, a3, ms)
+            events::wait(process, state.slot, a1, a2, a3, wait)
         }
         nr::EVENTFD => events::eventfd(process, a1, 0),
         nr::EVENTFD2 => events::eventfd(process, a1, a2),
@@ -1280,9 +1281,9 @@ fn answer(process: &Arc<Process>, state: &State, number: u64, [a1, a2, a3, a4, a
         nr::PAUSE => wait_for_signal(state),
         nr::ALARM => {
             let ticks = a1.saturating_mul(interrupts::TIMER_HZ);
-            let at = if ticks == 0 { 0 } else { interrupts::ticks() + ticks };
+            let at = if ticks == 0 { 0 } else { interrupts::ticks().saturating_add(ticks) + 1 };
             let (old, _) = processes::set_alarm(state.slot, at, 0);
-            Ok(old.saturating_sub(interrupts::ticks()).div_ceil(interrupts::TIMER_HZ))
+            Ok(old.saturating_sub(interrupts::ticks() + 1).div_ceil(interrupts::TIMER_HZ))
         }
         nr::GETITIMER => timer(state, a1, 0, a2),
         nr::SETITIMER => timer(state, a1, a2, a3),
@@ -1348,7 +1349,7 @@ fn answer(process: &Arc<Process>, state: &State, number: u64, [a1, a2, a3, a4, a
         nr::MEMBARRIER => membarrier(a1),
 
         nr::TIME => {
-            let now = realtime().0;
+            let now = realtime();
             if a1 != 0 {
                 put(a1, &now)?;
             }
@@ -1356,57 +1357,62 @@ fn answer(process: &Arc<Process>, state: &State, number: u64, [a1, a2, a3, a4, a
         }
         nr::GETTIMEOFDAY => {
             if a1 != 0 {
-                let (seconds, nanos) = realtime();
-                put(a1, &[seconds, nanos / 1000])?;
+                let now = rtc::nanoseconds();
+                put(a1, &[now / SECOND, now % SECOND / 1000])?;
             }
             Ok(0)
         }
         nr::CLOCK_GETTIME => {
-            let (seconds, nanos) = clock(a1)?;
-            put(a2, &[seconds, nanos]).map(|()| 0)
+            let now = clock(a1)?;
+            put(a2, &[now / SECOND, now % SECOND]).map(|()| 0)
         }
         nr::CLOCK_GETRES => {
+            clock(a1)?;
             if a2 != 0 {
-                put(a2, &[0u64, 1_000_000])?;
+                put(a2, &[0, if time::is_steady() { 1 } else { MILLISECOND }])?;
             }
             Ok(0)
         }
         nr::NANOSLEEP => {
-            let [seconds, nanos]: [u64; 2] = get(a1)?;
-            sleep(state, seconds.saturating_mul(1000).saturating_add(nanos.div_ceil(1_000_000)), a2)
+            let wait: [u64; 2] = get(a1)?;
+            if wait[1] >= SECOND {
+                return Err(EINVAL);
+            }
+            sleep(state, nanoseconds_of(wait), a2)
         }
         nr::CLOCK_NANOSLEEP => {
-            let [seconds, nanos]: [u64; 2] = get(a3)?;
-            let mut ms = seconds.saturating_mul(1000).saturating_add(nanos.div_ceil(1_000_000));
-            // TIMER_ABSTIME: until then, by that clock.
-            if a2 & 1 != 0 {
-                let (now_s, now_n) = clock(a1)?;
-                ms = ms.saturating_sub(now_s * 1000 + now_n / 1_000_000);
+            let wait: [u64; 2] = get(a3)?;
+            if wait[1] >= SECOND {
+                return Err(EINVAL);
             }
-            sleep(state, ms, if a2 & 1 != 0 { 0 } else { a4 })
+            // TIMER_ABSTIME: until then, by that clock.
+            match a2 & 1 {
+                0 => sleep(state, nanoseconds_of(wait), a4),
+                _ => sleep(state, nanoseconds_of(wait).saturating_sub(clock(a1)?), 0),
+            }
         }
-        nr::POLL => pipes::poll(process, state.slot, a1, a2, (a3 as i32 >= 0).then_some(a3 as i32 as u64)),
+        nr::POLL => pipes::poll(process, state.slot, a1, a2, milliseconds(a3)),
         nr::PPOLL => {
-            let ms = if a3 == 0 { None } else { get::<[u64; 2]>(a3).map(|[s, n]| Some(s.saturating_mul(1000).saturating_add(n.div_ceil(1_000_000))))? };
+            let wait = if a3 == 0 { None } else { Some(nanoseconds_of(get(a3)?)) };
             // The signals blocked while it waits, if it says.
             if a4 != 0 {
                 signals::suspend_mask(state, a4)?;
             }
-            pipes::poll(process, state.slot, a1, a2, ms)
+            pipes::poll(process, state.slot, a1, a2, wait)
         }
         nr::SELECT => {
-            let ms = if a5 == 0 { None } else { get::<[u64; 2]>(a5).map(|[s, us]| Some(s.saturating_mul(1000).saturating_add(us.div_ceil(1000))))? };
-            pipes::select(process, state.slot, a1, a2, a3, a4, ms)
+            let wait = if a5 == 0 { None } else { get::<[u64; 2]>(a5).map(|[s, us]| Some(nanoseconds_of([s, us.saturating_mul(1000)])))? };
+            pipes::select(process, state.slot, a1, a2, a3, a4, wait)
         }
         nr::PSELECT6 => {
-            let ms = if a5 == 0 { None } else { get::<[u64; 2]>(a5).map(|[s, n]| Some(s.saturating_mul(1000).saturating_add(n.div_ceil(1_000_000))))? };
+            let wait = if a5 == 0 { None } else { Some(nanoseconds_of(get(a5)?)) };
             if a6 != 0 {
                 let [set, _]: [u64; 2] = get(a6)?;
                 if set != 0 {
                     signals::suspend_mask(state, set)?;
                 }
             }
-            pipes::select(process, state.slot, a1, a2, a3, a4, ms)
+            pipes::select(process, state.slot, a1, a2, a3, a4, wait)
         }
         nr::SOCKET => sockets::socket(process, a1, a2, a3),
         nr::SOCKETPAIR => sockets::socketpair(process, state.slot, a1, a2, a4),
@@ -2015,23 +2021,22 @@ fn pipe(process: &Process, address: u64, flags: u64) -> Result<u64, Errno> {
     Ok(0)
 }
 
-/// Sleeps `ms` milliseconds; a signal cuts it short (EINTR), the time
+/// Sleeps for `wait` nanoseconds; a signal cuts it short (EINTR), the time
 /// left put at `left` (if given).
-fn sleep(state: &State, ms: u64, left: u64) -> Result<u64, Errno> {
-    let until = pipes::deadline(Some(ms)).unwrap_or(0);
+fn sleep(state: &State, wait: u64, left: u64) -> Result<u64, Errno> {
+    let until = time::nanoseconds().saturating_add(wait);
     loop {
-        let now = interrupts::ticks();
+        let now = time::nanoseconds();
         if now >= until || scheduler::should_stop() {
             return Ok(0);
         }
         if signals::interrupted(state.slot) {
             if left != 0 {
-                let ms = (until - now) * 1000 / interrupts::TIMER_HZ;
-                put(left, &[ms / 1000, ms % 1000 * 1_000_000])?;
+                put(left, &[(until - now) / SECOND, (until - now) % SECOND])?;
             }
             return Err(EINTR);
         }
-        scheduler::block_for(Some(until));
+        scheduler::block_for(Some(time::tick_at(until)));
     }
 }
 
@@ -2063,11 +2068,11 @@ fn timer(state: &State, which: u64, new: u64, old: u64) -> Result<u64, Errno> {
     if which == 0 && new != 0 {
         let [interval_s, interval_us, value_s, value_us]: [u64; 4] = get(new)?;
         let value = to_ticks(value_s, value_us);
-        processes::set_alarm(state.slot, if value == 0 { 0 } else { now + value }, to_ticks(interval_s, interval_us));
+        processes::set_alarm(state.slot, if value == 0 { 0 } else { now.saturating_add(value) + 1 }, to_ticks(interval_s, interval_us));
     }
     if old != 0 {
         let [a, b] = from_ticks(every);
-        let [c, d] = from_ticks(if at == 0 { 0 } else { at.saturating_sub(now).max(1) });
+        let [c, d] = from_ticks(if at == 0 { 0 } else { at.saturating_sub(now + 1).max(1) });
         put(old, &[a, b, c, d])?;
     }
     Ok(0)
@@ -2249,7 +2254,7 @@ fn execve(process: &Arc<Process>, state: &State, folder: i64, path: u64, argv: u
             if scheduler::should_stop() {
                 return Err(EINTR);
             }
-            scheduler::block_for(pipes::deadline(Some(2)));
+            scheduler::block_for(pipes::deadline(Some(2 * MILLISECOND)));
         }
     }
     let mut asked = read_cstr(path)?;
@@ -3002,7 +3007,7 @@ fn fstat(process: &Process, descriptor: u64, buffer: u64) -> Result<u64, Errno> 
         // loaded a library already.)
         OpenFile::Reading { file, .. } => stat_record(mode_for(&place, false), file.size(), modified(&place), number, 0),
         // (Being written: now.)
-        OpenFile::Writing(file) => stat_record(mode_for(&place, false), file.size(), realtime().0, number, 0),
+        OpenFile::Writing(file) => stat_record(mode_for(&place, false), file.size(), realtime(), number, 0),
         OpenFile::Editing { file, .. } => stat_record(mode_for(&place, false), file.size(), modified(&place), number, 0),
         OpenFile::Folder { .. } => stat_record(0o040700, 0, modified(&place), number, 0),
         OpenFile::PipeIn(end) => stat_record(0o010600, end.0.available() as u64, 0, Arc::as_ptr(&end.0) as u64, 0),
@@ -3145,22 +3150,33 @@ fn fcntl(process: &Process, descriptor: u64, command: u64, argument: u64) -> Res
 
 // Time, and the rest.
 
-/// The time now by the PC's clock, as seconds and nanoseconds since 1970.
-fn realtime() -> (u64, u64) {
-    let ms = rtc::milliseconds();
-    (ms / 1000, (ms % 1000) * 1_000_000)
+/// The time now by the PC's clock, in seconds since 1970.
+fn realtime() -> u64 {
+    rtc::nanoseconds() / SECOND
 }
 
-fn clock(which: u64) -> Result<(u64, u64), Errno> {
+/// A `timespec` (seconds and nanoseconds) in nanoseconds.
+fn nanoseconds_of([seconds, nanos]: [u64; 2]) -> u64 {
+    seconds.saturating_mul(SECOND).saturating_add(nanos)
+}
+
+/// A wait given in milliseconds, in nanoseconds: none if it's negative.
+fn milliseconds(wait: u64) -> Option<u64> {
+    (wait as i32 >= 0).then_some(wait as i32 as u64 * MILLISECOND)
+}
+
+/// What Linux's clock number `which` says, in nanoseconds.
+fn clock(which: u64) -> Result<u64, Errno> {
     match which {
-        // CLOCK_REALTIME, and its coarse kind.
-        0 | 5 => Ok(realtime()),
-        // Monotonic, raw, coarse, boot time; and processor time (not kept
-        // per program yet: time since starting does).
-        1..=4 | 6 | 7 => {
-            let ms = interrupts::ticks() * 1000 / interrupts::TIMER_HZ;
-            Ok((ms / 1000, (ms % 1000) * 1_000_000))
-        }
+        // CLOCK_REALTIME, its coarse kind, and the one that would wake the
+        // computer.
+        0 | 5 | 8 => Ok(rtc::nanoseconds()),
+        // Monotonic, raw, coarse; and processor time (not kept per program
+        // yet: time since starting does).
+        1..=4 | 6 => Ok(time::nanoseconds()),
+        // CLOCK_BOOTTIME, which goes on while the computer sleeps, and the
+        // one that would wake it.
+        7 | 9 => Ok(time::with_sleep()),
         _ => Err(EINVAL),
     }
 }
@@ -3193,20 +3209,18 @@ fn futex(state: &State, address: u64, operation: u64, value: u64, timeout: u64, 
     match operation & 0x7F {
         // FUTEX_WAIT, FUTEX_WAIT_BITSET
         0 | 9 => {
-            let ms = if timeout == 0 {
+            let wait = if timeout == 0 {
                 None
             } else {
-                let [seconds, nanos]: [u64; 2] = get(timeout)?;
-                let mut ms = seconds.saturating_mul(1000).saturating_add(nanos.div_ceil(1_000_000));
+                let wait = nanoseconds_of(get(timeout)?);
                 // WAIT_BITSET's time is when, not how long.
-                if operation & 0x7F == 9 {
-                    let (now_s, now_n) = clock(if operation & 256 != 0 { 0 } else { 1 })?;
-                    ms = ms.saturating_sub(now_s * 1000 + now_n / 1_000_000);
+                match operation & 0x7F {
+                    9 => Some(wait.saturating_sub(clock(if operation & 256 != 0 { 0 } else { 1 })?)),
+                    _ => Some(wait),
                 }
-                Some(ms)
             };
-            let deadline = pipes::deadline(ms);
-            match scheduler::futex_wait(address, value as u32, ms).map_err(errno)? {
+            let deadline = pipes::deadline(wait);
+            match scheduler::futex_wait(address, value as u32, deadline).map_err(errno)? {
                 scheduler::FutexWait::Woken => Ok(0),
                 scheduler::FutexWait::Changed => Err(EAGAIN),
                 // Cut short by a signal for this thread: EINTR. Woken for
@@ -3299,7 +3313,7 @@ fn uname(address: u64) -> Result<u64, Errno> {
 fn sysinfo(address: u64) -> Result<u64, Errno> {
     let stats = ram::stats();
     let mut record = [0u8; 112];
-    record[0..8].copy_from_slice(&(interrupts::ticks() / interrupts::TIMER_HZ).to_le_bytes());
+    record[0..8].copy_from_slice(&(time::with_sleep() / SECOND).to_le_bytes());
     record[32..40].copy_from_slice(&stats.total.to_le_bytes());
     record[40..48].copy_from_slice(&stats.free.to_le_bytes());
     record[80..82].copy_from_slice(&(processes::all().len() as u16).to_le_bytes()); // procs

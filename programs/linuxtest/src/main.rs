@@ -36,9 +36,11 @@ use core::fmt::{self, Write};
 // file Genesis's library and kernel use).
 #[path = "../../../user/src/mem.rs"]
 mod mem;
+mod saving;
 mod segments;
 mod sharing;
 mod sound;
+mod time;
 mod wakeups;
 
 // Linux's system call numbers (x86-64).
@@ -128,6 +130,7 @@ const SIGALTSTACK: u64 = 131;
 const FUTEX: u64 = 202;
 const GETDENTS64: u64 = 217;
 const CLOCK_GETTIME: u64 = 228;
+const CLOCK_NANOSLEEP: u64 = 230;
 const EXIT_GROUP: u64 = 231;
 const PROCESS_VM_READV: u64 = 310;
 const PROCESS_VM_WRITEV: u64 = 311;
@@ -223,6 +226,8 @@ macro_rules! say {
         out.flush();
     }};
 }
+// (For the modules above, too.)
+pub(crate) use say;
 
 static mut FAILED: bool = false;
 
@@ -315,6 +320,13 @@ extern "C" fn start(stack: *const u64) -> ! {
         }
         finish();
     }
+    // `linuxtest clock SECONDS` (see time.rs) and `linuxtest saving N` (see
+    // saving.rs): only measured.
+    if argc >= 2 && ["clock", "saving"].contains(&args[1]) {
+        let number = args.get(2).and_then(|n| n.parse().ok());
+        if args[1] == "clock" { time::measure(number.unwrap_or(60)) } else { saving::measure(number.unwrap_or(200)) }
+        finish();
+    }
     check(argc >= 1 && !args[0].is_empty(), format_args!("argc {argc}, argv[0] {:?}", args[0]));
     check(env >= 1 && !home.is_empty(), format_args!("{env} environment variables, HOME={home}"));
     check(page == 4096, format_args!("AT_PAGESZ {page}"));
@@ -338,6 +350,7 @@ extern "C" fn start(stack: *const u64) -> ! {
     moved_while_open();
     attributes();
     sharing::clock();
+    time::run();
     descriptors_and_parents();
     folders();
     the_rest();

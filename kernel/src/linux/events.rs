@@ -15,11 +15,12 @@ use alloc::vec::Vec;
 
 use crate::sync::Mutex;
 use super::pipes::{self, Waiting};
-use super::{EAGAIN, EBADF, EEXIST, EINTR, EINVAL, ENOENT, EPERM, ERESTART, Errno, get, put, signals};
+use super::{EAGAIN, EBADF, EEXIST, EINTR, EINVAL, ENOENT, EPERM, ERESTART, Errno, get, nanoseconds_of, put, signals};
 use crate::files::{Cell, OpenFile, Shared};
-use crate::interrupts;
 use crate::process::Process;
+use crate::rtc;
 use crate::scheduler::{self, ThreadId};
+use crate::time::{self, SECOND};
 
 const EPOLLIN: u32 = 0x1;
 const EPOLLPRI: u32 = 0x2;
@@ -133,15 +134,15 @@ pub fn control(process: &Process, epfd: u64, op: u64, fd: u64, event: u64) -> Re
     Ok(0)
 }
 
-/// `epoll_wait` (and `epoll_pwait`): waits up to `ms` (forever if none)
+/// `epoll_wait` (and `epoll_pwait`): waits up to `wait` ns (forever if none)
 /// for any watched descriptor to be ready, and puts up to `most` events
 /// (each 12 bytes: what it's ready for, and its data) at `address`.
-pub fn wait(process: &Process, slot: usize, epfd: u64, address: u64, most: u64, ms: Option<u64>) -> Result<u64, Errno> {
+pub fn wait(process: &Process, slot: usize, epfd: u64, address: u64, most: u64, wait: Option<u64>) -> Result<u64, Errno> {
     if most == 0 || most > MAX_EVENTS {
         return Err(EINVAL);
     }
     let epoll = epoll_of(process, epfd)?;
-    let until = pipes::deadline(ms);
+    let until = pipes::deadline(wait);
     let mut found: Vec<(u32, u64)> = Vec::new();
     let me = scheduler::current();
     let waited = pipes::wait_for(slot, until, |mut waiting| {
@@ -338,8 +339,8 @@ impl Counter {
 }
 
 /// A timer to wait on (`timerfd`): read, it gives how many times it's gone
-/// off since last read, waiting for the first. Kept in timer ticks
-/// (milliseconds) since Genesis started.
+/// off since last read, waiting for the first. Kept in nanoseconds since
+/// Genesis started.
 pub struct Timer {
     inner: Mutex<TimerState>,
     /// Its clock is the real time (else, since Genesis started).
@@ -395,20 +396,15 @@ pub fn timerfd(process: &Process, clock: u64, flags: u64) -> Result<u64, Errno> 
     Ok(fd)
 }
 
-/// Milliseconds from a `timespec` (seconds, nanoseconds), rounded up.
-fn ms_of([seconds, nanos]: [u64; 2]) -> u64 {
-    seconds.saturating_mul(1000).saturating_add(nanos.div_ceil(1_000_000))
-}
-
 /// An `itimerspec`: every how long, and when next (each a `timespec`).
 fn put_spec(at: u64, every: u64, next_in: u64) -> Result<(), Errno> {
-    put(at, &[every / 1000, every % 1000 * 1_000_000, next_in / 1000, next_in % 1000 * 1_000_000])
+    put(at, &[every / SECOND, every % SECOND, next_in / SECOND, next_in % SECOND])
 }
 
 impl Timer {
-    /// What's left before it goes off, and every how long (ms).
+    /// The time now, and what's left before it goes off.
     fn now_and_left(&self, inner: &mut TimerState) -> (u64, u64) {
-        let now = interrupts::ticks();
+        let now = time::nanoseconds();
         inner.catch_up(now);
         (now, inner.next.map_or(0, |next| next.saturating_sub(now).max(1)))
     }
@@ -419,7 +415,7 @@ impl Timer {
     pub fn set(&self, flags: u64, new: u64, old: u64) -> Result<u64, Errno> {
         const TFD_TIMER_ABSTIME: u64 = 1;
         let [every_s, every_n, value_s, value_n]: [u64; 4] = get(new)?;
-        if every_n >= 1_000_000_000 || value_n >= 1_000_000_000 {
+        if every_n >= SECOND || value_n >= SECOND {
             return Err(EINVAL);
         }
         let mut inner = self.inner.lock();
@@ -427,22 +423,17 @@ impl Timer {
         if old != 0 {
             put_spec(old, inner.every, left)?;
         }
-        let value = ms_of([value_s, value_n]);
-        inner.every = ms_of([every_s, every_n]);
+        let value = nanoseconds_of([value_s, value_n]);
+        inner.every = nanoseconds_of([every_s, every_n]);
         inner.expired = 0;
-        inner.next = if value == 0 && value_n == 0 {
+        inner.next = if value == 0 {
             None
         } else if flags & TFD_TIMER_ABSTIME != 0 {
             // By its own clock: what's left till then.
-            let clock_now = if self.realtime {
-                let (s, n) = super::realtime();
-                ms_of([s, n])
-            } else {
-                now * 1000 / interrupts::TIMER_HZ
-            };
-            Some(now + value.saturating_sub(clock_now) * interrupts::TIMER_HZ / 1000)
+            let clock_now = if self.realtime { rtc::nanoseconds() } else { now };
+            Some(now.saturating_add(value.saturating_sub(clock_now)))
         } else {
-            Some(now + value * interrupts::TIMER_HZ / 1000)
+            Some(now.saturating_add(value))
         };
         // Those waiting work out when to wake again.
         let waiting = core::mem::take(&mut inner.waiting);
@@ -465,7 +456,7 @@ impl Timer {
         loop {
             let next = {
                 let mut inner = self.inner.lock();
-                inner.catch_up(interrupts::ticks());
+                inner.catch_up(time::nanoseconds());
                 if inner.expired > 0 {
                     buffer[..8].copy_from_slice(&core::mem::take(&mut inner.expired).to_le_bytes());
                     return Ok(8);
@@ -481,15 +472,16 @@ impl Timer {
             if scheduler::should_stop() {
                 return Err(EINTR);
             }
-            scheduler::block_for(next);
+            scheduler::block_for(next.map(time::tick_at));
         }
     }
 
-    /// Readable once it's gone off; and when it next will (to wake for).
+    /// Readable once it's gone off; and the tick it next will at (to wake
+    /// for).
     pub fn readiness(&self) -> (bool, Option<u64>) {
         let mut inner = self.inner.lock();
-        inner.catch_up(interrupts::ticks());
-        (inner.expired > 0, inner.next)
+        inner.catch_up(time::nanoseconds());
+        (inner.expired > 0, inner.next.map(time::tick_at))
     }
 
     /// Notes the running thread as waiting on it (it's woken if it's set
@@ -500,7 +492,7 @@ impl Timer {
         if !inner.waiting.contains(&me) {
             inner.waiting.push(me);
         }
-        inner.catch_up(interrupts::ticks());
-        inner.next
+        inner.catch_up(time::nanoseconds());
+        inner.next.map(time::tick_at)
     }
 }

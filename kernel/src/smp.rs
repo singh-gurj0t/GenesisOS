@@ -12,14 +12,14 @@
 use alloc::boxed::Box;
 use core::arch::{asm, global_asm};
 use core::ptr::null_mut;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 
 use common::layout::PAGE_SIZE;
 use common::paging::{self, WRITABLE};
 
 use crate::gdt::{self, CpuTables};
 use crate::memory::{self, KernelFrames, KernelStack};
-use crate::{acpi, apic, cpu, interrupts, scheduler, syscall};
+use crate::{acpi, apic, cpu, interrupts, scheduler, syscall, time};
 
 pub const MAX_CPUS: usize = 16;
 
@@ -75,6 +75,9 @@ pub struct Cpu {
     pub fs_base: AtomicU64,
     pub gs_base: AtomicU64,
     pub linux: AtomicBool,
+    /// How far its cycle counter is ahead of the first core's, if they
+    /// don't agree (see `time::meet`).
+    pub cycles_ahead: AtomicI64,
 }
 
 impl Cpu {
@@ -104,6 +107,7 @@ impl Cpu {
             fs_base: AtomicU64::new(0),
             gs_base: AtomicU64::new(0),
             linux: AtomicBool::new(false),
+            cycles_ahead: AtomicI64::new(0),
         }
     }
 }
@@ -196,14 +200,21 @@ fn start_cpu(index: usize, apic_id: u32, trampoline: u64) -> bool {
     cpu.current.store(idle, Relaxed);
     CPUS[index].store(cpu as *const Cpu as *mut Cpu, Release);
     set_launch(trampoline, stack_top, cpu);
+    time::expect();
 
-    // Intel's start-up sequence: INIT, a pause, then STARTUP (twice if needed).
+    // Intel's start-up sequence: INIT, a pause, then STARTUP (twice if
+    // needed). A virtual machine's processor may take its time, on a busy
+    // or a slow computer, and mustn't turn up once it's been given up on.
     apic::send_init(apic_id);
     scheduler::sleep(10);
-    for _ in 0..2 {
+    for tries in [20, 500] {
         apic::send_startup(apic_id, (trampoline / PAGE_SIZE) as u8);
-        for _ in 0..10 {
+        for _ in 0..tries {
             scheduler::sleep(10);
+            if time::meet(cpu) {
+                // (It's about to say so.)
+                scheduler::sleep(1);
+            }
             if cpu.online.load(Acquire) {
                 CPU_COUNT.store(index + 1, Release);
                 return true;
@@ -234,6 +245,7 @@ extern "sysv64" fn ap_entry(cpu: &'static Cpu) -> ! {
     interrupts::load();
     syscall::init_this_cpu();
     apic::init_this_cpu();
+    time::answer();
     cpu.online.store(true, Release);
     scheduler::run_idle()
 }

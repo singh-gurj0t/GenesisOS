@@ -23,7 +23,7 @@ use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use genesis_aml::{Handler, Interpreter, Space, Value, battery, lps0};
 
 use crate::sync::Mutex;
-use crate::{acpi, backlight, console, cpu, ec, interrupts, keyboard, memory, pci, scheduler, sleep, storage};
+use crate::{acpi, backlight, console, cpu, ec, interrupts, keyboard, memory, pci, scheduler, sleep, storage, time};
 
 /// How the battery is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,7 +185,8 @@ impl Handler for Machine {
     }
 
     fn timer(&mut self) -> u64 {
-        interrupts::ticks() * (10_000_000 / interrupts::TIMER_HZ)
+        // (In tenths of a microsecond.)
+        time::nanoseconds() / 100
     }
 }
 
@@ -459,8 +460,9 @@ impl Laptop {
         let entered = self.lps0_calls(&lps0::ENTERING);
         let lid_closed = self.lid_open() == Some(false);
         let before = sleep::counters();
-        let from = cpu::cycles();
-        let elapsed_ms = || cpu::cycles().saturating_sub(from) / cpu::cycle_counter_mhz().max(1) / 1000;
+        let from = time::nanoseconds();
+        let elapsed_ms = || time::nanoseconds().saturating_sub(from) / time::MILLISECOND;
+        let asleep = time::falling_asleep();
         self.lid_changed = false;
         self.power_pressed = false;
         let mut round = 0u64;
@@ -487,7 +489,9 @@ impl Laptop {
                 self.read_battery();
             }
         };
-        let ms = elapsed_ms();
+        // (With what the cycle counter missed, if it stopped too.)
+        let missed = time::woke(asleep);
+        let ms = elapsed_ms() + missed;
         let after = sleep::counters();
         let left = self.lps0_calls(&lps0::LEAVING);
         sleep::set_asleep(false);
@@ -506,7 +510,8 @@ impl Laptop {
             let list = |functions: &[u64]| functions.iter().map(|f| format!("{f}")).collect::<Vec<_>>().join(" ");
             format!("LPS0 functions {} going to sleep, {} waking", list(&entered), list(&left))
         };
-        note(format!("Woke ({woke}) after {}.{} s; {told}; {}", ms / 1000, ms % 1000 / 100, sleep::residency(&before, &after, ms)));
+        let stopped = if missed > 0 { format!(" (the cycle counter stood still for {missed} ms of it)") } else { String::new() };
+        note(format!("Woke ({woke}) after {}.{} s{stopped}; {told}; {}", ms / 1000, ms % 1000 / 100, sleep::residency(&before, &after, ms)));
         let _ = crate::report::save();
     }
 }

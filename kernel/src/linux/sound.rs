@@ -24,6 +24,7 @@ use crate::sync::Mutex;
 use super::memfd::SharedMemory;
 use super::pipes::Waiting;
 use super::{EAGAIN, EBUSY, EFAULT, EINTR, EINVAL, ENOENT, ENOMEM, ENOSYS, ENOTTY, EPIPE, ERESTART, Errno, get, put, signals};
+use crate::time::{self, SECOND};
 use crate::{audio, interrupts, scheduler, usercopy};
 
 const ENXIO: Errno = 6;
@@ -932,8 +933,8 @@ fn new_owner() -> usize {
 
 /// The monotonic clock as Linux's `timespec`.
 fn now() -> [i64; 2] {
-    let ms = interrupts::ticks() * 1000 / interrupts::TIMER_HZ;
-    [(ms / 1000) as i64, (ms % 1000 * 1_000_000) as i64]
+    let now = time::nanoseconds();
+    [(now / SECOND) as i64, (now % SECOND) as i64]
 }
 
 /// Linear interpolation from a stream's rate to the mixer's.

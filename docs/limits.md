@@ -228,10 +228,18 @@ picture.
 - **A sleeping core can be slow to wake.** When a thread becomes ready and
   the first core is busy, it wakes a sleeping core at its next tick, up to
   1 ms later.
-- **The first core always ticks** (1,000 times a second): it keeps the
-  time and wakes sleeping threads. The others stop their tick when idle
-  and sleep (in C6 where the processor has it), but with the first one
-  awake the package as a whole can't reach its deepest states.
+- **The first core always ticks** (1,000 times a second), to wake sleeping
+  threads: a sleep ends at a tick, up to 1 ms late. The others stop their
+  tick when idle and sleep (in C6 where the processor has it), but with
+  the first one awake the package as a whole can't reach its deepest
+  states.
+- **The time needs a steady cycle counter.** It's counted by the
+  processor's (its TSC) if that says it's invariant, as every processor
+  since about 2008 does. On one that doesn't, or in a virtual machine that
+  hides it (QEMU without `invtsc`), the first core's ticks are counted
+  instead, and time is lost whenever it's too busy to take them. The wall
+  clock is the PC's own, compared with it every 10 seconds: nothing sets
+  it by a time server.
 - **One lock for all scheduling.** That's fine for a handful of cores; many
   cores would want a run queue per core.
 - **Files are read and written a piece at a time, but simply.** A file being

@@ -146,6 +146,7 @@ Inside `kernel/src/`:
 | `sleep.rs` | Sleeping (suspend-to-idle): what the desktop, the touchpad and `standby` need to know (asleep, asked to sleep, asked to lock), and the LPIT's counters of time spent in the low-power idle states |
 | `ec.rs` | The embedded controller: reading and writing its 256 bytes, and asking what happened, through its two I/O ports |
 | `keychain.rs` | Secrets kept for you (Wi-Fi passwords, paired Bluetooth devices), sealed on the drive with ChaCha20-Poly1305 under a key from your password's PBKDF2, opened at sign-in, sealed again when the password changes |
+| `time.rs` | The time since Genesis started, in nanoseconds, by the processor's cycle counter: how fast that counts, cores whose counters differ, going on after sleep |
 | `rtc.rs` | The real-time clock: the date and time |
 | `gui/surface.rs` | Off-screen pictures: smooth rounded shapes, lines, shadows, text, copying, frosted glass; whole rows go through `gfx/` with SSE (interrupts off while it runs) |
 | `gui/theme.rs` | "Glass": the colours (dark or light, one accent of four) and the tints of frosted glass, looked up as the desktop draws |
@@ -330,6 +331,41 @@ A page in Chrome took 77 seconds instead of 385 after that, and a hundred
 threads looking up a file at once do about as much in a second as one
 alone, or more, where they did an eighth of it or less (`linuxtest crowd`,
 see [Testing](testing.md)).
+
+### Time
+
+Everything goes by one count of nanoseconds since Genesis started
+(`time.rs`): sleeps and time-outs, the desktop's frames, Linux's clocks,
+the wall clock. It's the processor's cycle counter (TSC) that counts it,
+read where the time is asked for. Before, the first core counted its
+timer's interrupts, 1,000 a second; those it was too busy to take, or that
+a virtual machine wasn't given the processor for, were time lost: QEMU's
+guest clock ran a third slow with the PC idle, and up to 16 times slow
+with it busy. The interrupts still come, to end sleeps and take turns, but
+how many there were doesn't matter: each core's looks at what time it is.
+
+- **How fast it counts** the processor says (CPUID leaf 0x15), or the
+  virtual machine (leaf 0x40000010). If neither does, it's measured while
+  starting against a timer whose speed is known (the ACPI power-management
+  timer, or the HPET) for a fiftieth of a second, three times, and again
+  after some seconds, over all the time since: the longer, the less it
+  matters if a virtual machine is held up between reading one and the
+  other. Where the timer itself is slow to read (a virtual machine's, on a
+  laptop that runs slowly to save its battery), it's measured for longer.
+  The time goes on from where it was, at the new rate.
+- **It never goes back.** A core that starts compares its counter with that
+  of the one that started it, by asking 300 times over: if they agree,
+  what it answers always lies between what the asker reads before and
+  after. If they don't, how far apart they are is made up for, and no time
+  is given out that's earlier than the last one given to anyone. Checked
+  by a thread on each core reading it at once (`linuxtest`).
+- **Sleep** (suspend-to-idle) doesn't stop the counter. Should it ever have
+  stopped or begun again, the time goes on from where it was, and how long
+  the sleep was, by the clock chip, is added to Linux's CLOCK_BOOTTIME.
+- **Where the counter isn't steady** (the processor doesn't say it's
+  invariant), the first core's interrupts are counted as before. QEMU is
+  told to say it is (`run.ps1`: `+invtsc`), which it leaves out by itself
+  as such a guest can't be moved to another PC.
 
 ## System calls
 
@@ -836,11 +872,11 @@ Linux program:
   read or write itself isn't copied. Any Linux program may do it to any
   other: they're all the one user's.
 - **The time of day** (`rtc.rs`) is the clock chip's, read
-  once, and counted on by the timer. Before, each call took its seconds
-  from the chip and its milliseconds from the timer, which don't change
-  together, so once a second the time stepped back by up to a second. They
-  are compared once a second, and the chip is believed if they're far
-  apart.
+  once, and counted on by `time.rs` ([below](#time)). Before, each call
+  took its seconds from the chip and its milliseconds from the timer, which
+  don't change together, so once a second the time stepped back by up to a
+  second. They are compared every 10 seconds, and the chip is believed if
+  they're far apart.
 - **Sandboxes, honestly refused** (since part 81). `clone` and `unshare`
   asking for namespaces answer EINVAL, as a Linux built without them
   does; `capget` says no capabilities, `capset` sets only none; and
@@ -865,7 +901,7 @@ Linux program:
   keeping them open; waiting on it looks at each as `poll` does
   (edge-triggered: reported as each becomes ready), sleeping until one
   changes or a timer watched goes off. An eventfd is a counter, a timerfd
-  a timer counting how often it's gone off (by the timer tick). The
+  a timer counting how often it's gone off. The
   signal masks `epoll_pwait`, `ppoll` and `pselect6` are given hold while
   they wait. A futex wait woken by something else returns 0, as Linux
   allows (EINTR only for a signal: a C library's semaphore gives up on
@@ -918,7 +954,7 @@ Linux program:
   plays; a stream played out stops as Linux's does: drained, or run dry
   (XRUN, then EPIPE until PREPARE). Waiting for room (a write, `poll`,
   DRAIN) looks again as often as the time it should take, at most every
-  10 ms, as the guest's clock can run slow next to the card's. The status
+  10 ms, as the card's clock isn't quite the processor's. The status
   and control pages aren't mapped (ENXIO), so alsa-lib asks for them with
   SYNC_PTR, as it's made to. REWIND takes back what the mixer hasn't
   mixed yet. There's no recording, PAUSE, or mixer controls (the volume
@@ -1342,8 +1378,8 @@ processor's cycle counter.
 In QEMU, on four virtual cores of the i7-12650H (WHPX; QEMU's processor
 has no AVX, so llvmpipe works in 128-bit SSE vectors), with the host 17%
 busy on average (26% for the rows of 400 cubes; one other Genesis VM
-running beside), timed by the cycle counter (QEMU's guest clock runs
-slow), not waiting for the screen:
+running beside), timed by the cycle counter (QEMU's guest clock ran
+slow then), not waiting for the screen:
 
 | Program | Draws | Size | Frames a second |
 |---|---|---|---|
@@ -1363,8 +1399,8 @@ every vertex as a call of its own (`glVertex3f`), through Wine. The host's load
 moves them all: with it 44% busy (other sessions' builds and VMs), the
 first was 639. Waiting for the screen (swap interval 1, Wine's
 OpenGL's own unless a program asks otherwise), frames come at the
-desktop's pace, which in QEMU follows the guest's slow clock: 122 and 13
-a second in two runs.
+desktop's pace, which in QEMU followed the guest's clock when that still
+counted ticks: 122 and 13 a second in two runs.
 
 On the laptop llvmpipe would use AVX2 (256-bit vectors, twice QEMU's)
 and more than QEMU's four cores; it hasn't been measured there. What it's

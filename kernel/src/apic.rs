@@ -5,9 +5,10 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use crate::acpi::{self, IoApic, Override};
-use crate::cpu::{self, inb, inl, outb};
+use crate::cpu::{self, outb};
 use crate::interrupts::{KEYBOARD_VECTOR, MOUSE_VECTOR, SPURIOUS_VECTOR, TIMER_HZ, TIMER_VECTOR};
 use crate::memory::phys_to_virt;
+use crate::time;
 
 const KEYBOARD_IRQ: u8 = 1;
 const MOUSE_IRQ: u8 = 12;
@@ -59,15 +60,6 @@ const PIC2_COMMAND: u16 = 0xA0;
 const PIC2_DATA: u16 = 0xA1;
 /// Where the legacy PIC's spurious interrupts land, out of everyone's way.
 const PIC_VECTORS: u8 = 0xE0;
-
-// The PIT, used once to measure the local APIC timer's speed.
-const PIT_FREQUENCY: u64 = 1_193_182;
-const PIT_CHANNEL2: u16 = 0x42;
-const PIT_COMMAND: u16 = 0x43;
-const PIT_GATE_PORT: u16 = 0x61;
-const PIT_GATE: u8 = 1 << 0;
-const SPEAKER: u8 = 1 << 1;
-const PIT_CHANNEL2_DONE: u8 = 1 << 5;
 
 /// Virtual address of the local APIC's registers (unused in x2APIC mode).
 static LOCAL_APIC: AtomicU64 = AtomicU64::new(0);
@@ -275,34 +267,18 @@ fn route_isa_irq(irq: u8, vector: u8, apic_id: u32) {
 }
 
 /// Starts the local APIC timer at `TIMER_HZ`. Its speed differs between
-/// machines, so it is first measured: against the ACPI power-management
-/// timer where there is one, otherwise the PIT. Each is measured three
-/// times, keeping the middle (PM timer) or lowest (PIT) result, since a
-/// hiccup while measuring (an emulator busy opening its window, say) only
-/// ever makes a measurement too high. Returns the measured frequency, or
+/// machines: recent Intel processors say what it is (their crystal's, which
+/// drives it), and else it's measured (see `time::rate_of`). Returns it, or
 /// `None` if measuring failed and a guess is used.
 fn start_timer() -> Option<u64> {
-    // Measured over 10 ms, long enough to be accurate whatever the tick rate.
-    const MEASURE_HZ: u64 = 100;
     write(TIMER_DIVIDE, DIVIDE_BY_16);
     write(LVT_TIMER, MASKED);
-    let middle_of_three = |measure: &dyn Fn() -> Option<u64>| {
-        let mut results: alloc::vec::Vec<u64> = (0..3).filter_map(|_| measure()).collect();
-        results.sort_unstable();
-        results.get(results.len() / 2).copied()
-    };
-    let measured = if let Some(crystal) = crystal_frequency() {
-        // Recent Intel processors say how fast their crystal runs, and it
-        // drives the APIC timer: nothing to measure.
-        Some(crystal / 16)
-    } else if let Some((port, mask)) = acpi::pm_timer() {
-        let read_pm = move || unsafe { inl(port) as u64 } & mask as u64;
-        middle_of_three(&|| measure_against(&read_pm, 3_579_545, mask as u64))
-    } else if let Some(hpet) = acpi::hpet().and_then(start_hpet) {
-        middle_of_three(&|| measure_against(&|| hpet.read(), hpet.frequency, hpet.mask))
-    } else {
-        (0..3).filter_map(|_| measure_timer((PIT_FREQUENCY / MEASURE_HZ) as u16)).min().map(|ticks| ticks as u64 * MEASURE_HZ)
-    };
+    let measured = crystal_frequency().map(|crystal| crystal / 16).or_else(|| {
+        write(TIMER_INITIAL_COUNT, u32::MAX);
+        let rate = time::rate_of(&|| (u32::MAX - read(TIMER_CURRENT_COUNT)) as u64);
+        write(TIMER_INITIAL_COUNT, 0);
+        rate
+    });
     let frequency = measured.unwrap_or(100_000_000);
     let ticks_per_period = (frequency / TIMER_HZ) as u32;
     TICKS_PER_PERIOD.store(ticks_per_period, Relaxed);
@@ -328,94 +304,4 @@ fn crystal_frequency() -> Option<u64> {
     }
     let (_, _, crystal, _) = cpuid(0x15);
     (crystal != 0).then_some(crystal as u64)
-}
-
-/// A running HPET: how to read its counter, and how fast it counts.
-struct Hpet {
-    base: u64,
-    frequency: u64,
-    mask: u64,
-}
-
-impl Hpet {
-    fn read(&self) -> u64 {
-        unsafe { ((self.base + 0xF0) as *const u64).read_volatile() & self.mask }
-    }
-}
-
-/// Starts the HPET's counter (if it isn't already) and works out its speed.
-fn start_hpet(address: u64) -> Option<Hpet> {
-    let base = crate::memory::map_device_memory(address, 0x400)?;
-    let capabilities = unsafe { (base as *const u64).read_volatile() };
-    let femtoseconds = capabilities >> 32;
-    if femtoseconds == 0 || femtoseconds > 100_000_000 {
-        return None;
-    }
-    let config = (base + 0x10) as *mut u64;
-    unsafe { config.write_volatile(config.read_volatile() | 1) };
-    let mask = if capabilities & (1 << 13) != 0 { u64::MAX } else { u32::MAX as u64 };
-    Some(Hpet { base, frequency: 1_000_000_000_000_000 / femtoseconds, mask })
-}
-
-/// Measures the local APIC timer's frequency against a reference counter
-/// (the PM timer or the HPET) counting `hz` times a second, over about
-/// 20 ms. Both are read at the start and at the end, so however long it
-/// actually took, the ratio holds; and each APIC reading is bracketed by
-/// reference readings, retried until the two are close, so a hold-up
-/// between reading one and the other can't skew it.
-fn measure_against(reference: &dyn Fn() -> u64, hz: u64, mask: u64) -> Option<u64> {
-    // 20 µs: as far apart as the bracketing readings may be.
-    let tight = (hz / 50_000).max(2);
-    // A reference time and an APIC count taken (as near as can be) together.
-    let together = || {
-        for _ in 0..1000 {
-            let before = reference();
-            let count = read(TIMER_CURRENT_COUNT);
-            let after = reference();
-            let width = after.wrapping_sub(before) & mask;
-            if width <= tight {
-                return Some((before.wrapping_add(width / 2) & mask, count));
-            }
-        }
-        None
-    };
-    write(TIMER_INITIAL_COUNT, u32::MAX);
-    let result = (|| {
-        let (start, apic_start) = together()?;
-        let target = hz / 50;
-        for _ in 0..100_000_000 {
-            if reference().wrapping_sub(start) & mask >= target {
-                break;
-            }
-        }
-        let (end, apic_end) = together()?;
-        let elapsed = end.wrapping_sub(start) & mask;
-        if elapsed < target {
-            return None; // the reference never moved
-        }
-        Some(apic_start.wrapping_sub(apic_end) as u64 * hz / elapsed)
-    })();
-    write(TIMER_INITIAL_COUNT, 0);
-    result
-}
-
-/// Counts local APIC timer ticks while the PIT counts down `pit_ticks`.
-fn measure_timer(pit_ticks: u16) -> Option<u32> {
-    unsafe {
-        // Channel 2 runs while its gate bit is set; keep the speaker off.
-        outb(PIT_GATE_PORT, (inb(PIT_GATE_PORT) & !SPEAKER) | PIT_GATE);
-        outb(PIT_COMMAND, 0xB0); // channel 2, low byte then high byte, count down once
-        outb(PIT_CHANNEL2, pit_ticks as u8);
-        outb(PIT_CHANNEL2, (pit_ticks >> 8) as u8);
-        write(TIMER_INITIAL_COUNT, u32::MAX);
-        for _ in 0..100_000_000 {
-            if inb(PIT_GATE_PORT) & PIT_CHANNEL2_DONE != 0 {
-                let elapsed = u32::MAX - read(TIMER_CURRENT_COUNT);
-                write(TIMER_INITIAL_COUNT, 0);
-                return Some(elapsed);
-            }
-        }
-    }
-    write(TIMER_INITIAL_COUNT, 0);
-    None
 }

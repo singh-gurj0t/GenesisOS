@@ -249,46 +249,23 @@ pub fn cycles() -> u64 {
     (high as u64) << 32 | low as u64
 }
 
-/// How fast `cycles` counts, in MHz (worked out once): the rate the
-/// processor gives for it (CPUID leaf 0x15: its crystal's frequency times
-/// a ratio; on the i7-12650H, 38.4 MHz x 140 / 2 = 2688 MHz, above its
-/// 2300 MHz base speed), else its base speed if it says (Intel's from 2015
-/// on do, and older ones count at that speed), else measured for a
-/// twentieth of a second against the ACPI power-management timer (which
-/// keeps real time even in a virtual machine), or failing that the timer.
+/// The same, read after all this core did before and before all it does
+/// next, not a little sooner or later (as `cycles` may be): for the time.
+pub fn cycles_now() -> u64 {
+    let (low, high): (u32, u32);
+    unsafe { asm!("lfence", "rdtsc", "lfence", out("eax") low, out("edx") high, options(nostack, preserves_flags)) };
+    (high as u64) << 32 | low as u64
+}
+
+/// How fast `cycles` counts, in MHz: as `time` found, or where it isn't
+/// steady enough to count the time by (it may change its speed), about how
+/// fast it is, measured once.
 pub fn cycle_counter_mhz() -> u64 {
     static MHZ: spin::Once<u64> = spin::Once::new();
-    *MHZ.call_once(|| {
-        let leaf0 = cpuid(0).0;
-        if leaf0 >= 0x15 {
-            let (denominator, numerator, crystal_hz, _) = cpuid(0x15);
-            if denominator > 0 && numerator > 0 && crystal_hz > 0 {
-                return (crystal_hz as u64 * numerator as u64 / denominator as u64 / 1_000_000).max(1);
-            }
-        }
-        if leaf0 >= 0x16 {
-            let mhz = cpuid(0x16).0 & 0xFFFF;
-            if mhz > 0 {
-                return mhz as u64;
-            }
-        }
-        if let Some((port, mask)) = crate::acpi::pm_timer() {
-            const PM_HZ: u64 = 3_579_545;
-            let read = || unsafe { inl(port) } & mask;
-            let (from, start) = (read(), cycles());
-            for _ in 0..100_000_000 {
-                let elapsed = (read().wrapping_sub(from) & mask) as u64;
-                if elapsed >= PM_HZ / 20 {
-                    return ((cycles() - start) * PM_HZ / elapsed / 1_000_000).max(1);
-                }
-            }
-        }
-        let (ticks, start) = (crate::interrupts::ticks(), cycles());
-        while crate::interrupts::ticks() - ticks < 100 {
-            core::hint::spin_loop();
-        }
-        ((cycles() - start) / ((crate::interrupts::ticks() - ticks) * 1000)).max(1)
-    })
+    match crate::time::rate() {
+        Some(rate) => ((rate + 500_000) / 1_000_000).max(1),
+        None => *MHZ.call_once(|| (crate::time::rate_of(&cycles_now).unwrap_or(1_000_000_000) / 1_000_000).max(1)),
+    }
 }
 
 /// Asks the processor about itself: eax, ebx, ecx and edx for `leaf`.
