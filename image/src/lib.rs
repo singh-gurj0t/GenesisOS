@@ -39,6 +39,16 @@ pub struct Image {
 
 pub type Result<T> = core::result::Result<T, &'static str>;
 
+/// Runs `job(0)` to `job(count - 1)` and returns once every one has: at
+/// once on several threads where the caller has them (an app passes
+/// `genesis::thread::parallel`), or one after another (`serial`).
+pub type Run<'a> = &'a dyn Fn(usize, &(dyn Fn(usize) + Sync));
+
+/// Runs a job's parts one after another.
+pub fn serial(count: usize, job: &(dyn Fn(usize) + Sync)) {
+    (0..count).for_each(job);
+}
+
 /// Which kind of picture `data` holds, from its first bytes.
 pub fn format(data: &[u8]) -> Option<&'static str> {
     Some(match data {
@@ -56,7 +66,17 @@ pub fn format(data: &[u8]) -> Option<&'static str> {
 /// photo taken sideways is turned as its EXIF says, as browsers and photo
 /// viewers do.
 pub fn decode(data: &[u8]) -> Result<Image> {
-    Ok(decode_as_stored(data)?.oriented(exif::orientation(data)))
+    decode_with(data, &serial)
+}
+
+/// `decode`, with the work that can be split up (a JPEG's last stage) run
+/// through `run`.
+pub fn decode_with(data: &[u8], run: Run) -> Result<Image> {
+    let image = match format(data) {
+        Some("JPEG") => jpeg::decode_with(data, run)?,
+        _ => decode_as_stored(data)?,
+    };
+    Ok(image.oriented(exif::orientation(data)))
 }
 
 /// Reads a picture as it's stored, ignoring EXIF's orientation.

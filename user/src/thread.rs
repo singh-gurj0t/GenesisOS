@@ -14,6 +14,7 @@ use alloc::sync::Arc;
 use core::cell::UnsafeCell;
 use core::mem::ManuallyDrop;
 
+use crate::sync::{Condvar, Mutex};
 use crate::{Result, call, check, syscall};
 
 pub use crate::{sleep, yield_now};
@@ -135,4 +136,132 @@ impl<T> Drop for JoinHandle<T> {
 /// threads can usefully work at once.
 pub fn cores() -> usize {
     crate::system_info().lines().find_map(|line| line.strip_prefix("cores=")?.parse().ok()).unwrap_or(1).max(1)
+}
+
+/// Runs `job(0)`, `job(1)` ... `job(count - 1)` on every core at once (the
+/// program's shared `pool`), and returns once all of them have. The calls
+/// may run in any order, each on any thread.
+///
+/// ```ignore
+/// let rows: Vec<Mutex<Vec<u8>>> = ...;
+/// genesis::thread::parallel(rows.len(), &|i| fill_row(&mut rows[i].lock()));
+/// ```
+pub fn parallel(count: usize, job: &(dyn Fn(usize) + Sync)) {
+    pool().run(count, job);
+}
+
+/// The program's shared pool: a thread for each core but one (whoever
+/// calls `run` is the last), started the first time it's wanted.
+pub fn pool() -> &'static Pool {
+    static POOL: Mutex<Option<&'static Pool>> = Mutex::new(None);
+    let mut pool = POOL.lock();
+    pool.get_or_insert_with(|| Box::leak(Box::new(Pool::new(cores().clamp(1, 16)))))
+}
+
+/// The job being run, its lifetime erased: `run` doesn't return until
+/// every call of it has.
+#[derive(Clone, Copy)]
+struct Job(*const (dyn Fn(usize) + Sync + 'static));
+
+// SAFETY: the job is `Sync`, and outlives every use (see `Job`).
+unsafe impl Send for Job {}
+
+struct PoolState {
+    job: Option<Job>,
+    count: usize,
+    next: usize,
+    running: usize,
+}
+
+struct PoolInner {
+    state: Mutex<PoolState>,
+    work: Condvar,
+    done: Condvar,
+}
+
+/// Threads that wait for jobs and share each one's parts out among
+/// themselves; whoever asks for a job works on it too.
+pub struct Pool {
+    inner: Arc<PoolInner>,
+    threads: usize,
+}
+
+impl Pool {
+    /// A pool of `threads` threads in all, counting the caller of `run`.
+    pub fn new(threads: usize) -> Pool {
+        let inner = Arc::new(PoolInner { state: Mutex::new(PoolState { job: None, count: 0, next: 0, running: 0 }), work: Condvar::new(), done: Condvar::new() });
+        let mut started = 1;
+        for _ in 1..threads.max(1) {
+            let inner = inner.clone();
+            // They live as long as the program. A megabyte of stack each:
+            // jobs may draw whole pages.
+            if Builder::new().stack_size(1024 * 1024).spawn(move || pool_worker(&inner)).is_err() {
+                break;
+            }
+            started += 1;
+        }
+        Pool { inner, threads: started }
+    }
+
+    /// How many threads work on a job, counting the caller.
+    pub fn threads(&self) -> usize {
+        self.threads
+    }
+
+    /// Runs `job(0)` ... `job(count - 1)` spread over the pool's threads,
+    /// and returns once every call has. While the pool is busy with
+    /// another job (one of whose parts may be what's asking), the calls run
+    /// one after another on the caller's thread instead, so asking never
+    /// waits on itself.
+    pub fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync)) {
+        if count <= 1 || self.threads == 1 {
+            (0..count).for_each(job);
+            return;
+        }
+        let mut state = self.inner.state.lock();
+        if state.job.is_some() {
+            drop(state);
+            (0..count).for_each(job);
+            return;
+        }
+        // SAFETY: this doesn't return until every call has (see `Job`).
+        let erased: &'static (dyn Fn(usize) + Sync) = unsafe { core::mem::transmute(job) };
+        (state.job, state.count, state.next, state.running) = (Some(Job(erased)), count, 0, 0);
+        self.inner.work.notify_all();
+        while state.next < state.count {
+            let i = state.next;
+            state.next += 1;
+            state.running += 1;
+            drop(state);
+            job(i);
+            state = self.inner.state.lock();
+            state.running -= 1;
+        }
+        while state.running > 0 {
+            state = self.inner.done.wait(state);
+        }
+        state.job = None;
+    }
+}
+
+fn pool_worker(inner: &PoolInner) {
+    let mut state = inner.state.lock();
+    loop {
+        match state.job {
+            Some(job) if state.next < state.count => {
+                let i = state.next;
+                state.next += 1;
+                state.running += 1;
+                drop(state);
+                // SAFETY: see `Job`.
+                unsafe { (*job.0)(i) };
+                state = inner.state.lock();
+                state.running -= 1;
+                if state.next >= state.count && state.running == 0 {
+                    inner.done.notify_all();
+                }
+            }
+            _ => state = inner.work.wait(state),
+        }
+    }
 }

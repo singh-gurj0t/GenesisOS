@@ -24,7 +24,7 @@ use alloc::string::String;
 
 pub use document::{Document, Page};
 pub use font::Fallbacks;
-pub use render::render;
+pub use render::{render, render_with};
 
 /// A text string (a title, say): UTF-16 with its byte order mark, UTF-8
 /// with one, or else PDFDocEncoding (here, as Latin-1).

@@ -4,20 +4,25 @@
 //! Page Up and Page Down, Home and End scroll; + and - zoom (0 fits the
 //! width again).
 //!
-//! Only the pages in view (and those next to them) are drawn and kept;
-//! between events, one page at a time, so scrolling stays quick.
+//! Only the pages in view (and those next to them) are drawn and kept,
+//! between events: the ones in view first, then those next to them, each
+//! on a core of its own (a page alone gets every core for its pictures).
+//! Each thread drawing has a document of its own, all reading one copy of
+//! the file.
 
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use genesis::gui::{fonts, keys};
+use genesis::sync::Mutex;
 use genesis::ui::{Rect, Style, Ui};
 use genesis::{Color, Event, Window};
 use genesis_pdf::{Document, Fallbacks};
@@ -46,6 +51,33 @@ struct Viewer {
     /// Each page drawn: the width it was drawn at, its pixels and height.
     pages: Vec<Option<(usize, Vec<u32>, usize)>>,
     title: String,
+    /// The fallback fonts' files (sans, italic, mono), read once.
+    font_files: [Option<&'static [u8]>; 3],
+    /// What the threads drawing pages at once use, one each.
+    drawers: Vec<Mutex<Option<Drawer>>>,
+}
+
+/// A document and fonts of a thread's own, for drawing pages at the same
+/// time as others.
+struct Drawer {
+    doc: Document,
+    fallbacks: Fallbacks,
+}
+
+// SAFETY: a drawer is only used by one thread at a time (behind its
+// mutex), and what's inside it (its documents' `Rc`s) isn't shared with
+// anything outside it: drawing hands back only pixels.
+unsafe impl Send for Drawer {}
+
+/// Fallback fonts made from files already read (cheap: nothing is copied).
+fn fallbacks_from(files: &[Option<&'static [u8]>; 3]) -> Fallbacks {
+    let font = |i: usize| files[i].and_then(|data| Font::from_static(data, 0).ok()).map(Rc::new);
+    Fallbacks { sans: font(0), italic: font(1), mono: font(2) }
+}
+
+/// Threads drawing pages at once: up to 4 (each keeps its own caches).
+fn drawer_count() -> usize {
+    genesis::thread::pool().threads().min(4)
 }
 
 fn main() {
@@ -58,9 +90,24 @@ fn main() {
     };
     window.set_resizable(420, 320);
     window.take_files();
-    let load = |name: &str| genesis::read_file(&format!("{FONTS}/{name}")).ok().and_then(|d| Font::from_vec(d, 0).ok()).map(Rc::new);
-    let fallbacks = Fallbacks { sans: load("NotoSans.ttf"), italic: load("NotoSans-Italic.ttf"), mono: load("NotoSansMono.ttf") };
-    let mut viewer = Viewer { ui: Ui::new(window), doc: None, name: String::new(), problem: None, fallbacks, zoom: 3, scroll: 0, pages: Vec::new(), title: String::new() };
+    // Read once, for as long as the program runs, and shared by every
+    // thread's fonts.
+    let read = |name: &str| genesis::read_file(&format!("{FONTS}/{name}")).ok().map(|d| &*Box::leak(d.into_boxed_slice()));
+    let font_files = [read("NotoSans.ttf"), read("NotoSans-Italic.ttf"), read("NotoSansMono.ttf")];
+    let fallbacks = fallbacks_from(&font_files);
+    let mut viewer = Viewer {
+        ui: Ui::new(window),
+        doc: None,
+        name: String::new(),
+        problem: None,
+        fallbacks,
+        zoom: 3,
+        scroll: 0,
+        pages: Vec::new(),
+        title: String::new(),
+        font_files,
+        drawers: Vec::new(),
+    };
     let path = genesis::args().trim().to_string();
     if path.is_empty() {
         viewer.problem = Some(String::from("Open a PDF from Files, or drop one here."));
@@ -70,7 +117,7 @@ fn main() {
     loop {
         viewer.draw();
         // Pages still to draw: one now, then look for events again.
-        let event = if viewer.draw_one() { viewer.ui.poll_event() } else { Some(viewer.ui.next_event()) };
+        let event = if viewer.draw_some() { viewer.ui.poll_event() } else { Some(viewer.ui.next_event()) };
         match event {
             Some(Event::Close) => break,
             Some(event) => viewer.handle(event),
@@ -86,6 +133,8 @@ impl Viewer {
         match opened {
             Ok(doc) => {
                 self.pages = (0..doc.pages.len()).map(|_| None).collect();
+                // Each drawer opens it again when first wanted.
+                self.drawers = (0..drawer_count()).map(|_| Mutex::new(None)).collect();
                 if let Some(title) = doc.title() {
                     genesis::println!("pdf: {} ({title}), {} pages", self.name, doc.pages.len());
                 }
@@ -135,13 +184,16 @@ impl Viewer {
         self.layout().iter().position(|&(top, h)| middle < top + h + GAP).unwrap_or(0)
     }
 
-    /// Draws one page that's in view (or next to it) but not drawn at this
-    /// width yet. Returns whether there was one.
-    fn draw_one(&mut self) -> bool {
+    /// Draws pages that are in view (or next to it) but not drawn at this
+    /// width yet: those in view first, as many at once as there are
+    /// drawers. Returns whether there were any.
+    fn draw_some(&mut self) -> bool {
         let Some(doc) = &self.doc else { return false };
         let width = self.page_width() as usize;
         let layout = self.layout();
-        let (from, to) = (self.scroll - self.view_height(), self.scroll + 2 * self.view_height());
+        // From a screenful above to three below, so the next pages are
+        // drawn (together) before they're wanted.
+        let (from, to) = (self.scroll - self.view_height(), self.scroll + 4 * self.view_height());
         let wanted: Vec<usize> = layout.iter().enumerate().filter(|&(_, &(top, h))| top + h > from && top < to).map(|(i, _)| i).collect();
         // Forget pages far away.
         for (i, page) in self.pages.iter_mut().enumerate() {
@@ -149,12 +201,41 @@ impl Viewer {
                 *page = None;
             }
         }
-        // The first visible page first.
+        // The pages in view first; once they're there, those near them.
         let visible = |i: &usize| layout[*i].0 + layout[*i].1 > self.scroll && layout[*i].0 < self.scroll + self.view_height();
-        let next = wanted.iter().copied().filter(visible).chain(wanted.iter().copied()).find(|&i| self.pages[i].as_ref().is_none_or(|p| p.0 != width));
-        let Some(i) = next else { return false };
-        let (pixels, height) = genesis_pdf::render(doc, i, width, &self.fallbacks);
-        self.pages[i] = Some((width, pixels, height));
+        let missing = |i: &usize| self.pages[*i].as_ref().is_none_or(|p| p.0 != width);
+        let in_view: Vec<usize> = wanted.iter().copied().filter(visible).filter(missing).collect();
+        let batch: Vec<usize> = if in_view.is_empty() { wanted.iter().copied().filter(missing).collect() } else { in_view };
+        if batch.is_empty() {
+            return false;
+        }
+        let count = batch.len().min(self.drawers.len());
+        if count <= 1 {
+            // One page: on this thread, with every core for its pictures.
+            let i = batch[0];
+            let (pixels, height) = genesis_pdf::render_with(doc, i, width, &self.fallbacks, &genesis::thread::parallel);
+            self.pages[i] = Some((width, pixels, height));
+            return true;
+        }
+        let pages = &batch[..count];
+        let drawn: Vec<Mutex<Option<(Vec<u32>, usize)>>> = (0..count).map(|_| Mutex::new(None)).collect();
+        let (drawers, bytes, files) = (&self.drawers, doc.bytes(), &self.font_files);
+        genesis::thread::parallel(count, &|j| {
+            let mut drawer = drawers[j].lock();
+            if drawer.is_none()
+                && let Ok(doc) = Document::open_shared(bytes.clone())
+            {
+                *drawer = Some(Drawer { doc, fallbacks: fallbacks_from(files) });
+            }
+            if let Some(d) = drawer.as_ref() {
+                *drawn[j].lock() = Some(genesis_pdf::render(&d.doc, pages[j], width, &d.fallbacks));
+            }
+        });
+        for (j, page) in drawn.into_iter().enumerate() {
+            if let Some((pixels, height)) = page.into_inner() {
+                self.pages[pages[j]] = Some((width, pixels, height));
+            }
+        }
         true
     }
 

@@ -175,7 +175,7 @@ impl Photos {
         match genesis::read_file(&self.path(&name)) {
             Ok(data) => {
                 self.bytes = data.len();
-                match genesis_image::decode(&data) {
+                match genesis_image::decode_with(&data, &genesis::thread::parallel) {
                     Ok(image) => {
                         // See-through parts show over the backdrop.
                         let pixels = image.over(self.ui.palette().layer.mix(Color::BLACK, 90).pixel());

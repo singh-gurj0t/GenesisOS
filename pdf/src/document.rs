@@ -4,6 +4,7 @@
 
 use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
@@ -41,7 +42,8 @@ impl Page {
 }
 
 pub struct Document {
-    data: Vec<u8>,
+    /// The file, which other documents opened from it share.
+    data: Arc<[u8]>,
     xref: BTreeMap<u32, Entry>,
     pub trailer: Dict,
     pub pages: Vec<Page>,
@@ -59,8 +61,15 @@ pub struct Document {
 
 impl Document {
     pub fn open(data: Vec<u8>) -> Result<Document> {
+        Document::open_shared(Arc::from(data))
+    }
+
+    /// Opens a file whose bytes other documents share: each thread that
+    /// draws pages at once has a document of its own (with its own caches),
+    /// all reading one copy of the file.
+    pub fn open_shared(data: Arc<[u8]>) -> Result<Document> {
         let start = find(&data, b"%PDF-").ok_or("not a PDF file")?;
-        let data = if start > 0 && start < 1024 { data[start..].to_vec() } else { data };
+        let data = if start > 0 && start < 1024 { Arc::from(&data[start..]) } else { data };
         let mut doc = Document { data, xref: BTreeMap::new(), trailer: Dict::default(), pages: Vec::new(), cache: RefCell::new(BTreeMap::new()), packed: RefCell::new(BTreeMap::new()), crypt: None, encrypt_object: None, fonts: RefCell::default() };
         if doc.read_xref().is_err() {
             doc.rebuild();
@@ -454,6 +463,12 @@ impl Document {
     }
 
     /// The document's title, if its Info dictionary has one.
+    /// The file's bytes, to open the same document again on another thread
+    /// (`open_shared`).
+    pub fn bytes(&self) -> Arc<[u8]> {
+        self.data.clone()
+    }
+
     pub fn title(&self) -> Option<alloc::string::String> {
         let info = self.get_in(&self.trailer, b"Info");
         let title = self.get_in(info.as_dict()?, b"Title");

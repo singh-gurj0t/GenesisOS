@@ -253,6 +253,7 @@ struct State {
 struct Renderer<'a> {
     doc: &'a Document,
     fallbacks: &'a Fallbacks,
+    run: genesis_image::Run<'a>,
     canvas: Canvas,
     /// Page space to the canvas.
     base: Transform,
@@ -273,6 +274,12 @@ struct Renderer<'a> {
 /// Draws page `index` of `doc` to a picture `width` pixels wide. Returns
 /// its pixels (0x00RRGGBB) and height.
 pub fn render(doc: &Document, index: usize, width: usize, fallbacks: &Fallbacks) -> (Vec<u32>, usize) {
+    render_with(doc, index, width, fallbacks, &genesis_image::serial)
+}
+
+/// `render`, with work that splits up (decoding JPEG pictures) run through
+/// `run`: at once on several threads, where the caller has them.
+pub fn render_with(doc: &Document, index: usize, width: usize, fallbacks: &Fallbacks, run: genesis_image::Run) -> (Vec<u32>, usize) {
     let page = &doc.pages[index];
     let (w, h) = page.size();
     let width = width.clamp(1, 8192);
@@ -312,6 +319,7 @@ pub fn render(doc: &Document, index: usize, width: usize, fallbacks: &Fallbacks)
     let mut r = Renderer {
         doc,
         fallbacks,
+        run,
         canvas,
         base,
         state,
@@ -1165,7 +1173,7 @@ impl Renderer<'_> {
         let (data, codec) = self.doc.decode_with_codec(stream).ok()?;
         match codec {
             Some(Codec::Jpeg) => {
-                let samples = genesis_image::jpeg::decode_samples(&data).ok()?;
+                let samples = genesis_image::jpeg::decode_samples_with(&data, self.run).ok()?;
                 // "Decode [1 0 ...]" inverts: Adobe's CMYK, and some scans.
                 let decode: Vec<f32> = get(b"Decode", b"D").as_array().map(|a| a.iter().map(number).collect()).unwrap_or_default();
                 let invert = decode.first() == Some(&1.0);

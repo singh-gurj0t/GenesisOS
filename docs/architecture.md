@@ -261,6 +261,35 @@ before part 67:
 | A spec's page 2 in PDF | 188 ms | 108 ms |
 | Release notes' pages 1-2 in PDF | 125, 58 ms | 102, 42 ms |
 
+## Using every core
+
+Apps share one pool of threads, a thread per core
+(`genesis::thread::parallel`, see [Writing an app](writing-apps.md)).
+Video's VP9 and AV1 decoders split each frame over it. Since part 68:
+
+- **JPEG** (genesis-image, for Photos, Browser, Settings and PDF): the
+  inverse DCT, chroma upsampling and colour run on every core, a band of
+  rows each, after the (serial) reading of the compressed data. Reading
+  Huffman codes takes one table lookup for codes up to 9 bits, and the
+  inverse DCT is integer (the Loeffler-Ligtenberg-Moschytz factoring, as
+  libjpeg's accurate one), so it's quick in the kernel too, which has no
+  floating point. Colour is libjpeg's rounding: on a 9-megapixel photo,
+  97.8% of pixels are exactly libjpeg-turbo's (the rest 1 or 2 off).
+- **PDF**: the pages in view are drawn first (a page alone gets every
+  core for its pictures), then up to three screenfuls below at once, each
+  on a thread with its own `Document` over one shared copy of the file
+  (`Document::open_shared`), so Page Down finds them ready.
+
+In QEMU on the i7-12650H (4 virtual cores, the same steps run back to
+back, QEMU on the performance cores), against part 67:
+
+| | Part 67 | Part 68 |
+|---|---|---|
+| The kernel decoding the wallpaper at sign-in | 508 ms | 49 ms |
+| Photos decoding a 9-megapixel JPEG | 604 ms | 369 ms |
+| The same on the build machine, 4 threads | 215 ms | 74 ms |
+| PDF, the pages below the view | one at a time | 3-4 in about the time of 2 |
+
 ## Smooth drawing
 
 The heaviest drawing (frosted glass, fading popups in and out, dimming the

@@ -503,7 +503,7 @@ fn from_cache(running: &Running, job: &Job, stored: Stored) {
 }
 
 fn picture(running: &Running, bytes: &[u8], max_width: usize) {
-    match genesis_image::decode(bytes) {
+    match genesis_image::decode_with(bytes, &genesis::thread::parallel) {
         Ok(image) if image.width * image.height > 1 => {
             let image = if image.width > max_width {
                 let height = (image.height * max_width / image.width).max(1);
