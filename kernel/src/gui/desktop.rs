@@ -28,6 +28,7 @@
 //! the part of the screen that changed is drawn again.
 
 mod bar;
+mod bluetooth;
 mod carry;
 mod dock;
 mod island;
@@ -1248,11 +1249,13 @@ impl Desktop {
         if self.user.is_empty() {
             self.user = accounts::load().map_or(String::new(), |account| account.name);
         }
-        // Signed in: Wi-Fi turns on to join a network it knows (once; then
-        // it's left as it's set).
+        // Signed in: Wi-Fi turns on to join a network it knows, and
+        // Bluetooth so its devices come back (once; then they're left as
+        // they're set).
         if !self.signed_in {
             self.signed_in = true;
             crate::wifi::signed_in();
+            crate::bluetooth::signed_in();
         }
         self.welcome();
         self.damage_all();
@@ -1948,6 +1951,19 @@ impl Desktop {
             self.dragging = None;
         }
         self.tell_focus();
+        // Bluetooth's panel follows it as it goes (the digits typed on a
+        // keyboard being paired, say).
+        if let Some(popup::Popup { kind: popup::Kind2::Bluetooth(panel), .. }) = &mut self.popup {
+            let changed = crate::bluetooth::take_changed();
+            if changed || !panel.looked {
+                panel.look();
+            }
+            if changed {
+                self.damage_popup();
+                // (Something else may be under the pointer now.)
+                self.update_hover();
+            }
+        }
         let now = interrupts::ticks();
         let second = now >= self.next_second;
         if second {
@@ -2132,7 +2148,7 @@ impl Desktop {
     }
 
     /// Tells the island when a drive is plugged in or taken out, and Wi-Fi's
-    /// failures; keeps the top bar's network up to date.
+    /// and Bluetooth's news; keeps the top bar's network up to date.
     fn watch_devices(&mut self) {
         // A screenshot saved (or not).
         match super::screenshot::finished() {
@@ -2153,7 +2169,13 @@ impl Desktop {
             let detail = UI.ellipsize(&detail, 420);
             self.notify(Notice::new(island::Badge::Symbol(Symbol::Wifi), title, detail), 6000);
         }
-        if self.popup.as_ref().is_some_and(|p| matches!(p.kind, popup::Kind2::Wifi(_) | popup::Kind2::Control)) {
+        // Bluetooth's: a device paired, or why it stopped.
+        crate::bluetooth::watch();
+        if let Some((title, detail)) = crate::bluetooth::take_news() {
+            let detail = UI.ellipsize(&detail, 420);
+            self.notify(Notice::new(island::Badge::Symbol(Symbol::Bluetooth), title, detail), 4000);
+        }
+        if self.popup.as_ref().is_some_and(|p| matches!(p.kind, popup::Kind2::Wifi(_) | popup::Kind2::Bluetooth(_) | popup::Kind2::Control)) {
             self.damage(self.popup_reach());
         }
         // The network connecting or going shows in the top bar's symbol,

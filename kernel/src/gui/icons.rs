@@ -103,6 +103,12 @@ pub enum Symbol {
     Chip,
     /// A dot with two arcs spreading up from it: Wi-Fi.
     Wifi,
+    /// Bluetooth's rune: a B with a tail to its left at each end.
+    Bluetooth,
+    /// A keyboard, seen from above.
+    Keyboard,
+    /// A mouse, with its wheel.
+    Mouse,
     /// A battery on its side, filled as far as it's charged: green with a
     /// bolt while charging, red when nearly empty.
     Battery { percent: u8, charging: bool },
@@ -711,6 +717,20 @@ pub fn symbol(surface: &mut Surface, symbol: Symbol, x: i32, y: i32, size: i32, 
                     .unwrap_or(i32::MAX);
                 arcs.min(shape::circle(px, py, cx, cy, dot))
             });
+        }
+        Symbol::Bluetooth => g.polyline(surface, &[(24, 30), (74, 68), (50, 90), (50, 10), (74, 32), (24, 70)], 9, color),
+        Symbol::Keyboard => {
+            let (x0, y0, w, h) = g.rect(4, 22, 92, 56);
+            surface.round_outline(x0, y0, w, h, (size / 7).max(2), color, 255);
+            for gx in [24, 41, 59, 76] {
+                g.circle(surface, gx, 42, 5, color);
+            }
+            g.line(surface, (32, 62), (68, 62), 8, color);
+        }
+        Symbol::Mouse => {
+            let (x0, y0, w, h) = g.rect(24, 6, 52, 88);
+            surface.round_outline(x0, y0, w, h, w / 2, color, 255);
+            g.line(surface, (50, 26), (50, 42), 9, color);
         }
         Symbol::Battery { percent, charging } => {
             let (bx, by, bw, bh) = g.rect(2, 26, 84, 48);

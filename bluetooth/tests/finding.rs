@@ -102,3 +102,21 @@ fn stopping_early() {
     assert_eq!(world.host.around().last().unwrap().name, "");
     world.check_rules();
 }
+
+#[test]
+fn after_a_pause() {
+    let mut world = World::new(Sim::new(three()));
+    // Whoever runs the host was held up (saving a file to a slow drive,
+    // say) for longer than a controller has to answer, and then it's asked
+    // to look: the command's time starts then, not before the pause.
+    world.now += 6000;
+    world.host.at(world.now);
+    world.host.discover();
+    world.sim.tick(world.now);
+    world.host.tick(world.now);
+    world.settle();
+    assert_eq!(world.host.state(), &State::Ready);
+    assert!(world.until(12_000, |w| !w.host.discovering()));
+    assert_eq!(world.host.around().len(), 3);
+    world.check_rules();
+}

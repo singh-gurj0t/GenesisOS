@@ -115,7 +115,8 @@ cable's what's in use; on others, the cable), dark mode, Focus (Do Not
 Disturb: news waits in the notification center instead of the island) and
 the [firewall](security.md#the-firewall), sliders for the screen's
 brightness (on laptops with Intel graphics) and the volume, and Settings
-and Lock.
+and Lock. PCs with Bluetooth have a fifth, for keyboards and mice: it opens
+the [Bluetooth panel](networking.md#the-bluetooth-panel).
 
 ![Control Center: network, dark mode, Focus, the firewall, brightness and volume](control-center.png)
 
@@ -301,9 +302,9 @@ On laptops that sleep the modern way (suspend-to-idle, as most made since
 2020 do, the HP Victus among them), Genesis can sleep when the lid closes:
 turn on **Sleep when the lid closes** in Settings, Power. It's off until
 it has been tried on a real laptop. Closing the lid locks the screen,
-turns Wi-Fi off, turns the screen's backlight off and lets the processor
-idle; opening it (or pressing the power button) brings it all back, to the
-lock screen, and Wi-Fi joins its network again. `standby 10` in the
+turns Wi-Fi and Bluetooth off, turns the screen's backlight off and lets
+the processor idle; opening it (or pressing the power button) brings it all
+back, to the lock screen, and Wi-Fi joins its network again. `standby 10` in the
 terminal tries it for ten seconds without closing the lid, and `battery`
 then says how it went: how long it slept, what the firmware was told, and
 how much of the time the processor and the platform spent in their

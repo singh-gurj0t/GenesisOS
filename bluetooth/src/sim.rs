@@ -59,6 +59,9 @@ pub enum Trouble {
     TypesEarly,
     /// It doesn't say what its reports look like.
     NoDescriptor,
+    /// Paired or back, it does nothing more: answers no questions, opens no
+    /// channels.
+    Idle,
 }
 
 /// A simulated device.
@@ -138,7 +141,7 @@ impl Device {
     }
 
     /// Whether it has keys.
-    fn types(&self) -> bool {
+    pub fn types(&self) -> bool {
         self.descriptor != hid::MOUSE
     }
 

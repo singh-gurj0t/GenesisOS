@@ -471,9 +471,10 @@ fn execute(line: &str, cwd: &mut String) {
                 "pair" => crate::bluetooth::pair(more),
                 "yes" | "no" => crate::bluetooth::answer(word == "yes"),
                 "forget" => crate::bluetooth::forget(more),
-                // (With Enter at the end.)
+                // (With Enter at the end; on its own, the pairing number.)
                 "type" => {
-                    crate::bluetooth::request(crate::bluetooth::Request::Type(format!("{more}\n")));
+                    let text = if more.is_empty() { String::new() } else { format!("{more}\n") };
+                    crate::bluetooth::request(crate::bluetooth::Request::Type(text));
                     Vec::new()
                 }
                 "move" => {
@@ -483,7 +484,7 @@ fn execute(line: &str, cwd: &mut String) {
                     Vec::new()
                 }
                 "off" => {
-                    crate::bluetooth::request(crate::bluetooth::Request::Off);
+                    crate::bluetooth::turn_off();
                     alloc::vec![String::from("Bluetooth is off.")]
                 }
                 _ => crate::bluetooth::status(),

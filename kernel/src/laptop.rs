@@ -438,6 +438,17 @@ impl Laptop {
                 scheduler::sleep(50);
             }
         }
+        // Bluetooth too: its devices come back by themselves.
+        let bluetooth_on = crate::bluetooth::on();
+        if bluetooth_on {
+            crate::bluetooth::turn_off();
+            for _ in 0..40 {
+                if !crate::bluetooth::on() {
+                    break;
+                }
+                scheduler::sleep(50);
+            }
+        }
         // The report (with what the firmware said about sleeping) is on the
         // drive before sleeping, in case it never wakes.
         let _ = crate::report::save();
@@ -485,6 +496,9 @@ impl Laptop {
         }
         if wifi_on {
             crate::wifi::turn_on();
+        }
+        if bluetooth_on {
+            crate::bluetooth::turn_on();
         }
         let told = if self.lps0.is_none() {
             String::from("no LPS0 device to tell")

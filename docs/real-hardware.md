@@ -20,7 +20,7 @@ boot menu differ.
 | SSD (NVMe) | Should work. Windows' EFI partition shows up read-only; Genesis only ever writes to a partition labelled GENESIS |
 | Ethernet | **Works** (30 Nov: the Victus's Realtek RTL8111H got an address from the router at 100 Mb/s). Plug in a cable: Genesis gets an address by itself, and `net` shows the chip, the link speed and the address |
 | Wi-Fi | **Works** (2 Dec: the AX211 joined a WPA2 network on 2.4 GHz, got an address by DHCP and carried 1,007 packets in and 765 out in its first two minutes, with none it couldn't decrypt; the build before it joined but threw away what the card decrypted). Turn it on in Control Center's Wi-Fi tile; the firmware is on the stick in `genesis\firmware`. Joining on 5 GHz (and as Wi-Fi 5 at 80 MHz) is new and not yet tried there: a network on both bands is now joined on 5 GHz when it's heard well, going back to 2.4 GHz if that fails |
-| Bluetooth | **First stage, not yet tried there.** The AX211's Bluetooth is a USB device (8087:0033, port 10). `bluetooth start` asks it what it is (and which firmware it needs), sends it Intel's firmware from `genesis\firmware`, starts it and reads its version. Nothing uses it yet: finding devices and pairing come next |
+| Bluetooth | **New, not yet tried there.** Keyboards and mice, over the AX211's Bluetooth (a USB device, 8087:0033, on port 10). Off until you turn it on in Control Center's Bluetooth tile; its firmware is on the stick in `genesis\firmware`. Only a simulated controller has run it so far: [Trying Bluetooth](#trying-bluetooth) says what to do, in order, and what to bring back |
 | Phone tethering | **Should work, untried with a real phone** (tested with QEMU's emulated one). To get online without a cable: plug an Android phone in with a USB cable and turn on *USB tethering* (*Settings → Network & internet → Hotspot & tethering*). Genesis uses the phone's Wi-Fi or mobile data; `net` says so, and `usb` counts the frames going each way |
 | Sound | **Should work now.** On the first try the sound went to the NVIDIA card's HDMI output. Genesis now prefers Intel's audio (the "Smart Sound" controller works as plain HD Audio) and the codec with the speakers: on 30 Nov it chose the Victus's Realtek ALC245, "playing through the speaker and headphones" (whether it was heard isn't in the report). The microphones need firmware Genesis doesn't load |
 | Secure Boot | **Works** (30 Nov: "Secure Boot on: the bootloader, kernel and programs are all signed with Genesis's key"); see [secure-boot.md](secure-boot.md) |
@@ -278,3 +278,80 @@ saves the hardware report. Run it, then bring back
 doesn't connect to anything yet: scanning, joining and WPA2 come later.
 If the laptop stops responding, hold the power button. Nothing is
 written to the stick while it runs, and Windows isn't touched.
+
+### Trying Bluetooth
+
+Genesis's Bluetooth has only met a simulated controller, so each step here
+is a first. They're in the order they build on each other: if one fails,
+stop there and go to "Bring back". You need a Bluetooth keyboard and a
+mouse (either is a good start), with charged batteries. Many remember only
+one PC, or one for each of a few numbered buttons: pairing with Genesis
+makes them forget that one, so use a free button if there is one, or expect
+to pair it with Windows again afterwards.
+
+**Turning it on**
+
+1. Sign in, open the terminal and type `usb`. *Expect* a line with
+   "Bluetooth (8087:0033)". Then type `bluetooth`. *Expect* "It's off".
+2. Press **Win+A** and click the **Bluetooth** tile, then the switch.
+   *Expect* "Turning on…", for up to half a minute, then "Around you".
+3. Close the panel (Esc) and type `bluetooth`. *Expect* "It's on", and under it steps 1 to 6 (the
+   firmware's name, `ibt-0040-0041.sfi` or another, is in them) and a line
+   that starts "Set up: Bluetooth 5". If it says a file isn't there, that
+   name is what's needed: write it down.
+4. Turn the switch off and on again. *Expect* it to come back sooner (the
+   firmware is still loaded).
+
+**Finding**
+
+5. Put the mouse or keyboard in pairing mode (usually its Bluetooth button,
+   held until a light blinks fast), and click **Find**. *Expect* it in the
+   list by its name within ten seconds or so. `bluetooth find` in the
+   terminal lists everything it heard, with each one's signal.
+
+**A mouse**
+
+6. Click the mouse in the panel. *Expect* no question (a mouse can only
+   move things, whoever's it is), the island to say "Paired", and the mouse
+   under "Your devices", connected, within a few seconds.
+7. Move it, click, right-click and scroll. *Expect* it to act like the
+   USB one, smoothly.
+
+**A keyboard**
+
+8. Click the keyboard. *Expect* six digits: type them on it, then Enter.
+   Each should light up as it's typed. *Expect* "Paired". (If it says "It
+   can't be checked" instead, the keyboard takes no number: say so, and
+   click **Pair anyway** if it's certainly yours.)
+9. Type in the terminal with it: letters, Shift, Ctrl+C, the arrows, a key
+   held down (it repeats), Caps Lock. Its Caps Lock light isn't expected to
+   work yet.
+10. Use both at once for a minute, with Wi-Fi on and something downloading.
+    *Expect* no lost or stuck keys.
+
+**Coming back**
+
+11. Turn the keyboard off and on (its switch), then type. *Expect* it back
+    within a few seconds.
+12. Restart Genesis and sign in (with the laptop's own keyboard). *Expect*
+    Bluetooth to come on by itself, and both devices to come back when
+    they're used.
+13. `standby 10`. *Expect* Bluetooth off while it sleeps, then on, and the
+    devices back.
+
+**Forgetting**
+
+14. Click the mouse under "Your devices", then **Forget**. *Expect* it gone,
+    and not coming back when it's moved. Then forget the keyboard too, or
+    keep it.
+
+**Bring back**
+
+Type `report` before turning Bluetooth off (its lines start afresh each
+time it's turned on), and bring back `genesis\hardware-report.txt`: its
+Bluetooth section has the steps, and why anything failed. Say which step
+was the last that worked, and what the screen said (a photo is best, though
+the panel shows the names of the devices around you; the report has no
+names, no addresses and nothing that was typed). If the laptop stops
+responding, hold the power button. Nothing here writes to Windows' drive,
+and the controller loses the firmware when it loses power.

@@ -65,7 +65,8 @@ picture.
   mouse), volume and media keys, the lights on a keyboard (Caps Lock's),
   a device's battery level. Paired devices come back only once you've
   signed in (their keys are sealed with your password), so signing in needs
-  the PC's own keyboard or a USB one. Low Energy devices that only know the
+  the PC's own keyboard or a USB one; the same goes for waking a PC that
+  sleeps, as Bluetooth is off meanwhile. Low Energy devices that only know the
   pairing from before Secure Connections are refused, and so are classic
   keyboards that want a PIN.
 - **Networking is basic.** Intel e1000 cards, Realtek RTL8111/8168 ones

@@ -1,8 +1,8 @@
 //! Popups: panels of frosted glass that open over everything else, one at a
 //! time, and close when you click elsewhere or press Escape.
 //! - Control Center (the menu bar's status icons, or Win+A): tiles for the
-//!   network (Wi-Fi, or the cable on a PC without), dark mode, Do Not
-//!   Disturb and the firewall, sliders for the screen's brightness and the
+//!   network (Wi-Fi, or the cable on a PC without), Bluetooth, dark mode,
+//!   Do Not Disturb and the firewall, sliders for the screen's brightness and the
 //!   volume, and Settings and Lock.
 //! - Notifications (the menu bar's date, or Win+N): this month's calendar,
 //!   and what the island has said.
@@ -12,11 +12,14 @@
 //! - Snap layouts (pointing at a window's green button): where to put it.
 //! - Wi-Fi (Control Center's Wi-Fi tile): on or off, the networks around,
 //!   and a password to join one.
+//! - Bluetooth (its tile, on a PC that has it; see `bluetooth`): on or off,
+//!   the devices around, and pairing one.
 
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+use super::bluetooth::{self, BluetoothPanel};
 use super::island::Badge;
 use super::{BAR_HEIGHT, Desktop, Drag, Launch, Rect, Snap, WORK_TOP, grow, inside, launcher, other_apps, pinned, weekday};
 use crate::gui::anim::{self, Spring};
@@ -30,7 +33,7 @@ use crate::{backlight, fs, net, rtc};
 /// accent colour and white, except Graphite in the dark look, whose mid
 /// grey is too close to an off circle's dark grey: there it's near-white
 /// with dark ink, so on and off can't be mistaken.
-fn on_circle(p: &Palette) -> (Color, Color) {
+pub(super) fn on_circle(p: &Palette) -> (Color, Color) {
     if p.dark && p.accent == Accent::Graphite.color(Appearance::Dark) {
         (Color(232, 232, 236), Color(30, 30, 34))
     } else {
@@ -40,7 +43,7 @@ fn on_circle(p: &Palette) -> (Color, Color) {
 
 const PANEL_WIDTH: i32 = 360;
 const RADIUS: i32 = 16;
-const PAD: i32 = 14;
+pub(super) const PAD: i32 = 14;
 const MAX_QUERY: usize = 40;
 const RESULT_ROW: i32 = 44;
 const MENU_ROW: i32 = 30;
@@ -64,6 +67,7 @@ pub(super) enum Kind2 {
     /// Where to snap window `window` (by id).
     Layouts { window: usize },
     Wifi(WifiPanel),
+    Bluetooth(BluetoothPanel),
 }
 
 /// The Wi-Fi panel: the network opened in it (to join, or to leave), and
@@ -104,10 +108,12 @@ fn wipe(text: &mut String) {
     text.clear();
 }
 
-const WIFI_ROW: i32 = 40;
-const WIFI_HEADER: i32 = 50;
-const WIFI_SECTION: i32 = 26;
-const WIFI_ROWS: usize = 8;
+/// A row in the Wi-Fi and Bluetooth panels, their header, the space a
+/// section's name takes, and the most rows.
+pub(super) const WIFI_ROW: i32 = 40;
+pub(super) const WIFI_HEADER: i32 = 50;
+pub(super) const WIFI_SECTION: i32 = 26;
+pub(super) const WIFI_ROWS: usize = 8;
 /// The panel at its tallest (for redrawing as it changes size).
 const WIFI_TALLEST: i32 = WIFI_HEADER + 2 * WIFI_SECTION + (WIFI_ROWS as i32 + 1) * (WIFI_ROW + 2) + 100 + 16;
 
@@ -288,13 +294,30 @@ struct Found {
     action: Action,
 }
 
+/// Control Center's tiles.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tile {
+    Network,
+    Bluetooth,
+    Dark,
+    Focus,
+    Firewall,
+}
+
+/// Hover keys of Control Center's other parts (its tiles are 4001 on).
+const BRIGHTNESS: usize = 11;
+const VOLUME: usize = 12;
+const SETTINGS: usize = 13;
+const LOCK: usize = 14;
+
 /// Where Control Center's parts are.
 struct ControlLayout {
-    tiles: [Rect; 4],
+    tiles: Vec<(Tile, Rect)>,
     brightness: Rect,
     volume: Rect,
     settings: Rect,
     lock: Rect,
+    height: i32,
 }
 
 /// The snap layouts offered: each a little screen with its zones, as
@@ -322,7 +345,7 @@ const SETTINGS_PAGES: [(&str, &str); 7] = [
 fn same_kind(a: &Kind2, b: &Kind2) -> bool {
     matches!(
         (a, b),
-        (Kind2::Control, Kind2::Control) | (Kind2::Notifications, Kind2::Notifications) | (Kind2::Search(_), Kind2::Search(_)) | (Kind2::Wifi(_), Kind2::Wifi(_))
+        (Kind2::Control, Kind2::Control) | (Kind2::Notifications, Kind2::Notifications) | (Kind2::Search(_), Kind2::Search(_)) | (Kind2::Wifi(_), Kind2::Wifi(_)) | (Kind2::Bluetooth(_), Kind2::Bluetooth(_))
     )
 }
 
@@ -373,7 +396,7 @@ impl Desktop {
     fn popup_rect_for(&self, kind: &Kind2) -> Rect {
         let right = self.width - 12 - PANEL_WIDTH;
         match kind {
-            Kind2::Control => (right, BAR_HEIGHT + 8, PANEL_WIDTH, 360),
+            Kind2::Control => (right, BAR_HEIGHT + 8, PANEL_WIDTH, control_layout((0, 0, PANEL_WIDTH, 0)).height),
             Kind2::Notifications => {
                 let cards = self.past.len().max(1) as i32;
                 let most = self.height - BAR_HEIGHT - 24;
@@ -409,6 +432,10 @@ impl Desktop {
                 let top = BAR_HEIGHT + 8;
                 let height = wifi_layout(panel, (right, top, PANEL_WIDTH, 0)).bottom - top;
                 (right, top, PANEL_WIDTH, height)
+            }
+            Kind2::Bluetooth(panel) => {
+                let top = BAR_HEIGHT + 8;
+                (right, top, PANEL_WIDTH, panel.height((right, top, PANEL_WIDTH, 0)))
             }
         }
     }
@@ -455,8 +482,9 @@ impl Desktop {
         let part = match &popup.kind {
             Kind2::Control => {
                 let layout = control_layout(rect);
-                let parts = [layout.tiles[0], layout.tiles[1], layout.tiles[2], layout.tiles[3], layout.brightness, layout.volume, layout.settings, layout.lock];
-                parts.iter().position(|&r| inside(r, x, y)).map_or(0, |i| i + 1)
+                let others = [(BRIGHTNESS, layout.brightness), (VOLUME, layout.volume), (SETTINGS, layout.settings), (LOCK, layout.lock)];
+                let tiles = layout.tiles.iter().enumerate().map(|(i, (_, tile))| (i + 1, *tile));
+                tiles.chain(others).find(|(_, rect)| inside(*rect, x, y)).map_or(0, |(key, _)| key)
             }
             Kind2::Search(search) => self.search_rows(search, rect).iter().position(|(r, _)| inside(*r, x, y)).map_or(0, |i| i + 1),
             Kind2::Menu(menu) => menu_rows(menu, rect).iter().position(|(r, _)| inside(*r, x, y)).map_or(0, |i| i + 1),
@@ -483,6 +511,7 @@ impl Desktop {
                     layout.rows.iter().position(|(r, _)| inside(*r, x, y)).map_or(0, |i| i + 3)
                 }
             }
+            Kind2::Bluetooth(panel) => panel.part_at(rect, x, y),
         };
         Some(4000 + part as u64)
     }
@@ -497,28 +526,37 @@ impl Desktop {
         }
         let Some(mut popup) = self.popup.take() else { return true };
         let mut keep = true;
-        let mut open_wifi = false;
+        // Another popup to open instead.
+        let mut open = None;
         match &mut popup.kind {
             Kind2::Control => {
                 let layout = control_layout(rect);
-                if inside(layout.tiles[0], x, y) {
-                    // The network: Wi-Fi on (if it isn't) and its panel. (On
-                    // a PC without Wi-Fi it just says how the cable is.)
-                    if crate::wifi::present() {
-                        if !wifi_on(&crate::wifi::state()) {
-                            crate::wifi::turn_on();
+                let tile = layout.tiles.iter().find(|(_, rect)| inside(*rect, x, y)).map(|(tile, _)| *tile);
+                if let Some(tile) = tile {
+                    match tile {
+                        // Wi-Fi on (if it isn't) and its panel. (On a PC
+                        // without Wi-Fi it just says how the cable is.)
+                        Tile::Network => {
+                            if crate::wifi::present() {
+                                if !wifi_on(&crate::wifi::state()) {
+                                    crate::wifi::turn_on();
+                                }
+                                open = Some(Kind2::Wifi(WifiPanel::new()));
+                            }
                         }
-                        open_wifi = true;
+                        // Its panel, where it's turned on.
+                        Tile::Bluetooth => open = Some(Kind2::Bluetooth(BluetoothPanel::new())),
+                        Tile::Dark => {
+                            let dark = palette().dark;
+                            let _ = crate::gui::settings::change(if dark { "appearance=light" } else { "appearance=dark" });
+                        }
+                        Tile::Focus => self.do_not_disturb = !self.do_not_disturb,
+                        Tile::Firewall => {
+                            let answer = !net::with(|n| n.firewall.answer_pings).unwrap_or(false);
+                            net::with(|n| n.firewall.answer_pings = answer);
+                            let _ = crate::gui::settings::change(if answer { "pings=on" } else { "pings=off" });
+                        }
                     }
-                } else if inside(layout.tiles[1], x, y) {
-                    let dark = palette().dark;
-                    let _ = crate::gui::settings::change(if dark { "appearance=light" } else { "appearance=dark" });
-                } else if inside(layout.tiles[2], x, y) {
-                    self.do_not_disturb = !self.do_not_disturb;
-                } else if inside(layout.tiles[3], x, y) {
-                    let answer = !net::with(|n| n.firewall.answer_pings).unwrap_or(false);
-                    net::with(|n| n.firewall.answer_pings = answer);
-                    let _ = crate::gui::settings::change(if answer { "pings=on" } else { "pings=off" });
                 } else if inside(grow(slider_track(layout.brightness), 10), x, y) && backlight::available() {
                     self.dragging = Some(Drag::Panel(Slider::Brightness));
                 } else if inside(grow(slider_track(layout.volume), 10), x, y) {
@@ -564,6 +602,10 @@ impl Desktop {
                     self.run_action(Action::Snap(id, snap));
                     return true;
                 }
+            }
+            Kind2::Bluetooth(panel) => {
+                panel.click(rect, x, y);
+                self.damage(self.popup_reach_of(&popup));
             }
             Kind2::Wifi(panel) => {
                 let before = self.popup_reach_of_kind(&Kind2::Wifi(WifiPanel::new()));
@@ -623,11 +665,11 @@ impl Desktop {
                 }
             }
         }
-        if open_wifi {
+        if let Some(kind) = open {
             self.popup = Some(popup);
             self.close_popup();
             self.popup = None;
-            self.open_popup(Kind2::Wifi(WifiPanel::new()));
+            self.open_popup(kind);
             // (What was under the pointer in Control Center isn't, now.)
             self.update_hover();
             return true;
@@ -642,14 +684,25 @@ impl Desktop {
         true
     }
 
+    /// Draws the popup again, and where it was if it was bigger.
+    pub(super) fn damage_popup(&mut self) {
+        if let Some(popup) = &self.popup {
+            self.damage(self.popup_reach_of(popup));
+        }
+    }
+
     fn popup_reach_of(&self, popup: &Popup) -> Rect {
         self.popup_reach_of_kind(&popup.kind)
     }
 
     fn popup_reach_of_kind(&self, kind: &Kind2) -> Rect {
         let (x, y, w, h) = self.popup_rect_for(kind);
-        // (At its biggest, for panels that change size: the Wi-Fi one.)
-        let h = if matches!(kind, Kind2::Wifi(_)) { h.max(WIFI_TALLEST) } else { h };
+        // (At its biggest, for panels that change size.)
+        let h = match kind {
+            Kind2::Wifi(_) => h.max(WIFI_TALLEST),
+            Kind2::Bluetooth(_) => h.max(bluetooth::TALLEST),
+            _ => h,
+        };
         grow((x, y - 14, w, h + 14), 44)
     }
 
@@ -894,6 +947,10 @@ impl Desktop {
             Kind2::Menu(menu) => self.draw_menu(menu, rect),
             Kind2::Layouts { .. } => self.draw_layouts(rect),
             Kind2::Wifi(panel) => self.draw_wifi(panel, rect),
+            Kind2::Bluetooth(panel) => {
+                let hover = self.hover;
+                panel.draw(&mut self.frame, rect, hover);
+            }
         }
         if let Some(saved) = saved {
             self.frame.fade_toward(&saved, (around.0, around.1), 255 - alpha);
@@ -932,18 +989,21 @@ impl Desktop {
                 Some((false, _, _)) => (Symbol::Network, "Ethernet", String::from("No cable"), false),
             }
         };
-        let tiles = [
-            network_tile,
-            (Symbol::Moon, "Dark mode", String::from(if p.dark { "On" } else { "Off" }), p.dark),
-            (Symbol::Bell, "Focus", String::from(if self.do_not_disturb { "On · notices wait" } else { "Off" }), self.do_not_disturb),
-            (Symbol::Shield, "Firewall", String::from(if pings { "On · answers pings" } else { "On · stealth" }), true),
-        ];
         let volume = self.settings.volume;
         let frame = &mut self.frame;
-        for (i, (symbol, title, detail, on)) in tiles.into_iter().enumerate() {
-            let (tx, ty, tw, th) = layout.tiles[i];
-            let hovered = hover == 4001 + i as u64 && (i != 0 || wifi);
-            card(frame, layout.tiles[i], hovered);
+        for (i, &(tile, tile_rect @ (tx, ty, tw, th))) in layout.tiles.iter().enumerate() {
+            let (symbol, title, detail, on) = match tile {
+                Tile::Network => network_tile.clone(),
+                Tile::Bluetooth => {
+                    let (detail, on) = bluetooth::summary();
+                    (Symbol::Bluetooth, "Bluetooth", detail, on)
+                }
+                Tile::Dark => (Symbol::Moon, "Dark mode", String::from(if p.dark { "On" } else { "Off" }), p.dark),
+                Tile::Focus => (Symbol::Bell, "Focus", String::from(if self.do_not_disturb { "On · notices wait" } else { "Off" }), self.do_not_disturb),
+                Tile::Firewall => (Symbol::Shield, "Firewall", String::from(if pings { "On · answers pings" } else { "On · stealth" }), true),
+            };
+            let hovered = hover == 4001 + i as u64 && (tile != Tile::Network || wifi);
+            card(frame, tile_rect, hovered);
             let (cx, cy) = (tx + 12 + 17, ty + th / 2);
             let (on_fill, on_ink) = on_circle(&p);
             let circle = if on { on_fill } else if p.dark { Color(72, 72, 80) } else { Color(206, 206, 214) };
@@ -955,8 +1015,8 @@ impl Desktop {
         }
         let brightness = backlight::level();
         let sliders = [
-            (layout.brightness, "Display", Symbol::Sun, brightness, 4005),
-            (layout.volume, "Sound", super::volume_symbol(volume), Some(volume), 4006),
+            (layout.brightness, "Display", Symbol::Sun, brightness, 4000 + BRIGHTNESS as u64),
+            (layout.volume, "Sound", super::volume_symbol(volume), Some(volume), 4000 + VOLUME as u64),
         ];
         for (card_rect, label, symbol, level, key) in sliders {
             let (cx, cy, _, _) = card_rect;
@@ -974,7 +1034,7 @@ impl Desktop {
                 }
             }
         }
-        for (button, label, symbol, key) in [(layout.settings, "Settings", Symbol::Chevron, 4007), (layout.lock, "Lock", Symbol::Lock, 4008)] {
+        for (button, label, symbol, key) in [(layout.settings, "Settings", Symbol::Chevron, 4000 + SETTINGS as u64), (layout.lock, "Lock", Symbol::Lock, 4000 + LOCK as u64)] {
             card(frame, button, hover == key);
             let (bx, by, bw, bh) = button;
             let span = 16 + 8 + UI.width(label) as i32;
@@ -1247,13 +1307,28 @@ fn control_layout((x, y, w, _): Rect) -> ControlLayout {
     let tile_w = (w - 3 * PAD) / 2;
     let tile = |column: i32, row: i32| (x + PAD + column * (tile_w + PAD), y + PAD + row * 74, tile_w, 64);
     let card_w = w - 2 * PAD;
-    // The network and dark mode, Focus and the firewall.
+    let mut tiles = alloc::vec![(Tile::Network, tile(0, 0)), (Tile::Dark, tile(1, 0)), (Tile::Focus, tile(0, 1)), (Tile::Firewall, tile(1, 1))];
+    let mut below = y + PAD + 148;
+    // On a PC with Bluetooth, that's next to the network, and the firewall
+    // has a row to itself.
+    if crate::bluetooth::present() {
+        let (fx, fy, _, fh) = tile(0, 2);
+        tiles = alloc::vec![
+            (Tile::Network, tile(0, 0)),
+            (Tile::Bluetooth, tile(1, 0)),
+            (Tile::Dark, tile(0, 1)),
+            (Tile::Focus, tile(1, 1)),
+            (Tile::Firewall, (fx, fy, card_w, fh)),
+        ];
+        below += 74;
+    }
     ControlLayout {
-        tiles: [tile(0, 0), tile(1, 0), tile(0, 1), tile(1, 1)],
-        brightness: (x + PAD, y + PAD + 148, card_w, 64),
-        volume: (x + PAD, y + PAD + 222, card_w, 64),
-        settings: (x + PAD, y + PAD + 296, tile_w, 36),
-        lock: (x + 2 * PAD + tile_w, y + PAD + 296, tile_w, 36),
+        tiles,
+        brightness: (x + PAD, below, card_w, 64),
+        volume: (x + PAD, below + 74, card_w, 64),
+        settings: (x + PAD, below + 148, tile_w, 36),
+        lock: (x + 2 * PAD + tile_w, below + 148, tile_w, 36),
+        height: below + 148 + 36 + PAD - y,
     }
 }
 
@@ -1299,7 +1374,7 @@ fn layout_zones((x, y, _, _): Rect) -> Vec<(Rect, Snap)> {
 }
 
 /// A rounded, slightly lighter (or darker) patch of the glass.
-fn card(frame: &mut Surface, rect @ (x, y, w, h): Rect, hovered: bool) {
+pub(super) fn card(frame: &mut Surface, rect @ (x, y, w, h): Rect, hovered: bool) {
     let p = palette();
     if p.dark {
         // Dark grey, solid enough that a bright wallpaper behind the glass
@@ -1314,7 +1389,7 @@ fn card(frame: &mut Surface, rect @ (x, y, w, h): Rect, hovered: bool) {
 /// A slider's track, filled to `level` (0 to 100), with its knob.
 /// A button's face (or a row under the pointer): dark grey in the dark
 /// look, a whisper of black in the light one.
-fn button_fill(frame: &mut Surface, (x, y, w, h): Rect, radius: i32, hovered: bool) {
+pub(super) fn button_fill(frame: &mut Surface, (x, y, w, h): Rect, radius: i32, hovered: bool) {
     if palette().dark {
         let fill = if hovered { Color(64, 64, 74) } else { Color(46, 46, 54) };
         frame.round_rect(x, y, w, h, radius, fill, 225, corners::ALL);
@@ -1326,7 +1401,7 @@ fn button_fill(frame: &mut Surface, (x, y, w, h): Rect, radius: i32, hovered: bo
 
 /// A knob (on a slider or a switch): white in the light look, a soft
 /// light grey in the dark one.
-fn knob() -> Color {
+pub(super) fn knob() -> Color {
     if palette().dark { Color(218, 218, 226) } else { WHITE }
 }
 

@@ -6,7 +6,9 @@
 //! this runs on a thread of its own: the controller's events and data go
 //! into it, and it says what to send.
 //!
-//! Nothing is done with Bluetooth until it's turned on (`bluetooth start`).
+//! Nothing is done with Bluetooth until it's turned on (Control Center's
+//! Bluetooth panel, or `bluetooth start`); from then on it turns on at
+//! sign-in, until it's turned off.
 //! `bluetooth simulate` runs the same on a simulated controller with
 //! simulated devices around it, for trying it where there's none (QEMU).
 //!
@@ -62,6 +64,9 @@ pub enum State {
     /// The controller's being started and set up.
     Starting,
     On,
+    /// Turned off while it was starting: it's off once it has started (a
+    /// controller isn't left with half its firmware).
+    Stopping,
     /// It stopped; why.
     Failed(String),
 }
@@ -78,7 +83,9 @@ pub enum Request {
     /// End the pairing, or put away how it went.
     StopPairing,
     Forget(Address, Transport),
-    /// Type on the simulated keyboard, and move the simulated mouse.
+    /// Type on the simulated keyboard that's paired. While none is, it's
+    /// typed when a pairing number's asked for (nothing: that number).
+    /// And move the simulated mouse.
     Type(String),
     Move(i16, i16),
     Off,
@@ -95,7 +102,7 @@ pub struct Paired {
 }
 
 /// What Bluetooth is doing, for whoever shows it.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct View {
     pub state: State,
     /// Looking for devices.
@@ -115,12 +122,19 @@ impl View {
     }
 }
 
+/// The view changed since the desktop last looked.
+static CHANGED: AtomicBool = AtomicBool::new(false);
 static VIEW: Mutex<View> = Mutex::new(View::new(State::Off, false));
 static REQUESTS: Mutex<VecDeque<Request>> = Mutex::new(VecDeque::new());
 /// The thread is running.
 static RUNNING: AtomicBool = AtomicBool::new(false);
 /// The controller went.
 static GONE: AtomicBool = AtomicBool::new(false);
+/// It was on when the controller went (unplugged, or started afresh by its
+/// port), or not there yet at sign-in: it turns on when there's one.
+static COMES_BACK: AtomicBool = AtomicBool::new(false);
+/// The simulated controller was asked for: it's the one from then on.
+static SIMULATED: AtomicBool = AtomicBool::new(false);
 /// What's happened since Bluetooth was last turned on, step by step.
 static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// The most lines of it kept: the first ones (how it started), then the
@@ -129,6 +143,8 @@ const LOG_START: usize = 16;
 const LOG_LINES: usize = 60;
 /// How often what Bluetooth's doing is made known (see [`View`]).
 const VIEW_MS: u64 = 50;
+/// How long the simulated keyboard's user takes for each key.
+const TYPIST_MS: u64 = 600;
 
 /// What's down on Bluetooth keyboards and mice.
 #[derive(Default)]
@@ -197,14 +213,18 @@ fn now_ms() -> u64 {
     interrupts::ticks() * 1000 / interrupts::TIMER_HZ
 }
 
+/// Whether what [`view`] gives has changed since this was last asked.
+pub fn take_changed() -> bool {
+    CHANGED.swap(false, SeqCst)
+}
+
 pub fn view() -> View {
     VIEW.lock().clone()
 }
 
-/// Whether there's a controller Genesis can start (or a simulated one
-/// runs).
+/// Whether there's a controller Genesis can start (or the simulated one).
 pub fn present() -> bool {
-    VIEW.lock().simulated || usb::bluetooth().is_some_and(|(vendor, ..)| vendor == 0x8087)
+    SIMULATED.load(SeqCst) || usb::bluetooth_vendor() == 0x8087
 }
 
 /// Asks the thread to do something (if Bluetooth is on).
@@ -214,27 +234,38 @@ pub fn request(request: Request) {
     }
 }
 
+/// (Its own function, so the lock isn't held while it's done.)
+fn next_request() -> Option<Request> {
+    REQUESTS.lock().pop_front()
+}
+
+/// Whether it's on, or turning on.
+pub fn on() -> bool {
+    matches!(VIEW.lock().state, State::Starting | State::On)
+}
+
 /// Turns Bluetooth on: a thread of its own starts the controller, sets it
 /// up and runs it. Returns whether it's on (or turning on).
 pub fn turn_on() -> bool {
-    start_thread(false)
-}
-
-/// The same on a simulated controller, with simulated devices around.
-pub fn simulate() -> bool {
-    start_thread(true)
-}
-
-fn start_thread(simulated: bool) -> bool {
-    if !simulated && !present() {
+    if !present() {
         return false;
     }
     if RUNNING.swap(true, SeqCst) {
+        // (Turned off while it was starting, and now on again after all.)
+        let mut view = VIEW.lock();
+        if view.state == State::Stopping {
+            REQUESTS.lock().retain(|request| !matches!(request, Request::Off));
+            view.state = State::Starting;
+            CHANGED.store(true, SeqCst);
+        }
         return true;
     }
+    let simulated = SIMULATED.load(SeqCst);
+    COMES_BACK.store(false, SeqCst);
     REQUESTS.lock().clear();
     LOG.lock().clear();
     *VIEW.lock() = View::new(State::Starting, simulated);
+    CHANGED.store(true, SeqCst);
     match scheduler::spawn("Bluetooth", run, simulated as usize) {
         Some(id) => {
             scheduler::detach(id);
@@ -246,6 +277,47 @@ fn start_thread(simulated: bool) -> bool {
             false
         }
     }
+}
+
+pub fn turn_off() {
+    COMES_BACK.store(false, SeqCst);
+    let mut view = VIEW.lock();
+    request(Request::Off);
+    if view.state == State::Starting {
+        view.state = State::Stopping;
+        CHANGED.store(true, SeqCst);
+    }
+}
+
+/// Signed in: Bluetooth turns on, if it was last left on.
+pub fn signed_in() {
+    if crate::gui::settings::current().bluetooth && !turn_on() {
+        // (Its port may not have been looked at yet: once it's there.)
+        COMES_BACK.store(true, SeqCst);
+    }
+}
+
+/// Turns Bluetooth on again when a controller that went while it was on is
+/// back.
+pub fn watch() {
+    if COMES_BACK.load(SeqCst) && !RUNNING.load(SeqCst) && present() {
+        turn_on();
+    }
+}
+
+/// What's happened, for the desktop's island: a title and a line of detail.
+static NEWS: Mutex<VecDeque<(String, String)>> = Mutex::new(VecDeque::new());
+
+fn tell(title: String, detail: String) {
+    let mut news = NEWS.lock();
+    if news.len() < 8 {
+        news.push_back((title, detail));
+    }
+}
+
+/// The next piece of news for the island, if there is some.
+pub fn take_news() -> Option<(String, String)> {
+    NEWS.lock().pop_front()
 }
 
 fn log(line: String) {
@@ -267,6 +339,11 @@ fn run(simulated: usize) {
         Ok(()) => State::Off,
         Err(why) => {
             log(format!("Stopped: {why}."));
+            if GONE.load(SeqCst) && simulated == 0 {
+                COMES_BACK.store(true, SeqCst);
+            } else {
+                tell(String::from("Bluetooth stopped"), why.clone());
+            }
             State::Failed(why)
         }
     };
@@ -274,6 +351,7 @@ fn run(simulated: usize) {
         let mut view = VIEW.lock();
         *view = View::new(end, false);
     }
+    CHANGED.store(true, SeqCst);
     RECEIVED.lock().clear();
     RUNNING.store(false, SeqCst);
     save_report();
@@ -296,11 +374,18 @@ fn run_steps(sim: &mut Option<Sim>, inputs: &mut Inputs) -> Result<(), String> {
     let mut host = Host::new(Box::new(random::secure));
     host.start(now_ms());
     let mut shown = 0;
+    // Whether the island has been told that the pairing's done.
+    let mut told = false;
+    // The simulated keyboard's user, waiting for a pairing number: what to
+    // type (the number, if it's empty), and when the next key is due.
+    let mut typist: Option<(String, u64)> = None;
     loop {
         if GONE.load(SeqCst) && sim.is_none() {
             return Err(String::from("the controller was unplugged"));
         }
-        while let Some(request) = REQUESTS.lock().pop_front() {
+        let now = now_ms();
+        host.at(now);
+        while let Some(request) = next_request() {
             match request {
                 Request::Find => host.discover(),
                 Request::Pair(address, transport) => drop(host.pair(address, transport)),
@@ -320,7 +405,10 @@ fn run_steps(sim: &mut Option<Sim>, inputs: &mut Inputs) -> Result<(), String> {
                 }
                 Request::Type(text) => {
                     if let Some(sim) = sim {
-                        type_on(sim, &text);
+                        match sim.devices.iter().find(|d| d.types() && d.key.is_some()).map(|d| d.address) {
+                            Some(address) if !text.is_empty() => sim.press(address, &text),
+                            _ => typist = Some((text, 0)),
+                        }
                     }
                 }
                 Request::Move(dx, dy) => {
@@ -339,8 +427,22 @@ fn run_steps(sim: &mut Option<Sim>, inputs: &mut Inputs) -> Result<(), String> {
                 }
             }
         }
-        let now = now_ms();
         if let Some(sim) = sim {
+            if let (Some((text, due)), Some(pairing)) = (&mut typist, host.pairing())
+                && let Step::Type { number, .. } = pairing.step
+                && now >= *due
+            {
+                if text.is_empty() {
+                    *text = format!("{number:06}\n");
+                } else {
+                    let mut key = [0; 4];
+                    sim.press(pairing.address, text.remove(0).encode_utf8(&mut key));
+                }
+                *due = now + TYPIST_MS;
+                if text.is_empty() {
+                    typist = None;
+                }
+            }
             sim.tick(now);
         }
         loop {
@@ -372,19 +474,29 @@ fn run_steps(sim: &mut Option<Sim>, inputs: &mut Inputs) -> Result<(), String> {
                 kind: bond.kind,
                 connected,
             });
+            let pairing = host.pairing().cloned();
+            let done = pairing.as_ref().is_some_and(|p| p.step == Step::Done);
+            if let Some(pairing) = pairing.as_ref().filter(|_| done && !told) {
+                tell(title(pairing), String::from("Paired"));
+            }
+            told = done;
             let mut view = VIEW.lock();
             let started = view.state == State::Starting && *host.state() == host::State::Ready;
-            view.finding = host.discovering();
-            view.around = around;
-            view.paired = paired.collect();
-            view.pairing = host.pairing().cloned();
+            let state = if started { State::On } else { view.state.clone() };
+            let new = View { state, finding: host.discovering(), around, paired: paired.collect(), pairing, simulated: sim.is_some() };
+            if *view != new {
+                *view = new;
+                CHANGED.store(true, SeqCst);
+            }
             if started {
-                view.state = State::On;
                 drop(view);
                 if sim.is_none() {
                     host.set_bonds(kept());
                 }
-                save_report();
+                // (On its own: a slow drive isn't waited for here.)
+                if let Some(id) = scheduler::spawn("Hardware report", |_| save_report(), 0) {
+                    scheduler::detach(id);
+                }
             }
         }
         scheduler::sleep(4);
@@ -401,13 +513,6 @@ const KEPT: &str = "bluetooth:";
 /// The paired devices the keychain has.
 fn kept() -> Vec<Bond> {
     keychain::names(KEPT).iter().filter_map(|name| Bond::load(&keychain::get(name)?)).collect()
-}
-
-/// Types on whichever simulated device takes typing now.
-fn type_on(sim: &mut Sim, text: &str) {
-    for address in sim.devices.iter().map(|d| d.address).collect::<Vec<_>>() {
-        sim.press(address, text);
-    }
 }
 
 /// Does what the host wants done.
@@ -499,6 +604,7 @@ pub fn status() -> Vec<String> {
     let state = match &view.state {
         State::Off => String::from("off ('bluetooth start' turns it on)"),
         State::Starting => String::from("starting"),
+        State::Stopping => String::from("turning off, once it has started"),
         State::On if view.finding => String::from("on, looking for devices"),
         State::On => String::from("on ('bluetooth find' looks for devices)"),
         State::Failed(why) => format!("stopped: {why}"),
@@ -520,7 +626,10 @@ pub fn status() -> Vec<String> {
 /// `bluetooth start`: turns Bluetooth on, waits for it to start, and says
 /// how it went.
 pub fn start(simulated: bool) -> Vec<String> {
-    if !(if simulated { simulate() } else { turn_on() }) {
+    if !RUNNING.load(SeqCst) {
+        SIMULATED.store(simulated, SeqCst);
+    }
+    if !turn_on() {
         return alloc::vec![String::from("There's no Bluetooth controller here that Genesis can start (it knows Intel's, on USB). 'bluetooth simulate' tries it with a simulated one.")];
     }
     let until = now_ms() + 90_000;
@@ -540,9 +649,11 @@ pub fn find() -> Vec<String> {
         return alloc::vec![String::from("Bluetooth is off: 'bluetooth start' turns it on first.")];
     }
     request(Request::Find);
-    let until = now_ms() + 60_000;
-    scheduler::sleep(300);
-    while view().finding && now_ms() < until {
+    let asked = now_ms();
+    while !view().finding && now_ms() < asked + 3000 {
+        scheduler::sleep(20);
+    }
+    while view().finding && now_ms() < asked + 60_000 {
         scheduler::sleep(100);
     }
     let around = view().around;
@@ -590,6 +701,11 @@ fn wait_for_step() -> Vec<String> {
         scheduler::sleep(50);
     }
     alloc::vec![view().pairing.map_or_else(|| String::from("Nothing's being paired."), |p| pairing_line(&p))]
+}
+
+/// What a device being paired is called: its name, or its address.
+pub fn title(pairing: &Pairing) -> String {
+    if pairing.name.is_empty() { format!("{}", pairing.address) } else { pairing.name.clone() }
 }
 
 fn pairing_line(pairing: &Pairing) -> String {

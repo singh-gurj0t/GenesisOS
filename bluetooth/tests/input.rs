@@ -328,4 +328,62 @@ fn while_its_encryption_changes() {
     world.host.event(&[0x08, 4, 0, handle as u8, (handle >> 8) as u8, 0]);
     world.run(500);
     assert!(!world.sim.connected(address));
+    // Back, it asks for its channels just as the key changes: they wait for
+    // the key's size too.
+    world.sim.devices[0].trouble = Trouble::Idle;
+    world.sim.knock(address);
+    assert!(world.until(5000, |w| is_connected(w)));
+    world.run(100);
+    let handle = handle + 1;
+    world.host.event(&[0x08, 4, 0, handle as u8, (handle >> 8) as u8, 1]);
+    world.sim.peer(address).unwrap().open(0x11);
+    world.sim.tick(world.now);
+    while let Some(Packet::Data(data)) = world.sim.take() {
+        world.host.data(&data);
+    }
+    // (Answers to its asking, on the signalling channel: first "pending".)
+    let answer = |world: &mut World| {
+        let mut results = Vec::new();
+        while let Some(output) = world.host.output() {
+            if let Output::Data(packet) = output
+                && packet[6..9] == [1, 0, 3]
+            {
+                results.push(u16::from_le_bytes([packet[16], packet[17]]));
+            }
+        }
+        results
+    };
+    assert_eq!(answer(&mut world), [1]);
+    world.host.event(&[0x0E, 7, 1, 0x08, 0x14, 0, handle as u8, (handle >> 8) as u8, 16]);
+    world.host.tick(world.now);
+    assert_eq!(answer(&mut world), [0]);
+}
+
+#[test]
+fn a_device_that_does_nothing_more() {
+    for device in [Device::classic_keyboard(), Device::private_keyboard()] {
+        // Paired, it never says what it sends.
+        let (mut world, address, transport) = world_with(Device { trouble: Trouble::Idle, ..device.clone() });
+        assert!(world.host.pair(address, transport));
+        assert!(world.until(3000, |w| matches!(step(w), Step::Type { .. })));
+        let Step::Type { number, .. } = step(&world) else { unreachable!() };
+        world.sim.press(address, &format!("{number:06}\n"));
+        assert!(!world.until(15_000, |w| step(w).over()));
+        assert!(world.until(8000, |w| step(w).over()));
+        assert!(failure(&world).contains("too long"));
+        assert!(world.kept.is_empty());
+        // Or it did, then came back and stays silent: it's let go in the
+        // end, and is still a paired device.
+        let (mut world, address, transport) = world_with(device);
+        pair(&mut world, address, transport);
+        world.sim.leave(address);
+        world.run(500);
+        world.sim.devices[0].trouble = Trouble::Idle;
+        (world.sim.devices[0].answers, world.sim.devices[0].visible) = (true, true);
+        world.sim.knock(address);
+        assert!(world.until(5000, |w| w.sim.connected(address)));
+        (world.sim.devices[0].answers, world.sim.devices[0].visible) = (false, false);
+        assert!(world.until(70_000, |w| !w.sim.connected(address)), "{transport:?}");
+        assert_eq!(world.host.bonds().len(), 1);
+    }
 }

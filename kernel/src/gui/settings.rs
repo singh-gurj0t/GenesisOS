@@ -47,6 +47,9 @@ pub struct Settings {
     /// Wi-Fi turns on at sign-in to join a network it knows (it's off if
     /// it was last turned off).
     pub wifi: bool,
+    /// Bluetooth turns on at sign-in, so paired devices come back (it's
+    /// off until it's first turned on).
+    pub bluetooth: bool,
     /// Closing the lid puts the laptop to sleep (off until it's been tried
     /// on real laptops: see `sleep`).
     pub lid_sleep: bool,
@@ -63,6 +66,7 @@ impl Settings {
         sounds: true,
         answer_pings: false,
         wifi: true,
+        bluetooth: false,
         lid_sleep: false,
     };
 
@@ -101,6 +105,8 @@ impl Settings {
                 ("pings", "off") => self.answer_pings = false,
                 ("wifi", "on") => self.wifi = true,
                 ("wifi", "off") => self.wifi = false,
+                ("bluetooth", "on") => self.bluetooth = true,
+                ("bluetooth", "off") => self.bluetooth = false,
                 ("lid", "sleep") => self.lid_sleep = true,
                 ("lid", "nothing") => self.lid_sleep = false,
                 _ => {}
@@ -136,9 +142,10 @@ impl Settings {
         let sounds = if self.sounds { "on" } else { "off" };
         let pings = if self.answer_pings { "on" } else { "off" };
         let wifi = if self.wifi { "on" } else { "off" };
+        let bluetooth = if self.bluetooth { "on" } else { "off" };
         let lid = if self.lid_sleep { "sleep" } else { "nothing" };
         format!(
-            "appearance={appearance}\naccent={accent}\nwallpaper={wallpaper}\npointer={pointer}\nclock={clock}\nvolume={}\nsounds={sounds}\npings={pings}\nwifi={wifi}\nlid={lid}\n",
+            "appearance={appearance}\naccent={accent}\nwallpaper={wallpaper}\npointer={pointer}\nclock={clock}\nvolume={}\nsounds={sounds}\npings={pings}\nwifi={wifi}\nbluetooth={bluetooth}\nlid={lid}\n",
             self.volume
         )
     }

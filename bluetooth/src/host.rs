@@ -200,10 +200,17 @@ impl Host {
         self.output.pop_front()
     }
 
-    /// The time, in milliseconds: call it often (every few milliseconds
-    /// while something is connected).
-    pub fn tick(&mut self, now: u64) {
+    /// What time it is, in milliseconds, before anything is asked of the
+    /// host or given to it: what it asks the controller then has all its
+    /// time to be answered, however long ago the last tick was.
+    pub fn at(&mut self, now: u64) {
         self.now = self.now.max(now);
+    }
+
+    /// The time, in milliseconds: call it often (every few milliseconds
+    /// while something is connected), once what has come is given to it.
+    pub fn tick(&mut self, now: u64) {
+        self.at(now);
         if let Some((packet, since)) = &self.asked
             && self.now - since > ANSWER_MS
         {

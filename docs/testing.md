@@ -494,6 +494,15 @@ against test vectors at every boot.
   `xz -T0 -1 -vv` compresses an 8 MB file with four threads in QEMU (its
   bigger presets need more memory than a 512 MB guest lets it use for
   more than one) and `xz -d` gives back the same hash.
+- The Bluetooth panel, which QEMU has no controller for: `bluetooth
+  simulate` in the terminal turns it on with a simulated controller, which
+  has a keyboard that takes a number, one that compares, one that can't be
+  checked, a mouse and a phone around it. In the panel, each is paired in
+  its own way; `bluetooth type`, given before the panel's opened, has the
+  number typed once it's asked for, `bluetooth type echo hello` then types
+  that into the terminal, and
+  `bluetooth move 100 50` moves the pointer with the mouse. Screenshots of
+  each step are looked at.
 
 ## Headless runs
 

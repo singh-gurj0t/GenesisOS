@@ -113,8 +113,9 @@ The passwords for saved networks are kept by the kernel's keychain
 Bluetooth keyboards and mice, classic and Low Energy ones, can be paired
 and used. On the HP Victus it's the AX211's, a USB device of Intel's
 (8087:0033) on the laptop's internal port 10. `usb` lists it, and
-`bluetooth` names it and says what it's doing. `bluetooth start` turns it
-on, saying each step (in the hardware report too):
+`bluetooth` names it and says what it's doing. Turning it on, in the panel
+or with `bluetooth start`, goes through these steps, each of which it says
+(in the hardware report too):
 
 1. asks it what it is: Intel's controllers answer with records naming
    their chip and radio, which give the firmware file it needs
@@ -150,8 +151,32 @@ movements where USB mice's do. `bluetooth forget NAME` forgets one.
 
 `bluetooth simulate` runs all of this on a simulated controller with
 simulated devices, for QEMU, which has no Bluetooth: there, `bluetooth type
-TEXT` types on its keyboards (the pairing number, or once one's paired,
-anything), and `bluetooth move X Y` moves its mouse.
+TEXT` types on its keyboard once one's paired, `bluetooth type` alone has
+the pairing number typed once one's asked for (`bluetooth type 1`, a wrong
+one), and `bluetooth move X Y` moves its mouse.
+
+### The Bluetooth panel
+
+On PCs with Bluetooth, Control Center has a tile for it, which says the
+device that's connected (or how many are), and opens the panel:
+
+- **The switch.** Bluetooth is off until you turn it on. After that it
+  comes on when you sign in, until you turn it off again. It goes off
+  while the PC sleeps.
+- **Your devices**, the paired ones, with which are connected. Click one to
+  forget it.
+- **Around you**: the keyboards and mice near you. It looks for ten seconds
+  as the panel opens, and again with Find. Devices Genesis can't use yet
+  (headphones, phones) are only counted.
+
+Click a keyboard or mouse to pair it. A keyboard is given a number to type
+on it, whose digits light up as they're typed; one with a screen shows a
+number to compare; for one that can do neither, the panel says that nobody
+can tell whether it's the right one, and asks whether to pair it anyway. A
+mouse is paired without asking: it can only point, as nothing it types
+counts. Closing the panel ends a pairing that's halfway.
+
+![The Bluetooth panel pairing a keyboard: the number to type on it, four of its six digits typed](bluetooth-panel.png)
 
 ### The plan
 
@@ -172,8 +197,8 @@ Each stage needs the laptop to try it on, so each is a part of its own.
    and mice use.
 6. **Headphones**: A2DP (AVDTP over L2CAP, with an SBC encoder) from the
    sound mixer; later the headset profile for microphones, and LE Audio.
-7. **The Bluetooth panel**: on and off in Control Center, devices around,
-   pairing, and the paired ones.
+7. **The Bluetooth panel** (written): on and off in Control Center,
+   devices around, pairing, and the paired ones.
 
 Wi-Fi and Bluetooth share the AX211's antennas; their firmwares arrange
 that between them (Wi-Fi's is told Bluetooth is there, `BT_CONFIG`).
@@ -221,4 +246,6 @@ that between them (Wi-Fi's is told Bluetooth is there, `BT_CONFIG`).
   and carries their commands (class requests on endpoint 0), events (the
   interrupt endpoint) and data (the bulk ones, which in Intel's
   bootloader also take the firmware and bring events); **`bluetooth.rs`**
-  starts the controller and runs the host on a thread of its own.
+  starts the controller and runs the host on a thread of its own. It
+  keeps a picture of what Bluetooth's doing, which the panel
+  (`gui/desktop/bluetooth.rs`) draws, and takes requests from it.

@@ -341,6 +341,9 @@ fn speed_name(speed: u32) -> &'static str {
 
 
 static NEXT_DRIVE: AtomicU32 = AtomicU32::new(1);
+/// The vendor of the Bluetooth controller plugged in (0: none), for asking
+/// without waiting for a drive that's being read.
+static BLUETOOTH_VENDOR: AtomicU32 = AtomicU32::new(0);
 /// Each drive's id, and the disk it became (such as "usb0").
 static DRIVE_NAMES: Mutex<Vec<(u32, String)>> = Mutex::new(Vec::new());
 
@@ -1211,6 +1214,7 @@ impl Controller {
         write32(self.doorbells + slot as u64 * 4, event_endpoint as u32);
         write32(self.doorbells + slot as u64 * 4, in_endpoint as u32);
         self.bluetooth.push(radio);
+        BLUETOOTH_VENDOR.store(vendor as u32, Ordering::Relaxed);
         Ok(())
     }
 
@@ -1715,6 +1719,7 @@ impl Controller {
         for radio in take_where(&mut self.bluetooth, |b| gone(&b.place)) {
             crate::bluetooth::unplugged();
             slots.push(radio.slot);
+            BLUETOOTH_VENDOR.store(self.bluetooth.first().map_or(0, |other| other.vendor as u32), Ordering::Relaxed);
         }
         for slot in slots {
             self.command(0, 0, DISABLE_SLOT << 10 | (slot as u32) << 24);
@@ -1815,6 +1820,13 @@ pub fn bluetooth_bulk(bytes: &[u8]) -> Result<(), &'static str> {
     let mut controllers = CONTROLLERS.lock();
     let controller = controllers.iter_mut().find(|c| !c.bluetooth.is_empty()).ok_or("there's no Bluetooth controller")?;
     controller.bluetooth_bulk(bytes)
+}
+
+/// The vendor of the Bluetooth controller plugged in, or 0. (The desktop
+/// asks as it draws: this doesn't wait for the drives, as [`bluetooth`]
+/// does.)
+pub fn bluetooth_vendor() -> u32 {
+    BLUETOOTH_VENDOR.load(Ordering::Relaxed)
 }
 
 /// The Bluetooth controller plugged in, if any: its vendor and product

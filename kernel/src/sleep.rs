@@ -9,11 +9,11 @@
 //! The laptop thread (see `laptop`) does the sleeping, since it holds the
 //! firmware's AML and watches the lid: when the lid closes (if Settings
 //! says to sleep then), or `standby` asks. Going to sleep: the screen locks,
-//! Wi-Fi turns off, the disks' caches are written out, the backlight goes
+//! Wi-Fi and Bluetooth turn off, the disks' caches are written out, the backlight goes
 //! off, the desktop stops drawing and the touchpad stops being read, then
 //! the firmware is told. Waking (the lid opening, the power button, or the
 //! time `standby` gave passing) undoes it all in reverse, and Wi-Fi joins
-//! its network again.
+//! its network again (and Bluetooth's devices come back).
 //!
 //! What Genesis can't do yet keeps the platform from its deepest states:
 //! there's no graphics driver to put the display engine into its own

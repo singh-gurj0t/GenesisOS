@@ -198,7 +198,7 @@ impl Peer {
             }
         }
         // One that connected opens its channels, one after the other.
-        if self.incoming && self.device.transport == Transport::Classic && since > 20 {
+        if self.incoming && self.device.trouble != Trouble::Idle && self.device.transport == Transport::Classic && since > 20 {
             let has = |psm| self.channels.iter().find(|c| c.psm == psm).map(|c| c.open());
             match (has(0x11), has(0x13)) {
                 (None, None) if !self.opened => {
@@ -236,6 +236,9 @@ impl Peer {
     /// A Service Search Attribute request (volume 3, part B, 4.7.1), and
     /// its answer in pieces of 40 bytes.
     fn sdp_asked(&mut self, theirs: u16, p: &[u8]) {
+        if self.device.trouble == Trouble::Idle {
+            return;
+        }
         let whole = p.len() >= 5 && p.len() == 5 + u16::from_be_bytes([p[3], p[4]]) as usize;
         if !whole || p[0] != 0x06 || p.get(5..18) != Some(&[0x35, 3, 0x19, 0x11, 0x24, 2, 0, 0x35, 3, 0x09, 0x02, 0x06, p[17]]) {
             return self.violation(format!("a service discovery request of {p:02x?}"));
@@ -269,6 +272,9 @@ impl Peer {
     /// An Attribute Protocol packet (volume 3, part F, 3.4).
     pub(super) fn attributes_asked(&mut self, p: &[u8]) {
         let Some(&code) = p.first() else { return self.violation("an empty attribute packet".into()) };
+        if self.device.trouble == Trouble::Idle {
+            return;
+        }
         if p.len() > self.att_mtu {
             self.violation(format!("an attribute packet of {} bytes, with {} the most", p.len(), self.att_mtu));
         }

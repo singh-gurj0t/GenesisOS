@@ -290,6 +290,33 @@ fn answers(world: &mut World, event: &[u8]) -> Vec<(u16, Vec<u8>)> {
 }
 
 #[test]
+fn encrypted_before_it_has_shown_its_key() {
+    // A paired device is back, and its encryption is on before it has shown
+    // it has the key: that alone makes nothing secure, whatever the
+    // controller then says the key's size is.
+    let (mut world, address, transport) = world_with(Device::classic_keyboard());
+    pair(&mut world, address, transport);
+    world.sim.leave(address);
+    world.run(500);
+    world.sim.devices[0].answers = true;
+    assert!(world.sim.knock(address));
+    assert!(world.until(5000, |w| w.host.connected().len() == 1));
+    assert!(!is_connected(&world));
+    let handle = 0x0102u16.to_le_bytes();
+    let asked = answers(&mut world, &[0x08, 4, 0, handle[0], handle[1], 2]);
+    assert!(asked.iter().all(|(opcode, _)| *opcode != 0x1408), "{asked:02x?}");
+    answers(&mut world, &[0x0E, 7, 1, 0x08, 0x14, 0, handle[0], handle[1], 16]);
+    assert!(!is_connected(&world));
+    // Shown, its size is asked for, and it counts.
+    world.host.event(&[0x06, 3, 0, handle[0], handle[1]]);
+    assert!(!is_connected(&world));
+    let asked = std::iter::from_fn(|| world.host.output()).any(|output| matches!(output, Output::Command(packet) if packet[..2] == [0x08, 0x14]));
+    assert!(asked);
+    world.host.event(&[0x0E, 7, 1, 0x08, 0x14, 0, handle[0], handle[1], 16]);
+    assert!(is_connected(&world));
+}
+
+#[test]
 fn nothing_pairs_by_itself() {
     let (mut world, address, transport) = world_with(Device::classic_keyboard());
     world.host.connect(address, transport);

@@ -62,7 +62,8 @@ this computer, and from others still dropped without a word.
 ## Bluetooth
 
 Bluetooth reaches everyone nearby, so nothing that comes over it is
-trusted. It's off until you turn it on; the PC can't be found by others'
+trusted. It's off until you turn it on (then it comes on when you sign in,
+until you turn it off); the PC can't be found by others'
 searches; only paired devices can call it, and only while one of them isn't
 connected. Every packet is read with checks on each length and count, and
 the tests send broken ones at random
