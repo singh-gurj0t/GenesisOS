@@ -67,6 +67,7 @@ const CLONE: u64 = 56;
 const EXIT: u64 = 60;
 const GETTID: u64 = 186;
 const TGKILL: u64 = 234;
+const SCHED_GETAFFINITY: u64 = 204;
 const FLOCK: u64 = 73;
 const STATFS: u64 = 137;
 const SOCKET: u64 = 41;
@@ -88,6 +89,8 @@ const PWRITE64: u64 = 18;
 const RENAME: u64 = 82;
 const PRCTL: u64 = 157;
 const CLOSE_RANGE: u64 = 436;
+const DUP: u64 = 32;
+const GETRLIMIT: u64 = 97;
 const SCHED_YIELD: u64 = 24;
 const MREMAP: u64 = 25;
 const MADVISE: u64 = 28;
@@ -473,6 +476,35 @@ fn files() {
     let fstated = sys(FSTAT, &[fd as u64, fstat.as_mut_ptr() as u64]);
     check(end == size && got == LINE.len() as i64 && &buffer[..LINE.len()] == LINE, format_args!("lseek to the end ({end}) and back, read a line"));
     check(pread == LINE.len() as i64 && &at_three[..LINE.len()] == LINE && fstated == 0 && fstat[6] == size as u64, format_args!("pread64 and fstat"));
+    // fstat's time is the file's, as stat's is: fontconfig threw away its
+    // caches when an open one's was 0 (and Wine's programs, each of them,
+    // looked at every font again).
+    check(stat[11] != 0 && fstat[11] == stat[11], format_args!("fstat says when the file was changed, as stat does ({}, {})", fstat[11], stat[11]));
+
+    // More than 1 MiB in one call, whole, as Linux reads and writes a
+    // file: Wine reads each section of a Windows DLL with one pread (the
+    // code of 7-Zip's 7z.dll, 1.3 MB from 0x400 on, ran into zeros past
+    // the first 1 MiB).
+    const BIG: u64 = 3 << 20;
+    let big = sys(MMAP, &[0, 2 * BIG, 3, 0x22, u64::MAX, 0]) as u64;
+    let (out, back) = (big as *mut u8, (big + BIG) as *mut u8);
+    for i in 0..BIG as usize {
+        unsafe { *out.add(i) = (i * 7 + i / 4096) as u8 };
+    }
+    let big_path = c"/data/linuxtest-big.bin";
+    let big_fd = sys(OPEN, &[big_path.as_ptr() as u64, 0o1 | 0o100 | 0o1000, 0o644]);
+    let wrote = sys(WRITE, &[big_fd as u64, big, BIG]);
+    sys(CLOSE, &[big_fd as u64]);
+    let big_fd = sys(OPEN, &[big_path.as_ptr() as u64, 0, 0]);
+    let read = sys(READ, &[big_fd as u64, back as u64, BIG]);
+    let whole = unsafe { core::slice::from_raw_parts(out, BIG as usize) == core::slice::from_raw_parts(back, BIG as usize) };
+    let at = 0x400;
+    let pread = sys(PREAD64, &[big_fd as u64, back as u64, BIG, at]);
+    let from_at = unsafe { core::slice::from_raw_parts(out.add(at as usize), (BIG - at) as usize) == core::slice::from_raw_parts(back, (BIG - at) as usize) };
+    sys(CLOSE, &[big_fd as u64]);
+    sys(UNLINK, &[big_path.as_ptr() as u64]);
+    sys(MUNMAP, &[big, 2 * BIG]);
+    check(wrote == BIG as i64 && read == BIG as i64 && whole && pread == (BIG - at) as i64 && from_at, format_args!("3 MiB written, read, and pread from 0x400 to the end, each in one call ({wrote}, {read}, {pread})"));
 
     // A file mapped into memory (a private copy).
     let mapped = sys(MMAP, &[0, size as u64, 1, 0x02, fd as u64, 0]);
@@ -614,6 +646,36 @@ fn editing() {
     let on_disk = len >= 8 && data[..8] == 0x5EA5_1DE5u64.to_le_bytes();
     check(sized == 0 && mapped > 0 && status >> 8 == 1 && on_disk, format_args!("a file mapped shared and writable: a child mapping it sees what's written ({}), and it's the file's after ({on_disk})", status >> 8));
 
+    // Still open, let go of and mapped again: the new mapping has what the
+    // last one wrote, and so does the file, read by its descriptor; mapped,
+    // each sees what the other writes (Wine's web cache counts on it).
+    let fd = sys(OPEN, &[path.as_ptr() as u64, 0o2 | 0o100 | 0o1000, 0o644]);
+    sys(FTRUNCATE, &[fd as u64, 4096]);
+    let word = |address: i64, at: u64| (address as u64 + at) as *mut u64;
+    let by_descriptor = |at: u64| {
+        let mut bytes = [0u8; 8];
+        sys(PREAD64, &[fd as u64, bytes.as_mut_ptr() as u64, 8, at]);
+        u64::from_le_bytes(bytes)
+    };
+    let first = sys(MMAP, &[0, 4096, 3, 0x01, fd as u64, 0]);
+    unsafe { core::ptr::write_volatile(word(first, 0), 0xCAFE) };
+    let while_mapped = by_descriptor(0) == 0xCAFE;
+    sys(PWRITE64, &[fd as u64, 0xBEEFu64.to_le_bytes().as_ptr() as u64, 8, 8]);
+    let seen_mapped = unsafe { core::ptr::read_volatile(word(first, 8)) } == 0xBEEF;
+    sys(MUNMAP, &[first as u64, 4096]);
+    let let_go = by_descriptor(0) == 0xCAFE && by_descriptor(8) == 0xBEEF;
+    let again = sys(MMAP, &[0, 4096, 3, 0x01, fd as u64, 0]);
+    let mapped_again = unsafe { core::ptr::read_volatile(word(again, 0)) == 0xCAFE && core::ptr::read_volatile(word(again, 8)) == 0xBEEF };
+    unsafe { core::ptr::write_volatile(word(again, 16), 0xF00D) };
+    sys(MUNMAP, &[again as u64, 4096]);
+    sys(CLOSE, &[fd as u64]);
+    let (data, len) = contents(path);
+    let kept = len >= 24 && data[..8] == 0xCAFEu64.to_le_bytes() && data[8..16] == 0xBEEFu64.to_le_bytes() && data[16..24] == 0xF00Du64.to_le_bytes();
+    check(
+        while_mapped && seen_mapped && let_go && mapped_again && kept,
+        format_args!("a file and its shared mapping are one: read as mapped ({while_mapped}), written ({seen_mapped}), let go of ({let_go}), mapped again ({mapped_again}), closed ({kept})"),
+    );
+
     // Replaced while open: the name is the new file's; the open one reads
     // the old, which goes once it's closed.
     write_new(path, b"ZbXYef");
@@ -671,6 +733,19 @@ fn descriptors_and_parents() {
     sys(UNLINK, &[c"/tmp/c:".as_ptr() as u64]);
     check(linked == 0 && &target[..read.max(0) as usize] == b"/tmp" && &data[..len] == b"odd" && listed, format_args!("names with : and ? (a link named \"c:\", as Wine's drives): made, read, listed as named"));
 
+    // The processors, as Wine counts them for Windows programs (its
+    // GetLogicalProcessorInformation failed without them) and glibc for
+    // sysconf: /sys/devices/system/cpu/online names those the affinity
+    // mask has.
+    let (online, len) = contents(c"/sys/devices/system/cpu/online");
+    let mut mask = [0u64; 16];
+    let got = sys(SCHED_GETAFFINITY, &[0, 128, mask.as_mut_ptr() as u64]);
+    let cores: u32 = mask.iter().map(|word| word.count_ones()).sum();
+    let named = core::str::from_utf8(&online[..len]).unwrap_or("?").trim_end();
+    let last = named.rsplit('-').next().and_then(|n| n.parse::<u32>().ok());
+    let listed = lists(c"/sys/devices/system/cpu", b"online");
+    check(got > 0 && named.starts_with('0') && last.map(|n| n + 1) == Some(cores) && listed, format_args!("/sys/devices/system/cpu/online: {named:?}, as many as sched_getaffinity's {cores}"));
+
     // A socket option Genesis doesn't have is said so (ENOPROTOOPT), and
     // nothing's written: SO_PEERPIDFD's answer, written as 0, was taken
     // for descriptor 0 (and closed). One it has reads as it is.
@@ -683,6 +758,22 @@ fn descriptors_and_parents() {
     sys(CLOSE, &[pair[0] as u64]);
     sys(CLOSE, &[pair[1] as u64]);
     check(pidfd == -92 && value == -7 && keepalive == 0 && keep == 0, format_args!("getsockopt: SO_PEERPIDFD isn't there ({pidfd}, nothing written); SO_KEEPALIVE is off ({keepalive}, {keep})"));
+
+    // A thousand descriptors at once (Wine's processes keep many: one
+    // updating its Windows folder ran out at Genesis's old 256), and
+    // getrlimit says there's room for them.
+    let mut dups = [0i64; 1000];
+    for dup in dups.iter_mut() {
+        *dup = sys(DUP, &[fd as u64]);
+    }
+    let all = dups.iter().all(|&dup| dup >= 0);
+    let highest = dups.iter().copied().max().unwrap_or(-1);
+    let mut limit = [0u64; 2];
+    let limited = sys(GETRLIMIT, &[7, limit.as_mut_ptr() as u64]);
+    for &dup in &dups {
+        sys(CLOSE, &[dup as u64]);
+    }
+    check(all && highest >= 1000 && limited == 0 && limit[0] >= 1024, format_args!("1000 descriptors at once (up to {highest}); RLIMIT_NOFILE {}", limit[0]));
 
     let marked = sys(CLOSE_RANGE, &[fd as u64, fd as u64, 4]);
     let flags = sys(FCNTL, &[fd as u64, 1, 0]);
@@ -1083,6 +1174,10 @@ fn signals() {
     let (_, status) = wait(pid);
     let none = sys(WAIT4, &[u64::MAX, 0, 0, 0]);
     check(early == 0 && status == 5 << 8 && caught(SIGCHLD) && none == -ECHILD, format_args!("WNOHANG, SIGCHLD as a child ends, ECHILD when there are none"));
+    // (No longer caught: a child ending would cut short what another
+    // thread is waiting for in a later check, now and then.)
+    let default = [0u64; 4];
+    sys(RT_SIGACTION, &[SIGCHLD, default.as_ptr() as u64, 0, 8]);
 
     unsafe { CAUGHT = 0 };
     let mut ends = [0i32; 2];

@@ -33,7 +33,7 @@ pub mod unix;
 
 pub use events::{Counter, Epoll, Timer};
 pub use pty::{Master as PtyMaster, Slave as PtySlave};
-pub use memfd::{Refused, SharedMemory, mapped_contents};
+pub use memfd::{Refused, SharedMemory, file_memory};
 pub use memory::{PROT_READ, PROT_WRITE, prot_of_segment};
 pub use paths::{find_program, program_at, seen};
 pub use pipes::{PipeReader, PipeWriter};
@@ -1323,8 +1323,12 @@ fn name_of(number: u64) -> &'static str {
     }
 }
 
-/// The most a read or write moves at once (as Genesis's own calls).
+/// The most a read or write moves at once (as Genesis's own calls); one
+/// of a file goes on a piece this size at a time (see `in_pieces`).
 const MAX_TRANSFER: u64 = 1 << 20;
+/// The most one read or write of a file moves, as on Linux (2 GiB less a
+/// page).
+const MAX_RW: u64 = 0x7FFF_F000;
 /// Linux's "relative to the current folder" for the `*at` calls.
 const AT_FDCWD: i64 = -100;
 /// The `*at` calls' flag for "a link at the end is the link, not where it
@@ -1407,14 +1411,20 @@ fn path_at_with(process: &Process, folder: i64, address: u64, follow: bool) -> R
     Ok(place)
 }
 
-/// Files Genesis makes up (/dev's, /proc's: see `procfs`), which aren't on
-/// any drive.
+/// Files Genesis makes up (/dev's, /proc's and /sys's: see `procfs`),
+/// which aren't on any drive.
 fn is_special(path: &str) -> bool {
     matches!(path, "/dev/null" | "/dev/tty" | "/dev/zero" | "/dev/urandom" | "/dev/random" | "/proc" | "/dev/shm" | "/dev/ptmx" | "/dev/pts" | "/dev/snd")
-        || path.starts_with("/proc/")
+        || made_up(path)
         || path.starts_with("/dev/shm/")
         || path.starts_with("/dev/pts/")
         || path.starts_with("/dev/snd/")
+}
+
+/// Whether `path` is in /proc or /sys, which `procfs` makes up as they're
+/// read.
+fn made_up(path: &str) -> bool {
+    ["/proc", "/sys"].iter().any(|top| path.strip_prefix(top).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
 }
 
 /// The name of shared memory a /dev/shm path names, if it names one.
@@ -1441,6 +1451,9 @@ fn special_exists(path: &str) -> bool {
 /// `follow`).
 fn proc_node(process: &Process, path: &str, follow: bool) -> Option<procfs::Node> {
     let state = process.linux.as_ref()?;
+    if !path.starts_with("/proc") {
+        return procfs::sys(path);
+    }
     // Its own descriptors (/proc/self/fd): each a link to what it's open
     // on (read with `readlink`, as a library finds a file's name by).
     let own = format!("/proc/{}/fd", processes::entry(state.slot).pid);
@@ -1491,7 +1504,7 @@ fn folder_of(process: &Process, descriptor: u64) -> Result<String, Errno> {
 
 fn change_folder(process: &Process, path: String) -> Result<u64, Errno> {
     // (A folder of /proc's is a place a program may be in: `top` is.)
-    if path.starts_with("/proc") {
+    if made_up(&path) {
         return match proc_node(process, &path, true) {
             Some(procfs::Node::Folder(_)) => {
                 process.set_cwd(path);
@@ -1543,12 +1556,56 @@ fn kind(file: &Shared) -> Kind {
     }
 }
 
+/// A read or write of a file, which Linux does whole (up to `MAX_RW`):
+/// `piece(done, size)` moves `size` bytes `done` bytes in and says how many
+/// it moved, and fewer than asked (the file's end) ends it. Wine reads a
+/// Windows DLL's sections with one `pread` each, and doesn't read on after
+/// a short one: 7-Zip's 7z.dll, whose code is 1.3 MB, ran into zeros past
+/// the first 1 MiB.
+fn in_pieces(len: u64, mut piece: impl FnMut(u64, u64) -> Result<u64, Errno>) -> Result<u64, Errno> {
+    let len = len.min(MAX_RW);
+    let mut done = 0;
+    loop {
+        let want = (len - done).min(MAX_TRANSFER);
+        let moved = match piece(done, want) {
+            Ok(moved) => moved,
+            // (What was moved before it is the answer.)
+            Err(_) if done > 0 => return Ok(done),
+            Err(code) => return Err(code),
+        };
+        done += moved;
+        if moved < want || done == len {
+            return Ok(done);
+        }
+    }
+}
+
 fn read(process: &Process, state: &State, descriptor: u64, address: u64, len: u64) -> Result<u64, Errno> {
+    let file = file(process, descriptor)?;
+    let kind = kind(&file);
+    // A file's read is whole (see `in_pieces`), each piece read into the
+    // kernel, then copied (see `usercopy`); a piece that can't be copied
+    // isn't read either (the file's position goes back), as on Linux.
+    if matches!(kind, Kind::Other) {
+        let mut buffer = vec![0; len.min(MAX_TRANSFER) as usize];
+        return in_pieces(len, |done, size| {
+            let piece = &mut buffer[..size as usize];
+            let mut opened = file.lock();
+            readable(&file, &mut opened)?;
+            let before = opened.position().ok();
+            let count = opened.read(piece).map_err(errno)?;
+            if let Err(problem) = usercopy::write(address + done, &piece[..count]) {
+                if let Some(at) = before {
+                    let _ = opened.seek(at);
+                }
+                return Err(errno(problem));
+            }
+            Ok(count as u64)
+        });
+    }
     let len = len.min(MAX_TRANSFER);
     check_user_memory(address, len, true).map_err(errno)?;
-    let file = file(process, descriptor)?;
     let nonblocking = file.status() & O_NONBLOCK as u32 != 0;
-    let kind = kind(&file);
     // A pipe's bytes go straight into the program's memory; what doesn't
     // go (it was taken away meanwhile) stays in the pipe, as on Linux.
     if let Kind::Pipe(pipe) = &kind
@@ -1585,41 +1642,56 @@ fn read(process: &Process, state: &State, descriptor: u64, address: u64, len: u6
 /// `pread64`: reads into `address` (`len` bytes at most) from `offset` in
 /// the file, not moving where it is.
 fn pread(process: &Process, descriptor: u64, address: u64, len: u64, offset: u64) -> Result<u64, Errno> {
-    let len = len.min(MAX_TRANSFER);
-    check_user_memory(address, len, true).map_err(errno)?;
+    // (A negative offset, as Linux takes it, isn't one.)
+    if offset > i64::MAX as u64 {
+        return Err(EINVAL);
+    }
     let shared = file(process, descriptor)?;
-    let mut buffer = vec![0; len as usize];
-    let count = {
-        let mut file = shared.lock();
-        readable(&shared, &mut file)?;
-        match &mut *file {
-            OpenFile::Reading { file, .. } => file.read_at(offset, &mut buffer).map_err(errno)?,
-            OpenFile::Editing { file, .. } => file.read_at(offset, &mut buffer),
-            OpenFile::Memory { memory, .. } => memory.read_at(offset, &mut buffer),
-            _ => return Err(ESPIPE),
-        }
-    };
-    usercopy::write(address, &buffer[..count]).map_err(errno)?;
-    Ok(count as u64)
+    // Whole (see `in_pieces`), each piece read into the kernel, then
+    // copied (see `usercopy`).
+    let mut buffer = vec![0; len.min(MAX_TRANSFER) as usize];
+    in_pieces(len, |done, size| {
+        let piece = &mut buffer[..size as usize];
+        let at = offset + done;
+        let count = {
+            let mut file = shared.lock();
+            readable(&shared, &mut file)?;
+            match &mut *file {
+                OpenFile::Reading { file, .. } => file.read_at(at, piece).map_err(errno)?,
+                OpenFile::Editing { file, .. } => file.read_at(at, piece),
+                OpenFile::Memory { memory, .. } => memory.read_at(at, piece),
+                _ => return Err(ESPIPE),
+            }
+        };
+        usercopy::write(address + done, &piece[..count]).map_err(errno)?;
+        Ok(count as u64)
+    })
 }
 
 /// `pwrite64`: writes `len` bytes from `address` at `offset` in the file.
 fn pwrite(process: &Process, descriptor: u64, address: u64, len: u64, offset: u64) -> Result<u64, Errno> {
-    let data = &usercopy::vec(address, len.min(MAX_TRANSFER)).map_err(errno)?[..];
-    let file = file(process, descriptor)?;
-    let mut file = file.lock();
-    if let OpenFile::Writing(writer) = &*file
-        && writer.size() != offset
-    {
-        file.make_editable().map_err(errno)?;
+    if offset > i64::MAX as u64 {
+        return Err(EINVAL);
     }
-    match &mut *file {
-        OpenFile::Memory { memory, .. } => memory.write_at(offset, data).map(|n| n as u64).map_err(refused),
-        OpenFile::Editing { file, .. } => file.write_at(offset, data).map(|n| n as u64).map_err(errno),
-        // (At its end.)
-        OpenFile::Writing(_) => file.write(data).map(|n| n as u64).map_err(errno),
-        _ => Err(ESPIPE),
-    }
+    let shared = file(process, descriptor)?;
+    // Whole (see `in_pieces`), each piece copied first (see `usercopy`).
+    in_pieces(len, |done, size| {
+        let data = &usercopy::vec(address + done, size).map_err(errno)?[..];
+        let at = offset + done;
+        let mut file = shared.lock();
+        if let OpenFile::Writing(writer) = &*file
+            && writer.size() != at
+        {
+            file.make_editable().map_err(errno)?;
+        }
+        match &mut *file {
+            OpenFile::Memory { memory, .. } => memory.write_at(at, data).map(|n| n as u64).map_err(refused),
+            OpenFile::Editing { file, .. } => file.write_at(at, data).map(|n| n as u64).map_err(errno),
+            // (At its end.)
+            OpenFile::Writing(_) => file.write(data).map(|n| n as u64).map_err(errno),
+            _ => Err(ESPIPE),
+        }
+    })
 }
 
 /// A file opened to read and write that's being written as it goes, read:
@@ -1632,11 +1704,26 @@ fn readable(file: &Shared, opened: &mut OpenFile) -> Result<(), Errno> {
 }
 
 fn write(process: &Process, state: &State, descriptor: u64, address: u64, len: u64) -> Result<u64, Errno> {
+    let file = file(process, descriptor)?;
+    let kind = kind(&file);
+    // A file's write is whole (see `in_pieces`), each piece copied first
+    // (see `usercopy`).
+    if matches!(kind, Kind::Other) {
+        return in_pieces(len, |done, size| {
+            let data = &usercopy::vec(address + done, size).map_err(errno)?[..];
+            let mut opened = file.lock();
+            // (O_APPEND: each write goes on the end.)
+            if file.status() & O_APPEND as u32 != 0
+                && let OpenFile::Editing { file, position, .. } = &mut *opened
+            {
+                *position = file.size();
+            }
+            opened.write(data).map(|n| n as u64).map_err(errno)
+        });
+    }
     let len = len.min(MAX_TRANSFER);
     check_user_memory(address, len, false).map_err(errno)?;
-    let file = file(process, descriptor)?;
     let nonblocking = file.status() & O_NONBLOCK as u32 != 0;
-    let kind = kind(&file);
     // Into a pipe a piece at a time, copied as room comes; if the rest is
     // taken away meanwhile, what went counts (EFAULT if nothing), as on
     // Linux.
@@ -2244,7 +2331,7 @@ fn open(process: &Process, folder: i64, address: u64, flags: u64) -> Result<u64,
             entries.extend(memfd::names().into_iter().map(|(name, size)| fs::Listed { name, is_dir: false, size, modified: (0, 0), marked: false }));
             OpenFile::Folder { path, entries, next: 0 }
         }
-        _ if is_special(&path) && path.starts_with("/proc") => {
+        _ if made_up(&path) => {
             if writing {
                 return Err(EACCES);
             }
@@ -2461,7 +2548,7 @@ fn readlink(process: &Process, folder: i64, address: u64, buffer: u64, size: u64
     let path = link_at(process, folder, address)?;
     let target = match proc_node(process, &path, false) {
         Some(procfs::Node::Link(target)) => target,
-        _ if path.starts_with("/proc") => return Err(EINVAL),
+        _ if made_up(&path) => return Err(EINVAL),
         _ => {
             let entry = fs::stat(&path).map_err(errno)?;
             fs::link_target(&path, &entry).ok_or(EINVAL)?
@@ -2642,7 +2729,7 @@ fn stat_path(process: &Process, folder: i64, address: u64, buffer: u64, follow: 
         "/dev/null" => stat_record(0o020666, 0, 0, 3, 0x103),
         "/dev/zero" => stat_record(0o020666, 0, 0, 8, 0x105),
         "/dev/urandom" | "/dev/random" => stat_record(0o020666, 0, 0, 9, 0x109),
-        _ if path.starts_with("/proc") => match proc_node(process, &path, follow).ok_or(ENOENT)? {
+        _ if made_up(&path) => match proc_node(process, &path, follow).ok_or(ENOENT)? {
             procfs::Node::File(text) => stat_record(0o100444, text.len() as u64, 0, inode(&path), 0),
             procfs::Node::Folder(_) => stat_record(0o040555, 0, 0, inode(&path), 0),
             procfs::Node::Link(target) => stat_record(0o120777, target.len() as u64, 0, inode(&path), 0),
@@ -2678,6 +2765,11 @@ fn stat_path(process: &Process, folder: i64, address: u64, buffer: u64, follow: 
 
 fn fstat(process: &Process, descriptor: u64, buffer: u64) -> Result<u64, Errno> {
     let file = file(process, descriptor)?;
+    // When a file opened from a path was last changed, as stat says (0 if
+    // it's gone): a program checks a cache it reads is newer than what it
+    // was made from so (fontconfig threw away every cache, its time 0, and
+    // looked at every font again in every program, each of Wine's too).
+    let modified = |path: &str| fs::stat(path).map_or(0, |entry| fat_seconds(entry.modified));
     let record = match &*file.lock() {
         OpenFile::Keyboard | OpenFile::Screen => stat_record(0o020620, 0, 0, 4, 0x8800),
         OpenFile::Nothing => stat_record(0o020666, 0, 0, 3, 0x103),
@@ -2687,10 +2779,11 @@ fn fstat(process: &Process, descriptor: u64, buffer: u64) -> Result<u64, Errno> 
         OpenFile::Caught(_) => stat_record(0o010600, 0, 0, 6, 0),
         // (The same file has the same number, as a loader checks it hasn't
         // loaded a library already.)
-        OpenFile::Reading { file, path, .. } => stat_record(mode_for(path, false), file.size(), 0, inode(path), 0),
-        OpenFile::Writing(file) => stat_record(0o100600, file.size(), 0, 7 + descriptor, 0),
-        OpenFile::Editing { file, path, .. } => stat_record(mode_for(path, false), file.size(), 0, inode(path), 0),
-        OpenFile::Folder { path, .. } => stat_record(0o040700, 0, 0, inode(path), 0),
+        OpenFile::Reading { file, path, .. } => stat_record(mode_for(path, false), file.size(), modified(path), inode(path), 0),
+        // (Being written: now.)
+        OpenFile::Writing(file) => stat_record(0o100600, file.size(), realtime().0, 7 + descriptor, 0),
+        OpenFile::Editing { file, path, .. } => stat_record(mode_for(path, false), file.size(), modified(path), inode(path), 0),
+        OpenFile::Folder { path, .. } => stat_record(0o040700, 0, modified(path), inode(path), 0),
         OpenFile::PipeIn(end) => stat_record(0o010600, end.0.available() as u64, 0, Arc::as_ptr(&end.0) as u64, 0),
         OpenFile::PipeOut(end) => stat_record(0o010600, 0, 0, Arc::as_ptr(&end.0) as u64, 0),
         OpenFile::Socket(socket) => stat_record(0o140777, 0, 0, Arc::as_ptr(socket) as u64, 0),

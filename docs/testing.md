@@ -258,6 +258,34 @@ against test vectors at every boot.
   winealsa (`wine /tmp/playsound.exe` says "played", and the tone is in
   `audio.wav`); libpulse, tried first, gives up quietly. `linuxtest`
   checks FUTEX_LOCK_PI says EOPNOTSUPP.
+- Real Windows programs (their downloads OK'd beforehand, kept outside
+  the repository in `%LOCALAPPDATA%\genesis-os\windows`, served to QEMU
+  with `python -I -m http.server 8091 --bind 127.0.0.1 --directory`
+  that folder): typed keys can be lost while Wine is busy, so each test
+  is a shell script in that folder's `t`, fetched and run with one typed
+  line (`wget -q -O /tmp/w/x.sh http://10.0.2.2:8091/t/x.sh && sh
+  /tmp/w/x.sh`). A script first starts a `wine cmd` that lives on
+  (`sleep 100000 | wine cmd > /dev/null 2>&1 &`) and Wine's desktop
+  (`wine rundll32 user32.dll,GetDesktopWindow`): Wine's background
+  processes then keep only `/dev/null` open, not the files a test
+  writes its output into, and a program's first window doesn't wait for
+  the desktop. 7-Zip 26.06: its installer with `/S` (it goes into
+  `C:\Program Files\7-Zip`), then `7z.exe` makes a 7z archive of a
+  folder with a 9.8 MB file (1.3 MB, in 4.5 seconds), lists, tests and
+  unpacks it (`diff -r` finds no difference) and makes a zip (BusyBox's
+  `unzip -l` lists it); `7zFM.exe` shows a folder, closed by Alt+F4.
+  Notepad++ 8.9.9.1 portable, unpacked by `7z.exe`: opened on a file,
+  typed into (Shift making capitals), saved with Ctrl+S, closed by
+  Alt+F4; `od -c` shows the file as typed. PuTTY 0.85: `putty.exe -raw
+  10.0.2.2 -P 8091 -sessionlog putty.log`, a request typed into its
+  window, and the server's answer in the log. `WINEDEBUG=+seh,+module`
+  shows a DLL's sections as mapped and where a fault was (how 7z.dll's
+  start-up was found running into zeros); `+relay` on one program shows
+  its last calls before a hang. QEMU's monitor `log cpu_reset` (`@monitor
+  logfile ...` first) records the processor's state if Genesis resets.
+  `linuxtest` checks a 3 MiB write, read and pread each whole in one
+  call, `fstat`'s time, 1000 descriptors at once, and
+  `/sys/devices/system/cpu/online`.
 - What a Linux program asks Genesis for: `trace NAME` in Genesis's shell
   sends its system calls (with how long each took) to the serial port as
   it makes them, `trace NAME 20` those taking 20 ms or more; `trace off`

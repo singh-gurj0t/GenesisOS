@@ -194,7 +194,7 @@ Inside `kernel/src/`:
 | `linux/sockets.rs` | Network sockets for Linux programs over Genesis's own stack: TCP (made, or waited for: a server), UDP; `/etc/resolv.conf` as the network says |
 | `linux/unix.rs` | Sockets between Linux programs (AF_UNIX): named by files or abstract names, or made in pairs; streams, datagrams and packets, passing open files |
 | `linux/terminal.rs` | The terminal as Linux programs see it: lines or single keys, shown or not, the keys' codes, Ctrl+C as a signal, its process group |
-| `linux/procfs.rs` | `/proc`, made up as it's read: a folder for each process, how busy the processors are |
+| `linux/procfs.rs` | `/proc`, made up as it's read: a folder for each process, how busy the processors are; and of `/sys`, which processors there are |
 | `linux/threads.rs` | A Linux program's threads: each one's number, the signals it blocks and those sent to it alone, the word cleared when it ends |
 | `linux/sound.rs` | Sound for Linux programs: ALSA's devices (`/dev/snd/controlC0`, `/dev/snd/pcmC0D0p`), its rules for a stream's parameters, and each stream played as a queue in Genesis's mixer |
 | `shell.rs` | The `genesis>` command line |
@@ -401,7 +401,10 @@ Linux program:
   file, which every program mapping that file shared then gets
   (wineserver keeps state in files its programs map): written back to the
   file when the last lets go of it, or when the file's closed while it's
-  still mapped (`linux/memfd.rs`). Shared memory mapped private shows the
+  still mapped (`linux/memfd.rs`). Since part 88, whoever has the file
+  open to change reads and writes that memory while it's mapped, and has
+  what it held afterwards (`files::Edited`): Wine's web cache writes its
+  index so, maps it again to check it, and gave up on finding the old one. Shared memory mapped private shows the
   memory's own pages, read-only and copy-on-write, so the program sees
   others' writes until it writes to a page and gets its own: Linux's way,
   which Wine counts on (its programs read the session's state, which
@@ -740,6 +743,19 @@ Linux program:
   rather than ENOSYS: musl tries one to see whether a mutex can pass
   priority on and hands the error back, and libpulse (which Wine tries
   before ALSA) takes only "not supported" calmly, aborting on ENOSYS.
+
+  Real Windows programs (7-Zip, Notepad++, PuTTY) needed more, as on
+  Linux: a read or write of a file moves all that's asked (up to Linux's
+  2 GiB less a page), a piece of 1 MiB at a time (`in_pieces`), as Wine
+  reads each section of a Windows DLL with one `pread` and doesn't read
+  on after a short one (7z.dll's code, 1.3 MB, ran into zeros); `fstat`
+  says when a file was changed, as `stat` does (fontconfig threw away its
+  caches when an open one's time was 0, and looked at every font again
+  in every program, each of Wine's too; Wine's folder records wine.inf's
+  time, so one made before updates itself once); a process may have 4096
+  files open (Wine's keep a descriptor for many of their handles); and
+  `/sys/devices/system/cpu/online` says which processors there are (Wine
+  answers Windows programs' GetLogicalProcessorInformation from it).
 
 Tried in QEMU: `programs/linuxtest` (a Linux program of Genesis's own, made
 with no library and Linux's calls only) passes 86 checks, and BusyBox

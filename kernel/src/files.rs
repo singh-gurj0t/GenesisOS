@@ -25,8 +25,10 @@ pub const WRITE: u64 = 1;
 pub const APPEND: u64 = 2;
 
 /// The most files a process may have open (Linux's programs number some
-/// of theirs from 10 up, as a shell does).
-pub const MAX_OPEN: usize = 256;
+/// of theirs from 10 up, as a shell does): as many as Linux's usual hard
+/// limit, which Wine raises itself to (its processes keep a descriptor
+/// for many of their handles; updating its Windows folder ran out at 256).
+pub const MAX_OPEN: usize = 4096;
 /// The most a program's output caught for a pipe may hold.
 const MAX_CAUGHT: usize = 16 * 1024 * 1024;
 
@@ -38,7 +40,7 @@ pub enum OpenFile {
     Writing(fs::FileWriter),
     /// A file opened to read and change anywhere in (Linux's O_RDWR; see
     /// `fs::FileEditor`), from `path`.
-    Editing { file: alloc::boxed::Box<fs::FileEditor>, position: u64, path: alloc::string::String },
+    Editing { file: alloc::boxed::Box<Edited>, position: u64, path: alloc::string::String },
     /// What the terminal piped in (`a | b`), read from the start.
     Piped { data: Vec<u8>, position: usize },
     /// Output caught for a pipe or a file (`a | b`, `a > file`).
@@ -93,7 +95,9 @@ impl OpenFile {
     /// Opens the file at the absolute `path` to read and change anywhere
     /// in, creating it if it's not there.
     pub fn edit(path: &str) -> Result<OpenFile> {
-        Ok(OpenFile::Editing { file: alloc::boxed::Box::new(fs::open_edit(path)?), position: 0, path: alloc::string::String::from(path) })
+        let path = alloc::string::String::from(path);
+        let file = Edited { editor: Mutex::new(fs::open_edit(&path)?), path: path.clone() };
+        Ok(OpenFile::Editing { file: alloc::boxed::Box::new(file), position: 0, path })
     }
 
     /// A file being written a piece at a time that's to be changed where
@@ -260,16 +264,65 @@ impl OpenFile {
     pub fn close(&mut self) -> Result<()> {
         match core::mem::replace(self, OpenFile::Closed) {
             OpenFile::Writing(file) => file.finish(),
-            OpenFile::Editing { mut file, path, .. } => {
-                // Mapped shared and writable still: what's in its memory is
-                // the file (as on Linux, where they're one).
-                if let Some(data) = crate::linux::mapped_contents(&path) {
-                    file.set_contents(data);
-                }
-                file.save()
-            }
+            OpenFile::Editing { file, .. } => file.save(),
             _ => Ok(()),
         }
+    }
+}
+
+/// A file open to read and change anywhere in, and the memory it's mapped
+/// shared as, while it is (see linux/memfd.rs). As on Linux they're one:
+/// what's written through either is what the other reads, and what the
+/// memory held when it was let go of is what the file holds from then on.
+/// (Wine's web cache writes its index through such memory, lets go of it
+/// and maps it again, to see what it wrote.)
+pub struct Edited {
+    editor: Mutex<fs::FileEditor>,
+    path: alloc::string::String,
+}
+
+impl Edited {
+    /// Does `mapped` with its memory, if it's mapped shared; else `own`
+    /// with what it holds itself.
+    fn with<T>(&self, mapped: impl FnOnce(&crate::linux::SharedMemory) -> T, own: impl FnOnce(&mut fs::FileEditor) -> T) -> T {
+        if let Some(memory) = crate::linux::file_memory(&self.path) {
+            return mapped(&memory);
+        }
+        let mut editor = self.editor.lock();
+        editor.take_back();
+        own(&mut editor)
+    }
+
+    pub fn size(&self) -> u64 {
+        self.with(|memory| memory.size(), |editor| editor.size())
+    }
+
+    /// Reads from `offset` into `buffer`: how much (0 at the end).
+    pub fn read_at(&self, offset: u64, buffer: &mut [u8]) -> usize {
+        // (Only one of the two runs.)
+        let buffer = core::cell::RefCell::new(buffer);
+        self.with(|memory| memory.read_at(offset, &mut buffer.borrow_mut()), |editor| editor.read_at(offset, &mut buffer.borrow_mut()))
+    }
+
+    /// Writes `data` at `offset` (past the end: zeros between).
+    pub fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize> {
+        self.with(|memory| memory.write_at(offset, data).map_err(|_| "there isn't enough memory to change that file"), |editor| editor.write_at(offset, data))
+    }
+
+    /// Makes it `size` long: cut, or zeros added.
+    pub fn set_size(&self, size: u64) -> Result<()> {
+        self.with(|memory| memory.resize(size).map_err(|_| "there isn't enough memory to change that file"), |editor| editor.set_size(size))
+    }
+
+    /// Writes it back to the drive, if it was changed (and, mapped still,
+    /// what its memory holds now).
+    fn save(&self) -> Result<()> {
+        let mapped = crate::linux::file_memory(&self.path).and_then(|memory| memory.contents());
+        let mut editor = self.editor.lock();
+        if let Some(data) = mapped {
+            editor.set_contents(data);
+        }
+        editor.save()
     }
 }
 

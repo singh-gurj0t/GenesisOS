@@ -2,7 +2,8 @@
 //! number, state, parent, group, time on a processor and memory, as `ps`
 //! and `top` read them; "self" is the reader's own), how busy the
 //! processors are, the memory, the time since Genesis started, a few
-//! more, and the kernel settings a sandbox reads (`sys/kernel`).
+//! more, and the kernel settings a sandbox reads (`sys/kernel`). Also the
+//! little of Linux's /sys programs need (`sys`).
 
 use alloc::format;
 use alloc::string::String;
@@ -154,6 +155,26 @@ fn see(entry: &processes::Entry) -> Seen {
         seen.command = command;
     }
     seen
+}
+
+/// What's at `path` in Linux's /sys, of which Genesis makes up only the
+/// processors (`devices/system/cpu`): which are there and online, as
+/// Wine counts them for Windows programs (GetLogicalProcessorInformation
+/// fails without them) and glibc for `sysconf`.
+pub fn sys(path: &str) -> Option<Node> {
+    let rest = path.strip_prefix("/sys")?.trim_matches('/');
+    let folder = |names: &[&str]| Node::Folder(names.iter().map(|name| listed(name, true, false)).collect());
+    Some(match rest {
+        "" => folder(&["devices"]),
+        "devices" => folder(&["system"]),
+        "devices/system" => folder(&["cpu"]),
+        "devices/system/cpu" => Node::Folder(["online", "possible", "present"].iter().map(|name| listed(name, false, false)).collect()),
+        "devices/system/cpu/online" | "devices/system/cpu/possible" | "devices/system/cpu/present" => {
+            let cores = scheduler::cores().iter().flatten().count().max(1);
+            Node::File(if cores == 1 { String::from("0\n") } else { format!("0-{}\n", cores - 1) })
+        }
+        _ => return None,
+    })
 }
 
 /// Where drives are (`mounts`, which `df` reads): Genesis's drives at

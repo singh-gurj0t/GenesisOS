@@ -641,21 +641,33 @@ impl FileEditor {
         self.changed = true;
     }
 
-    /// Writes it back to the drive, if it was changed: where it is now
-    /// (moved aside, if it was replaced while open). What its memory held,
-    /// if it was mapped and let go of meanwhile (see `write_back`), is what
-    /// it holds.
-    pub fn save(&mut self) -> Result<()> {
-        let inner = IN_USE.lock().iter().find(|u| u.id == self.claim.id).map(|u| u.inner.clone()).ok_or("that file isn't open")?;
+    /// What its memory held, if it was mapped and let go of meanwhile (see
+    /// `write_back`), is what it holds.
+    pub fn take_back(&mut self) {
+        if HANDED_BACK.lock().is_empty() {
+            return;
+        }
+        let Some(inner) = self.place() else { return };
         let key = use_key(&self.mount, &inner);
         let handed = {
             let mut handed = HANDED_BACK.lock();
             handed.iter().position(|(k, _)| *k == key).map(|at| handed.swap_remove(at).1)
         };
         if let Some(data) = handed {
-            self.data = data;
-            self.changed = true;
+            self.set_contents(data);
         }
+    }
+
+    /// Where it is on its drive now (moved aside, if it was replaced while
+    /// open).
+    fn place(&self) -> Option<String> {
+        IN_USE.lock().iter().find(|u| u.id == self.claim.id).map(|u| u.inner.clone())
+    }
+
+    /// Writes it back to the drive, if it was changed: where it is now.
+    pub fn save(&mut self) -> Result<()> {
+        self.take_back();
+        let inner = self.place().ok_or("that file isn't open")?;
         if !self.changed {
             return Ok(());
         }
@@ -671,11 +683,12 @@ impl FileEditor {
 
 /// What was in a file's memory (mapped shared and writable: see
 /// linux/memfd.rs) when it was let go of while the file was open to change,
-/// by key: the editor saves it (see `FileEditor::save`).
+/// by key: whoever has it open takes it from here, before it uses the file
+/// again (see `FileEditor::take_back`).
 static HANDED_BACK: Mutex<Vec<(String, Vec<u8>)>> = Mutex::new(Vec::new());
 
 /// Writes `data` to the file at `path`, as its memory held: now, if
-/// nothing has it open to change; else when that closes it.
+/// nothing has it open to change; else what has takes it over.
 pub fn write_back(path: &str, data: Vec<u8>) {
     if write(path, &data).is_ok() {
         return;

@@ -655,7 +655,23 @@ them, take each key as it's pressed, and draw anywhere on the screen.
   WINEDLLOVERRIDES="mscoree,mshtml="` first and it doesn't ask). Their
   windows have Windows' own title bar, and no title bar of Genesis's:
   drag it to move the window, and use its buttons. Their sound plays,
-  through Wine's ALSA driver;
+  through Wine's ALSA driver. Real 64-bit programs run too (32-bit
+  ones don't yet):
+  - 7-Zip: its installer, `wine 7z2606-x64.exe /S`, puts it in
+    `C:\Program Files\7-Zip` without asking anything; then `wine
+    "/data/.wine/drive_c/Program Files/7-Zip/7z.exe" a files.7z folder`
+    packs a folder (in a few seconds, on several threads), and `l`, `t` and
+    `x` list, test and unpack an archive (`a -tzip` makes a zip), and
+    `7zFM.exe` is its window, a file manager of archives and folders;
+  - Notepad++ (its portable package, unpacked by 7-Zip: `7z.exe x
+    npp.8.9.9.1.portable.x64.7z -onpp`): `wine npp/notepad++.exe file.txt`
+    opens a file to change, with its menus, toolbar and tabs, and Ctrl+S
+    (or File, Save) saves it;
+  - PuTTY (`putty.exe`, one file): `wine putty.exe -raw host -P port`
+    connects in a window of its own (closed when the other end closes
+    it), and `-sessionlog file` keeps what came back; for now what's
+    typed goes out as two bytes a letter, so it isn't much use for
+    logging in to anything yet (SSH hasn't been tried);
 - full-screen programs: `vi file.txt` (`i` to type, Esc, then `:wq` to save
   and leave), `less file.txt` (Space for the next page, `q` to leave),
   `top` (`q` to leave).

@@ -264,14 +264,34 @@ picture.
   card (there's no GPU driver); GTK 3 ones do (`galculator`). Holes can't
   be punched in shared memory (`fallocate`), which `foot` notes and does
   without.
-- **Windows programs, a start.** Wine runs Windows programs (`cmd`,
-  Notepad), but making a new Wine folder takes minutes, not seconds (five
-  in QEMU); the pointer shows no resize arrows over their windows' edges
-  (Genesis draws its own pointer, not the program's); there's
-  no GPU, so no Direct3D or Vulkan; Wine Mono (for .NET programs) and
-  Gecko (its HTML engine) aren't installed; and Wine says RpcSs,
-  Windows' COM service, didn't start, so programs that use COM between
-  processes may fail.
+- **Windows programs, 64-bit ones.** Wine runs 64-bit Windows programs
+  (`cmd`, Notepad, 7-Zip and the rest: see
+  [Using Genesis](using-genesis.md)), but:
+  - 32-bit ones don't run (nor most installers made with NSIS, which
+    are): Wine runs their code in a 32-bit code segment it expects at
+    Linux's place (selector 0x23, which is Genesis's 64-bit one), and
+    Genesis has neither `set_thread_area` nor `modify_ldt`;
+  - making a new Wine folder takes minutes, not seconds (five in QEMU),
+    and every Windows program takes seconds to start; a program's first
+    window can fail when the computer is busy, as Wine gives its desktop
+    process ten seconds to start (run it again);
+  - the pointer shows no resize arrows over their windows' edges
+    (Genesis draws its own pointer, not the program's);
+  - PuTTY sends what's typed as UTF-16 (each letter, then a zero byte),
+    for a reason not found yet (Notepad++ gets the same keys right);
+  - there's no GPU, so no Direct3D or Vulkan; Wine Mono (for .NET
+    programs) and Gecko (its HTML engine) aren't installed;
+  - Wine says RpcSs, Windows' COM service, didn't start, so programs
+    that use COM between processes may fail; and its list of network
+    adapters is empty (there's no netlink), so programs that look for one
+    find none;
+  - a file one program is writing can't be opened by another meanwhile
+    (Genesis says it's busy), and `fcntl` locks are only pretended: so
+    `wineserver -k` and `wineserver -w` fail (they open the lock file the
+    running wineserver holds), and a log being written can't be read
+    until its writers close it (Wine's background processes keep files
+    they were started with: start Wine first with its output going to
+    `/dev/null`).
 - **Linux programs' sound plays, and that's all.** They play through
   ALSA's devices (alsa-lib, and through it `aplay`, `speaker-test`,
   Wine), but can't record (there's no capture stream: microphones wait
@@ -300,7 +320,10 @@ picture.
   when it next makes a system call (most do, all the time); a signal that
   ends it (Ctrl+C) ends a busy one at once. A program can't be stopped
   and carried on later (Ctrl+Z, `kill -STOP`): those signals do nothing,
-  so a shell's `fg` and `bg` have nothing to move.
+  so a shell's `fg` and `bg` have nothing to move. A signal sent to a program
+  as a whole goes to whichever of its threads notices first, where Linux
+  prefers the first thread: with a handler that doesn't ask for calls to
+  be restarted (SA_RESTART), another thread's wait may be cut short.
 - **One terminal, which knows what terminals have long known**: moving
   the cursor, clearing, colours (the 16, the 256 and any), scrolling part
   of the screen, a second screen for full-screen programs. Not the mouse,
@@ -322,9 +345,10 @@ picture.
   read (`mmap`, as loaders do with libraries) is read in whole when it's
   mapped, not a page at a time, and each program has its own copy (Wine
   reads every Windows DLL so). One mapped shared and writable is memory
-  that every program mapping it shared gets, written back to the file
-  when the last lets go of it or the file's closed; until then, the file
-  read through a descriptor is as it was on the drive.
+  that every program mapping it shared gets, one with the file for
+  whoever has that open to change, and written back to the drive when the
+  file's closed and the last has let go of it: a power cut before then
+  loses it.
 - **Memory taken away during a call, mostly as Linux.** If a thread
   unmaps (or protects) memory another thread's system call is using, the
   call fails with EFAULT, as on Linux, but: a write to a file, a socket
@@ -335,7 +359,8 @@ picture.
 - **Only some of /proc**: a folder for each process (`stat`, `status`,
   `cmdline`, `comm`, `exe`), `self`, `stat`, `mounts`, `meminfo`,
   `uptime`, `version`, `loadavg` and `cpuinfo`: enough for `ps`, `top`,
-  `df`, `free` and `uptime`.
+  `df`, `free` and `uptime`. Of /sys, only which processors there are
+  (`devices/system/cpu/online`), as Wine and glibc count them.
 
 ## Security
 

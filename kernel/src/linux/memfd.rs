@@ -16,8 +16,9 @@
 //! is such memory too, filled with the file: every program that maps that
 //! file shared while it is gets the same memory (wineserver writes its
 //! session's state where the Windows programs read it), and what was
-//! written goes back to the file when the last lets go of it. Meanwhile
-//! the file read and written by descriptor is the file on the drive.
+//! written goes back to the file when the last lets go of it. Whoever has
+//! the file open to change reads and writes that memory meanwhile, and has
+//! what it held afterwards (see `files::Edited`), as on Linux.
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -158,7 +159,7 @@ impl SharedMemory {
     }
 
     /// All that's in it (None if there's no memory for a copy).
-    fn contents(&self) -> Option<Vec<u8>> {
+    pub fn contents(&self) -> Option<Vec<u8>> {
         let size = self.size() as usize;
         let mut data = Vec::new();
         data.try_reserve_exact(size).ok()?;
@@ -259,12 +260,16 @@ impl Drop for SharedMemory {
     fn drop(&mut self) {
         // A file's memory: what's in it goes back to the file, if it's
         // still there (a file deleted while mapped, as wineserver's
-        // session, has nowhere to go).
-        if let Some(place) = self.backing.get_mut().take()
-            && crate::fs::exists(&place)
-            && let Some(data) = self.contents()
-        {
-            crate::fs::write_back(&place, data);
+        // session, has nowhere to go). Only then is it off the list, so
+        // whoever maps or reads the file next has it as it was here.
+        if let Some(place) = self.backing.get_mut().take() {
+            if crate::fs::exists(&place)
+                && let Some(data) = self.contents()
+            {
+                crate::fs::write_back(&place, data);
+            }
+            let this: *const SharedMemory = self;
+            FILE_MEMORY.lock().retain(|(_, memory)| memory.as_ptr() != this);
         }
         for &frame in self.inner.get_mut().frames.values() {
             memory::release_frame(frame);
@@ -273,20 +278,28 @@ impl Drop for SharedMemory {
 }
 
 /// Files mapped shared and writable: where each is (in lowercase: FAT
-/// ignores case), and its memory, while that's mapped.
+/// ignores case), and its memory, until that's gone back to the file.
 static FILE_MEMORY: Mutex<Vec<(String, Weak<SharedMemory>)>> = Mutex::new(Vec::new());
 
 /// The memory the file at `place` is mapped shared as, if it is.
 pub fn file_memory(place: &str) -> Option<Arc<SharedMemory>> {
+    if FILE_MEMORY.lock().is_empty() {
+        return None;
+    }
     let key = place.to_ascii_lowercase();
-    let mut files = FILE_MEMORY.lock();
-    files.retain(|(_, memory)| memory.strong_count() > 0);
-    files.iter().find(|(at, _)| *at == key).and_then(|(_, memory)| memory.upgrade())
-}
-
-/// What's in the memory the file at `place` is mapped shared as, if it is.
-pub fn mapped_contents(place: &str) -> Option<Vec<u8>> {
-    file_memory(place)?.contents()
+    loop {
+        match FILE_MEMORY.lock().iter().find(|(at, _)| *at == key) {
+            None => return None,
+            Some((_, memory)) => {
+                if let Some(memory) = memory.upgrade() {
+                    return Some(memory);
+                }
+            }
+        }
+        // Another thread has just let go of it, and is giving it back to
+        // the file (see `Drop`): the file has it in a moment.
+        crate::scheduler::yield_now();
+    }
 }
 
 /// New memory for the file at `place`, mapped shared and writable, holding
