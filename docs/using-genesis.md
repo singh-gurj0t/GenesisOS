@@ -1,0 +1,451 @@
+# Using Genesis
+
+What you see and do once Genesis starts: signing in, the desktop, the apps,
+the keys, Settings, Files and the terminal. [Building and
+running](building-and-running.md) says how to start it, in QEMU or on a real
+PC.
+
+- [Starting](#starting)
+- [Signing in](#signing-in)
+- [The desktop](#the-desktop)
+- [Windows](#windows)
+- [Keys](#keys)
+- [Task Manager](#task-manager)
+- [Settings](#settings)
+- [Apps](#apps)
+- [Files](#files)
+- [The terminal](#the-terminal)
+
+## Starting
+
+While Genesis starts, the screen is black and the Genesis mark rises: a
+thin line of light, a white disc coming up over it, then its dim
+reflection below. Then come its name and a thin bar that fills as each part
+of the system comes up, with what came up last written small beneath it.
+The rise is six pictures cut from a storyboard ChatGPT drew
+([`docs/concepts/boot-storyboard.png`](concepts/boot-storyboard.png);
+`tools/boot-frames.py` cuts and lines them up), each fading smoothly into
+the next. The full boot log is in the terminal once the desktop is up (and
+in the hardware report). If Genesis crashes while starting, the end of the
+log and the error take over the screen instead.
+
+![Starting: the Genesis mark risen, its name and the bar](boot.png)
+
+## Signing in
+
+The first time Genesis starts, it asks for your name and a password (the
+password is optional), and makes your account. From then on it starts at
+the **lock screen**: the time over the blurred wallpaper, your initial and
+your name, and the password field. **Windows key + L** locks it again
+whenever you step away. While it's locked, nothing else is drawn and no
+typing reaches anything else, including anything typed while Genesis was
+still starting.
+
+Pressing Enter checks the password on a thread of its own, while three
+dots in the button show it's working, and the lock screen then fades away
+into the desktop (locking fades the other way). The check is slow on
+purpose, to make guessing slow; on processors with SHA instructions (most
+since 2019, the Victus's included) it takes a tenth of a second or less.
+
+The password is never stored: only a check value made from a salted
+PBKDF2-SHA256 hash of it (600,000 rounds), in `/data/genesis/account.txt`.
+**Settings → Account** changes your name or password (leave the new
+password empty to sign in without one). Without a data disk there's nowhere
+to keep an account, so there's no lock screen either. [Security](security.md)
+says more about how the password and your files are protected.
+
+![The lock screen](lock-screen.png)
+
+## The desktop
+
+Genesis then shows a desktop with a terminal and Task Manager. Its
+look is called **Glass**, and it's Genesis's own: quiet frosted panels
+that show the wallpaper blurred behind them (without pushing its colours
+up), soft deep shadows, neutral greys (or near-whites in light mode), and
+one flat accent colour, blue by default, for what has your attention. No
+glows and no gradients. Everything that grows out of the Dynamic Island is
+black, like the island. The wallpaper, **Dunes**, is sculpted sand at
+twilight (at dawn in light mode), and the app icons are painted tiles:
+pictures in `assets\` (see [assets/README.md](../assets/README.md)), which
+Genesis replaces with its own drawings if they're missing. Everything that
+moves does it on springs, the way things move on a phone: windows grow in
+and shrink away, slide when they snap, and fly into the shelf when
+minimized. Switching between dark and light is instant and fades smoothly:
+the other look's wallpaper and glass are drawn ahead of time, on another
+core. The Genesis mark is a disc cut by a horizon: something rising.
+
+![The Genesis desktop, "Glass"](desktop.png)
+
+### Along the top
+
+There's no bar along the top: two capsules of frosted glass float either
+side of the Dynamic Island, with the wallpaper between them. The left one
+has the Genesis mark (which opens the launcher) and the name of the app in
+front (click it for its window's menu: minimize, maximize, snap, close);
+the right one has the battery on a laptop (how full, green with a bolt
+while charging, red when nearly empty; click it for the time left), the
+network, the volume and the date.
+
+### The Dynamic Island
+
+The Dynamic Island is the black pill at the top in the middle, showing the
+time. It grows smoothly into whatever it has to say:
+
+- point at it (or click it) for a glance at the time, the date, the
+  network, the volume and the open apps. Drag the volume slider (or
+  click along it) to set the volume, and click the speaker to mute; the
+  mouse wheel over the island or the speaker at the top right turns it
+  up and down too;
+- while an app opens, it says so, with a spinner until the window
+  appears; it also says when the network connects or its cable comes
+  out, when a drive is plugged in or taken out, and when the volume
+  changes;
+- and it grows into the [launcher](#the-launcher).
+
+![The Dynamic Island opened by pointing at it: the time, the network, the volume](island.png)
+
+### Control Center
+
+Click the network or volume icon, or press **Win+A**, for Control Center:
+four tiles: the network (on PCs with an AX211, Wi-Fi: it turns Wi-Fi on and
+opens the [Wi-Fi panel](networking.md#the-wi-fi-panel), and says when the
+cable's what's in use; on others, the cable), dark mode, Focus (Do Not
+Disturb: news waits in the notification center instead of the island) and
+the [firewall](security.md#the-firewall), sliders for the screen's
+brightness (on laptops with Intel graphics) and the volume, and Settings
+and Lock.
+
+![Control Center: network, dark mode, Focus, the firewall, brightness and volume](control-center.png)
+
+### The notification center
+
+Click the date, or press **Win+N**: this month's calendar, and everything
+the island has told you, with the time.
+
+### Search
+
+**Ctrl+Space** or **Win+S** opens a box in the middle of the screen that
+finds apps, settings and the files on your data drive as you type; the
+arrow keys choose and **Enter** opens. Type a sum (`12*7+3`, `2^10`,
+`(4+5)/3`) and its answer comes first; **Enter** copies it.
+
+![Search: apps, settings and files as you type](search.png)
+
+### The shelf
+
+The shelf floats along the bottom: a capsule of glass with the Genesis mark
+raised in its middle. Apps that are resting sit to the left of the mark,
+and the ones running to its right: open an app and its icon slides across;
+close it and it slides back. A short bar under a running app shows it's
+open, a longer one in the accent colour marks the app in front. Icons swell
+smoothly as the pointer passes over them, and pointing at one shows its
+name. Click an app to start it (its icon hops), to bring its window
+forward, to minimize it if it's in front, or to bring it back.
+
+### The launcher
+
+Click the mark on the shelf or at the top left, or press the **Genesis
+key** (the Windows key), and the island grows down into the launcher, black
+like it, with the time still at the top: a search box, the apps, and every
+other program. Click an app, or just start typing: it shows what matches,
+**Enter** opens the chosen one (the arrow keys choose), and **Esc** shrinks
+it back into the island.
+
+![The launcher, grown out of the island: search, the apps and every other program](start-menu.png)
+
+### Restart and Shut down
+
+Restart and Shut down are the round buttons at the bottom right of the
+launcher. Click one twice (the first click asks to be sure). Every window
+is asked to close first, so an app with unsaved work, such as Notes, can
+ask whether to save it. Meanwhile the island says how many apps it's
+waiting for, with **Cancel** and **Shut down now**. The disks are flushed
+before the power goes. The terminal's `shutdown` and `reboot` work too.
+
+![Shutting down: Notes asks to save, and the island waits for it](shutting-down.png)
+
+### Task View
+
+**Genesis key+Tab**, or right-click the mark on the shelf: every window
+glides into a grid over the blurred wallpaper. Click one to bring it
+forward, or press **Esc** to put everything back.
+
+![Task View: every window side by side](task-view.png)
+
+### Desktop icons and right-clicking
+
+Desktop icons run down the right edge: the drives, and whatever is in a
+`Desktop` folder on your data drive. Double-click to open.
+
+Right-click almost anything: the desktop (a new folder, Terminal, the
+wallpaper, hiding the icons), an app on the shelf (its windows, a new
+window, minimize, close), the mark on the shelf (Task View, Files,
+Terminal, Settings), a window's title bar (minimize, maximize, snap,
+close) or a desktop icon.
+
+### Screenshots
+
+**Print Screen** saves the whole screen, **Alt+Print Screen** the window in
+front, as a PNG in `/data/Pictures` (named for when it was taken); the
+island says when it's saved.
+
+## Windows
+
+- The window in front has a title bar of frosted glass over the
+  wallpaper and a deeper shadow; the others sit back, their title bars
+  flat.
+- Drag a window by its title bar, or resize it by its bottom-right
+  corner (the pointer changes there).
+- **Snapping.** Drag a window against the left or right edge of the
+  screen to fill that half, into a corner for a quarter, or against the
+  top to maximize it; a tinted pane shows where it will go. **Snap
+  layouts:** rest the pointer on a window's maximize button and pick a
+  half, a quarter, a third or the whole screen. Drag it away again and it
+  gets its old size back. **Windows key + Left/Right** does the same from
+  the keyboard, **Windows key + Up** maximizes, and **Windows key + Down**
+  restores (or minimizes).
+- A window's buttons are in a small capsule at the right of its title
+  bar, drawn as thin lines: minimize (a dash), maximize (a square; two
+  when it fills the screen, to put it back) and close (a cross, which
+  turns red under the pointer). The title and the app's icon are at the
+  left. Double-clicking a title bar maximizes or restores the window.
+  **Alt+F4** closes the window in front.
+- If an app stops responding, click its close button again after a few
+  seconds and Genesis ends it.
+
+![Notes and Photos snapped side by side, with Calculator in front](snap.png)
+
+## Keys
+
+**The mouse.** Click inside QEMU and it takes over your mouse; press
+**Ctrl+Alt+G** to get it back.
+
+**The keyboard** types into the window in front. **Alt+Tab** switches
+windows, and **Alt+F4** closes the one in front. With the **Windows key**:
+on its own it opens Start; **+ arrows** snap windows, **+ Tab** opens Task
+View, **+ A** Control Center, **+ N** notifications, **+ S** search,
+**+ D** shows the desktop (and again brings the windows back), **+ E**
+opens Files, and **+ L** locks the computer. All together:
+
+| Keys | What they do |
+|---|---|
+| Windows key (the Genesis key) | Start: the [launcher](#the-launcher) |
+| Windows key + Left / Right | Snap the window in front to that half |
+| Windows key + Up / Down | Maximize; restore (or minimize) |
+| Windows key + Tab | [Task View](#task-view) |
+| Windows key + A | [Control Center](#control-center) |
+| Windows key + N | [The notification center](#the-notification-center) |
+| Windows key + S, or Ctrl+Space | [Search](#search) |
+| Windows key + D | Show the desktop (again: bring the windows back) |
+| Windows key + E | [Files](#files) |
+| Windows key + L | Lock |
+| Alt+Tab | Switch windows |
+| Alt+F4 | Close the window in front |
+| Print Screen, Alt+Print Screen | [Screenshot](#screenshots) of the screen, or of the window in front |
+| Esc | Close the launcher, or Task View |
+| Ctrl+Alt+G | In QEMU: give the mouse back |
+| Ctrl+Alt+F | In QEMU: switch between full screen and a window |
+
+[Browser](browser.md#keys) and the [apps](#apps) have keys of their own.
+
+### A laptop's keys, battery and power button
+
+The volume keys (and mute) and the brightness keys work wherever you are,
+even locked, and the island shows the level. The battery shows along the
+top, and the island warns at 20%, 10% and 5%. The power button opens the
+launcher with **Shut down** ready to confirm; press it again to shut down.
+Locked, or at the sign-in screen, it shuts down at once, unless a program's
+window is open (it may hold unsaved work): then it does nothing. The
+battery, the charger, the brightness keys and the power button come through
+the firmware's ACPI tables, which Genesis runs with an AML interpreter of
+its own ([`aml/`](architecture.md#aml)); `battery` in the terminal shows
+what it found and did.
+
+### Scrolling
+
+The mouse wheel scrolls whatever is under it, three rows a notch; two
+fingers on a touchpad scroll a row at a time, and a flick carries on,
+slowing, until a finger lands. Browser glides to where the wheel sends it
+rather than jumping, and draws once for a burst of pointer movement rather
+than once per movement. Page Up and Page Down scroll too, including back
+through the terminal's last 1,000 lines, boot log included.
+
+## Task Manager
+
+Task Manager shows what Genesis is doing, like Windows' Task Manager, with
+a glass sidebar of pages:
+
+- **Processes**: each app and each part of Genesis, its state, its share
+  of the processor and its memory, shaded more strongly the more it uses.
+  Click a column to sort by it. Choose an app and press **End task** (or
+  Delete) to stop it; `kill <number>` in the terminal does too.
+- **Performance**: tiles for the processor, memory, disks and network,
+  each with its last minute in small; the one you pick gets a big graph
+  and its figures (speed, up time, threads, memory in use and free, disk
+  and network speeds, the address and router), and the processor a bar
+  for each core.
+- **Details**: each app (with how many threads it has) and each of
+  Genesis's threads, with its number, state, core, share of the
+  processor and processor time.
+- **System**: the processor and its speed, memory, display, graphics,
+  sound, network card, USB and drives, and Genesis's version, up time
+  and protections.
+
+## Settings
+
+Settings (on the shelf) changes how Genesis looks and behaves, at once and
+everywhere, apps included:
+
+- Appearance: **Dark** or **Light**; the accent colour (**Orange**,
+  **Blue**, **Green**, or **Graphite** for none at all); and the
+  wallpaper (**Aurora**; **Dunes**, sculpted sand dunes at twilight, or
+  at dawn in light mode; **Lagoon**, clear shallow water over rippled
+  sand, by moonlight or in midday sun; a topographic map of
+  **Contours**; a fine grid of **Dots**; or **Plain**). The picture
+  wallpapers show on their tiles as themselves.
+- Account: your name and password, and **Encrypt my files** (see
+  [Security](security.md#encrypted-files)).
+- Sound: the volume and the startup chime.
+- Pointer and clock: how fast the pointer moves, and 24- or 12-hour time.
+- About this PC: the processor, memory, screen, network and sound card.
+
+Settings are saved in `/data/genesis/settings.txt` and come back at the
+next start.
+
+**Sound.** Genesis plays a short chime of two soft bell tones when it
+starts. **Settings → Sound** sets the volume, turns the chime off, and
+plays a test sound.
+
+![Settings](settings.png)
+
+![Light mode](light-mode.png)
+
+## Apps
+
+Browser, Notes, Photos, Calculator, Paint and Bounce are ordinary apps from
+the boot drive that open windows of their own. You can also start them from
+the terminal: `browser &`, `notes &` and so on (without `&`, the terminal
+waits until the app ends). Browser, Notes, Photos, Bounce and Settings can
+be resized, snapped and maximized, and lay themselves out again to fit.
+
+### Browser
+
+Browser reads web pages, with tabs, bookmarks, cookies, style sheets and
+pages' scripts. It has [a page of its own](browser.md).
+
+### Notes
+
+A text editor. Type, select with the mouse (double-click selects a word) or
+with Shift and the arrow keys, and copy, cut and paste with Ctrl+C, Ctrl+X
+and Ctrl+V; Ctrl+Z undoes. Long lines wrap. Type a name and press **Save**
+(or Ctrl+S) to save it to `/data`; **Open** (Ctrl+O) lists the notes there,
+and `notes ideas.txt` opens one from the terminal. Closing with unsaved
+changes asks whether to save them.
+
+### Photos
+
+Shows pictures (PNG, JPEG, GIF and BMP files), fitted to the window. The
+arrow keys, or **←** and **→**, go through the pictures in the folder. The
+mouse wheel or **+** and **-** zoom, **0** fits the picture again and **1**
+shows it at its real size. Drag a big picture to move around it.
+Double-clicking a picture in Files opens it here.
+
+### Calculator
+
+Adds, subtracts, multiplies and divides, with the mouse or the keyboard
+(digits, `+ - * / %`, Enter for the answer, Backspace, Esc to clear).
+Pressing **=** again repeats the last step, and `200 + 10%` means 200 plus
+10% of 200.
+
+### Video
+
+Plays VP9 and AV1 video with Opus sound from WebM (and IVF) files, fitted
+to the window: `video clip.webm` in the terminal, or a file from the web
+(`video http://host/clip.webm`): a WebM plays as it downloads, about 12
+seconds ahead, and can jump anywhere in it. Space plays and pauses, **←**
+and **→** jump 5 seconds, **Home** goes back to the start, and a click on
+the bar under the picture jumps there; the sound card keeps time and the
+picture follows it. `video --bench clip.webm` decodes as fast as it can and
+says how fast. Double-clicking a `.webm` (or `.ivf`) file in Files opens it
+here. YouTube itself is the goal: [Video in Genesis](video.md) says where
+each stage stands.
+
+### Paint
+
+Pick a colour and a brush from the toolbar and drag to paint. **C** clears,
+**S** saves the picture as `painting.bmp` in `/data`, and **1** to **3**
+pick a brush.
+
+### Bounce
+
+Balls bouncing about 50 times a second. Click or press **Space** to add a
+ball, and **C** to start over.
+
+## Files
+
+- Click to select, double-click to open: a folder opens, a text file
+  opens in Notes, a picture in Photos, and a program (`.elf`) runs.
+- The toolbar makes a **New folder** (then type its name), **Renames**,
+  **Copies** and **Pastes** (folders with everything in them; paste
+  into another folder, or the same one for a copy), and **Deletes**
+  (press it twice: the first press asks).
+- By keyboard: arrow keys to move, Enter to open, Backspace to go up a
+  folder; **Ctrl+N** new folder, **F2** rename, **Ctrl+C** copy,
+  **Ctrl+V** paste, **Delete** delete, **Esc** cancels.
+
+![Files, with its toolbar for organizing](files-organize.png)
+
+## The terminal
+
+Click inside the QEMU window so it receives your keystrokes, then try these
+commands:
+
+- `help` lists every command.
+- `run hello` runs an app in user mode.
+- `run counter &` runs an app in the background while you keep typing.
+- `run crash` runs an app that misbehaves. The OS stops it and carries on.
+- `ps` lists running threads and the core each is running on (threads an
+  app started for itself are marked `+`); `kill 6` ends the program
+  running as thread 6, every thread of it.
+- `cpus` lists the CPU cores and what each one is running.
+- `mem` shows memory use.
+- `spin 5` keeps every core busy for 5 seconds while the shell stays
+  responsive.
+- `shutdown` turns the computer off; `reboot` restarts it.
+- `ls`, `cd`, `cat`, `write notes.txt Hello`, `cp`, `rename`, `mkdir` and
+  `rm` work with files. `cp` copies folders too, and `rm -r` deletes a
+  folder with everything in it.
+- `disks` lists disks and partitions; `lspci` lists the hardware on the
+  PCI bus.
+- `js` runs JavaScript, on Genesis's own engine: on its own it's a console
+  (type some, press Enter, see the result; `.exit` leaves), and
+  `js script.js` runs a file. [Browser](browser.md#the-javascript-engine)
+  says what the engine has.
+- `net`, `ping`, `dns`, `fetch` and `wifi` use the network: see
+  [Networking](networking.md).
+- `firewall` shows what's open and what's been turned away: see
+  [Security](security.md#the-firewall).
+- `battery` shows the battery and charger, and what the firmware's AML
+  did: whether ACPI mode was on, the embedded controller, each event
+  (`_Q11`, say) and what it told which device.
+- `report` saves the hardware report (also saved by itself at every start)
+  to `/data/genesis/hardware-report.txt`: the boot log, every device, the
+  disks, the network and the touchpad search, for reading on another PC.
+  Each line of the boot log there (and on the serial port) says when it
+  happened, in seconds since the kernel started, to show what makes
+  starting slow.
+- `cp /boot/genesis/programs/counter.elf counter.elf`, then
+  `run counter.elf`, installs an app on the data disk and runs it from
+  there.
+- Type an app's name to run it, with arguments after it:
+  - `wc notes.txt` counts lines, words and bytes.
+  - `journal Bought milk` adds an entry to `journal.txt`, which stays on
+    disk between restarts.
+  - `tree` draws the current folder (or `tree /boot`) as a tree.
+
+`frames` and `gfxbench` measure the desktop's drawing: see
+[Smooth drawing](architecture.md#smooth-drawing).
+
+![Apps using files](file-apps.png)
+
+![Files on the data disk](files.png)
