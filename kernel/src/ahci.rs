@@ -67,8 +67,11 @@ const RECEIVED_FIS: u64 = 1024;
 const COMMAND_TABLE: u64 = 2048; // the command, then one data region entry
 const DATA_REGION_ENTRY: u64 = COMMAND_TABLE + 0x80;
 
-/// Sectors per command: one page-sized buffer's worth.
-const SECTORS_PER_COMMAND: usize = PAGE_SIZE as usize / SECTOR_SIZE;
+/// Pages in each port's buffer, which one command reads into or writes
+/// from: 256 KiB. Each command costs the same however much it moves (and
+/// a lot in a virtual machine, where every register access traps), so
+/// big files read 64 times faster than a page at a time.
+const BUFFER_PAGES: u64 = 64;
 
 /// A SATA disk on an AHCI port.
 pub struct Disk {
@@ -82,8 +85,10 @@ struct Port {
     registers: u64,
     /// Physical address of its command list, received FIS and command table.
     memory: u64,
-    /// Physical address of a page the disk reads into and writes from.
+    /// Physical address of the pages the disk reads into and writes from,
+    /// and how many there are (one, if a run of them couldn't be had).
     buffer: u64,
+    buffer_pages: u64,
 }
 
 /// Waits until `done()` or `milliseconds` pass. Commands finish quickly, so
@@ -226,14 +231,28 @@ impl Disk {
             return None; // a CD drive or something else
         }
         let memory = memory::allocate_zeroed_frame()?;
-        let Some(buffer) = memory::allocate_zeroed_frame() else {
-            memory::free_frame(memory);
-            return None;
+        // A run of pages the controller can reach; failing that, one.
+        let run = memory::allocate_contiguous(BUFFER_PAGES).filter(|&run| {
+            let reachable = !addresses_below_4gib || (run + BUFFER_PAGES * PAGE_SIZE - 1) >> 32 == 0;
+            if !reachable {
+                memory::free_contiguous(run, BUFFER_PAGES);
+            }
+            reachable
+        });
+        let (buffer, buffer_pages) = match run {
+            Some(run) => (run, BUFFER_PAGES),
+            None => match memory::allocate_zeroed_frame() {
+                Some(page) => (page, 1),
+                None => {
+                    memory::free_frame(memory);
+                    return None;
+                }
+            },
         };
-        let port = Port { registers, memory, buffer };
+        let port = Port { registers, memory, buffer, buffer_pages };
         if addresses_below_4gib && (memory | buffer) >> 32 != 0 || port.stop().is_err() {
             memory::free_frame(memory);
-            memory::free_frame(buffer);
+            memory::free_contiguous(buffer, buffer_pages);
             return None;
         }
 
@@ -273,8 +292,9 @@ impl BlockDevice for Disk {
     fn read(&self, lba: u64, buffer: &mut [u8]) -> Result<()> {
         block::check_range(lba, buffer.len(), self.sectors)?;
         let port = self.port.lock();
-        for (i, chunk) in buffer.chunks_mut(SECTORS_PER_COMMAND * SECTOR_SIZE).enumerate() {
-            let at = lba + (i * SECTORS_PER_COMMAND) as u64;
+        let sectors_per_command = port.buffer_pages as usize * PAGE_SIZE as usize / SECTOR_SIZE;
+        for (i, chunk) in buffer.chunks_mut(sectors_per_command * SECTOR_SIZE).enumerate() {
+            let at = lba + (i * sectors_per_command) as u64;
             port.command(READ_DMA_EXT, at, chunk.len() / SECTOR_SIZE, false)?;
             unsafe { core::ptr::copy_nonoverlapping(port.buffer(), chunk.as_mut_ptr(), chunk.len()) };
         }
@@ -284,8 +304,9 @@ impl BlockDevice for Disk {
     fn write(&self, lba: u64, buffer: &[u8]) -> Result<()> {
         block::check_range(lba, buffer.len(), self.sectors)?;
         let port = self.port.lock();
-        for (i, chunk) in buffer.chunks(SECTORS_PER_COMMAND * SECTOR_SIZE).enumerate() {
-            let at = lba + (i * SECTORS_PER_COMMAND) as u64;
+        let sectors_per_command = port.buffer_pages as usize * PAGE_SIZE as usize / SECTOR_SIZE;
+        for (i, chunk) in buffer.chunks(sectors_per_command * SECTOR_SIZE).enumerate() {
+            let at = lba + (i * sectors_per_command) as u64;
             unsafe { core::ptr::copy_nonoverlapping(chunk.as_ptr(), port.buffer(), chunk.len()) };
             port.command(WRITE_DMA_EXT, at, chunk.len() / SECTOR_SIZE, true)?;
         }

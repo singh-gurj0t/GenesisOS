@@ -91,6 +91,19 @@ impl<'a> Elf<'a> {
             .filter_map(move |i| read(self.data, start.checked_add(i * size_of::<Segment>())?))
     }
 
+    /// How much of the file, from its start, holds everything a loader
+    /// reads: the headers, and every segment's bytes (the dynamic section
+    /// and relocations are in them). What linkers put after that, such as
+    /// debug information, isn't needed to run the program. `Err` if the
+    /// program headers aren't all in the bytes given.
+    pub fn loaded_size(&self) -> Result<u64, &'static str> {
+        let headers = self.header.program_headers.checked_add(self.header.program_header_count as u64 * size_of::<Segment>() as u64).ok_or("malformed program headers")?;
+        if headers > self.data.len() as u64 {
+            return Err("the program headers aren't where they should be");
+        }
+        self.segments().try_fold(headers, |end, segment| Ok(end.max(segment.offset.checked_add(segment.file_size).ok_or("malformed program headers")?)))
+    }
+
     /// The segments that must be loaded into memory.
     pub fn loadable(&self) -> impl Iterator<Item = Segment> + '_ {
         self.segments().filter(|s| s.kind == PT_LOAD)

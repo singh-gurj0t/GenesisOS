@@ -333,6 +333,20 @@ impl Volume {
         Ok(chain)
     }
 
+    /// The first `count` clusters of the chain starting at `first` (fewer
+    /// if it ends sooner).
+    fn chain_start(&self, state: &mut State, first: u32, count: usize) -> Result<Vec<u32>> {
+        let mut chain = Vec::with_capacity(count);
+        let mut cluster = first;
+        while chain.len() < count && self.is_valid_cluster(cluster) {
+            chain.push(cluster);
+            if chain.len() < count {
+                cluster = self.next_cluster(state, cluster)?;
+            }
+        }
+        Ok(chain)
+    }
+
     /// The most clusters a folder may have: 2 MiB of entries (65,536).
     fn folder_clusters(&self) -> usize {
         (MAX_FOLDER_BYTES / self.cluster_bytes()).max(1)
@@ -530,24 +544,37 @@ impl Volume {
     }
 
     pub fn read(&self, path: &str) -> Result<Vec<u8>> {
+        self.read_prefix(path, usize::MAX)
+    }
+
+    /// The first `most` bytes of a file (all of it if it's shorter): only
+    /// the clusters those take are read.
+    pub fn read_prefix(&self, path: &str, most: usize) -> Result<Vec<u8>> {
         let entry = self.stat(path)?;
         if entry.is_dir {
             return Err("that's a folder");
         }
-        if entry.size as usize > MAX_FILE_BYTES {
+        let wanted = (entry.size as usize).min(most);
+        if wanted > MAX_FILE_BYTES {
             return Err("that file is too big to open (at most 128 MiB)");
         }
         let mut state = self.state.lock();
-        // Only as many clusters as the file's size needs.
-        let needed = (entry.size as usize).div_ceil(self.cluster_bytes()).max(1);
-        let chain = self.chain_up_to(&mut state, entry.first_cluster, needed)?;
+        let chain = if wanted < entry.size as usize {
+            // Only the start: the clusters it takes, wherever the chain goes
+            // after them.
+            self.chain_start(&mut state, entry.first_cluster, wanted.div_ceil(self.cluster_bytes()))?
+        } else {
+            // Only as many clusters as the file's size needs.
+            let needed = (entry.size as usize).div_ceil(self.cluster_bytes()).max(1);
+            self.chain_up_to(&mut state, entry.first_cluster, needed)?
+        };
         drop(state);
-        let mut data = vec![0; chain.len() * self.cluster_bytes()];
-        self.read_clusters(&chain, &mut data)?;
-        if data.len() < entry.size as usize {
+        if chain.len() * self.cluster_bytes() < wanted {
             return Err("the filesystem is damaged (a file is shorter than it says)");
         }
-        data.truncate(entry.size as usize);
+        let mut data = vec![0; chain.len() * self.cluster_bytes()];
+        self.read_clusters(&chain, &mut data)?;
+        data.truncate(wanted);
         Ok(data)
     }
 
