@@ -170,7 +170,7 @@ Inside `kernel/src/`:
 | `bluetooth.rs` | Bluetooth: asks Intel's controller what it is, sends it its firmware, starts it and gives it its configuration; then runs the `bluetooth` crate's host on it, on a thread of its own, passes on what's typed and moved, and keeps a picture of it all for the panel (`gui/desktop/bluetooth.rs`) |
 | `block.rs` | Block devices: disks and slices of them (partitions) |
 | `storage.rs` | The disks found, and their partitions (MBR and GPT) |
-| `fat.rs` | The FAT16/FAT32 filesystem: read, write, folders, long names, formatting. Runs of neighbouring clusters are read and written in one go, and the FAT is written a sector at a time (each sector once per change), before what depends on it. The 64 folders used last are kept as they are on the disk (up to 4 MiB), so a path's folders aren't read again for each file. `fat/stream.rs` reads a file a piece at a time (finding its clusters as reading reaches them) and writes one into new clusters that become its contents when it's finished, so the old contents stay until then. Renaming onto a file that's there switches that file's entry over in one sector's write, so there's a whole file at the name, the old one or the new, whatever fails halfway. Since part 95 a name is looked up where it is in its folder (its long name's UTF-16, or its 8.3 entry), and only the entry found is made: making every entry of the folder, names and all, for each lookup came to half a billion heap allocations, under the volume's lock, while Wine made a new prefix. Looking for free room, it passes by the FAT's sectors it has seen to have none (a bit each, until a cluster in one is freed): reading through them all, a sector at a time, came to a thousand reads for every other save of a small file on a drive with a big program on it |
+| `fat.rs` | The FAT16/FAT32 filesystem: read, write, folders, long names, formatting. Runs of neighbouring clusters are read and written in one go, and the FAT is written a sector at a time (each sector once per change), before what depends on it. The 64 folders used last are kept as they are on the disk (up to 4 MiB), so a path's folders aren't read again for each file. `fat/stream.rs` reads a file a piece at a time (finding its clusters as reading reaches them) and writes one into new clusters that become its contents when it's finished (or saved), so the old contents stay until then; `fat/change.rs` changes pieces of a file where they are, all of them or none. Renaming onto a file that's there switches that file's entry over in one sector's write, so there's a whole file at the name, the old one or the new, whatever fails halfway. Since part 95 a name is looked up where it is in its folder (its long name's UTF-16, or its 8.3 entry), and only the entry found is made: making every entry of the folder, names and all, for each lookup came to half a billion heap allocations, under the volume's lock, while Wine made a new prefix. Looking for free room, it passes by the FAT's sectors it has seen to have none (a bit each, until a cluster in one is freed): reading through them all, a sector at a time, came to a thousand reads for every other save of a small file on a drive with a big program on it |
 | `fs.rs` | Mount points: `/boot` (read-only), `/data` (volumes labelled GENESIS), `/disk1`... (anything else, read-only); files read and written a piece at a time (opened or sealed as they go); which files are open or being changed, so none is deleted, replaced or moved under a program reading or writing it (Linux programs may, folders too: the file's users follow it); and what's kept beside a file for it (`Kept`: its attributes) |
 | `accounts.rs` | The user's account: name, and a check value made from the password's salted PBKDF2 |
 | `vault.rs` | Encrypted files: the file key (sealed with a key from the password, opened at sign-in), sealing files in pieces of 64 KiB as they're written and opening them a piece at a time as they're read (each piece's nonce says its number and whether it's the last), and sealing the files already there |
@@ -824,6 +824,31 @@ Linux program:
   every reader, so none reads clusters that have been given back; readers
   then find the file again. Genesis's own `copy` holds a gate for as long as
   it copies a file, and a save waits for it: a copy is all of one version.
+- **Saving while it's open** (`fsync`, `fdatasync`, `msync`, `sync`,
+  O_SYNC). What a program was told is saved is on the drive, and was
+  before anything that came after it: a power cut leaves the file as it was
+  when it was last saved, or as it's saved now, never a mix.
+  - A file that's streaming to the drive has its last piece written, then
+    its entry says how long it is, and it streams on. (An encrypted one's
+    last piece, sealed short, is sealed again under a new nonce as more
+    comes: the file starts anew, under a new prefix, from what's been
+    saved.)
+  - An editor's file has the pieces that changed written where they are
+    (`fat/change.rs`), if they aren't many: first all of them, with where
+    they go and a checksum, into a hidden file, `.genesis-changes`; once
+    that's on the drive for good, into the file; and then the notes are
+    struck out. Notes found whole when a drive is mounted are followed
+    again from the start, if the file's still as they say it was. So a
+    database's 4 KiB costs about 12 KiB of writing, not the database.
+  - One with much of it changed, or encrypted (a changed piece can't be
+    sealed again under the nonce it had), is written whole into new
+    clusters, then its entry says so.
+  - After each step the drive is asked to write what it holds in its own
+    cache (AHCI's FLUSH CACHE EXT, NVMe's Flush, a USB drive's SYNCHRONIZE
+    CACHE), if anything was written since it last was: a drive may write
+    what's in its cache in any order. Before, saving a file wrote its entry
+    without waiting for its contents, and a power cut could have left a
+    name on clusters never written.
 - **Renaming and deleting open files** (`files::rename`, `fs::replace`,
   `fat::Volume::replace`). Windows programs rename files they hold open
   all the time: Wine's server has a file open while it renames it for its

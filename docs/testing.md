@@ -53,6 +53,16 @@ left with two files at once, or in part:
 cargo run --release --manifest-path tests/fat-rename/Cargo.toml
 ```
 
+`fat-save`, beside it, does the same for saving: files written, added to,
+changed in place, cut shorter and saved while open, on a drive that keeps
+what it's told in a cache of its own and writes it in any order until it's
+asked to flush, whose power goes after each write in turn. What was saved
+must be there every time, whole: the file as it was, or as it is.
+
+```powershell
+cargo run --release --manifest-path tests/fat-rename/Cargo.toml --bin fat-save
+```
+
 ### `tests/fat-lookup`
 
 Name lookups as before (since part 95): `tests/fat-lookup` takes the
@@ -169,7 +179,8 @@ against test vectors at every boot.
   `madvise`, `mincore`), files, folders, both renamed while open (to read,
   to change, being written, mapped shared, with a file in it open) and what
   `rename` refuses, extended attributes (set on an open new file, listed,
-  moved and gone with their file, a folder's, a link's), symbolic links,
+  moved and gone with their file, a folder's, a link's), `fsync` and those
+  like it (what they refuse, a file written on after it), symbolic links,
   the Linux folder, time (that it never goes back, for four threads on
   different cores telling each other the latest; that sleeps are as long as
   asked, by the processor's cycle counter; that the time of day keeps up),
@@ -212,6 +223,21 @@ against test vectors at every boot.
   10 ms took meanwhile; then what asking for the time costs. QEMU hides how
   fast the counter goes, so the build machine's clock is what it's held
   against: note when each line reaches `serial.log`.
+- What `fsync` promised, after the power goes: `linuxtest saved make` writes
+  eleven files in as many ways (streamed, added to, changed in place, grown,
+  cut short, through shared memory, with O_SYNC, moved over another), saves
+  them and goes on writing without saving; then `@monitor quit` ends QEMU at
+  once, nothing closed and nothing shut down. Started again,
+  `linuxtest saved check` looks at each: what was saved must be there, whole,
+  and what was written after mustn't be mixed in with it. It deletes them,
+  and the hidden file the stop leaves of the one that was replaced while
+  open: `linuxtest` itself fails where there is one. (QEMU's own cache
+  is the PC's, which goes on: that a drive's is flushed first is what
+  `fat-save` checks. `info blockstats` in the monitor counts the flushes.)
+- What saving costs: `linuxtest saving 200` writes 200 small files, each
+  closed and moved over another, without and with `fsync`, then changes a
+  database of 256 KiB, 4 MiB and 32 MiB 200 times, as SQLite does (a
+  journal, a page, `fsync` after each).
 - Shared libraries: Alpine's mini root filesystem and Debian's `libc6`
   and `hello` packages (also kept outside the repository) are served the
   same way, the Debian ones repacked on the build machine as one tar of

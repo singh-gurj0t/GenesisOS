@@ -797,6 +797,8 @@ mod nr {
     pub const FCNTL: u64 = 72;
     pub const FLOCK: u64 = 73;
     pub const FSYNC: u64 = 74;
+    pub const SYNC: u64 = 162;
+    pub const SYNCFS: u64 = 306;
     pub const FDATASYNC: u64 = 75;
     pub const FTRUNCATE: u64 = 77;
     pub const GETCWD: u64 = 79;
@@ -1151,7 +1153,18 @@ fn answer(process: &Arc<Process>, state: &State, number: u64, [a1, a2, a3, a4, a
         nr::UTIMENSAT if a2 == 0 => file(process, a1).map(|_| 0),
         nr::UTIMENSAT => exists(process, &path_at_with(process, a1 as i64, a2, a4 & AT_SYMLINK_NOFOLLOW == 0)?),
         nr::UMASK => Ok(0o022),
-        nr::FSYNC | nr::FDATASYNC | nr::FADVISE64 => Ok(0),
+        nr::FSYNC | nr::FDATASYNC => save(&file(process, a1)?),
+        // (It never fails, as on Linux; `syncfs` does. Every drive's done
+        // for it too.)
+        nr::SYNC => {
+            let _ = files::save_all();
+            Ok(0)
+        }
+        nr::SYNCFS => {
+            file(process, a1)?;
+            files::save_all().map(|()| 0).map_err(errno)
+        }
+        nr::FADVISE64 => Ok(0),
         nr::FLOCK => locks::flock(state.slot, &file(process, a1)?, a2),
         nr::STATFS => statfs(&path_at(process, AT_FDCWD, a1)?, a2),
         nr::FSTATFS => {
@@ -1185,7 +1198,7 @@ fn answer(process: &Arc<Process>, state: &State, number: u64, [a1, a2, a3, a4, a
         nr::MPROTECT => memory::mprotect(process, &state.memory, a1, a2, a3),
         nr::MADVISE => memory::madvise(process, &state.memory, a1, a2, a3),
         nr::MINCORE => memory::mincore(process, &state.memory, a1, a2, |at, bytes| usercopy::write(a3.wrapping_add(at), bytes).map_err(errno)),
-        nr::MSYNC => Ok(0),
+        nr::MSYNC => memory::msync(&state.memory, a1, a2, a3),
 
         // A thread's name, and settings a program makes to be safer, are
         // taken; anything else isn't there.
@@ -1819,7 +1832,7 @@ fn pwrite(process: &Process, descriptor: u64, address: u64, len: u64, offset: u6
     }
     let shared = file(process, descriptor)?;
     // Whole (see `in_pieces`), each piece copied first (see `usercopy`).
-    in_pieces(len, |done, size| {
+    let done = in_pieces(len, |done, size| {
         let data = &usercopy::vec(address + done, size).map_err(errno)?[..];
         let at = offset + done;
         let mut file = shared.lock();
@@ -1838,7 +1851,27 @@ fn pwrite(process: &Process, descriptor: u64, address: u64, len: u64, offset: u6
             OpenFile::Writing(_) => file.write(data).map(|n| n as u64).map_err(errno),
             _ => Err(ESPIPE),
         }
-    })
+    })?;
+    written(&shared, done)
+}
+
+/// What's been written to the file so far is on its drive for good before
+/// this returns (`fsync`).
+fn save(file: &Shared) -> Result<u64, Errno> {
+    match file.save() {
+        Ok(()) => Ok(0),
+        Err(files::NOT_KEPT) => Err(EINVAL),
+        Err(problem) => Err(errno(problem)),
+    }
+}
+
+/// `done` bytes were written to a file: that's all, unless it was opened
+/// for each write to be on the drive before it returns.
+fn written(file: &Shared, done: u64) -> Result<u64, Errno> {
+    if done > 0 && file.status() & O_DSYNC as u32 != 0 && file.lock().claim().is_some() {
+        save(file)?;
+    }
+    Ok(done)
 }
 
 /// A file about to be read: refused if it was opened to write only. One
@@ -1863,10 +1896,11 @@ fn write(process: &Process, state: &State, descriptor: u64, address: u64, len: u
         if !access_of(&file).1 {
             return Err(EBADF);
         }
-        return in_pieces(len, |done, size| {
+        let done = in_pieces(len, |done, size| {
             let data = &usercopy::vec(address + done, size).map_err(errno)?[..];
             file.write(data).map(|n| n as u64).map_err(errno)
-        });
+        })?;
+        return written(&file, done);
     }
     let len = len.min(MAX_TRANSFER);
     check_user_memory(address, len, false).map_err(errno)?;
@@ -2426,6 +2460,10 @@ const O_EXCL: u64 = 0o200;
 const O_TRUNC: u64 = 0o1000;
 const O_APPEND: u64 = crate::files::ADDS as u64;
 const O_NONBLOCK: u64 = 0o4000;
+/// Each write is on the drive for good before it returns (O_DSYNC; with the
+/// other bit O_SYNC, which is the same here).
+const O_DSYNC: u64 = 0o10000;
+const O_SYNC: u64 = 0o4010000;
 const O_DIRECT: u64 = 0o40000;
 const O_DIRECTORY: u64 = 0o200000;
 const O_NOFOLLOW: u64 = 0o400000;
@@ -2636,7 +2674,7 @@ fn add_opened(process: &Process, file: Shared, flags: u64) -> Result<u64, Errno>
         O_WRONLY => WRITES_ONLY,
         _ => 0,
     };
-    file.set_status((flags & (O_NONBLOCK | O_APPEND)) as u32 | access);
+    file.set_status((flags & (O_NONBLOCK | O_APPEND | O_SYNC)) as u32 | access);
     let mut files = process.files.lock();
     let descriptor = files.add_shared(file, 0).map_err(errno)?;
     files.set_close_on_exec(descriptor, flags & O_CLOEXEC != 0);
@@ -3126,7 +3164,7 @@ fn fcntl(process: &Process, descriptor: u64, command: u64, argument: u64) -> Res
         }
         // F_SETFL: whether it waits (and adds at the end).
         4 => {
-            file.set_status((argument & (O_NONBLOCK | O_APPEND)) as u32 | (file.status() & (READS_TOO | WRITES_ONLY)));
+            file.set_status((argument & (O_NONBLOCK | O_APPEND)) as u32 | (file.status() & (READS_TOO | WRITES_ONLY | O_SYNC as u32)));
             Ok(0)
         }
         // F_GETLK, F_SETLK, F_SETLKW, and an opening's: see `locks`.

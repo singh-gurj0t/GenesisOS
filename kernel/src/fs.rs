@@ -1,6 +1,7 @@
 //! Mount points: every top-level folder ("/boot", "/data") is a filesystem
 //! on some disk. Paths look like "/data/notes/todo.txt".
 
+use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -95,6 +96,14 @@ pub fn mount(volume: &storage::Volume) -> Result<String> {
     }
     let is_boot = !mounts.iter().any(|m| m.name == "boot") && fat.stat("genesis/kernel.elf").is_ok();
     let is_data = fat.label.eq_ignore_ascii_case("GENESIS");
+    if is_data {
+        // (A program was saving a file when the power went, say.)
+        match fat.finish_changes() {
+            Ok(None) => {}
+            Ok(Some(file)) => crate::console::ok(format_args!("A file being saved when Genesis stopped is saved now: {file}")),
+            Err(problem) => crate::console::warn(format_args!("Couldn't go on saving a file on {}: {problem}", volume.name)),
+        }
+    }
     let free = |stem: &str, first: &str| {
         (1..)
             .map(|n| if n == 1 && !first.is_empty() { String::from(first) } else { format!("{stem}{n}") })
@@ -113,6 +122,12 @@ pub fn mount(volume: &storage::Volume) -> Result<String> {
     }
     mounts.push(Arc::new(Mount { name: name.clone(), source: volume.name.clone(), volume: fat, read_only: !is_data, holds_system: is_boot }));
     Ok(if is_boot { format!("boot and /{name}") } else { name })
+}
+
+/// Makes sure that all that was written to the drive `path` is on is stored
+/// for good, not just in its cache. (Nothing, if it's not on one.)
+pub fn flush(path: &str) -> Result<()> {
+    resolve(path).map_or(Ok(()), |(mount, _)| mount.volume.flush())
 }
 
 pub fn mounts() -> Vec<Arc<Mount>> {
@@ -814,11 +829,18 @@ impl FileReader {
 /// the data drive and encryption is on). It's the file's new contents once
 /// `finish`ed; until then the file is as it was.
 pub struct FileWriter {
-    raw: fat::Writer,
-    sealer: Option<vault::Sealer>,
+    /// What's written that isn't the file's yet. None: it all is
+    /// (`settle`), and more goes on its end.
+    part: Option<Part>,
     size: u64,
     /// Opened by path (`open_write`): its claim, and its drive.
     open: Option<(Claim, Arc<Mount>)>,
+}
+
+/// A file's new contents, being written.
+struct Part {
+    raw: fat::Writer,
+    sealer: Option<vault::Sealer>,
 }
 
 /// How a file's opened to write to it, for whom it matters whether it's
@@ -870,7 +892,7 @@ fn writer_on(mount: &Mount, inner: &str, append: bool) -> Result<FileWriter> {
     match mount.volume.stat(inner) {
         Ok(entry) if entry.is_dir => return Err("there's a folder with that name"),
         Ok(_) => {}
-        Err(_) => mount.volume.write(inner, &[])?,
+        Err(_) => mount.volume.create(inner)?,
     }
     let seal = vault::applies(&mount.name, inner) && vault::enabled();
     let fresh = |mount: &Mount| -> Result<FileWriter> {
@@ -883,7 +905,7 @@ fn writer_on(mount: &Mount, inner: &str, append: bool) -> Result<FileWriter> {
             }
             false => None,
         };
-        Ok(FileWriter { raw, sealer, size: 0, open: None })
+        Ok(FileWriter { part: Some(Part { raw, sealer }), size: 0, open: None })
     };
     if !append {
         return fresh(mount);
@@ -893,7 +915,7 @@ fn writer_on(mount: &Mount, inner: &str, append: bool) -> Result<FileWriter> {
         // On its end, as it is.
         (ReadKind::Plain(_), false) => {
             let size = old.size;
-            Ok(FileWriter { raw: mount.volume.writer(inner, size)?, sealer: None, size, open: None })
+            Ok(FileWriter { part: Some(Part { raw: mount.volume.writer(inner, size)?, sealer: None }), size, open: None })
         }
         // Sealed (its last piece can't be sealed again with more in it
         // under the same nonce: the old one stays in the freed clusters),
@@ -930,8 +952,10 @@ impl FileWriter {
     /// The file may have been moved while it's being written: it's finished
     /// where it is now.
     pub fn moved(&mut self) {
-        if let Some(inner) = self.open.as_ref().and_then(|(claim, _)| claim.inner()) {
-            self.raw.moved(&inner);
+        if let Some(part) = &mut self.part
+            && let Some(inner) = self.open.as_ref().and_then(|(claim, _)| claim.inner())
+        {
+            part.raw.moved(&inner);
         }
     }
 
@@ -944,6 +968,7 @@ impl FileWriter {
         if self.size > MAX_WHOLE {
             return Err((Some(self), "that file is being written, and too big to open whole meanwhile (at most 128 MiB)"));
         }
+        let size = self.size;
         let (claim, mount) = self.end_part()?;
         let data = claim.inner().ok_or("that file isn't open").and_then(|inner| reader_on(&mount, &inner)?.read_start(u64::MAX));
         match data {
@@ -951,17 +976,21 @@ impl FileWriter {
                 if let Some(user) = IN_USE.lock().iter_mut().find(|u| u.id == claim.id) {
                     user.how = Use::Editing;
                 }
-                Ok(FileEditor { mount, data, changed: false, claim })
+                Ok(FileEditor { mount, changes: Changes::none(data.len() as u64), data, claim })
             }
-            Err(problem) => Err((FileWriter::go_on(claim, mount).ok(), problem)),
+            Err(problem) => Err((Some(FileWriter { part: None, size, open: Some((claim, mount)) }), problem)),
         }
     }
 
-    /// Makes what's written so far the file's contents on the drive, and
-    /// goes on writing on its end. (If it can't: as `into_editor`.)
-    pub fn settle(self) -> core::result::Result<FileWriter, (Option<FileWriter>, &'static str)> {
+    /// Makes what's written so far the file's contents on the drive, for
+    /// good. What's written after goes on its end: the file's opened again
+    /// for that only once there's more (a sealed one is sealed again whole
+    /// then, for nothing if there's no more). (If it can't: as
+    /// `into_editor`.) Says whether there was anything to save.
+    pub fn settle(self) -> core::result::Result<(FileWriter, bool), (Option<FileWriter>, &'static str)> {
+        let (size, unsaved) = (self.size, self.part.is_some());
         let (claim, mount) = self.end_part()?;
-        FileWriter::go_on(claim, mount).map_err(|problem| (None, problem))
+        Ok((FileWriter { part: None, size, open: Some((claim, mount)) }, unsaved))
     }
 
     /// Writes the rest and makes it the file's contents, keeping its claim.
@@ -973,22 +1002,26 @@ impl FileWriter {
         Ok((claim, mount))
     }
 
-    /// Writes on the end of the file claimed with `claim`.
-    fn go_on(claim: Claim, mount: Arc<Mount>) -> Result<FileWriter> {
-        let inner = claim.inner().ok_or("that file isn't open")?;
-        let mut writer = writer_on(&mount, &inner, true)?;
-        writer.open = Some((claim, mount));
-        Ok(writer)
-    }
-
     pub fn write(&mut self, data: &[u8]) -> Result<()> {
-        match &mut self.sealer {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let part = match &mut self.part {
+            Some(part) => part,
+            // On the end of what's been settled.
+            None => {
+                let (claim, mount) = self.open.as_ref().ok_or("that file isn't open")?;
+                let inner = claim.inner().ok_or("that file isn't open")?;
+                self.part.insert(writer_on(mount, &inner, true)?.part.ok_or("that file isn't open")?)
+            }
+        };
+        match &mut part.sealer {
             Some(sealer) => {
                 let mut sealed = Vec::new();
                 sealer.push(data, &mut sealed)?;
-                self.raw.write(&sealed)?;
+                part.raw.write(&sealed)?;
             }
-            None => self.raw.write(data)?,
+            None => part.raw.write(data)?,
         }
         self.size += data.len() as u64;
         Ok(())
@@ -1000,39 +1033,97 @@ impl FileWriter {
     pub fn finish(mut self) -> Result<()> {
         match self.open.take() {
             Some((claim, mount)) => self.finish_as(&claim, &mount),
-            None => self.seal_rest()?.finish(),
+            None => self.seal_rest()?.map_or(Ok(()), fat::Writer::finish),
         }
     }
 
     /// `finish`, for the file claimed with `claim` on `mount`.
     fn finish_as(self, claim: &Claim, mount: &Mount) -> Result<()> {
-        let raw = self.seal_rest()?;
+        let Some(raw) = self.seal_rest()? else { return Ok(()) };
         let inner = claim.inner().ok_or("that file isn't open")?;
         while_nobody_reads(mount, &inner, || raw.finish())
     }
 
-    /// Writes what's left to seal: what's left to do is to finish that.
-    fn seal_rest(self) -> Result<fat::Writer> {
-        let FileWriter { mut raw, sealer, .. } = self;
+    /// Writes what's left to seal: what's left to do is to finish that (if
+    /// there's anything).
+    fn seal_rest(self) -> Result<Option<fat::Writer>> {
+        let Some(Part { mut raw, sealer }) = self.part else { return Ok(None) };
         if let Some(sealer) = sealer {
             let mut sealed = Vec::new();
             sealer.finish(&mut sealed)?;
             raw.write(&sealed)?;
         }
-        Ok(raw)
+        Ok(Some(raw))
     }
 }
 
 /// A file opened to read and change anywhere in (Linux's O_RDWR, and
 /// O_WRONLY without O_TRUNC): read whole when it's opened (so at most 128
-/// MiB), changed in memory, and written back whole when it's closed
-/// (`save`), if it was changed: sealed, if it's on the data drive and
-/// encryption is on. Until then the file on the drive is as it was.
+/// MiB), changed in memory, and written back when it's closed, or its
+/// program asks for that (`save`), if it was changed: sealed, if it's on
+/// the data drive and encryption is on. Until then the file on the drive is
+/// as it was, and if the power goes meanwhile, it's as it was or as it's to
+/// be, not some of both. It's written whole into other clusters, or, if
+/// it's big and little of it changed, that's changed where it is (see
+/// fat/change.rs): databases have it saved many times a second. (Sealed,
+/// it's always sealed again whole, under a new prefix: a piece changed where
+/// it is would use its nonce twice.)
 pub struct FileEditor {
     mount: Arc<Mount>,
     data: Vec<u8>,
-    changed: bool,
+    changes: Changes,
     claim: Claim,
+}
+
+/// What of a file has changed since it was last on the drive.
+struct Changes {
+    /// How long the file is there.
+    size: u64,
+    /// The pieces changed (of `fat::PIECE` bytes; `size` says what's been
+    /// added). None: too much, or it's shorter now.
+    pieces: Option<BTreeSet<u32>>,
+    any: bool,
+}
+
+/// Files from this size on have pieces of them changed where they are.
+const CHANGED_IN_PLACE: u64 = 256 * 1024;
+
+impl Changes {
+    /// Of a file `size` long that's as it is on the drive.
+    fn none(size: u64) -> Changes {
+        Changes { size, pieces: Some(BTreeSet::new()), any: false }
+    }
+
+    /// All of it.
+    fn all() -> Changes {
+        Changes { size: 0, pieces: None, any: true }
+    }
+
+    /// What's between `from` and `to` changed.
+    fn add(&mut self, from: u64, to: u64) {
+        if from >= to {
+            return;
+        }
+        self.any = true;
+        if let Some(pieces) = &mut self.pieces {
+            if self.size < CHANGED_IN_PLACE || to.saturating_sub(from) > (fat::MOST_PIECES * fat::PIECE) as u64 {
+                self.pieces = None;
+                return;
+            }
+            pieces.extend((from / fat::PIECE as u64) as u32..to.div_ceil(fat::PIECE as u64) as u32);
+            if pieces.len() > fat::MOST_PIECES {
+                self.pieces = None;
+            }
+        }
+    }
+
+    /// The pieces to change where they are in a file `size` long now, if
+    /// that's less to write than the whole file (they're written twice).
+    fn few(&self, size: u64) -> Option<Vec<u32>> {
+        let pieces = self.pieces.as_ref()?;
+        let few = pieces.len() as u64 * fat::PIECE as u64 <= size / 4;
+        (few && self.size >= CHANGED_IN_PLACE && size >= self.size).then(|| pieces.iter().copied().collect())
+    }
 }
 
 /// Opens the file at `path` to change, as `start` says: when it's emptied,
@@ -1047,11 +1138,12 @@ pub fn open_edit(path: &str, start: Start) -> Result<FileEditor> {
         Start::AsItIs => reader_on(&mount, &inner)?.read_start(u64::MAX)?,
         Start::Emptied => Vec::new(),
         Start::New => {
-            mount.volume.write(&inner, &[])?;
+            mount.volume.create(&inner)?;
             Vec::new()
         }
     };
-    Ok(FileEditor { mount, data, changed: start == Start::Emptied, claim })
+    let changes = if start == Start::Emptied { Changes::all() } else { Changes::none(data.len() as u64) };
+    Ok(FileEditor { mount, data, changes, claim })
 }
 
 impl FileEditor {
@@ -1084,7 +1176,7 @@ impl FileEditor {
             self.set_size(end)?;
         }
         self.data[offset as usize..end as usize].copy_from_slice(data);
-        self.changed = true;
+        self.changes.add(offset, end);
         Ok(data.len())
     }
 
@@ -1095,8 +1187,12 @@ impl FileEditor {
         }
         let size = size as usize;
         self.data.try_reserve(size.saturating_sub(self.data.len())).map_err(|_| "there isn't enough memory to open that file")?;
+        let (old, new) = (self.data.len() as u64, size as u64);
         self.data.resize(size, 0);
-        self.changed = true;
+        match new < old {
+            true => self.changes = Changes::all(),
+            false => self.changes.add(old, new),
+        }
         Ok(())
     }
 
@@ -1104,24 +1200,34 @@ impl FileEditor {
     /// shared: see `files::Edited`), and it's saved from there.
     pub fn handed_over(&mut self) {
         self.data = Vec::new();
-        self.changed = false;
+        self.changes = Changes::none(0);
     }
 
-    /// Writes it back to the drive, if it was changed: where it is now.
-    pub fn save(&mut self) -> Result<()> {
-        if self.changed {
-            self.put(|writer| self.data.chunks(COPY_PIECE).try_for_each(|piece| writer.write(piece)))?;
-            self.changed = false;
+    /// Writes it back to the drive, if it was changed: where it is now. Says
+    /// whether it did.
+    pub fn save(&mut self) -> Result<bool> {
+        if !self.changes.any {
+            return Ok(false);
         }
-        Ok(())
+        let size = self.size();
+        let changed = self.changes.few(size).is_some_and(|pieces| self.change(self.changes.size, size, &pieces, |at, buffer| self.read_at(at, buffer)).is_ok());
+        if !changed {
+            self.put(|writer| self.data.chunks(COPY_PIECE).try_for_each(|piece| writer.write(piece)))?;
+        }
+        self.changes = Changes::none(size);
+        Ok(true)
     }
 
     /// Writes what `read` gives to the drive as its contents (from an
-    /// offset into a buffer: how much there was, 0 at the end), if that's
-    /// not what's there already.
-    pub fn save_from(&mut self, read: impl Fn(u64, &mut [u8]) -> usize) -> Result<()> {
-        if self.holds(&read).unwrap_or(false) {
-            return Ok(());
+    /// offset into a buffer: how much there was, 0 at the end; `size` in
+    /// all), if that's not what's there already. Says whether it did.
+    pub fn save_from(&mut self, size: u64, read: impl Fn(u64, &mut [u8]) -> usize) -> Result<bool> {
+        let changes = self.compare(&read).unwrap_or(Changes::all());
+        if !changes.any {
+            return Ok(false);
+        }
+        if changes.few(size).is_some_and(|pieces| self.change(changes.size, size, &pieces, &read).is_ok()) {
+            return Ok(true);
         }
         self.put(|writer| {
             let mut piece = vec![0; COPY_PIECE];
@@ -1131,25 +1237,54 @@ impl FileEditor {
                     count => writer.write(&piece[..count])?,
                 }
             }
-        })
+        })?;
+        Ok(true)
     }
 
-    /// Whether what `read` gives is what the file holds on the drive.
-    fn holds(&self, read: impl Fn(u64, &mut [u8]) -> usize) -> Result<bool> {
+    /// Where what `read` gives isn't what the file holds on the drive.
+    fn compare(&self, read: impl Fn(u64, &mut [u8]) -> usize) -> Result<Changes> {
         let inner = self.claim.inner().ok_or("that file isn't open")?;
         let mut old = reader_on(&self.mount, &inner)?;
+        let mut changes = Changes::none(old.size);
         let (mut there, mut here) = (vec![0; COPY_PIECE], vec![0; COPY_PIECE]);
         let mut at = 0;
         loop {
-            let count = old.read_at(at, &mut there)?;
-            if read(at, &mut here) != count || here[..count] != there[..count] {
-                return Ok(false);
+            let (was, is) = (old.read_at(at, &mut there)?, read(at, &mut here));
+            if is < was || changes.pieces.is_none() {
+                return Ok(Changes::all());
             }
-            if count == 0 {
-                return Ok(true);
+            for (i, (was, is)) in there[..was].chunks(fat::PIECE).zip(here[..was].chunks(fat::PIECE)).enumerate() {
+                if was != is {
+                    let start = at + (i * fat::PIECE) as u64;
+                    changes.add(start, start + is.len() as u64);
+                }
             }
-            at += count as u64;
+            if is > was {
+                changes.add(at + was as u64, at + is as u64);
+            }
+            if is < COPY_PIECE {
+                return Ok(changes);
+            }
+            at += is as u64;
         }
+    }
+
+    /// Changes `pieces` of the file where they are on the drive, and adds
+    /// what it's grown by from `old` to `size`, to what `read` gives. Not if
+    /// it's sealed there, or is to be.
+    fn change(&self, old: u64, size: u64, pieces: &[u32], read: impl Fn(u64, &mut [u8]) -> usize) -> Result<()> {
+        let inner = self.claim.inner().ok_or("that file isn't open")?;
+        let there = reader_on(&self.mount, &inner)?;
+        if !matches!(there.kind, ReadKind::Plain(_)) || vault::applies(&self.mount.name, &inner) && vault::enabled() {
+            return Err("that file is sealed");
+        }
+        while_nobody_reads(&self.mount, &inner, || {
+            self.mount.volume.change(&inner, (old, size), pieces, |at, buffer| {
+                let count = read(at, buffer);
+                // (Cut shorter just now, by who has it mapped.)
+                buffer[count..].fill(0);
+            })
+        })
     }
 
     /// Makes what `fill` writes its contents on the drive, where it is now
@@ -1158,7 +1293,9 @@ impl FileEditor {
         let inner = self.claim.inner().ok_or("that file isn't open")?;
         let mut writer = writer_on(&self.mount, &inner, false)?;
         fill(&mut writer)?;
-        while_nobody_reads(&self.mount, &inner, || writer.finish())
+        while_nobody_reads(&self.mount, &inner, || writer.finish())?;
+        self.mount.volume.written_whole(&inner);
+        Ok(())
     }
 }
 
@@ -1444,7 +1581,7 @@ pub fn seal_in_place(path: &str) -> Result<bool> {
         return Ok(false);
     }
     let mut writer = writer_on(&mount, &inner, false)?;
-    if writer.sealer.is_none() {
+    if writer.part.as_ref().is_none_or(|part| part.sealer.is_none()) {
         return Ok(false);
     }
     copy_into(&mut old, &mut writer)?;
@@ -1475,7 +1612,9 @@ fn copy_into(reader: &mut FileReader, writer: &mut FileWriter) -> Result<()> {
 /// programs, the shell or Files.
 fn is_guarded(inner: &str) -> bool {
     let inner = inner.trim_matches('/');
-    ["genesis/account.txt", "genesis/vault.txt", "genesis/keychain.txt"].iter().any(|g| inner.eq_ignore_ascii_case(g))
+    // (What's in the notes of changes is written into files when the drive's
+    // next mounted, any files: see fat/change.rs.)
+    ["genesis/account.txt", "genesis/vault.txt", "genesis/keychain.txt", fat::NOTES].iter().any(|g| inner.eq_ignore_ascii_case(g))
 }
 
 /// Writes the account file, the key file or the keychain; for their

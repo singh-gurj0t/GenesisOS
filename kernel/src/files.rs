@@ -398,6 +398,17 @@ enum Live {
     Stream(Weak<Streamed>),
 }
 
+impl Live {
+    /// What's been written to it so far goes to its drive, for good. Says
+    /// whether there was anything to save.
+    fn save(&self) -> Result<bool> {
+        match self {
+            Live::Edited(file) => file.upgrade().map_or(Ok(false), |file| file.save()),
+            Live::Stream(stream) => stream.upgrade().map_or(Ok(false), |stream| stream.save()),
+        }
+    }
+}
+
 fn note_live(claim: u64, live: Live) {
     let mut all = LIVE.lock();
     all.retain(|(id, live)| *id != claim && match live {
@@ -539,26 +550,22 @@ pub fn rename(from: &str, to: &str, replacing: bool) -> Result<()> {
 /// the power went before it's closed, neither one's contents would be there.
 fn settle(path: &str) -> Result<()> {
     match fs::writer_of(path).and_then(live) {
-        Some(Live::Edited(file)) if let Some(file) = file.upgrade() => file.save(),
-        Some(Live::Stream(stream)) if let Some(stream) = stream.upgrade() => {
-            let mut state = stream.state.lock();
-            match core::mem::replace(&mut *state, StreamState::Gone) {
-                StreamState::Going(writer) => match writer.settle() {
-                    Ok(writer) => *state = StreamState::Going(writer),
-                    Err((writer, problem)) => {
-                        *state = StreamState::left(writer, problem);
-                        return Err(problem);
-                    }
-                },
-                other => *state = other,
-            }
-            match &*state {
-                StreamState::Made(file, _) => file.save(),
-                StreamState::Failed(problem) => Err(problem),
-                _ => Ok(()),
-            }
-        }
-        _ => Ok(()),
+        Some(live) => live.save().map(|_| ()),
+        None => Ok(()),
+    }
+}
+
+/// What's been written to every file that's open goes to its drive, and the
+/// drives store what they still have in their caches, for good (Linux's
+/// `sync`).
+pub fn save_all() -> Result<()> {
+    // (Saved with the list free: that may take a while.)
+    let open: Vec<Live> = LIVE.lock().iter().map(|(_, live)| live.clone()).collect();
+    let problem = open.iter().filter_map(|live| live.save().err()).last();
+    match (problem, crate::storage::flush_all()) {
+        (Some(problem), _) => Err(problem),
+        (None, false) => Err("a disk couldn't store what was written to it"),
+        (None, true) => Ok(()),
     }
 }
 
@@ -683,6 +690,30 @@ impl StreamState {
 }
 
 impl Streamed {
+    /// What's written so far is made the file's contents, for good, and more
+    /// may be written on its end. Says whether there was anything to save.
+    fn save(&self) -> Result<bool> {
+        let mut state = self.state.lock();
+        match core::mem::replace(&mut *state, StreamState::Gone) {
+            StreamState::Going(writer) => match writer.settle() {
+                Ok((writer, saved)) => {
+                    *state = StreamState::Going(writer);
+                    return Ok(saved);
+                }
+                Err((writer, problem)) => {
+                    *state = StreamState::left(writer, problem);
+                    return Err(problem);
+                }
+            },
+            other => *state = other,
+        }
+        match &*state {
+            StreamState::Made(file, _) => file.save(),
+            StreamState::Failed(problem) => Err(problem),
+            _ => Ok(false),
+        }
+    }
+
     /// Makes it a file held in memory, for others to open too. None if its
     /// writer has closed it.
     fn make_edited(&self) -> Result<Option<Arc<Edited>>> {
@@ -827,7 +858,7 @@ impl Edit {
             Hold::Writes => self.file.writers.fetch_sub(1, SeqCst) == 1,
             Hold::Maps => self.file.mappers.fetch_sub(1, SeqCst) == 1 && self.file.writers.load(SeqCst) == 0,
         };
-        if last { self.file.save() } else { Ok(()) }
+        if last { self.file.save().map(|_| ()) } else { Ok(()) }
     }
 }
 
@@ -873,7 +904,7 @@ impl Drop for Edited {
     /// The last has closed it: what couldn't be saved is tried again.
     fn drop(&mut self) {
         if !fs::claimed_goes(self.claim) {
-            warn_unsaved(self.editor.get_mut().save());
+            warn_unsaved(self.editor.get_mut().save().map(|_| ()));
         }
     }
 }
@@ -949,15 +980,25 @@ impl Edited {
     }
 
     /// Writes it to the drive, if it was changed (and isn't deleted, with
-    /// no one else to read it).
-    fn save(&self) -> Result<()> {
+    /// no one else to read it), where it's stored for good then. Says
+    /// whether it did.
+    fn save(&self) -> Result<bool> {
         let mut editor = self.editor.lock();
         if fs::claimed_goes(self.claim) {
-            return Ok(());
+            return Ok(false);
         }
         match self.memory.get() {
-            Some(memory) => editor.save_from(|offset, buffer| memory.read_at(offset, buffer)),
+            Some(memory) => editor.save_from(memory.size(), |offset, buffer| memory.read_at(offset, buffer)),
             None => editor.save(),
+        }
+    }
+
+    /// Makes sure what's been written to it, or to its memory, is on its
+    /// drive for good (Linux's `msync`).
+    pub fn save_for_good(&self) -> Result<()> {
+        match (self.save()?, fs::claimed_path(self.claim)) {
+            (false, Some(path)) => fs::flush(&path),
+            _ => Ok(()),
         }
     }
 }
@@ -967,6 +1008,9 @@ impl Edited {
 /// status flags (O_NONBLOCK, O_APPEND), which belong to it, not to a
 /// descriptor.
 pub struct Cell(Mutex<OpenFile>, AtomicU32);
+
+/// What `Cell::save` says of a pipe, say.
+pub const NOT_KEPT: &str = "only files and folders are kept on a drive";
 
 /// The status flag of a file opened to add to: each write goes on its end
 /// (Linux's O_APPEND).
@@ -986,6 +1030,29 @@ impl Cell {
     pub fn write(&self, data: &[u8]) -> Result<usize> {
         let mut file = self.lock();
         if self.status() & ADDS != 0 { file.append(data) } else { file.write(data) }
+    }
+
+    /// Makes sure what's been written to the file so far, through this or by
+    /// anyone else, is on its drive for good (Linux's `fsync`): a folder's
+    /// names too. `NOT_KEPT`, if it's not something a drive keeps.
+    pub fn save(&self) -> Result<()> {
+        // (Saved with this free: others may go on reading it.)
+        let (live, place) = {
+            let file = self.lock();
+            let live = match &*file {
+                OpenFile::Writing(stream) => Some(Live::Stream(Arc::downgrade(&stream.0))),
+                OpenFile::Editing { file, .. } => Some(Live::Edited(Arc::downgrade(&file.file))),
+                OpenFile::Reading { .. } | OpenFile::Folder { .. } => None,
+                OpenFile::Memory { .. } => return Ok(()),
+                _ => return Err(NOT_KEPT),
+            };
+            (live, file.place())
+        };
+        let saved = live.map_or(Ok(false), |live| live.save())?;
+        match place {
+            Some(path) if !saved => fs::flush(&path),
+            _ => Ok(()),
+        }
     }
 
     /// Linux's status flags for it.

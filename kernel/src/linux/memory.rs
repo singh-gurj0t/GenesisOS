@@ -641,6 +641,32 @@ pub fn madvise(process: &Process, areas: &Mutex<Areas>, address: u64, len: u64, 
     Ok(0)
 }
 
+/// Makes sure what the program wrote to files through the memory they're
+/// mapped as there is on their drives for good (`msync`). (Only if it's to
+/// wait for that: as on Linux, MS_ASYNC does nothing.)
+pub fn msync(areas: &Mutex<Areas>, address: u64, len: u64, flags: u64) -> Result<u64, Errno> {
+    const ASYNC: u64 = 1;
+    const INVALIDATE: u64 = 2;
+    const SYNC: u64 = 4;
+    if !address.is_multiple_of(PAGE_SIZE) || flags & !(ASYNC | INVALIDATE | SYNC) != 0 || flags & (ASYNC | SYNC) == ASYNC | SYNC {
+        return Err(EINVAL);
+    }
+    let end = address.checked_add(whole_pages(len)?).ok_or(ENOMEM)?;
+    let (mut files, mut mapped): (Vec<Arc<Edit>>, u64) = (Vec::new(), address);
+    {
+        let held = areas.lock();
+        while let Some((_, area)) = held.at(mapped).filter(|_| mapped < end) {
+            mapped = area.end;
+            let file = area.shared.and_then(|id| held.mappings.get(&id)).filter(|mapping| !mapping.private).and_then(|mapping| mapping.file.clone());
+            files.extend(file.filter(|file| !files.iter().any(|other| Arc::ptr_eq(other, file))));
+        }
+    }
+    if flags & SYNC != 0 {
+        files.iter().try_for_each(|file| file.save_for_good()).map_err(super::errno)?;
+    }
+    if mapped < end { Err(ENOMEM) } else { Ok(0) }
+}
+
 /// Which pages from `address` are in memory (`mincore`): a byte for each,
 /// 1 if it is, handed to `put` a page of them at a time (with where they
 /// go). Pages are given as they're first touched, so one not yet touched

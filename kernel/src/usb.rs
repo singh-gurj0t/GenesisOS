@@ -583,10 +583,19 @@ impl BlockDevice for UsbDisk {
     }
 
     fn flush(&self) -> block::Result<()> {
-        // SYNCHRONIZE CACHE(10); drives without a cache may refuse it.
+        // SYNCHRONIZE CACHE(10). Drives without a cache may refuse it: so
+        // it's asked what was wrong (REQUEST SENSE). Its medium, or its own
+        // hardware: then what was written may be lost.
         self.with(|controller, index| {
-            let _ = controller.scsi(index, &[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], false, 0);
-            Ok(())
+            if controller.scsi(index, &[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], false, 0).is_some() {
+                return Ok(());
+            }
+            let failed = Err("the USB drive couldn't store what was written to it");
+            if controller.scsi(index, &[0x03, 0, 0, 0, 18, 0], true, 18).is_none() {
+                return failed;
+            }
+            let sense = unsafe { (memory::phys_to_virt(controller.drives[index].data + 2) as *const u8).read_volatile() };
+            if matches!(sense & 0xF, 0x3 | 0x4) { failed } else { Ok(()) }
         })
     }
 }

@@ -327,6 +327,15 @@ extern "C" fn start(stack: *const u64) -> ! {
         if args[1] == "clock" { time::measure(number.unwrap_or(60)) } else { saving::measure(number.unwrap_or(200)) }
         finish();
     }
+    // `linuxtest saved make`, the computer stopped as if the power went, and
+    // `linuxtest saved check` once it's started again (see saving.rs).
+    if argc >= 3 && args[1] == "saved" {
+        if args[2] == "make" {
+            saving::make();
+        }
+        saving::look();
+        finish();
+    }
     check(argc >= 1 && !args[0].is_empty(), format_args!("argc {argc}, argv[0] {:?}", args[0]));
     check(env >= 1 && !home.is_empty(), format_args!("{env} environment variables, HOME={home}"));
     check(page == 4096, format_args!("AT_PAGESZ {page}"));
@@ -351,6 +360,7 @@ extern "C" fn start(stack: *const u64) -> ! {
     attributes();
     sharing::clock();
     time::run();
+    saving::run();
     descriptors_and_parents();
     folders();
     the_rest();

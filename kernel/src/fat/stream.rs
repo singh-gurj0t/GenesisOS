@@ -8,8 +8,10 @@
 //! A [`Writer`] writes into fresh clusters, linked among themselves only,
 //! while the file's entry still points at its old contents. Closing it
 //! (`finish`) joins them on, points the entry at them, and frees the old
-//! clusters they replace: so if the computer stops halfway, the file is as
-//! it was before (with some clusters lost to it until the disk is checked).
+//! clusters they replace, each step on the disk for good before the next: so
+//! if the computer stops halfway, or its power goes, the file is as it was
+//! before or as it is after, never some of both (with some clusters lost
+//! until the disk is checked). `tests/fat-rename` tries that (`fat-save`).
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -79,6 +81,23 @@ impl Reader {
         Ok(len)
     }
 
+    /// Writes `data`, whole sectors, over what's in the file from `offset`
+    /// on, where a sector starts: up to the end of its last one, at most.
+    pub(super) fn overwrite(&mut self, offset: u64, data: &[u8]) -> Result<()> {
+        let cluster_bytes = self.volume.cluster_bytes();
+        let mut done = 0;
+        while done < data.len() {
+            let at = offset + done as u64;
+            let (index, within) = ((at / cluster_bytes as u64) as u32, (at % cluster_bytes as u64) as usize);
+            self.find_up_to(((offset + data.len() as u64 - 1) / cluster_bytes as u64) as u32)?;
+            let (cluster, in_row) = self.cluster(index);
+            let count = (in_row as usize * cluster_bytes - within).min(data.len() - done);
+            self.volume.device.write(self.volume.cluster_sector(cluster) + (within / SECTOR_SIZE) as u64, &data[done..done + count])?;
+            done += count;
+        }
+        Ok(())
+    }
+
     /// The cluster at `index` in the file (found already), and how many
     /// follow it in a row, itself included.
     fn cluster(&self, index: u32) -> (u32, u32) {
@@ -127,6 +146,8 @@ pub struct Writer {
     pending: Vec<u8>,
     /// The file's size so far.
     size: u64,
+    /// When it's to say it was changed, if not when it's finished.
+    pub(super) stamp: Option<(u16, u16)>,
     finished: bool,
 }
 
@@ -162,6 +183,7 @@ impl Volume {
             new: Vec::new(),
             pending: Vec::new(),
             size: keep,
+            stamp: None,
             finished: false,
         };
         if kept > 0 || partial > 0 {
@@ -235,7 +257,8 @@ impl Writer {
         Ok(())
     }
 
-    /// Writes what's left, then makes the new contents the file's.
+    /// Writes what's left, then makes the new contents the file's: they're on
+    /// the disk for good once this returns.
     pub fn finish(mut self) -> Result<()> {
         let result = self.finish_inner();
         if result.is_ok() {
@@ -248,6 +271,10 @@ impl Writer {
         let rest = self.pending.len();
         self.write_out(rest)?;
         let volume = self.volume.clone();
+        // (Before others are kept waiting: this may take a moment.)
+        if !self.new.is_empty() {
+            volume.device.flush()?;
+        }
         let mut state = volume.state.lock();
         let (parent, name) = split_parent(&self.path);
         let dir = volume.find_dir(&mut state, parent)?;
@@ -256,22 +283,24 @@ impl Writer {
         let new_first = self.new.first().map_or(0, |&(start, _)| start);
         // The old clusters from the first one replaced on: freed at the end.
         let old_tail = if self.kept == 0 { self.old_first } else { volume.next_cluster(&mut state, self.kept_last)? };
-        if self.kept > 0 {
-            let next = if new_first != 0 { new_first } else { volume.end_of_chain() };
-            volume.set_next_cluster(&mut state, self.kept_last, next)?;
-            volume.flush_fat(&mut state)?;
-        }
+        // (The first of the new ones starts with what the last of the old
+        // ones held: joined on, the file is as it was still.)
+        let next = if new_first != 0 { new_first } else { volume.end_of_chain() };
+        let joined = match self.kept {
+            0 => Ok(()),
+            _ => volume.set_next_cluster(&mut state, self.kept_last, next).and_then(|()| volume.flush_fat(&mut state)).and_then(|()| volume.device.flush()),
+        };
         let slot = &mut data.bytes[entry.slots.end - ENTRY_SIZE..entry.slots.end];
         if self.kept == 0 {
             set_entry_cluster(slot, new_first);
         }
         put_u32(slot, 28, self.size as u32);
         slot[11] |= ARCHIVE;
-        let (date, time) = now();
+        let (date, time) = self.stamp.unwrap_or_else(now);
         put_u16(slot, 18, date);
         put_u16(slot, 22, time);
         put_u16(slot, 24, date);
-        if let Err(problem) = volume.save_dir(&mut state, &data, entry.slots.end - ENTRY_SIZE..entry.slots.end) {
+        if let Err(problem) = joined.and_then(|()| volume.save_dir(&mut state, &data, entry.slots.end - ENTRY_SIZE..entry.slots.end)) {
             // The old file goes on as it was, if the disk lets it.
             if self.kept > 0 {
                 let back = if volume.is_valid_cluster(old_tail) { old_tail } else { volume.end_of_chain() };
@@ -281,12 +310,12 @@ impl Writer {
         }
         // The new clusters are the file's now: nothing to free if this fails.
         self.new.clear();
+        volume.device.flush()?;
         if volume.is_valid_cluster(old_tail) {
             let old = volume.chain(&mut state, old_tail)?;
             volume.free_clusters(&mut state, &old)?;
         }
-        drop(state);
-        volume.device.flush()
+        Ok(())
     }
 }
 

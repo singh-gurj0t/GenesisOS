@@ -20,6 +20,9 @@ use crate::sync::Mutex;
 #[path = "fat/stream.rs"]
 mod stream;
 pub use stream::{Reader, Writer};
+#[path = "fat/change.rs"]
+mod change;
+pub use change::{MOST as MOST_PIECES, NOTES, PIECE};
 
 pub type Result<T> = core::result::Result<T, &'static str>;
 
@@ -121,6 +124,9 @@ pub struct Volume {
     clusters: u32,
     /// One operation at a time; also caches the FAT sector read last.
     state: Mutex<State>,
+    /// Held while a file's changed where it is (see fat/change.rs): which
+    /// one that failed for. No other is till that's been made good.
+    changing: Mutex<Option<String>>,
     /// The volume's name ("GENESIS", say), or empty.
     pub label: String,
 }
@@ -244,6 +250,7 @@ impl Volume {
             data_start,
             clusters: clusters as u32,
             state: Mutex::new(State { cached_sector: None, cache: [0; SECTOR_SIZE], dirty: false, next_free: FIRST_CLUSTER, full: Vec::new(), free: None, dirs: Vec::new() }),
+            changing: Mutex::new(None),
             label: String::new(),
         };
         volume.label = volume.read_label(&boot);
@@ -651,6 +658,9 @@ impl Volume {
                 let last = *self.chain(state, first)?.last().ok_or("the filesystem is damaged")?;
                 let added = self.allocate_chain(state, 1)?[0];
                 self.write_clusters(&[added], &[])?;
+                // (Empty for good before it's the folder's: what it held
+                // before would be read as entries.)
+                self.device.flush()?;
                 self.set_next_cluster(state, last, added)?;
                 self.flush_fat(state)?;
                 Self::forget_dir(state, data.dir);
@@ -735,6 +745,9 @@ impl Volume {
         let mut state = self.state.lock();
         let dir = self.find_dir(&mut state, path)?;
         let mut found = entries(&self.load_dir(&mut state, dir)?);
+        if dir == self.root() {
+            found.retain(|e| !e.name.eq_ignore_ascii_case(NOTES));
+        }
         // (A companion isn't listed: see `companion`. One whose file has
         // gone, deleted by another system, is.)
         let owners: Vec<String> = found.iter().filter_map(|e| companion_of(&e.name)).map(str::to_ascii_lowercase).collect();
@@ -757,7 +770,10 @@ impl Volume {
     }
 
     /// Creates the file at `path` holding `contents`, replacing any file
-    /// already there.
+    /// already there. The contents are on the disk for good before the entry
+    /// points at them, and that is before the old ones' room is free: if the
+    /// power goes, the file has the old contents or the new, whole, whatever
+    /// order the drive writes in. (See `stream::Writer::finish` too.)
     pub fn write(&self, path: &str, contents: &[u8]) -> Result<()> {
         let size = u32::try_from(contents.len()).map_err(|_| "FAT files can't be over 4 GiB")?;
         let (parent, name) = split_parent(path);
@@ -775,7 +791,8 @@ impl Volume {
         // Write the new contents into fresh clusters first, so a failure
         // leaves any old file untouched.
         let chain = self.allocate_chain(&mut state, contents.len().div_ceil(self.cluster_bytes()))?;
-        if let Err(problem) = self.write_clusters(&chain, contents) {
+        let written = self.write_clusters(&chain, contents).and_then(|()| if chain.is_empty() { Ok(()) } else { self.device.flush() });
+        if let Err(problem) = written {
             self.free_clusters(&mut state, &chain)?;
             return Err(problem);
         }
@@ -790,11 +807,35 @@ impl Volume {
                 put_u16(slot, 22, time);
                 put_u16(slot, 24, date);
                 self.save_dir(&mut state, &data, old.slots.end - ENTRY_SIZE..old.slots.end)?;
+                self.device.flush()?;
                 let old_chain = self.chain(&mut state, old.first_cluster)?;
-                self.free_clusters(&mut state, &old_chain)?;
+                self.free_clusters(&mut state, &old_chain)
             }
-            None => self.add_entry(&mut state, &mut data, name, ARCHIVE, first, size, now()).map(|_| ())?,
+            None => {
+                self.add_entry(&mut state, &mut data, name, ARCHIVE, first, size, now())?;
+                self.device.flush()
+            }
         }
+    }
+
+    /// Makes an empty file at `path`, where nothing is, to be written next:
+    /// it may not be on the disk for good before that is.
+    pub fn create(&self, path: &str) -> Result<()> {
+        let (parent, name) = split_parent(path);
+        if !valid_name(name) {
+            return Err("that's not a valid file name");
+        }
+        let mut state = self.state.lock();
+        let dir = self.find_dir(&mut state, parent)?;
+        let mut data = self.load_dir(&mut state, dir)?;
+        if find_entry(&data, name).is_some() {
+            return Err("something with that name already exists");
+        }
+        self.add_entry(&mut state, &mut data, name, ARCHIVE, 0, 0, now()).map(|_| ())
+    }
+
+    /// Makes sure all that was written to the volume is stored for good.
+    pub fn flush(&self) -> Result<()> {
         self.device.flush()
     }
 
@@ -845,6 +886,8 @@ impl Volume {
             set_entry_cluster(slot, target);
         }
         self.write_clusters(&[cluster], &contents)?;
+        // (As a file's contents: see `write`.)
+        self.device.flush()?;
         self.add_entry(&mut state, &mut data, name, DIRECTORY, cluster, 0, (date, time))?;
         self.device.flush()
     }
@@ -863,15 +906,17 @@ impl Volume {
         if let Some(with_it) = find_companion(&data, name) {
             let _ = self.remove_entry(&mut state, &mut data, &with_it);
         }
-        self.device.flush()
+        Ok(())
     }
 
-    /// Takes `entry` out of its folder, `data`, and frees what it held.
+    /// Takes `entry` out of its folder, `data`, and frees what it held, once
+    /// it's out for good (else it could come back with another's contents).
     fn remove_entry(&self, state: &mut State, data: &mut DirData, entry: &Entry) -> Result<()> {
         for slot in entry.slots.clone().step_by(ENTRY_SIZE) {
             data.bytes[slot] = DELETED;
         }
         self.save_dir(state, data, entry.slots.clone())?;
+        self.device.flush()?;
         let chain = self.chain(state, entry.first_cluster)?;
         self.free_clusters(state, &chain)
     }

@@ -246,13 +246,15 @@ picture.
   written goes into new clusters that become its contents when it's closed;
   if the computer stops first, the file is as it was, but the clusters
   written are lost to every file until the disk is checked (on Windows), as
-  Genesis has no disk check of its own. A file open in a program can't be
+  Genesis has no disk check of its own. (What a program saved meanwhile
+  with `fsync` stays.) A file open in a program can't be
   deleted, replaced or moved by another until it's closed, as on Windows
   (Linux programs, Wine's too, may, as on Linux). There's no cache of what
   was read, but for the files Linux programs map (below): reading a file
   twice reads the disk twice. Adding to the end of
   an encrypted file writes it all again (a piece at a time), so no nonce is
-  used twice. Files sealed whole by part 68 and before are still opened
+  used twice; so does each `fsync` of one that was changed, however little.
+  Files sealed whole by part 68 and before are still opened
   whole, up to 128 MiB.
 - **Apps give back only their big blocks.** Blocks of 256 KiB and up go
   back to the computer when freed; small ones are kept for the app's next
@@ -461,9 +463,15 @@ picture.
   Genesis's terminal rather than reaching the program.
 - **Files are Genesis's.** A file opened for reading and writing at once (or
   to write into as it is) is read whole when it's opened, so at most 128
-  MiB, and written back whole when the last that writes to it closes it, if
-  it was changed: a power cut before then loses the changes (`fsync` says
-  they're written, but writes nothing yet). Linux programs that have one
+  MiB, and written back when the last that writes to it closes it, if
+  it was changed: a power cut before then loses the changes since it was
+  last saved (`fsync`, `fdatasync`, `msync`, `sync`). Of a file that's not
+  encrypted, and 256 KiB or more, only the 4 KiB pieces that changed are
+  written, if they're no more than 4 MiB and a quarter of it; they're noted
+  in a hidden file first (`.genesis-changes`), so the file is never left with some of them. (But
+  if the power goes just then, another system that reads the drive before
+  Genesis has started from it again may find such a file.) A file written
+  under O_SYNC is saved at every write. Linux programs that have one
   file open share it, as on Linux: each reads what the others write at once.
   To do that, a file one program writes as it goes is held whole in memory
   once another opens it, so it can't be opened by another when it's over 128
@@ -509,7 +517,8 @@ picture.
     is memory that every program mapping it gets, one with the file for
     whoever opens it, and saved when the last who may write to it closes
     it, or lets go of the memory: a power cut before then loses what was
-    written, as `msync` writes nothing yet. A program that mapped it only
+    written since the last `msync`. (That saves all of the file, not only
+    the part it's asked to, and MS_ASYNC does nothing, as on Linux.) A program that mapped it only
     to read before sees those changes once they're saved. When such a
     file's cut shorter, programs that had used the part cut off still have
     it as it was, though the file grows again (on Linux it's gone, and
