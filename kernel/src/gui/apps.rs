@@ -450,8 +450,9 @@ impl App for FilesWindow {
 }
 
 /// Opens the file at `path` as Files would: a program runs, pictures open
-/// in Photos, videos in Video and text in Notes, and other text in a viewer
-/// (returned, for the desktop to show). Says what happened.
+/// in Photos, videos in Video, source files in Code and text in Notes, and
+/// other text in a viewer (returned, for the desktop to show). Says what
+/// happened.
 pub fn open_path(path: &str) -> Result<(String, Option<NewWindow>), String> {
     let name = path.rsplit('/').next().unwrap_or(path);
     let folder = path.rsplit_once('/').map_or("/", |(folder, _)| if folder.is_empty() { "/" } else { folder });
@@ -476,6 +477,13 @@ pub fn open_path(path: &str) -> Result<(String, Option<NewWindow>), String> {
         let id = process::spawn("pdf", process::module_file(module), path, folder).map_err(|problem| format!("Couldn't start PDF: {problem}"))?;
         scheduler::detach(id);
         return Ok((format!("Opening {name}"), None));
+    }
+    if is_code(name)
+        && let Some(module) = process::find("code")
+    {
+        let id = process::spawn("code", process::module_file(module), path, folder).map_err(|problem| format!("Couldn't start Code: {problem}"))?;
+        scheduler::detach(id);
+        return Ok((format!("Opening {name} in Code"), None));
     }
     let contents = fs::read(path).map_err(|problem| format!("Can't open {name}: {problem}"))?;
     if let Some(program) = name.strip_suffix(".elf") {
@@ -1022,6 +1030,18 @@ impl Files {
             });
             return Action::Repaint;
         }
+        if is_code(&entry.name)
+            && let Some(module) = process::find("code")
+        {
+            self.status = Some(match process::spawn("code", process::module_file(module), &path, &self.path) {
+                Ok(id) => {
+                    scheduler::detach(id);
+                    format!("Opened {} in Code.", entry.name)
+                }
+                Err(problem) => format!("Couldn't start Code: {problem}"),
+            });
+            return Action::Repaint;
+        }
         if is_song(&entry.name)
             && let Some(module) = process::find("music")
         {
@@ -1163,6 +1183,8 @@ fn file_icon(entry: &Entry) -> Icon {
         Icon::Music
     } else if is_pdf(&lower) {
         Icon::Pdf
+    } else if is_code(&lower) {
+        Icon::Code
     } else {
         Icon::Document
     }
@@ -1521,6 +1543,18 @@ impl App for About {
 /// Whether `name` is a PDF.
 pub fn is_pdf(name: &str) -> bool {
     name.to_ascii_lowercase().ends_with(".pdf")
+}
+
+/// Whether `name` is source code, which Code opens (the languages it
+/// colours: programs/code/src/syntax.rs, without plain text and Markdown).
+pub fn is_code(name: &str) -> bool {
+    let lower = name.rsplit('/').next().unwrap_or(name).to_ascii_lowercase();
+    const EXTENSIONS: [&str; 48] = [
+        "rs", "c", "h", "cpp", "cc", "cxx", "hpp", "hh", "hxx", "ino", "py", "pyw", "pyi", "js", "mjs", "cjs", "jsx", "ts", "tsx", "mts", "cts", "go", "java", "cs", "sh",
+        "bash", "zsh", "ps1", "psm1", "psd1", "json", "jsonc", "toml", "lock", "ini", "cfg", "conf", "inf", "properties", "yml", "yaml", "html", "htm", "xhtml", "xml", "xaml", "plist",
+        "css",
+    ];
+    lower == "makefile" || lower.rsplit_once('.').is_some_and(|(_, extension)| EXTENSIONS.contains(&extension))
 }
 
 /// Whether `name` is a song Music opens.

@@ -35,6 +35,8 @@ pub enum Icon {
     Music,
     /// The PDF viewer (and PDFs).
     Pdf,
+    /// The code editor (and source files).
+    Code,
     Calculator,
     Browser,
     /// Any other app: its initial on a tile.
@@ -53,6 +55,7 @@ impl Icon {
             "video" => Icon::Video,
             "music" => Icon::Music,
             "pdf" => Icon::Pdf,
+            "code" => Icon::Code,
             "calculator" => Icon::Calculator,
             "browser" => Icon::Browser,
             _ => Icon::Letter(name.chars().next().unwrap_or('?').to_ascii_uppercase()),
@@ -226,7 +229,7 @@ pub fn forget() {
 
 /// The apps' icons, and the sizes the desktop shows them at (title bars,
 /// the island's notices, the launcher, the shelf).
-const APPS: [Icon; 14] = [
+const APPS: [Icon; 15] = [
     Icon::Files,
     Icon::Terminal,
     Icon::Browser,
@@ -235,6 +238,7 @@ const APPS: [Icon; 14] = [
     Icon::Video,
     Icon::Music,
     Icon::Pdf,
+    Icon::Code,
     Icon::Calculator,
     Icon::Monitor,
     Icon::Paint,
@@ -428,6 +432,13 @@ fn paint(surface: &mut Surface, icon: Icon, x: i32, y: i32, size: i32) {
                 let (lx, ly, lw, lh) = g.rect(37, 42 + line * 9, if line == 3 { 18 } else { 28 }, 3);
                 surface.fill_rect(lx, ly, lw, lh, Color(232, 120, 112));
             }
+        }
+        Icon::Code => {
+            // </> in white and teal, on deep blue.
+            g.gradient_tile(surface, Color(72, 88, 140), Color(26, 32, 64));
+            g.polyline(surface, &[(36, 32), (20, 50), (36, 68)], 7, WHITE);
+            g.polyline(surface, &[(64, 32), (80, 50), (64, 68)], 7, WHITE);
+            g.line(surface, (57, 28), (43, 72), 7, Color(96, 220, 210));
         }
         Icon::Music => {
             // Two notes joined by a beam: white on pink.

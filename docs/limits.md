@@ -157,7 +157,7 @@ picture.
   links and bookmarks don't work.
 - **Drag and drop carries one thing at a time** (Files selects only one),
   and only files: not text between apps. Browser doesn't open dropped
-  files yet; Notes, Photos and Video do. A big copy happens while you
+  files yet; Notes, Code, Photos and Video do. A big copy happens while you
   wait, with no progress shown.
 - **Zip archives only unpack**: Files can't make one yet, and encrypted
   archives, ones over 4 GB (ZIP64) and compression other than DEFLATE
@@ -173,6 +173,11 @@ picture.
 - **Notes is a first version.** Find ignores case for English letters
   only, and a very long note gets slow to edit, because it's laid out
   again after every change. (**Ctrl+F** finds, **Ctrl+H** replaces.)
+- **Code is a first version.** It opens one file per window, doesn't wrap
+  long lines, and has no completion, error checking or running of what
+  you write. Find ignores case for English letters only and doesn't take
+  patterns. Its font has Latin letters and common symbols: others (CJK,
+  emoji) show as "?". Files up to 32 MB open.
 - **Start shows as many programs as fit.** Past that it says how many more
   there are, and typing finds them; it will need to scroll.
 - **Pipes are simple.** The commands in a pipe run one after another, not

@@ -137,6 +137,17 @@ fn pinned() -> [Launcher; 11] {
     ]
 }
 
+/// Apps with windows of their own that aren't pinned: in Start and search
+/// with the pinned ones, rather than among the terminal's programs.
+fn other_apps() -> [Launcher; 4] {
+    [
+        launcher("Code", Icon::Code, Launch::Window("code")),
+        launcher("Music", Icon::Music, Launch::Window("music")),
+        launcher("PDF", Icon::Pdf, Launch::Window("pdf")),
+        launcher("Video", Icon::Video, Launch::Window("video")),
+    ]
+}
+
 /// sin of `degrees`, times 1024 (Bhaskara's approximation, within 0.2%).
 fn sin(degrees: i32) -> i32 {
     let d = degrees.rem_euclid(360);
@@ -583,11 +594,11 @@ impl Desktop {
         net::with(|net| net.firewall.answer_pings = settings.answer_pings);
         let Scenery { look, wallpaper, glass } = Scenery::render(settings.wallpaper, settings.appearance, settings.accent, screen.width, screen.height);
 
-        let pinned = pinned();
+        let apps: Vec<Launcher> = pinned().into_iter().chain(other_apps()).collect();
         let mut console_programs: Vec<String> = process::programs()
             .iter()
             .map(|p| p.name().to_string())
-            .filter(|name| !pinned.iter().any(|l| matches!(l.launch, Launch::Window(pinned) if pinned == name)))
+            .filter(|name| !apps.iter().any(|l| matches!(l.launch, Launch::Window(app) if app == name)))
             .collect();
         console_programs.sort();
 
@@ -814,7 +825,7 @@ impl Desktop {
                 // says it's coming.
                 let asked = crate::cpu::cycles();
                 if start_program(name) {
-                    let label = pinned().into_iter().find(|l| l.launch == *launch).map_or(String::from(*name), |l| l.name);
+                    let label = pinned().into_iter().chain(other_apps()).find(|l| l.launch == *launch).map_or(String::from(*name), |l| l.name);
                     let icon = Icon::for_program(name);
                     self.notify(Notice::opening(icon, format!("Opening {label}")), 8000);
                     self.opening.retain(|(i, ..)| *i != icon);

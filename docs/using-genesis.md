@@ -370,6 +370,32 @@ and Ctrl+V; Ctrl+Z undoes. Long lines wrap. Type a name and press **Save**
 and `notes ideas.txt` opens one from the terminal. Closing with unsaved
 changes asks whether to save them.
 
+### Code
+
+An editor for programs. Lines are numbered and coloured by language: Rust,
+C and C++, Python, JavaScript and TypeScript, Go, Java, C#,
+shell scripts, PowerShell, HTML and XML, CSS, JSON, TOML, INI, YAML and
+Markdown (by the file's name). Files opens source files in it, and
+`code main.rs` opens one from the terminal.
+
+- **Enter** keeps the line's indent, and adds one after an opening
+  bracket (or a colon in Python and YAML); typing a closing bracket at the
+  start of a line takes one away. **Tab** and **Shift+Tab** indent and
+  outdent the selected lines, with the file's own indent (tabs, or 2, 4 or
+  8 spaces, worked out when it's opened).
+- **Ctrl+/** comments the selected lines out, or back in. **Alt+Up** and
+  **Alt+Down** move them, **Ctrl+D** duplicates the line (or selection),
+  **Ctrl+Shift+K** deletes it, and **Ctrl+L** selects it. **Ctrl+C** and
+  **Ctrl+X** with nothing selected take the whole line.
+- **Ctrl+Z** undoes and **Ctrl+Y** (or **Ctrl+Shift+Z**) redoes, up to
+  2,000 steps back. **Ctrl+F** finds (every match is marked),
+  **Ctrl+H** replaces, and **Ctrl+G** goes to a line.
+- Home goes to the line's first character, then its start; Ctrl+arrows
+  move by words; double-click selects a word and triple-click a line.
+  The bracket by the cursor and its partner are outlined.
+- Saving keeps the file's line endings (CRLF stays CRLF) and a UTF-8
+  byte order mark if it had one.
+
 ### Photos
 
 Shows pictures (PNG, JPEG, GIF, BMP, WebP and SVG files), fitted to the window,
@@ -445,7 +471,8 @@ ball, and **C** to start over.
 ## Files
 
 - Click to select, double-click to open: a folder opens, a text file
-  opens in Notes, a picture in Photos, a program (`.elf`) runs, and a zip
+  opens in Notes (source code in Code), a picture in Photos, a program
+  (`.elf`) runs, and a zip
   archive is unpacked into a folder beside it (named after it). Paths in
   an archive that would lead outside that folder are skipped, and one that
   would unpack to more than 512 MB or 10,000 files isn't unpacked.
@@ -463,7 +490,7 @@ ball, and **C** to start over.
     drive icon on the desktop), or anywhere in a Files window to put it in
     the folder that window shows;
   - on the desktop, to put it in the Desktop folder (`/data/Desktop`);
-  - on Notes, Photos or Video, or their dock icons, to open it there.
+  - on Notes, Code, Photos or Video, or their dock icons, to open it there.
 
   On the same drive it's moved; onto another drive (or from the Genesis
   drive, which can't change) it's copied, and holding **Ctrl** copies it
