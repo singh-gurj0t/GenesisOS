@@ -1,0 +1,23 @@
+<!doctype html><html id=root><head><meta name="window" content="1000x700"><style>body{margin:0;font:16px/20px sans-serif} div{box-sizing:border-box}
+.container{max-width:800px;margin:0 auto;padding:0 20px}
+.nav{display:flex;justify-content:space-between;align-items:center;height:60px;background:#222}
+.nav .links{display:flex;gap:12px} .nav .links span{display:inline-block;width:60px;height:20px;background:#555}
+.media{margin:20px 0;overflow:hidden;background:#eee} .media .img{float:left;width:120px;height:90px;margin-right:16px;background:#999} .media .body{overflow:hidden;height:50px;background:#ccc}
+.clearfix::after{content:"";display:table;clear:both} .cf .f{float:left;width:100px;height:40px;background:#9c9}
+.hero{position:relative;height:200px;background:#036} .hero .overlay{position:absolute;inset:0;background:#000} .hero .title{position:absolute;left:50%;top:50%;width:300px;height:40px;margin:-20px 0 0 -150px;background:#fff}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:20px;margin:20px 0} .card{height:120px;background:#ddd;border-radius:8px}
+.page{display:flex;flex-direction:column;min-height:400px} .page .main{flex:1;background:#f5f5f5} .page .foot{height:50px;background:#333}
+.split{display:flex} .split .side{flex:0 0 200px;height:100px;background:#c99} .split .content{flex:1;min-width:0;height:80px;background:#99c}
+.badge{position:relative;display:inline-block;width:40px;height:40px;background:#888;vertical-align:top} .badge .dot{position:absolute;top:-5px;right:-5px;width:12px;height:12px;border-radius:50%;background:red}
+</style></head><body>
+<div id=nav class=nav><div id=logo style="width:100px;height:30px;background:#fff"></div><div id=links class=links><span id=l1></span><span id=l2></span><span id=l3></span></div></div>
+<div id=container class=container>
+<div id=media class=media><div id=mimg class=img></div><div id=mbody class=body></div></div>
+<div id=cf class="cf clearfix"><div id=cf1 class=f></div><div id=cf2 class=f></div></div>
+<div id=after-cf style="height:10px;background:#000"></div>
+<div id=hero class=hero><div id=overlay class=overlay></div><div id=title class=title></div></div>
+<div id=cards class=cards><div id=k1 class=card></div><div id=k2 class=card></div><div id=k3 class=card></div><div id=k4 class=card></div><div id=k5 class=card></div></div>
+<div id=split class=split><div id=side class=side></div><div id=content class=content><div id=wide style="width:2000px;height:10px"></div></div></div>
+<div id=badges style="margin:10px 0"><span id=b1 class=badge><span id=d1 class=dot></span></span></div>
+<div id=page class=page><div id=pmain class=main><div style="height:100px"></div></div><div id=pfoot class=foot></div></div>
+</div></body></html>

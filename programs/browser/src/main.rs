@@ -35,6 +35,7 @@ mod loader;
 mod random;
 mod saved;
 mod scriptnet;
+mod states;
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
@@ -678,10 +679,17 @@ fn made_by_scripts(url: &Url, page: Document) -> Document {
 }
 
 /// Runs a page's scripts (with the texts of those it links to, fetched
-/// already), with Genesis's clock, the cookies, and the network for their
-/// requests (answered later: see `scriptnet`).
-fn start_scripts(tree: dom::Tree, url: &Url, jar: &Rc<RefCell<Jar>>, loader: &Loader, fetched: &[ScriptLoad]) -> Scripts {
+/// already), with Genesis's clock, the cookies, the network for their
+/// requests (answered later: see `scriptnet`), and the page's style
+/// sheets for what they measure.
+fn start_scripts(tree: dom::Tree, url: &Url, jar: &Rc<RefCell<Jar>>, loader: &Loader, fetched: &[ScriptLoad], sheets: &[(dom::NodeId, Sheet)], env: Env, pictures: &[(String, usize, usize)]) -> Scripts {
     let mut scripts = Scripts::new(tree, &url.to_string());
+    // (So what they measure is laid out with the page's style sheets, and
+    // the pictures that came while it loaded at their sizes.)
+    scripts.set_style_sheets(sheets, env);
+    for (source, width, height) in pictures {
+        scripts.picture_size(source, *width, *height);
+    }
     scripts.share_jar(jar.clone());
     let net = Rc::new(RefCell::new(ScriptNet::new(loader.clone(), jar.clone(), url.clone())));
     scripts.set_network(Box::new(move |outgoing| net.borrow_mut().drive(outgoing)));
@@ -1654,6 +1662,11 @@ impl Browser {
                 };
                 for i in 0..tab.document.images.len() {
                     if matches!(tab.pictures.get(i), Some(Slot::Waiting)) && tab.picture_address(i).as_deref() == Some(address.as_str()) {
+                        // Scripts measuring the page see the picture's size
+                        // (as delivered: big ones come shrunk).
+                        if let (Some(image), Some(scripts)) = (&image, tab.scripts.as_mut()) {
+                            scripts.picture_size(&tab.document.images[i].source, image.width, image.height);
+                        }
                         tab.pictures[i] = match &image {
                             Some(image) => Slot::Loaded(image.clone()),
                             None => Slot::Failed,
@@ -1831,6 +1844,15 @@ impl Browser {
         let env = self.tabs[index].env;
         let reader = self.tabs[index].reader;
         let jar = self.saved.jar.clone();
+        // The pictures that came while the page loaded, before its scripts
+        // (which hear of later ones as they come).
+        let tab = &self.tabs[index];
+        let pictures: Vec<(String, usize, usize)> = (tab.pictures.iter().enumerate())
+            .filter_map(|(i, slot)| match slot {
+                Slot::Loaded(image) => tab.document.images.get(i).map(|p| (p.source.clone(), image.width, image.height)),
+                _ => None,
+            })
+            .collect();
         let load = self.tabs[index].load.as_mut().expect("loading");
         let (tree, _) = load.whole.take().expect("the page, read");
         // The style sheets, in the order the page links them.
@@ -1849,7 +1871,7 @@ impl Browser {
         }
         let url = load.url.clone();
         if Scripts::wanted(&tree) && load.status < 400 {
-            let mut scripts = start_scripts(tree, &url, &jar, &self.net.loader, &load.scripts);
+            let mut scripts = start_scripts(tree, &url, &jar, &self.net.loader, &load.scripts, &sheets, env, &pictures);
             load.mark("scripts-ran");
             // A page whose script sends the reader on.
             if let Some(next) = scripts.take_navigation().and_then(|target| Url::parse(&target)) {
@@ -2267,11 +2289,21 @@ impl Browser {
         let overlays = self.overlays.clone();
         let on_page = |x: i32, y: i32| page.contains((x, y)) && x < page.right() - SCROLLBAR && !overlays.iter().any(|o| o.contains((x, y)));
         match event {
-            Event::Scroll(rows) => self.scroll_by(rows * 48),
+            Event::Scroll(rows) => {
+                // A box under the pointer that scrolls takes the wheel
+                // first, until it can go no further.
+                let (x, y) = self.mouse;
+                let tab = &mut self.tabs[self.current];
+                if !(on_page(x, y) && tab.page.scroll_at(x, y - page.y + tab.scroll, 0, rows * 48)) {
+                    self.scroll_by(rows * 48);
+                }
+            }
             Event::MouseMove { x, y } => {
                 self.mouse = (x, y);
                 let tab = &mut self.tabs[self.current];
                 tab.hovered = if on_page(x, y) { layout::link_at(&tab.page, x, y - page.y + tab.scroll) } else { None };
+                let over = if on_page(x, y) { layout::node_at(&tab.page, x, y - page.y + tab.scroll) } else { None };
+                tab.hover(over);
             }
             Event::MouseDown { x, y } if y < TABS => {
                 if self.new_tab.contains((x, y)) {
@@ -2295,6 +2327,7 @@ impl Browser {
                 let tab = &mut self.tabs[self.current];
                 let (x, y) = (x, y - page.y + tab.scroll);
                 let link = layout::link_at(&tab.page, x, y).map(|link| tab.document.links[link].clone());
+                tab.press(layout::node_at(&tab.page, x, y));
                 // The page's scripts hear of the click first, and may stop
                 // it (or go elsewhere themselves).
                 if !tab.fire(layout::node_at(&tab.page, x, y), "click") || tab.pending.is_some() {
@@ -2489,7 +2522,9 @@ impl Browser {
                     (None, None) => None,
                 }
             });
-            tab.page = boxed.unwrap_or_else(|| layout::layout(&tab.document, width - SCROLLBAR, &shown));
+            // (Boxes that were scrolled stay scrolled.)
+            let old = core::mem::replace(&mut tab.page, boxed.unwrap_or_else(|| layout::layout(&tab.document, width - SCROLLBAR, &shown)));
+            tab.page.keep_scrolls(&old);
             tab.laid_out = width;
             let dark = p.text.0 as u32 + p.text.1 as u32 + p.text.2 as u32 > 384;
             tab.env = Env { width: (width - SCROLLBAR) as f32, height: page.h as f32, dark };
@@ -2506,6 +2541,24 @@ impl Browser {
                 genesis::println!("browser-timing: laid out {} pieces in {took} ms", tab.page.pieces.len());
             }
         }
+        // The page's scripts see the window, how far it's scrolled and the
+        // boxes scrolled (and may ask for a scroll, or hear of boxes
+        // resized or come into view); fixed and sticky boxes go where the
+        // scroll puts them.
+        let tab = &mut self.tabs[current];
+        let wanted = match &mut tab.scripts {
+            Some(scripts) => scripts.sync_view(&mut tab.page, tab.env, tab.scroll),
+            None => None,
+        };
+        if let Some(y) = wanted {
+            tab.scroll = y.clamp(0, tab.max_scroll(page.h));
+            tab.aim = tab.scroll;
+        }
+        if tab.scripts.as_mut().is_some_and(|scripts| scripts.observe()) && tab.after_scripts() {
+            self.redraw = true;
+        }
+        let tab = &mut self.tabs[current];
+        tab.page.set_scroll(tab.scroll);
         if self.find.open {
             self.update_matches();
         }
@@ -2528,6 +2581,11 @@ impl Browser {
         for placed in &tab.page.images {
             let y = top + placed.y;
             if y + placed.height < page.y || y > page.bottom() {
+                // Far out of view (a screen or more): its scaled copy goes,
+                // to keep memory for what's shown.
+                if y + placed.height < page.y - page.h || y > page.bottom() + page.h {
+                    tab.scaled[placed.index] = None;
+                }
                 continue;
             }
             if let Some(Slot::Loaded(image)) = tab.pictures.get(placed.index) {
@@ -2544,92 +2602,125 @@ impl Browser {
             window.fill_rect(page.x, page.y, page.w, page.h, page_background);
         }
         window.set_clip(page.x, page.y, page.w, page.h);
-        for decoration in &tab.page.decorations {
-            match *decoration {
-                Decoration::Rule { x, y, width } => window.fill_rect(x, top + y, width, 1, line),
-                Decoration::Bar { x, y, height } => window.fill_rect(x, top + y, 3, height, if styled { line } else { p.stroke_strong }),
-                Decoration::Panel { x, y, width, height } => window.fill_round_rect(x, top + y, width, height, 6, panel),
-                Decoration::Fill { x, y, width, height, color, radius } => {
-                    if styled {
-                        if radius > 0 {
-                            window.fill_round_rect(x, top + y, width, height, radius, rgb(color));
-                        } else {
-                            window.fill_rect(x, top + y, width, height, rgb(color));
+        // The page's layers, in the order CSS paints them (later ones over
+        // earlier ones: positioned boxes, z-index), each cut off where its
+        // boxes cut it off (`overflow`).
+        for layer in &tab.page.layers {
+            match layer.clip {
+                Some(clip) => {
+                    let (x0, y0) = (clip.x.max(page.x), (top + clip.y).max(page.y));
+                    let (x1, y1) = ((clip.x + clip.width).min(page.right()), (top + clip.y + clip.height).min(page.bottom()));
+                    if x1 <= x0 || y1 <= y0 {
+                        continue;
+                    }
+                    window.set_clip(x0, y0, x1 - x0, y1 - y0);
+                }
+                None => window.set_clip(page.x, page.y, page.w, page.h),
+            }
+            for decoration in &tab.page.decorations[layer.decorations.clone()] {
+                match *decoration {
+                    Decoration::Rule { x, y, width } => window.fill_rect(x, top + y, width, 1, line),
+                    Decoration::Bar { x, y, height } => window.fill_rect(x, top + y, 3, height, if styled { line } else { p.stroke_strong }),
+                    Decoration::Panel { x, y, width, height } => window.fill_round_rect(x, top + y, width, height, 6, panel),
+                    Decoration::Fill { x, y, width, height, color, radius, alpha } => {
+                        if styled && top + y < page.bottom() && top + y + height > page.y {
+                            if alpha < 250 {
+                                // See-through: blended over what's behind.
+                                window.blend_rect(x, top + y, width, height, rgb(color), alpha);
+                            } else if radius > 0 {
+                                window.fill_round_rect(x, top + y, width, height, radius, rgb(color));
+                            } else {
+                                window.fill_rect(x, top + y, width, height, rgb(color));
+                            }
                         }
                     }
                 }
             }
-        }
-        for placed in &tab.page.images {
-            let y = top + placed.y;
-            if y + placed.height < page.y || y > page.bottom() {
-                continue;
-            }
-            match &tab.scaled[placed.index] {
-                Some((w, h, pixels)) if !placed.waiting && (*w, *h) == (placed.width, placed.height) => {
-                    window.draw_pixels(placed.x, y, *w as usize, *h as usize, pixels);
+            for placed in &tab.page.images[layer.images.clone()] {
+                let y = top + placed.y;
+                if y + placed.height < page.y || y > page.bottom() {
+                    continue;
                 }
-                _ => window.fill_round_rect(placed.x, y, placed.width, placed.height, 6, p.field),
+                match &tab.scaled[placed.index] {
+                    Some((w, h, pixels)) if !placed.waiting && (*w, *h) == (placed.width, placed.height) => {
+                        window.draw_pixels(placed.x, y, *w as usize, *h as usize, pixels);
+                    }
+                    _ => window.fill_round_rect(placed.x, y, placed.width, placed.height, 6, p.field),
+                }
             }
-        }
-        // What the find bar found: all of it, and the one gone to brighter.
-        if self.find.open {
-            for (n, &(index, start, end)) in self.find.matches.iter().enumerate() {
-                let piece = &tab.page.pieces[index];
+            // What the find bar found: all of it, and the one gone to
+            // brighter.
+            if self.find.open {
+                for (n, &(index, start, end)) in self.find.matches.iter().enumerate() {
+                    if !layer.pieces.contains(&index) {
+                        continue;
+                    }
+                    let piece = &tab.page.pieces[index];
+                    let y = top + piece.y;
+                    if y + piece.height < page.y || y > page.bottom() {
+                        continue;
+                    }
+                    let face = piece.font.face();
+                    let x = piece.x + face.width(&piece.text[..start]) as i32;
+                    let w = face.width(&piece.text[start..end]) as i32;
+                    let (color, amount) = if n == self.find.current { (Color(255, 150, 0), 200) } else { (Color(255, 214, 10), 120) };
+                    window.blend_rect(x - 1, y, w + 2, piece.height - 2, color, amount);
+                }
+            }
+            for piece in &tab.page.pieces[layer.pieces.clone()] {
                 let y = top + piece.y;
                 if y + piece.height < page.y || y > page.bottom() {
                     continue;
                 }
                 let face = piece.font.face();
-                let x = piece.x + face.width(&piece.text[..start]) as i32;
-                let w = face.width(&piece.text[start..end]) as i32;
-                let (color, amount) = if n == self.find.current { (Color(255, 150, 0), 200) } else { (Color(255, 214, 10), 120) };
-                window.blend_rect(x - 1, y, w + 2, piece.height - 2, color, amount);
-            }
-        }
-        for piece in &tab.page.pieces {
-            let y = top + piece.y;
-            if y + piece.height < page.y || y > page.bottom() {
-                continue;
-            }
-            let face = piece.font.face();
-            // The page's own colour for it, on a page drawn in its colours.
-            let own = piece.color.filter(|_| styled).map(rgb);
-            let color = match piece.role {
-                Role::Text => own.unwrap_or(page_text),
-                Role::Faint => own.unwrap_or(faint),
-                Role::Code => {
-                    window.fill_rect(piece.x - 2, y, piece.width + 4, piece.height - 2, panel);
-                    own.unwrap_or(page_text)
-                }
-                Role::Link(link) => {
-                    let color = own.unwrap_or(link_color);
-                    if tab.hovered == Some(link) {
-                        window.fill_rect(piece.x, y + face.ascent as i32 + 3, piece.width, 1, color);
+                // The page's own colour for it, on a page drawn in its
+                // colours.
+                let own = piece.color.filter(|_| styled).map(rgb);
+                let color = match piece.role {
+                    Role::Text => own.unwrap_or(page_text),
+                    Role::Faint => own.unwrap_or(faint),
+                    Role::Code => {
+                        if !styled {
+                            window.fill_rect(piece.x - 2, y, piece.width + 4, piece.height - 2, panel);
+                        }
+                        own.unwrap_or(page_text)
                     }
-                    color
+                    Role::Link(link) => {
+                        let color = own.unwrap_or(link_color);
+                        if tab.hovered == Some(link) {
+                            window.fill_rect(piece.x, y + face.ascent as i32 + 3, piece.width, 1, color);
+                        }
+                        color
+                    }
+                };
+                window.draw_text_in(piece.x, y, &piece.text, face, color);
+                if styled && piece.underline {
+                    window.fill_rect(piece.x, y + face.ascent as i32 + 3, piece.width, 1, color);
                 }
-            };
-            window.draw_text_in(piece.x, y, &piece.text, face, color);
-            if styled && piece.underline {
-                window.fill_rect(piece.x, y + face.ascent as i32 + 3, piece.width, 1, color);
-            }
-            if styled && piece.strike {
-                window.fill_rect(piece.x, y + face.ascent as i32 * 2 / 3, piece.width, 1, color);
+                if styled && piece.strike {
+                    window.fill_rect(piece.x, y + face.ascent as i32 * 2 / 3, piece.width, 1, color);
+                }
             }
         }
+        window.set_clip(page.x, page.y, page.w, page.h);
 
         // The page's forms: its boxes and buttons work wherever they're
         // wholly in view (partly hidden ones are just drawn).
         let mut send = None;
         let mut pressed = None;
-        for placed in tab.page.fields.clone() {
+        for (n, placed) in tab.page.fields.clone().into_iter().enumerate() {
             let y = top + placed.y;
             if y + placed.height < page.y || y > page.bottom() {
                 continue;
             }
+            // (Inside a box that cuts it off: not shown if it's out of it.)
+            let clip = tab.page.field_clip(n);
+            let inside = clip.is_none_or(|c| placed.x >= c.x && placed.y >= c.y && placed.x + placed.width <= c.x + c.width && placed.y + placed.height <= c.y + c.height);
+            if clip.is_some_and(|c| placed.x >= c.x + c.width || placed.x + placed.width <= c.x || placed.y >= c.y + c.height || placed.y + placed.height <= c.y) {
+                continue;
+            }
             let rect = Rect::new(placed.x, y, placed.width, placed.height);
-            let whole = y >= page.y && y + placed.height <= page.bottom() && !covered.iter().any(|&over| overlaps(over, rect));
+            let whole = inside && y >= page.y && y + placed.height <= page.bottom() && !covered.iter().any(|&over| overlaps(over, rect));
             let field = &tab.document.fields[placed.field];
             let (id, form) = (FIELD + placed.field as u32, field.form);
             if matches!(field.control, Control::Submit | Control::Button) {
