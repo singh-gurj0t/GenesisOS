@@ -297,6 +297,44 @@ pub fn free_frame(frame: u64) {
     FRAMES.lock().set_free(frame / PAGE_SIZE, true);
 }
 
+/// Frames more than one program has (a Linux program and its copy, made by
+/// `fork`, share their pages until one of them writes): how many others
+/// besides the first have each. A frame that isn't here has one owner.
+static SHARED: Mutex<alloc::collections::BTreeMap<u64, u32>> = Mutex::new(alloc::collections::BTreeMap::new());
+/// How many frames are shared; while none are, nothing need be looked up.
+static ANY_SHARED: AtomicUsize = AtomicUsize::new(0);
+
+/// Another program has `frame` too now.
+pub fn share_frame(frame: u64) {
+    let mut shared = SHARED.lock();
+    let count = shared.entry(frame).or_insert(0);
+    if *count == 0 {
+        ANY_SHARED.fetch_add(1, SeqCst);
+    }
+    *count += 1;
+}
+
+/// Whether some other program has `frame` too.
+pub fn is_shared(frame: u64) -> bool {
+    ANY_SHARED.load(SeqCst) != 0 && SHARED.lock().contains_key(&frame)
+}
+
+/// A program lets go of `frame`: it's freed if no other has it.
+pub fn release_frame(frame: u64) {
+    if ANY_SHARED.load(SeqCst) != 0 {
+        let mut shared = SHARED.lock();
+        if let Some(count) = shared.get_mut(&frame) {
+            *count -= 1;
+            if *count == 0 {
+                shared.remove(&frame);
+                ANY_SHARED.fetch_sub(1, SeqCst);
+            }
+            return;
+        }
+    }
+    free_frame(frame);
+}
+
 pub struct Stats {
     /// Bytes of RAM the allocator manages.
     pub total: u64,

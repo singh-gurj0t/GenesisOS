@@ -1,0 +1,352 @@
+//! Linux processes: their numbers (pids), parents, process groups and
+//! sessions, and what's left of one that has ended until its parent asks
+//! how it ended (a "zombie"). And each one's signals: sent but not yet
+//! handled, blocked, caught or ignored (see `signals`).
+//!
+//! The table has a fixed size, is only taken with interrupts off, and
+//! nothing is allocated or freed while it's held: so a signal can be sent
+//! from anywhere, the keyboard's interrupt too (Ctrl+C).
+
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
+
+use spin::Mutex;
+
+use super::signals::{self, SIGCHLD, SIGKILL};
+use super::{EACCES, ECHILD, EPERM, ESRCH, Errno};
+use crate::cpu;
+use crate::scheduler::{self, ThreadId};
+
+pub const MAX_PROCESSES: usize = 128;
+/// The process a Linux program started from Genesis's terminal is a child
+/// of: it stands for Genesis's own shell. Orphans become its children, and
+/// as it never asks how they ended, they're forgotten when they end.
+pub const INIT: u32 = 1;
+/// Linux's highest process number, after which they start again.
+const MAX_PID: u32 = 4_194_304;
+
+#[derive(Clone, Copy)]
+pub struct Entry {
+    /// 0 for a free entry.
+    pub pid: u32,
+    pub parent: u32,
+    pub group: u32,
+    pub session: u32,
+    pub thread: ThreadId,
+    /// It has ended: how (its wait status), for its parent to collect.
+    pub ended: Option<u32>,
+    /// Its children are forgotten as they end (it ignores SIGCHLD).
+    reaps: bool,
+    /// A parent waiting, after `vfork`, for this child to run another
+    /// program or end: its thread, plus one (0: none).
+    vfork_parent: usize,
+    /// It has run another program since its parent made it.
+    execed: bool,
+}
+
+const FREE: Entry = Entry { pid: 0, parent: 0, group: 0, session: 0, thread: 0, ended: None, reaps: false, vfork_parent: 0, execed: false };
+
+static TABLE: Mutex<[Entry; MAX_PROCESSES]> = Mutex::new([FREE; MAX_PROCESSES]);
+static NEXT_PID: AtomicU32 = AtomicU32::new(2);
+
+/// A process's signals, one bit each (signal n is bit n - 1).
+pub struct Signals {
+    /// Sent, and not yet handled.
+    pub pending: AtomicU64,
+    pub blocked: AtomicU64,
+    /// Those it has a handler of its own for, and those it ignores.
+    pub caught: AtomicU64,
+    pub ignored: AtomicU64,
+}
+
+/// Each process's signals, by its place in the table.
+pub static SIGNALS: [Signals; MAX_PROCESSES] = [const {
+    Signals { pending: AtomicU64::new(0), blocked: AtomicU64::new(0), caught: AtomicU64::new(0), ignored: AtomicU64::new(0) }
+}; MAX_PROCESSES];
+
+fn with<R>(f: impl FnOnce(&mut [Entry; MAX_PROCESSES]) -> R) -> R {
+    cpu::without_interrupts(|| f(&mut TABLE.lock()))
+}
+
+/// A new process: a child of the process at `parent`, in its group and
+/// session, its signals' settings copied; or (with no parent) the first of
+/// a group and session of its own, a child of INIT. Returns its place in
+/// the table and its number.
+pub fn add(parent: Option<usize>) -> Option<(usize, u32)> {
+    let added = with(|table| {
+        let slot = table.iter().position(|entry| entry.pid == 0)?;
+        let pid = loop {
+            let pid = NEXT_PID.fetch_add(1, SeqCst);
+            if pid >= MAX_PID {
+                NEXT_PID.store(2, SeqCst);
+                continue;
+            }
+            if !table.iter().any(|e| e.pid != 0 && (e.pid == pid || e.group == pid || e.session == pid)) {
+                break pid;
+            }
+        };
+        let (from, group, session) = match parent {
+            Some(parent) => (table[parent].pid, table[parent].group, table[parent].session),
+            None => (INIT, pid, pid),
+        };
+        table[slot] = Entry { pid, parent: from, group, session, ..FREE };
+        Some((slot, pid))
+    })?;
+    let (slot, _) = added;
+    let new = &SIGNALS[slot];
+    new.pending.store(0, SeqCst);
+    match parent {
+        Some(parent) => {
+            let old = &SIGNALS[parent];
+            new.blocked.store(old.blocked.load(SeqCst), SeqCst);
+            new.caught.store(old.caught.load(SeqCst), SeqCst);
+            new.ignored.store(old.ignored.load(SeqCst), SeqCst);
+        }
+        None => {
+            new.blocked.store(0, SeqCst);
+            new.caught.store(0, SeqCst);
+            new.ignored.store(0, SeqCst);
+        }
+    }
+    Some(added)
+}
+
+/// Notes the thread that runs process `pid`, at `slot`.
+pub fn set_thread(slot: usize, pid: u32, thread: ThreadId) {
+    with(|table| {
+        if table[slot].pid == pid {
+            table[slot].thread = thread;
+        }
+    });
+}
+
+/// Forgets a process that never got to run.
+pub fn forget(slot: usize) {
+    with(|table| table[slot] = FREE);
+}
+
+/// The process at `slot`, as it is now.
+pub fn entry(slot: usize) -> Entry {
+    with(|table| table[slot])
+}
+
+/// Every process there is (ended or not), for /proc.
+pub fn all() -> alloc::vec::Vec<Entry> {
+    let copy = with(|table| *table);
+    copy.into_iter().filter(|entry| entry.pid != 0).collect()
+}
+
+/// The process numbered `pid`, if there is one.
+pub fn find(pid: u32) -> Option<Entry> {
+    with(|table| table.iter().find(|entry| entry.pid == pid && pid != 0).copied())
+}
+
+/// Whether process group `group` has any process in it.
+pub fn group_exists(group: u32) -> bool {
+    with(|table| table.iter().any(|entry| entry.pid != 0 && entry.ended.is_none() && entry.group == group))
+}
+
+/// Notes whether the process at `slot` forgets its children as they end.
+pub fn set_reaps(slot: usize, reaps: bool) {
+    with(|table| table[slot].reaps = reaps);
+}
+
+/// After `vfork`: the parent's thread waits for the child at `slot` to run
+/// another program or end.
+pub fn set_vfork_parent(slot: usize, thread: ThreadId) {
+    with(|table| table[slot].vfork_parent = thread + 1);
+}
+
+/// Whether the child at `slot` (`pid`) has let its `vfork` parent go on.
+pub fn vfork_released(slot: usize, pid: u32) -> bool {
+    with(|table| table[slot].pid != pid || table[slot].vfork_parent == 0)
+}
+
+/// The process at `slot` runs another program now: a parent waiting after
+/// `vfork` goes on.
+pub fn execed(slot: usize) {
+    let parent = with(|table| {
+        table[slot].execed = true;
+        core::mem::take(&mut table[slot].vfork_parent)
+    });
+    if let Some(thread) = parent.checked_sub(1) {
+        scheduler::wake(thread);
+    }
+}
+
+/// The process at `slot` has ended, as `status` says (a wait status). Its
+/// children become INIT's (and those that have ended are forgotten); its
+/// parent is sent SIGCHLD and woken (to collect it), or, if it doesn't ask
+/// (INIT, or a parent that ignores SIGCHLD), it's forgotten.
+pub fn end(slot: usize, status: u32) {
+    let mut woken: [Option<ThreadId>; 2] = [None; 2];
+    with(|table| {
+        let me = table[slot];
+        if me.pid == 0 || me.ended.is_some() {
+            return;
+        }
+        for entry in table.iter_mut().filter(|entry| entry.pid != 0 && entry.parent == me.pid) {
+            if entry.ended.is_some() {
+                *entry = FREE;
+            } else {
+                entry.parent = INIT;
+            }
+        }
+        woken[0] = me.vfork_parent.checked_sub(1);
+        table[slot].vfork_parent = 0;
+        let parent = table.iter().position(|entry| entry.pid == me.parent && entry.pid != 0 && entry.ended.is_none());
+        match parent {
+            Some(parent) => {
+                if table[parent].reaps {
+                    table[slot] = FREE;
+                } else {
+                    table[slot].ended = Some(status);
+                }
+                post(parent, SIGCHLD);
+                woken[1] = Some(table[parent].thread);
+            }
+            None => table[slot] = FREE,
+        }
+    });
+    for thread in woken.into_iter().flatten() {
+        scheduler::wake(thread);
+    }
+}
+
+/// Which children `wait4` and `waitid` ask about.
+#[derive(Clone, Copy)]
+pub enum Which {
+    Any,
+    Pid(u32),
+    Group(u32),
+}
+
+/// A child of the process at `slot` that `which` matches and has ended: its
+/// number and wait status, and it's forgotten (unless `keep`). `Ok(None)`
+/// if such children are there but none has ended; ECHILD if none are.
+pub fn collect(slot: usize, which: Which, keep: bool) -> Result<Option<(u32, u32)>, Errno> {
+    with(|table| {
+        let me = table[slot].pid;
+        let matches = |entry: &Entry| {
+            entry.pid != 0
+                && entry.parent == me
+                && match which {
+                    Which::Any => true,
+                    Which::Pid(pid) => entry.pid == pid,
+                    Which::Group(group) => entry.group == group,
+                }
+        };
+        let mut any = false;
+        for entry in table.iter_mut() {
+            if !matches(entry) {
+                continue;
+            }
+            any = true;
+            if let Some(status) = entry.ended {
+                let pid = entry.pid;
+                if !keep {
+                    *entry = FREE;
+                }
+                return Ok(Some((pid, status)));
+            }
+        }
+        if any { Ok(None) } else { Err(ECHILD) }
+    })
+}
+
+/// Moves process `pid` (0: the one at `slot`) into process group `group`
+/// (0: one numbered as it is), as `setpgid` asks. Only itself or a child
+/// of its, in the same session, which hasn't run another program yet; a
+/// group in the same session, or a new one.
+pub fn set_group(slot: usize, pid: u32, group: u32) -> Result<(), Errno> {
+    with(|table| {
+        let me = table[slot];
+        let target = if pid == 0 || pid == me.pid {
+            slot
+        } else {
+            let child = table.iter().position(|e| e.pid == pid && e.parent == me.pid && e.ended.is_none()).ok_or(ESRCH)?;
+            if table[child].session != me.session {
+                return Err(EPERM);
+            }
+            if table[child].execed {
+                return Err(EACCES);
+            }
+            child
+        };
+        let entry = table[target];
+        if entry.pid == entry.session {
+            return Err(EPERM);
+        }
+        let group = if group == 0 { entry.pid } else { group };
+        if group != entry.pid && !table.iter().any(|e| e.pid != 0 && e.group == group && e.session == entry.session) {
+            return Err(EPERM);
+        }
+        table[target].group = group;
+        Ok(())
+    })
+}
+
+/// Makes the process at `slot` the first of a new session and process
+/// group (`setsid`): its number, or EPERM if it leads a group already.
+pub fn new_session(slot: usize) -> Result<u32, Errno> {
+    with(|table| {
+        let me = table[slot].pid;
+        if table.iter().any(|e| e.pid != 0 && e.group == me) {
+            return Err(EPERM);
+        }
+        table[slot].group = me;
+        table[slot].session = me;
+        Ok(me)
+    })
+}
+
+/// Who a signal goes to.
+#[derive(Clone, Copy)]
+pub enum Target {
+    Pid(u32),
+    Group(u32),
+    /// Every process but INIT and the one at this place (`kill(-1, ...)`).
+    AllBut(usize),
+}
+
+/// Sends `signal` to `target`: ESRCH if there's nobody there. Signal 0
+/// sends nothing, only checks.
+pub fn send(target: Target, signal: u32) -> Result<(), Errno> {
+    let mut woken = [0usize; MAX_PROCESSES];
+    let (found, count) = with(|table| {
+        let (mut found, mut count) = (false, 0);
+        for (i, entry) in table.iter().enumerate() {
+            let hit = entry.pid != 0
+                && match target {
+                    Target::Pid(pid) => entry.pid == pid,
+                    Target::Group(group) => entry.group == group,
+                    Target::AllBut(slot) => i != slot,
+                };
+            if !hit {
+                continue;
+            }
+            found = true;
+            if signal != 0 && entry.ended.is_none() && post(i, signal) {
+                woken[count] = entry.thread;
+                count += 1;
+            }
+        }
+        (found, count)
+    });
+    for &thread in &woken[..count] {
+        scheduler::wake(thread);
+    }
+    if found { Ok(()) } else { Err(ESRCH) }
+}
+
+/// Marks `signal` sent to the process at `slot`, unless it would ignore it.
+/// Returns whether it was (so its thread should look).
+fn post(slot: usize, signal: u32) -> bool {
+    let bit = signals::bit(signal);
+    let these = &SIGNALS[slot];
+    let ignored = these.ignored.load(SeqCst) & bit != 0 || (signals::DEFAULT_IGNORED & bit != 0 && these.caught.load(SeqCst) & bit == 0);
+    if signal != SIGKILL && ignored {
+        return false;
+    }
+    these.pending.fetch_or(bit, SeqCst);
+    true
+}

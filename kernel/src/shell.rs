@@ -256,7 +256,7 @@ fn filter(command: &str, rest: &str, text: &str) -> Option<String> {
 /// standard input; none if empty), and what it prints is returned.
 fn run_piped(cwd: &str, command_line: &str, input: Vec<u8>) -> Option<Vec<u8>> {
     let (target, args) = command_line.split_once(' ').unwrap_or((command_line, ""));
-    let (name, file) = match load_program(cwd, target) {
+    let (name, file, path) = match load_program(cwd, target) {
         Ok(program) => program,
         Err(problem) => {
             error(format_args!("Couldn't run '{target}': {problem}."));
@@ -266,7 +266,7 @@ fn run_piped(cwd: &str, command_line: &str, input: Vec<u8>) -> Option<Vec<u8>> {
     let caught = alloc::sync::Arc::new(spin::Mutex::new(Vec::new()));
     let piped = (!input.is_empty()).then_some(input);
     let files = crate::files::FileTable::piped(piped, Some(caught.clone()));
-    match process::spawn_with(&name, file.bytes(), args.trim(), cwd, files) {
+    match process::spawn_program(&name, &path, file.bytes(), args.trim(), cwd, files, false) {
         Err(problem) => {
             error(format_args!("Couldn't start {name}: {problem}."));
             None
@@ -607,19 +607,20 @@ impl ProgramFile {
 /// which could have changed since. Otherwise, a Linux program in the Linux
 /// folder's folders for programs ("apk"). A path may be a Linux program's
 /// ("/bin/ls", in the Linux folder), and a link to the program (named for
-/// what it does, as BusyBox's are) is followed. Returns its name and file.
-fn load_program(cwd: &str, target: &str) -> Result<(String, ProgramFile), &'static str> {
+/// what it does, as BusyBox's are) is followed. Returns its name, file,
+/// and where it is (as a Linux program sees it).
+fn load_program(cwd: &str, target: &str) -> Result<(String, ProgramFile, String), &'static str> {
     if target.contains('/') || target.ends_with(".elf") {
         let path = fs::absolute(cwd, target);
         let name = path.rsplit('/').next().unwrap_or("").trim_end_matches(".elf");
         let place = crate::linux::program_at(&path).unwrap_or_else(|| path.clone());
-        return Ok((String::from(name), ProgramFile::Read(read_program(&place)?)));
+        return Ok((String::from(name), ProgramFile::Read(process::read_program(&place)?), crate::linux::seen(&place)));
     }
     if let Some(module) = process::find(target) {
-        return Ok((String::from(target), ProgramFile::Loaded(process::module_file(module))));
+        return Ok((String::from(target), ProgramFile::Loaded(process::module_file(module)), format!("{PROGRAM_FOLDER}/{target}.elf")));
     }
     if let Some(place) = crate::linux::find_program(target) {
-        return Ok((String::from(target), ProgramFile::Read(read_program(&place)?)));
+        return Ok((String::from(target), ProgramFile::Read(process::read_program(&place)?), crate::linux::seen(&place)));
     }
     Err(if fs::exists(&format!("{PROGRAM_FOLDER}/{target}.elf")) {
         "it wasn't loaded at startup (it doesn't match Genesis's signed list)"
@@ -637,21 +638,6 @@ fn program_exists(cwd: &str, target: &str) -> bool {
     process::find(target).is_some() || crate::linux::find_program(target).is_some()
 }
 
-/// Reads a program file only as far as a loader needs: its headers and
-/// segments, not the debug information that may follow (most of a
-/// development build).
-fn read_program(path: &str) -> Result<Vec<u8>, &'static str> {
-    const FIRST: usize = 64 * 1024;
-    let start = fs::read_prefix(path, FIRST)?;
-    let needed = common::elf::Elf::parse(&start)?.loaded_size()?;
-    if needed <= start.len() as u64 {
-        let mut start = start;
-        start.truncate(needed as usize);
-        return Ok(start);
-    }
-    fs::read_prefix(path, usize::try_from(needed).map_err(|_| "the program is too big")?)
-}
-
 /// Runs "program arguments...", in the background if it ends with '&'.
 fn run_program(cwd: &str, command_line: &str) {
     let (command_line, background) = match command_line.strip_suffix('&') {
@@ -659,7 +645,7 @@ fn run_program(cwd: &str, command_line: &str) {
         None => (command_line, false),
     };
     let (target, args) = command_line.split_once(' ').unwrap_or((command_line, ""));
-    let (name, file) = match load_program(cwd, target) {
+    let (name, file, path) = match load_program(cwd, target) {
         Ok(program) => program,
         Err(problem) => {
             error(format_args!("Couldn't run '{target}': {problem}."));
@@ -667,17 +653,24 @@ fn run_program(cwd: &str, command_line: &str) {
         }
     };
     let name = name.as_str();
-    match process::spawn(name, file.bytes(), args.trim(), cwd) {
+    // (A Linux program run in the foreground has the terminal: see
+    // linux/terminal.rs. It's the shell's again once it ends.)
+    let files = crate::files::FileTable::new();
+    match process::spawn_program(name, &path, file.bytes(), args.trim(), cwd, files, !background) {
         Err(problem) => error(format_args!("Couldn't start {name}: {problem}.")),
         Ok(id) if background => {
             scheduler::detach(id);
             println!("Started {name} in the background as thread {id}.");
         }
-        Ok(id) => match scheduler::wait(id) {
-            Some(0) => {}
-            Some(code) => println!("{name} exited with code {code}."),
-            None => error(format_args!("Lost track of {name}.")),
-        },
+        Ok(id) => {
+            let code = scheduler::wait(id);
+            crate::linux::terminal_back();
+            match code {
+                Some(0) => {}
+                Some(code) => println!("{name} exited with code {code}."),
+                None => error(format_args!("Lost track of {name}.")),
+            }
+        }
     }
 }
 

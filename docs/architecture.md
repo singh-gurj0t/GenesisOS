@@ -123,6 +123,7 @@ Inside `kernel/src/`:
 |---|---|
 | `main.rs` | Startup sequence |
 | `console.rs` | Screen driver: pixels, text, scrolling, crash output |
+| `console/grid.rs` | The terminal's screen while a Linux program has it: a grid of characters and colours, changed by the codes terminals understand (VT100 and xterm's) |
 | `serial.rs` | Serial port, for debug output to the host PC |
 | `cpu.rs` | Wrappers for low-level CPU instructions |
 | `gdt.rs` | Each core's segment table and task state: kernel and user segments, emergency stack |
@@ -182,6 +183,11 @@ Inside `kernel/src/`:
 | `linux.rs` | Linux programs: starting one as Linux does (its arguments, environment and auxiliary vector on its stack) and answering Linux's system calls with Genesis's files, memory, time and futexes (see [Linux programs](#linux-programs)) |
 | `linux/memory.rs` | A Linux program's memory: its areas (`mmap`, `munmap`, `mprotect`, `mremap`, `brk`), each page given when it's first touched |
 | `linux/paths.rs` | Where a Linux program's files are: Genesis's drives, and every other top folder in `/data/linux`; symbolic links followed |
+| `linux/processes.rs` | Linux processes: their numbers, parents, groups and sessions, how each ended (for `wait4`), and the signals sent to each, in a table that a signal can be sent from anywhere into (Ctrl+C from the keyboard's interrupt) |
+| `linux/signals.rs` | What a Linux program does with each signal, which it blocks, and running its handler (a frame on its stack, which `rt_sigreturn` puts back) |
+| `linux/pipes.rs` | Pipes between Linux programs, and waiting for any of several files (`poll`, `select`) |
+| `linux/terminal.rs` | The terminal as Linux programs see it: lines or single keys, shown or not, the keys' codes, Ctrl+C as a signal, its process group |
+| `linux/procfs.rs` | `/proc`, made up as it's read: a folder for each process, how busy the processors are |
 | `shell.rs` | The `genesis>` command line |
 
 ## How it boots
@@ -323,14 +329,65 @@ Linux program:
   its last part, as it's a file), and only if that fails, a part at a time
   for a link on the way. An open file's inode comes from its path, as
   loaders use it to tell whether they have a library already.
-- **What Linux keeps that Genesis didn't.** A system call now leaves the
+- **What Linux keeps that Genesis didn't.** A system call leaves the
   program's registers as they were, but for RAX (the result), RCX and R11,
-  as Linux does (Genesis used to clear them), and passes a sixth argument.
-  Each thread has its FS base (`arch_prctl`), its thread-local storage,
-  loaded on every switch.
+  as Linux does: `syscall_entry` saves every one of them at the top of the
+  thread's kernel stack (`Registers`), and puts back what's there as the
+  call returns, so a call can change where the program goes on. Each
+  thread has its FS base (`arch_prctl`), its thread-local storage, loaded
+  on every switch.
+- **Processes** (since part 72; `linux/processes.rs`). `fork` (and
+  `vfork`, and `clone` making a process) copies the program without
+  copying its memory: both share every page, each marked read-only and
+  copy-on-write (bit 10 of the page's entry), and a frame's other owners
+  are counted (`memory::share_frame`); the first to write gets a copy of
+  its own (`Process::linux_fill`, from the page fault or
+  `check_user_memory`), or just the page back if the other has let go of
+  it. So a shell that copies itself to run another program costs next to
+  nothing. The copy's thread starts from the same registers (RAX 0),
+  vector registers and FS base, its open files shared. `execve` loads the
+  new program (a `#!` script runs its interpreter) and, once the call has
+  let go of the old one, switches the thread to it
+  (`scheduler::replace_process`): the process keeps its number, parent,
+  folder, and open files but those marked close-on-exec. Each process has
+  a number, a parent, a process group and a session; when one ends, its
+  parent is sent SIGCHLD and woken, and `wait4` collects how it ended;
+  orphans become the children of process 1, which stands for Genesis's
+  shell and forgets them as they end. Its open files go as it ends, so the
+  other end of a pipe hears at once.
+- **Signals** (`linux/signals.rs`). Sent signals are kept in the process
+  table, each process's in a word of bits (with those it blocks, catches
+  and ignores), so they can be sent from anywhere without allocating: the
+  keyboard's interrupt sends Ctrl+C's. A signal is seen to as a system
+  call returns: a handler gets Linux's frame on the program's stack (its
+  registers, blocked signals and `siginfo`), and `rt_sigreturn` puts the
+  registers back; a call that was waiting when it came says EINTR, or
+  starts again if the handler asked (`SA_RESTART`). One the program does
+  nothing about does what Linux does: nothing, or ends it, at once if
+  it's busy (the timer's interrupt checks).
+- **Pipes and waiting** (`linux/pipes.rs`). A pipe holds up to 64 KiB; a
+  reader waits for something (or the end, once every writer has closed),
+  a writer for room (or gets EPIPE and SIGPIPE once every reader has).
+  `poll` and `select` wait on pipes, the terminal and files at once. Every
+  wait notes itself as waiting before it looks, so nothing that happens
+  in between is missed, and a signal ends it (`scheduler::block_for`,
+  which `wake` cuts short).
+- **The terminal** (`linux/terminal.rs`, `console/grid.rs`). A program run
+  from Genesis's terminal gets the terminal: its process group is the
+  terminal's (a shell gives it to the job it runs), and Ctrl+C sends that
+  group SIGINT. It reads lines (shown as typed, Backspace and Ctrl+U
+  editing them) or, if it asks (`TCSETS`), each key as it's pressed, the
+  arrows and Home, End and Delete sent as a terminal's codes. What it
+  writes goes to the screen, which is a grid while it has the terminal:
+  the codes terminals have understood since the VT100 (and xterm added)
+  move the cursor, clear, colour, scroll part of the screen and show a
+  second screen for full-screen programs, and the terminal answers where
+  its cursor is. Rows that scroll off the top go into the terminal's
+  history; when the program ends, what's on the screen does, and the
+  shell's lines go on below.
 
 Tried in QEMU: `programs/linuxtest` (a Linux program of Genesis's own, made
-with no library and Linux's calls only) passes 42 checks, and BusyBox
+with no library and Linux's calls only) passes 53 checks, and BusyBox
 1.35's static build runs `ls`, `cat`, `cp`, `mv`, `rm`, `find`, `du`, `wc`,
 `sort`, `head`, `tail`, `grep`, `sed`, `awk`, `tr`, `seq`, `expr`,
 `md5sum`, `sha256sum` (the same as on the build machine), `gzip` and
@@ -341,7 +398,11 @@ Since part 71, Alpine 3.25's mini root filesystem, unpacked into
 programs on musl: its BusyBox, `apk info` (with OpenSSL's and zlib's
 libraries), `getconf`, and musl's loader listing `apk`'s libraries; its
 `tar` unpacks Debian 13's glibc, whose loader runs GNU `hello` and lists
-its libraries.
+its libraries. Since part 72, Alpine's shell runs in Genesis's terminal
+with its line editing: pipes (`ls /bin | wc -l`), loops, `#!` scripts,
+background jobs, `tar czf` and `tar xzf` (through a pipe to another
+process), Ctrl+C interrupting `sleep`, `ps`, and `vi` (editing and saving
+a file), `less` and `top` on their own screens.
 
 ## Floating point in apps
 

@@ -222,16 +222,21 @@ picture.
 
 ## Linux programs
 
-- **One process each.** A program can't start another (no `fork`, `exec`
-  or `clone`), so shells run only their own commands (and `tar xz`, which
-  unzips through another process, needs `gunzip` first), and there are no
-  threads, pipes between Linux programs' own processes, signals or network
-  sockets yet.
-- **The terminal gives lines.** A program reads what's typed a line at a
-  time (shown as it's typed, Backspace taking back a character), as a
-  terminal usually does; one that asks for single keys (an editor, a
-  shell's line editing) still gets lines, and escape sequences it prints
-  (colours, moving the cursor) aren't understood by Genesis's terminal.
+- **Processes, but no threads.** Linux programs start others (`fork`,
+  `vfork`, `execve`), wait for them, pipe between them and send them
+  signals; but a program can't start a thread of its own (`clone` sharing
+  its memory), so programs that need threads don't run yet, and there are
+  no network sockets yet.
+- **Signals come at system calls.** A program's handler for a signal runs
+  when it next makes a system call (most do, all the time); a signal that
+  ends it (Ctrl+C) ends a busy one at once. A program can't be stopped
+  and carried on later (Ctrl+Z, `kill -STOP`): those signals do nothing,
+  so a shell's `fg` and `bg` have nothing to move.
+- **One terminal, which knows what terminals have long known**: moving
+  the cursor, clearing, colours (the 16, the 256 and any), scrolling part
+  of the screen, a second screen for full-screen programs. Not the mouse,
+  pasting, or characters two columns wide; Page Up and Page Down scroll
+  Genesis's terminal rather than reaching the program.
 - **Files are Genesis's.** A file opened for reading and writing at once
   is opened to write, a file is written from its start or its end (not in
   the middle), and FAT has no owners or permissions: every file is the
@@ -246,8 +251,10 @@ picture.
   (a shared, writable mapping is refused).
 - **No drive space**: `statfs` isn't there, so `df` doesn't work and `apk`
   doesn't check for room.
-- **Only a little of /proc**: `meminfo`, `uptime`, `version`, `loadavg`
-  and `cpuinfo`, so `free` and `uptime` work but `ps` doesn't.
+- **Only some of /proc**: a folder for each process (`stat`, `status`,
+  `cmdline`, `comm`, `exe`), `self`, `stat`, `meminfo`, `uptime`,
+  `version`, `loadavg` and `cpuinfo`: enough for `ps`, `top`, `free` and
+  `uptime`.
 
 ## Security
 

@@ -7,10 +7,14 @@
 //! folders (open, read, write, lseek, pread, stat, getdents64, mmap of a
 //! file, unlink), symbolic links, the Linux folder (/data/linux, seen at
 //! the top), the current folder, the clock, sleeping,
-//! random numbers, the terminal (ioctl), futexes, and a call Genesis
-//! doesn't have yet. It ends with `linuxtest: PASS` or `linuxtest: FAIL`.
+//! random numbers, the terminal (ioctl), futexes, and processes: fork
+//! (its copy's memory its own), wait4, pipes between them, execve, signals
+//! (handlers, blocking, ending a process, SIGCHLD, a wait cut short),
+//! process groups, vfork and poll. It ends with `linuxtest: PASS` or
+//! `linuxtest: FAIL`.
 //!
-//! `linuxtest [words...]` prints its arguments too.
+//! `linuxtest [words...]` prints its arguments too; `linuxtest child N`
+//! (what its exec check runs) just ends with code N.
 
 #![no_std]
 #![no_main]
@@ -37,6 +41,19 @@ const MPROTECT: u64 = 10;
 const MUNMAP: u64 = 11;
 const BRK: u64 = 12;
 const IOCTL: u64 = 16;
+const POLL: u64 = 7;
+const RT_SIGACTION: u64 = 13;
+const RT_SIGPROCMASK: u64 = 14;
+const PIPE: u64 = 22;
+const PAUSE: u64 = 34;
+const VFORK: u64 = 58;
+const EXECVE: u64 = 59;
+const WAIT4: u64 = 61;
+const KILL: u64 = 62;
+const SETPGID: u64 = 109;
+const GETPPID: u64 = 110;
+const GETPGRP: u64 = 111;
+const RT_SIGPENDING: u64 = 127;
 const PREAD64: u64 = 17;
 const SCHED_YIELD: u64 = 24;
 const MREMAP: u64 = 25;
@@ -61,11 +78,12 @@ const EXIT_GROUP: u64 = 231;
 const GETRANDOM: u64 = 318;
 
 const ENOENT: i64 = 2;
+const EINTR: i64 = 4;
+const ECHILD: i64 = 10;
 const EAGAIN: i64 = 11;
 const ENOMEM: i64 = 12;
 const EEXIST: i64 = 17;
 const ELOOP: i64 = 40;
-const ENOSYS: i64 = 38;
 const ETIMEDOUT: i64 = 110;
 
 /// A Linux system call: only RAX (the result), RCX and R11 may change.
@@ -159,6 +177,10 @@ extern "C" fn start(stack: *const u64) -> ! {
         }
         at += 2;
     }
+    // What the exec check runs: just an ending, with the code asked for.
+    if argc >= 3 && args[1] == "child" {
+        sys(EXIT_GROUP, &[args[2].parse::<u64>().unwrap_or(1)]);
+    }
     say!("linuxtest: arguments {:?}", &args[..argc.min(16)]);
     check(argc >= 1 && !args[0].is_empty(), format_args!("argc {argc}, argv[0] {:?}", args[0]));
     check(env >= 1 && !home.is_empty(), format_args!("{env} environment variables, HOME={home}"));
@@ -175,6 +197,8 @@ extern "C" fn start(stack: *const u64) -> ! {
     files();
     folders();
     the_rest();
+    processes();
+    signals();
 
     let failed = unsafe { FAILED };
     say!("linuxtest: {}", if failed { "FAIL" } else { "PASS" });
@@ -465,8 +489,181 @@ fn the_rest() {
     let timed_out = sys(FUTEX, &[&raw mut word as u64, 128, 5, timeout.as_ptr() as u64]);
     word = 6;
     check(woke == 0 && changed == -EAGAIN && timed_out == -ETIMEDOUT, format_args!("futex: wake, EAGAIN, ETIMEDOUT ({word})"));
+}
 
-    check(sys(FORK, &[]) == -ENOSYS, format_args!("fork isn't there yet (ENOSYS)"));
+const SIGUSR1: u64 = 10;
+const SIGUSR2: u64 = 12;
+const SIGTERM: u64 = 15;
+const SIGCHLD: u64 = 17;
+const WNOHANG: u64 = 1;
+
+/// Forks: the copy runs `child` and ends with the code it gives.
+fn fork_with(child: impl FnOnce() -> u64) -> i64 {
+    let pid = sys(FORK, &[]);
+    if pid == 0 {
+        let code = child();
+        sys(EXIT_GROUP, &[code]);
+        unreachable!();
+    }
+    pid
+}
+
+/// Waits for child `pid`: who ended, and how (its wait status).
+fn wait(pid: i64) -> (i64, u32) {
+    let mut status = 0u32;
+    let got = sys(WAIT4, &[pid as u64, &raw mut status as u64, 0, 0]);
+    (got, status)
+}
+
+fn nap(ms: u64) {
+    sys(NANOSLEEP, &[[0u64, ms * 1_000_000].as_ptr() as u64, 0]);
+}
+
+fn processes() {
+    let me = sys(GETPID, &[]);
+    let mut value = 1u64;
+    let pid = fork_with(|| {
+        let was = unsafe { core::ptr::read_volatile(&value) };
+        unsafe { core::ptr::write_volatile(&mut value, 2) };
+        let now = unsafe { core::ptr::read_volatile(&value) };
+        ((sys(GETPPID, &[]) == me) as u64) << 4 | was << 1 | (now == 2) as u64
+    });
+    let (got, status) = wait(pid);
+    let value = unsafe { core::ptr::read_volatile(&value) };
+    check(pid > 0 && got == pid && status == 19 << 8 && value == 1, format_args!("fork: the copy ({pid}) has its own memory (copy-on-write), and wait4 hears it end ({status:#x})"));
+
+    let mut ends = [0i32; 2];
+    let made = sys(PIPE, &[ends.as_mut_ptr() as u64]);
+    let pid = fork_with(|| {
+        sys(CLOSE, &[ends[0] as u64]);
+        let message = b"through a pipe";
+        sys(WRITE, &[ends[1] as u64, message.as_ptr() as u64, message.len() as u64]) as u64
+    });
+    sys(CLOSE, &[ends[1] as u64]);
+    let (mut buffer, mut got) = ([0u8; 64], 0);
+    loop {
+        let read = sys(READ, &[ends[0] as u64, buffer[got..].as_mut_ptr() as u64, (buffer.len() - got) as u64]);
+        if read <= 0 {
+            break;
+        }
+        got += read as usize;
+    }
+    sys(CLOSE, &[ends[0] as u64]);
+    let (_, status) = wait(pid);
+    check(made == 0 && &buffer[..got] == b"through a pipe" && status == 14 << 8, format_args!("pipe: what the child writes, the parent reads, then the end"));
+
+    let mut exe = [0u8; 256];
+    let len = sys(READLINK, &[c"/proc/self/exe".as_ptr() as u64, exe.as_mut_ptr() as u64, 255]).max(0) as usize;
+    let argv = [c"linuxtest".as_ptr() as u64, c"child".as_ptr() as u64, c"7".as_ptr() as u64, 0];
+    let envp = [c"HOME=/data".as_ptr() as u64, 0];
+    let pid = fork_with(|| {
+        sys(EXECVE, &[exe.as_ptr() as u64, argv.as_ptr() as u64, envp.as_ptr() as u64]);
+        99
+    });
+    let (_, status) = wait(pid);
+    let missing = sys(EXECVE, &[c"/no/such/program".as_ptr() as u64, argv.as_ptr() as u64, envp.as_ptr() as u64]);
+    let path = core::str::from_utf8(&exe[..len]).unwrap_or("?");
+    check(status == 7 << 8, format_args!("execve runs {path} in the child, with its arguments ({status:#x})"));
+    check(missing == -ENOENT, format_args!("execve of a file that isn't there: ENOENT ({missing})"));
+
+    let pid = fork_with(|| (sys(SETPGID, &[0, 0]) == 0 && sys(GETPGRP, &[]) == sys(GETPID, &[])) as u64);
+    let (_, status) = wait(pid);
+    check(status == 1 << 8, format_args!("setpgid puts a child in a process group of its own"));
+
+    let pid = sys(VFORK, &[]);
+    if pid == 0 {
+        sys(EXIT_GROUP, &[3]);
+    }
+    let (got, status) = wait(pid);
+    check(got == pid && status == 3 << 8, format_args!("vfork: the parent goes on once the child has ended"));
+
+    let mut ends = [0i32; 2];
+    sys(PIPE, &[ends.as_mut_ptr() as u64]);
+    let mut asked = [ends[0] as u32 as u64 | 1 << 32];
+    let empty = sys(POLL, &[asked.as_mut_ptr() as u64, 1, 0]);
+    sys(WRITE, &[ends[1] as u64, b"x".as_ptr() as u64, 1]);
+    let ready = sys(POLL, &[asked.as_mut_ptr() as u64, 1, 100]);
+    let revents = asked[0] >> 48;
+    sys(CLOSE, &[ends[0] as u64]);
+    sys(CLOSE, &[ends[1] as u64]);
+    check(empty == 0 && ready == 1 && revents & 1 != 0, format_args!("poll: a pipe is readable once written to"));
+}
+
+/// Which signals the handler has seen, a bit each.
+static mut CAUGHT: u64 = 0;
+
+extern "C" fn handler(signal: i32, _info: *const u8, _context: *const u8) {
+    unsafe { CAUGHT |= 1 << signal };
+}
+
+/// Where a handler returns to: rt_sigreturn, as a C library's does.
+#[unsafe(naked)]
+extern "C" fn restorer() -> ! {
+    naked_asm!("mov eax, 15", "syscall", "ud2");
+}
+
+/// Catches `signal` with `handler`.
+fn catch(signal: u64) -> i64 {
+    const SA_SIGINFO: u64 = 4;
+    const SA_RESTORER: u64 = 0x0400_0000;
+    let action = [handler as *const () as u64, SA_SIGINFO | SA_RESTORER, restorer as *const () as u64, 0];
+    sys(RT_SIGACTION, &[signal, action.as_ptr() as u64, 0, 8])
+}
+
+fn caught(signal: u64) -> bool {
+    unsafe { core::ptr::read_volatile(&raw const CAUGHT) & 1 << signal != 0 }
+}
+
+fn signals() {
+    let me = sys(GETPID, &[]) as u64;
+    let kept = core::hint::black_box(0x1234_5678_u64);
+    let set = catch(SIGUSR1);
+    let sent = sys(KILL, &[me, SIGUSR1]);
+    check(set == 0 && sent == 0 && caught(SIGUSR1) && core::hint::black_box(kept) == 0x1234_5678, format_args!("a signal's handler runs, and rt_sigreturn goes back to where it was"));
+
+    let blocked = 1u64 << (SIGUSR2 - 1);
+    catch(SIGUSR2);
+    sys(RT_SIGPROCMASK, &[0, &raw const blocked as u64, 0, 8]);
+    sys(KILL, &[me, SIGUSR2]);
+    let early = caught(SIGUSR2);
+    let mut pending = 0u64;
+    sys(RT_SIGPENDING, &[&raw mut pending as u64, 8]);
+    sys(RT_SIGPROCMASK, &[1, &raw const blocked as u64, 0, 8]);
+    check(!early && pending & blocked != 0 && caught(SIGUSR2), format_args!("a blocked signal waits, and comes when it's unblocked"));
+
+    let pid = fork_with(|| {
+        sys(PAUSE, &[]);
+        0
+    });
+    let killed = sys(KILL, &[pid as u64, SIGTERM]);
+    let (got, status) = wait(pid);
+    check(killed == 0 && got == pid && status == SIGTERM as u32, format_args!("kill ends a child, and wait4 says by which signal ({status})"));
+
+    catch(SIGCHLD);
+    let pid = fork_with(|| {
+        nap(30);
+        5
+    });
+    let early = sys(WAIT4, &[pid as u64, 0, WNOHANG, 0]);
+    let (_, status) = wait(pid);
+    let none = sys(WAIT4, &[u64::MAX, 0, 0, 0]);
+    check(early == 0 && status == 5 << 8 && caught(SIGCHLD) && none == -ECHILD, format_args!("WNOHANG, SIGCHLD as a child ends, ECHILD when there are none"));
+
+    unsafe { CAUGHT = 0 };
+    let mut ends = [0i32; 2];
+    sys(PIPE, &[ends.as_mut_ptr() as u64]);
+    let pid = fork_with(|| {
+        nap(30);
+        sys(KILL, &[sys(GETPPID, &[]) as u64, SIGUSR1]);
+        nap(200);
+        0
+    });
+    sys(CLOSE, &[ends[1] as u64]);
+    let mut byte = [0u8; 1];
+    let read = sys(READ, &[ends[0] as u64, byte.as_mut_ptr() as u64, 1]);
+    sys(CLOSE, &[ends[0] as u64]);
+    wait(pid);
+    check(read == -EINTR && caught(SIGUSR1), format_args!("a signal cuts a wait short: read of a pipe says EINTR ({read})"));
 }
 
 #[panic_handler]

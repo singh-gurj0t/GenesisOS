@@ -578,13 +578,12 @@ is on busybox.net):
 - `/data/busybox gzip -c paper.pdf > paper.gz`, `/data/busybox tar cf
   files.tar a.txt b.txt`
 - `/data/busybox sh -c "for i in 1 2 3; do echo $i; done"` runs a little
-  shell script (made of the shell's own commands: it can't start other
-  programs yet)
+  shell script
 
 A Linux program sees Linux: `uname` says Linux, files and folders are
 where Genesis has them (`/data`, `/boot`), your files belong to it, and
-`free` and `uptime` work. When one asks for something Genesis doesn't do
-yet (starting other programs, say), the terminal says so once and the
+`free`, `uptime` and `ps` work. When one asks for something Genesis
+doesn't do yet (a network socket, say), the terminal says so once and the
 program carries on as it would on a Linux without it. See
 [Known limits](limits.md#linux-programs) for what doesn't work yet.
 
@@ -597,8 +596,7 @@ files there, and its programs run. Alpine Linux's "mini root filesystem"
 (a 4 MB download from alpinelinux.org) is a small one to start with:
 
 - `mkdir /data/linux`
-- `/data/busybox gunzip /data/alpine-minirootfs-3.25.1-x86_64.tar.gz`
-- `/data/busybox tar xf /data/alpine-minirootfs-3.25.1-x86_64.tar -C /`
+- `/data/busybox tar xzf /data/alpine-minirootfs-3.25.1-x86_64.tar.gz -C /`
 
 Then its programs run by name (the shell looks in `/data/linux`'s
 `/usr/bin`, `/bin` and the rest for a program it doesn't know) or by their
@@ -609,6 +607,25 @@ small file marked as one, and follows it. Programs from other systems can
 share the folder: Debian's, which use glibc, find their libraries in
 `/usr/lib/x86_64-linux-gnu`, given the link `/lib64` to `usr/lib64` that
 Debian has (`/bin/ln -s usr/lib64 /lib64`).
+
+**A Linux shell.** A Linux program run in the terminal has the terminal
+while it runs, as on Linux: it can start other programs, pipe between
+them, take each key as it's pressed, and draw anywhere on the screen.
+`sh` runs Alpine's shell (BusyBox's `ash`), and from there it's Linux:
+
+- its line editing (the arrow keys, Home and End, Tab to complete, the
+  commands typed before);
+- pipes and scripts: `ls /bin | wc -l`, `for i in 1 2 3; do echo $i;
+  done`, a file starting `#!/bin/sh` run by its name;
+- jobs in the background: `sleep 9 &`, `jobs`, `wait`;
+- `tar xzf archive.tar.gz` and `tar czf` (they zip and unzip through a
+  pipe to another process), `ps`, `free`;
+- full-screen programs: `vi file.txt` (`i` to type, Esc, then `:wq` to save
+  and leave), `less file.txt` (Space for the next page, `q` to leave),
+  `top` (`q` to leave).
+
+Ctrl+C interrupts the program that has the terminal (at the shell's
+prompt, it clears the line). `exit` goes back to Genesis's shell.
 
 `frames` and `gfxbench` measure the desktop's drawing: see
 [Smooth drawing](architecture.md#smooth-drawing). `diskbench /data 32` times

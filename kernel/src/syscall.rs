@@ -122,13 +122,40 @@ unsafe extern "C" {
     fn syscall_entry();
 }
 
+/// A program's registers as it made a system call, saved at the top of
+/// its thread's kernel stack (`syscall_entry` pushes them, in the reverse
+/// of this order), and put back as it goes on: what's here then is what it
+/// gets. RAX holds the call's number, then its result; RCX where it goes
+/// on, and R11 its flags (`syscall` and `sysret` use them so). A Linux
+/// program's `fork` copies them, `exec` and its signals change them.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Registers {
+    pub r15: u64,
+    pub r14: u64,
+    pub r13: u64,
+    pub r12: u64,
+    pub rbp: u64,
+    pub rbx: u64,
+    pub r9: u64,
+    pub r8: u64,
+    pub r10: u64,
+    pub rdx: u64,
+    pub rsi: u64,
+    pub rdi: u64,
+    pub rax: u64,
+    /// Its flags.
+    pub r11: u64,
+    /// Where it goes on.
+    pub rcx: u64,
+    pub rsp: u64,
+}
+
 // Swap GS to this core's `Cpu` and switch to its kernel stack (offsets 16
-// and 8), save what `sysret` needs (the program's stack pointer, RIP in RCX
-// and flags in R11) and the argument registers (a Linux program expects
-// them back as they were: only RAX, RCX and R11 change), move the arguments
-// where `dispatch` expects them (the sixth, R9, on the stack), and run it
-// with interrupts on. The thread may come back on another core. The
-// program gets back only its own values, and RAX, the result.
+// and 8), save every register the program has (`Registers`: a Linux
+// program expects them back as they were, but for RAX, RCX and R11), and
+// run `dispatch` with interrupts on, given where they are. The thread may
+// come back on another core. The program gets back what's there then.
 global_asm!(
     ".global syscall_entry",
     "syscall_entry:",
@@ -138,29 +165,37 @@ global_asm!(
     "push qword ptr gs:[16]",
     "push rcx",
     "push r11",
+    "push rax",
     "push rdi",
     "push rsi",
     "push rdx",
     "push r10",
     "push r8",
-    "sub rsp, 8", // keep the stack 16-byte aligned for the call
-    "push r9",    // the sixth argument, on the stack
-    "mov r9, r8",
-    "mov r8, r10",
-    "mov rcx, rdx",
-    "mov rdx, rsi",
-    "mov rsi, rdi",
-    "mov rdi, rax",
+    "push r9",
+    "push rbx",
+    "push rbp",
+    "push r12",
+    "push r13",
+    "push r14",
+    "push r15",
+    // (16 registers: the stack stays 16-byte aligned for the call.)
+    "mov rdi, rsp",
     "sti",
     "call {dispatch}",
     "cli",
+    "pop r15",
+    "pop r14",
+    "pop r13",
+    "pop r12",
+    "pop rbp",
+    "pop rbx",
     "pop r9",
-    "add rsp, 8",
     "pop r8",
     "pop r10",
     "pop rdx",
     "pop rsi",
     "pop rdi",
+    "pop rax",
     "pop r11",
     "pop rcx",
     "pop rsp",
@@ -169,20 +204,25 @@ global_asm!(
     dispatch = sym dispatch,
 );
 
-extern "sysv64" fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> u64 {
+extern "sysv64" fn dispatch(registers: &mut Registers) {
+    let number = registers.rax;
     if scheduler::is_linux() {
-        let result = crate::linux::call(number, [a1, a2, a3, a4, a5, a6]);
-        if scheduler::should_stop() {
+        let args = [registers.rdi, registers.rsi, registers.rdx, registers.r10, registers.r8, registers.r9];
+        registers.rax = crate::linux::call(number, args, registers);
+        // `sysret` to an address outside the program's half would fault in
+        // the kernel: a program can't be sent there (exec and signal
+        // returns check, but should one slip through, the program ends).
+        if registers.rcx >= USER_END || scheduler::should_stop() {
             scheduler::exit(-9);
         }
-        return result;
+        return;
     }
-    let result = call(number, a1, a2, a3, a4, a5);
+    let result = call(number, registers.rdi, registers.rsi, registers.rdx, registers.r10, registers.r8);
     // A program that was ended stops here, on its way back.
     if scheduler::should_stop() {
         scheduler::exit(-9);
     }
-    result
+    registers.rax = result;
 }
 
 fn call(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {

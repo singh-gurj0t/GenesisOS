@@ -436,6 +436,11 @@ fn deliver(key: u8) {
     }
     // The terminal knows no Ctrl flag: Ctrl+H is Backspace there, as ever.
     let key = if CTRL_HELD.load(Relaxed) && key.is_ascii_alphabetic() && shares_a_code(key) { key.to_ascii_uppercase() - b'@' } else { key };
+    // Ctrl+C to a Linux program that has the terminal is a signal, at once,
+    // whether or not it's reading (see linux/terminal.rs).
+    if crate::linux::terminal_signal_key(key) {
+        return;
+    }
     TERMINAL_KEYS.push(key as u32);
     if let Some(waiter) = WAITER.swap(0, Relaxed).checked_sub(1) {
         scheduler::wake(waiter);
@@ -619,11 +624,47 @@ fn character(code: u8) -> Option<u8> {
     Some(c)
 }
 
+/// The next key pressed, if one is waiting.
+pub fn try_read_key() -> Option<u8> {
+    TERMINAL_KEYS.pop().map(|key| key as u8)
+}
+
+/// Waits for the next key press until tick `until` (if given), or until
+/// something else wakes the thread (a signal, say): `None` then.
+pub fn wait_key(until: Option<u64>) -> Option<u8> {
+    cpu::without_interrupts(|| {
+        // Waiting is said first: a key that comes (on another core) between
+        // looking and waiting then ends the wait at once.
+        WAITER.store(scheduler::current() + 1, Relaxed);
+        if let Some(key) = TERMINAL_KEYS.pop() {
+            return Some(key as u8);
+        }
+        scheduler::block_for(until);
+        TERMINAL_KEYS.pop().map(|key| key as u8)
+    })
+}
+
+/// Notes the running thread as the one waiting for a key, without waiting
+/// yet (it waits for several things at once: see linux/pipes.rs).
+pub fn watch() {
+    WAITER.store(scheduler::current() + 1, Relaxed);
+}
+
+/// Makes the thread waiting for a key (if any) look again (the terminal's
+/// input changed another way: an answer to a program's question).
+pub fn nudge() {
+    if let Some(waiter) = WAITER.swap(0, Relaxed).checked_sub(1) {
+        scheduler::wake(waiter);
+    }
+}
+
 /// Waits for the next key press; other threads run in the meantime.
 pub fn read_key() -> u8 {
     // Interrupts stay off from the check until the thread is blocked, so a
     // key can't arrive in between and leave it waiting.
     cpu::without_interrupts(|| loop {
+        // (Waiting is said before looking: see `wait_key`.)
+        WAITER.store(scheduler::current() + 1, Relaxed);
         if let Some(key) = TERMINAL_KEYS.pop() {
             return key as u8;
         }
@@ -631,7 +672,6 @@ pub fn read_key() -> u8 {
         if scheduler::should_stop() {
             return 0;
         }
-        WAITER.store(scheduler::current() + 1, Relaxed);
         scheduler::block();
     })
 }

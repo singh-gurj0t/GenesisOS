@@ -94,6 +94,9 @@ pub struct Thread {
     fs_base: u64,
     /// It runs a Linux program, whose system calls are Linux's.
     linux: bool,
+    /// Waiting in `block_for`: `wake` ends the wait even if it has a time
+    /// limit (a sleep that something else may cut short: a signal, say).
+    interruptible: bool,
 }
 
 impl Thread {
@@ -218,6 +221,7 @@ impl Scheduler {
         cpu.current.store(next, Relaxed);
         let new = self.thread(next);
         new.state = State::Running;
+        new.interruptible = false;
         new.on_cpu.store(true, Relaxed);
         new.cpu = cpu.index;
         Some(Switch {
@@ -290,6 +294,7 @@ pub fn init() {
         futex: None,
         fs_base: 0,
         linux: false,
+        interruptible: false,
     });
     let idle = add(idle).expect("no slot for the idle thread");
     let shell = add(shell).expect("no slot for the shell thread");
@@ -326,6 +331,7 @@ pub fn add_idle(cpu_index: usize, stack: KernelStack) -> Option<ThreadId> {
         futex: None,
         fs_base: 0,
         linux: false,
+        interruptible: false,
     }))
 }
 
@@ -378,6 +384,7 @@ fn new_thread(
         futex: None,
         fs_base: 0,
         linux,
+        interruptible: false,
     }))
 }
 
@@ -432,10 +439,38 @@ pub fn current_process() -> Option<Arc<Process>> {
     })
 }
 
+/// The program thread `id` runs, if it runs one.
+pub fn process_of(id: ThreadId) -> Option<Arc<Process>> {
+    cpu::without_interrupts(|| SCHEDULER.lock().threads.get(id)?.as_ref()?.process.clone())
+}
+
 pub fn current_info() -> ThreadInfo {
     cpu::without_interrupts(|| {
         let id = smp::current().current.load(Relaxed);
         SCHEDULER.lock().info(id).expect("the current thread is missing")
+    })
+}
+
+/// Gives the running thread a new program to run (a Linux program's `exec`):
+/// `process`, in the address space whose page tables are at `tables`,
+/// named `name`, which it switches to now. Returns the program it ran, for
+/// the caller to let go of (once nothing of it is in use).
+pub fn replace_process(process: Arc<Process>, tables: u64, name: &str) -> Option<Arc<Process>> {
+    cpu::without_interrupts(|| {
+        let old = {
+            let mut scheduler = SCHEDULER.lock();
+            let thread = scheduler.thread(smp::current().current.load(Relaxed));
+            thread.name = name_bytes(name);
+            thread.address_space = tables;
+            thread.linux = process.linux.is_some();
+            thread.process.replace(process)
+        };
+        let here = smp::current();
+        here.linux.store(true, Relaxed);
+        // Said before it's done: see `memory::flush_program`.
+        here.address_space.store(tables, SeqCst);
+        unsafe { cpu::write_cr3(tables) };
+        old
     })
 }
 
@@ -553,10 +588,34 @@ pub fn block() {
     });
 }
 
+/// Like `block`, but gives up at tick `until`, if given: whichever comes
+/// first, `wake` or the time. (Callers check what they wait for again.)
+pub fn block_for(until: Option<u64>) {
+    cpu::without_interrupts(|| {
+        let switch = {
+            let mut scheduler = SCHEDULER.lock();
+            let cpu = smp::current();
+            let thread = scheduler.thread(cpu.current.load(Relaxed));
+            if core::mem::take(&mut thread.wake_pending) || until.is_some_and(|until| until <= interrupts::ticks()) {
+                return;
+            }
+            thread.state = match until {
+                Some(until) => State::Sleeping { until },
+                None => State::Blocked,
+            };
+            thread.interruptible = true;
+            scheduler.pick_next(cpu)
+        };
+        if let Some(switch) = switch {
+            unsafe { perform(switch) };
+        }
+    });
+}
+
 pub fn wake(id: ThreadId) {
     cpu::without_interrupts(|| {
         if let Some(thread) = SCHEDULER.lock().threads[id].as_deref_mut() {
-            if thread.state == State::Blocked {
+            if thread.state == State::Blocked || (thread.interruptible && matches!(thread.state, State::Sleeping { .. })) {
                 thread.state = State::Ready;
                 smp::current().reschedule.store(true, Relaxed);
             } else {
@@ -605,7 +664,7 @@ fn stop_program(process: &Arc<Process>) {
                     thread.state = State::Ready;
                     woke = true;
                 }
-                State::Sleeping { .. } if thread.futex.is_some() => {
+                State::Sleeping { .. } if thread.futex.is_some() || thread.interruptible => {
                     thread.state = State::Ready;
                     woke = true;
                 }
@@ -649,6 +708,11 @@ pub fn should_stop() -> bool {
 
 /// Ends the current thread.
 pub fn exit(code: i64) -> ! {
+    // A Linux program's process ends with its first thread: its parent is
+    // told, and its files are let go of now (a pipe's other end sees it).
+    if is_linux() && !current_info().worker {
+        crate::linux::ending(code);
+    }
     cpu::disable_interrupts();
     let switch = {
         let mut scheduler = SCHEDULER.lock();

@@ -49,8 +49,11 @@ underneath. We wrote all of it ourselves:
   as Latin. ([Text and fonts](docs/text-and-fonts.md))
 - **Linux programs** run as they are: static ones such as BusyBox, and a
   Linux system's own, which use shared libraries (Alpine's with musl,
-  Debian's with glibc), its files unpacked in `/data/linux`. Their system
-  calls are answered by Genesis's own kernel (no Linux code in it).
+  Debian's with glibc), its files unpacked in `/data/linux`. They start
+  other programs and pipe between them, so a Linux shell works in
+  Genesis's terminal, with its line editing, Ctrl+C and full-screen
+  programs (`vi`, `less`, `top`). Their system calls are answered by
+  Genesis's own kernel (no Linux code in it).
   ([Linux programs](docs/using-genesis.md#linux-programs))
 - **Real hardware**: it has run on one real PC so far, an HP Victus 15,
   with Secure Boot on. ([Genesis on a real PC](docs/real-hardware.md))

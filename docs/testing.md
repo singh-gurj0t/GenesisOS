@@ -85,7 +85,10 @@ against test vectors at every boot.
   keep their registers, thread-local storage, memory (`MAP_FIXED`,
   `mprotect`, holes, a 1 GiB reservation, pages given as they're touched,
   `madvise`), files, folders, symbolic links, the Linux folder, time, the
-  terminal and futexes, and ends with `linuxtest: PASS`. For a real one,
+  terminal, futexes, and processes (`fork` with its memory its own, `wait4`,
+  a pipe between two, `execve` of itself, signal handlers and blocking, a
+  child ended by a signal, SIGCHLD, a wait cut short by a signal, process
+  groups, `vfork`, `poll`), and ends with `linuxtest: PASS`. For a real one,
   BusyBox's static x86-64 build (from busybox.net; kept outside the
   repository, in `%LOCALAPPDATA%\genesis-os\linux`) can be served to
   QEMU and fetched onto the test disk (`fetch http://10.0.2.2:8077/busybox
@@ -99,6 +102,11 @@ against test vectors at every boot.
   `/lib/ld-musl-x86_64.so.1 --list /sbin/apk` run; Alpine's `tar` unpacks
   the glibc tar, and `/usr/bin/hello` and
   `/lib64/ld-linux-x86-64.so.2 --list /usr/bin/hello` run.
+- Processes and the terminal: typed into Alpine's `sh` on the test disk
+  (`-Type` steps, Esc and Ctrl+C as `@key esc` and `@key ctrl-c`): pipes,
+  a loop, a `#!` script, `sleep 4 &` and `wait`, `tar czf` then `tar xzf`,
+  `yes | head -3` (SIGPIPE), `ps`, `sleep 30` stopped by Ctrl+C, and
+  screenshots of `vi` (typing a line, `:wq`), `less` and `top`.
 
 ## Headless runs
 

@@ -62,6 +62,7 @@ struct Area {
 }
 
 /// A program's areas of memory (by where each starts), and its break.
+#[derive(Clone)]
 pub struct Areas {
     map: BTreeMap<u64, Area>,
     brk: u64,
@@ -448,5 +449,5 @@ pub fn fill(process: &Process, areas: &Mutex<Areas>, address: u64, write: bool, 
         return false;
     }
     // (The lock stays held, so the area can't go meanwhile.)
-    process.linux_fill(page, flags_for(area.prot))
+    process.linux_fill(page, flags_for(area.prot), write)
 }

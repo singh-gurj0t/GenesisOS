@@ -24,7 +24,9 @@ pub const WRITE: u64 = 1;
 /// Create the file if needed, and write at its end.
 pub const APPEND: u64 = 2;
 
-const MAX_OPEN: usize = 16;
+/// The most files a process may have open (Linux's programs number some
+/// of theirs from 10 up, as a shell does).
+pub const MAX_OPEN: usize = 256;
 /// The most a program's output caught for a pipe may hold.
 const MAX_CAUGHT: usize = 16 * 1024 * 1024;
 
@@ -45,6 +47,9 @@ pub enum OpenFile {
     Folder { path: alloc::string::String, entries: Vec<fs::Listed>, next: usize },
     /// Linux's /dev/null: reads nothing, writes go nowhere.
     Nothing,
+    /// The ends of a Linux program's pipe (see linux/pipes.rs).
+    PipeIn(crate::linux::PipeReader),
+    PipeOut(crate::linux::PipeWriter),
 }
 
 /// An open file, shared with whichever of its program's threads is using
@@ -83,6 +88,7 @@ impl OpenFile {
             OpenFile::Screen | OpenFile::Caught(_) => Err("the screen can't be read"),
             OpenFile::Keyboard => Err("the keyboard is read with is_keyboard and read_key"),
             OpenFile::Closed => Err("that file isn't open"),
+            OpenFile::PipeIn(_) | OpenFile::PipeOut(_) => Err("a pipe is read and written by Linux's calls"),
         }
     }
 
@@ -109,6 +115,7 @@ impl OpenFile {
             }
             OpenFile::Keyboard | OpenFile::Piped { .. } => Err("the keyboard can't be written to"),
             OpenFile::Closed => Err("that file isn't open"),
+            OpenFile::PipeIn(_) | OpenFile::PipeOut(_) => Err("a pipe is read and written by Linux's calls"),
         }
     }
 
@@ -158,14 +165,28 @@ impl OpenFile {
     }
 }
 
-/// An open file, which descriptors may share (Linux's `dup`).
-pub struct Cell(Mutex<OpenFile>);
+/// An open file, which descriptors (and processes, after a Linux program's
+/// `fork`) may share (Linux's `dup`), with how it's used: Linux's file
+/// status flags (O_NONBLOCK, O_APPEND), which belong to it, not to a
+/// descriptor.
+pub struct Cell(Mutex<OpenFile>, core::sync::atomic::AtomicU32);
 
 impl core::ops::Deref for Cell {
     type Target = Mutex<OpenFile>;
 
     fn deref(&self) -> &Mutex<OpenFile> {
         &self.0
+    }
+}
+
+impl Cell {
+    /// Linux's status flags for it.
+    pub fn status(&self) -> u32 {
+        self.1.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn set_status(&self, flags: u32) {
+        self.1.store(flags, core::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -177,17 +198,35 @@ impl Drop for Cell {
     }
 }
 
+/// A process's open files, by descriptor: each with whether it's closed
+/// when a Linux program runs another (`execve`; FD_CLOEXEC).
 pub struct FileTable {
     files: Vec<Option<Shared>>,
+    close_on_exec: Vec<bool>,
 }
 
 fn shared(file: OpenFile) -> Option<Shared> {
-    Some(Arc::new(Cell(Mutex::new(file))))
+    Some(shared_with(file, 0))
+}
+
+/// `file`, to share, with Linux's status `flags`.
+pub fn shared_with(file: OpenFile, flags: u32) -> Shared {
+    Arc::new(Cell(Mutex::new(file), core::sync::atomic::AtomicU32::new(flags)))
 }
 
 impl FileTable {
     pub fn new() -> FileTable {
-        FileTable { files: vec![shared(OpenFile::Keyboard), shared(OpenFile::Screen), shared(OpenFile::Screen)] }
+        FileTable::of(vec![shared(OpenFile::Keyboard), shared(OpenFile::Screen), shared(OpenFile::Screen)])
+    }
+
+    fn of(files: Vec<Option<Shared>>) -> FileTable {
+        let close_on_exec = vec![false; files.len()];
+        FileTable { files, close_on_exec }
+    }
+
+    /// No open files at all.
+    pub fn empty() -> FileTable {
+        FileTable::of(Vec::new())
     }
 
     /// For a program in a pipe: its input `piped` in (else the keyboard),
@@ -196,7 +235,39 @@ impl FileTable {
     pub fn piped(piped: Option<Vec<u8>>, caught: Option<Arc<Mutex<Vec<u8>>>>) -> FileTable {
         let input = piped.map_or(OpenFile::Keyboard, |data| OpenFile::Piped { data, position: 0 });
         let output = caught.map_or(OpenFile::Screen, OpenFile::Caught);
-        FileTable { files: vec![shared(input), shared(output), shared(OpenFile::Screen)] }
+        FileTable::of(vec![shared(input), shared(output), shared(OpenFile::Screen)])
+    }
+
+    /// The same files, shared, for a copy of a Linux program (`fork`).
+    pub fn fork(&self) -> FileTable {
+        FileTable { files: self.files.clone(), close_on_exec: self.close_on_exec.clone() }
+    }
+
+    /// Closes the descriptors marked to close when another program runs.
+    pub fn close_on_exec(&mut self) {
+        for (file, close) in self.files.iter_mut().zip(&mut self.close_on_exec) {
+            if core::mem::take(close) {
+                *file = None;
+            }
+        }
+    }
+
+    /// Whether `descriptor` closes when another program runs.
+    pub fn closes_on_exec(&self, descriptor: u64) -> bool {
+        self.close_on_exec.get(descriptor as usize).copied().unwrap_or(false)
+    }
+
+    pub fn set_close_on_exec(&mut self, descriptor: u64, close: bool) {
+        if let Some(slot) = self.close_on_exec.get_mut(descriptor as usize) {
+            *slot = close;
+        }
+    }
+
+    /// Takes every file out (a Linux program ending lets go of them at
+    /// once, so the other end of a pipe hears).
+    pub fn take_all(&mut self) -> Vec<Shared> {
+        self.close_on_exec.clear();
+        core::mem::take(&mut self.files).into_iter().flatten().collect()
     }
 
     /// Whether descriptor 0 is text piped in, not the keyboard.
@@ -206,16 +277,8 @@ impl FileTable {
 
     /// Adds an opened file and returns its descriptor.
     pub fn add(&mut self, file: OpenFile) -> Result<u64> {
-        let descriptor = match self.files.iter().position(Option::is_none) {
-            Some(free) => free,
-            None if self.files.len() < MAX_OPEN => {
-                self.files.push(None);
-                self.files.len() - 1
-            }
-            None => return Err("too many open files"),
-        };
-        self.files[descriptor] = shared(file);
-        Ok(descriptor as u64)
+        let file = shared(file).expect("a new file");
+        self.add_shared(file, 0)
     }
 
     /// Whether another file can be opened.
@@ -239,6 +302,8 @@ impl FileTable {
             None => return Err("too many open files"),
         };
         self.files[descriptor] = Some(file);
+        self.close_on_exec.resize(self.files.len(), false);
+        self.close_on_exec[descriptor] = false;
         Ok(descriptor as u64)
     }
 
@@ -252,6 +317,8 @@ impl FileTable {
         if self.files.len() <= at {
             self.files.resize(at + 1, None);
         }
+        self.close_on_exec.resize(self.files.len(), false);
+        self.close_on_exec[at] = false;
         Ok(self.files[at].replace(file))
     }
 
@@ -267,10 +334,13 @@ impl FileTable {
 }
 
 impl Drop for FileTable {
-    /// Saves whatever a process left open when it ended.
+    /// Saves whatever a process left open when it ended (what another
+    /// process shares stays open for it).
     fn drop(&mut self) {
         for file in self.files.iter().flatten() {
-            if let Err(problem) = file.lock().close() {
+            if Arc::strong_count(file) == 1
+                && let Err(problem) = file.lock().close()
+            {
                 crate::console::warn(format_args!("Couldn't save a file a program left open: {problem}"));
             }
         }

@@ -244,16 +244,28 @@ fn linux_page_given(frame: &InterruptFrame) -> bool {
     // program's with interrupts on (another of its threads, interrupted,
     // may hold them). Off again before going back, for `swapgs`.
     cpu::enable_interrupts();
+    // (Or a page it shares with a copy of itself, written to: see
+    // `Process::linux_fill`.)
     let given = crate::linux::fill_on_fault(address, frame.error_code);
     cpu::disable_interrupts();
     given
 }
 
-/// A program that was ended ("End task") stops when an interrupt catches it
-/// running in user mode, where it holds no kernel locks.
+/// A program that was ended ("End task"), or a Linux program sent a signal
+/// that ends it (Ctrl+C, say, while it's busy and makes no system calls),
+/// stops when an interrupt catches it running in user mode, where it holds
+/// no kernel locks (so it may end with interrupts on).
 fn stop_if_ended(frame: &InterruptFrame) {
-    if frame.cs & 3 == 3 && scheduler::should_stop() {
+    if frame.cs & 3 != 3 {
+        return;
+    }
+    if scheduler::should_stop() {
+        cpu::enable_interrupts();
         scheduler::exit(-9);
+    }
+    if scheduler::is_linux() && crate::linux::fatal_signal_pending() {
+        cpu::enable_interrupts();
+        crate::linux::die_of_signal();
     }
 }
 
@@ -291,6 +303,11 @@ fn program_crashed(frame: &InterruptFrame, name: &str) -> ! {
     let program = scheduler::current_info();
     let (program, rip) = (program.name(), frame.rip);
     let message = "The rest of the system is fine.";
+    // A Linux program's parent hears it ended by the signal Linux would
+    // send for this (SIGSEGV and so on).
+    if scheduler::is_linux() {
+        crate::linux::crashed(frame.vector);
+    }
     if frame.vector == PAGE_FAULT {
         console::notice(
             console::RED,
