@@ -17,6 +17,7 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU8, Ordering::SeqCst};
 
 use crate::sync::Mutex;
 use crate::{cpu, laptop, pci, scheduler};
@@ -154,6 +155,54 @@ pub fn measure(seconds: u64) -> Vec<String> {
     lines
 }
 
+/// The discrete graphics chip, if the PC has one: a display controller
+/// that isn't Intel's (NVIDIA's RTX 3050 on the Victus), which Genesis
+/// never uses.
+pub fn discrete_graphics() -> Option<pci::Device> {
+    pci::devices().into_iter().find(|d| d.class == 0x03 && d.vendor != 0x8086 && d.function == 0)
+}
+
+/// Turning the discrete graphics off or on: asked here (`power gpu off`,
+/// Settings), done by the laptop thread, which holds the firmware's AML.
+/// 0 nothing asked, 1 off, 2 on.
+static GPU_ASKED: AtomicU8 = AtomicU8::new(0);
+/// How the last turning off or on went.
+static GPU_DONE: Mutex<Option<String>> = Mutex::new(None);
+
+/// Asks for the discrete graphics off (or on), and waits up to 20 seconds
+/// for how it went.
+pub fn switch_discrete_graphics(on: bool) -> String {
+    *GPU_DONE.lock() = None;
+    GPU_ASKED.store(if on { 2 } else { 1 }, SeqCst);
+    for _ in 0..200 {
+        scheduler::sleep(100);
+        if let Some(done) = GPU_DONE.lock().clone() {
+            return done;
+        }
+    }
+    String::from("The laptop thread didn't do it within 20 seconds (it does it only where the firmware's tables could be read).")
+}
+
+/// For the laptop thread: whether the discrete graphics were asked off
+/// (`Some(false)`) or on.
+pub fn discrete_graphics_asked() -> Option<bool> {
+    match GPU_ASKED.swap(0, SeqCst) {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
+/// For the laptop thread: how turning them off or on went.
+pub fn discrete_graphics_done(how: String) {
+    *GPU_DONE.lock() = Some(how);
+}
+
+/// How turning the discrete graphics off or on last went, for the report.
+pub fn discrete_graphics_state() -> Option<String> {
+    GPU_DONE.lock().clone()
+}
+
 /// The counters when the hardware report was last written.
 static LAST: Mutex<Option<Sample>> = Mutex::new(None);
 
@@ -163,6 +212,9 @@ static LAST: Mutex<Option<Sample>> = Mutex::new(None);
 pub fn report() -> Vec<String> {
     let now = sample();
     let mut lines = alloc::vec![battery_line()];
+    if let Some(how) = discrete_graphics_state() {
+        lines.push(format!("The discrete graphics: {how}"));
+    }
     let last = LAST.lock().replace(now);
     let five_seconds = cpu::cycle_counter_mhz() * 5_000_000;
     if let Some(last) = last.filter(|l| now.cycles.saturating_sub(l.cycles) >= five_seconds) {

@@ -49,6 +49,7 @@ const VOLUME: u32 = 70;
 const STARTUP_SOUND: u32 = 80;
 const TEST_SOUND: u32 = 81;
 const LID_SLEEP: u32 = 90;
+const DISCRETE_OFF: u32 = 91;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Section {
@@ -519,17 +520,33 @@ impl Settings {
         let how = format!("This PC sleeps by {}.", value(&info, "sleep"));
         self.ui.label(page.x, y + 24, &how, p.text_secondary);
         y += 64;
-        if value(&info, "lid") != "yes" {
+        if value(&info, "lid") == "yes" {
+            let mut sleeps = self.value("lid") == "sleep";
+            if self.ui.checkbox(LID_SLEEP, Rect::new(page.x, y, 460, 28), "Sleep when the lid closes", &mut sleeps) {
+                self.set("lid", if sleeps { "sleep" } else { "nothing" });
+            }
+            y += 40;
+            self.ui.label(page.x, y, "New, and not yet tried on a real laptop. Opening the lid wakes it, to the lock screen.", p.text_tertiary);
+            self.ui.label(page.x, y + 22, "The terminal's 'standby 10' tries it for ten seconds; 'battery' says how it went.", p.text_tertiary);
+            y += 64;
+        } else {
             self.ui.label(page.x, y, "It has no lid the firmware tells Genesis about.", p.text_secondary);
+            y += 40;
+        }
+        if value(&info, "dgpu") != "yes" {
             return;
         }
-        let mut sleeps = self.value("lid") == "sleep";
-        if self.ui.checkbox(LID_SLEEP, Rect::new(page.x, y, 460, 28), "Sleep when the lid closes", &mut sleeps) {
-            self.set("lid", if sleeps { "sleep" } else { "nothing" });
+        y += 8;
+        self.heading(page.x, y, "Graphics", p);
+        self.ui.label(page.x, y + 24, "This PC has a second graphics chip (NVIDIA's, on HP's Victus) that Genesis doesn't use.", p.text_secondary);
+        y += 64;
+        let mut off = self.value("dgpu") == "off";
+        if self.ui.checkbox(DISCRETE_OFF, Rect::new(page.x, y, 460, 28), "Turn the second graphics chip off", &mut off) {
+            self.set("dgpu", if off { "off" } else { "on" });
         }
         y += 40;
-        self.ui.label(page.x, y, "New, and not yet tried on a real laptop. Opening the lid wakes it, to the lock screen.", p.text_tertiary);
-        self.ui.label(page.x, y + 22, "The terminal's 'standby 10' tries it for ten seconds; 'battery' says how it went.", p.text_tertiary);
+        self.ui.label(page.x, y, "Saves battery (Windows shows it using about 12 W). A screen on its HDMI port then stays dark,", p.text_tertiary);
+        self.ui.label(page.x, y + 22, "as it does in Genesis anyway. New, and not yet tried: 'power gpu off' tries it once.", p.text_tertiary);
     }
 
     fn draw_about(&mut self, page: Rect, p: Palette) {

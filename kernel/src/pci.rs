@@ -191,6 +191,44 @@ impl Device {
         Some(self.read(self.capability(CAPABILITY_POWER)? + 4) & 3)
     }
 
+    /// Puts the device into D3hot (asleep, still powered) through its power
+    /// management registers, as Linux's `pci_set_low_power_state` does, and
+    /// waits the 10 ms the spec gives it. `Err` if it has no such registers
+    /// or doesn't say it's in D3 after 100 ms.
+    pub fn to_d3hot(&self) -> Result<(), &'static str> {
+        let at = self.capability(CAPABILITY_POWER).ok_or("it has no power management registers")?;
+        let control = self.read(at + 4);
+        // Leave the "PME status" bit alone: writing it clears it.
+        self.write(at + 4, (control & !0x8003) | 3);
+        for _ in 0..10 {
+            crate::scheduler::sleep(10);
+            if self.read(at + 4) & 3 == 3 {
+                return Ok(());
+            }
+        }
+        Err("it didn't say it was in D3 within 100 ms")
+    }
+
+    /// Its configuration header after the IDs (command, addresses, bus
+    /// numbers, windows), to put back after it lost power.
+    pub fn save_header(&self) -> [u32; 15] {
+        core::array::from_fn(|i| self.read(4 + 4 * i as u8))
+    }
+
+    /// Puts back a header `save_header` kept: everything else first, the
+    /// command (which turns decoding on) last. `false` if the device doesn't
+    /// answer (still off).
+    pub fn restore_header(&self, header: &[u32; 15]) -> bool {
+        if self.read(0) & 0xFFFF == 0xFFFF {
+            return false;
+        }
+        for (i, &value) in header.iter().enumerate().skip(1) {
+            self.write(4 + 4 * i as u8, value);
+        }
+        self.write(COMMAND, header[0] & 0xFFFF);
+        true
+    }
+
     /// Its PCI Express link, if it has one (not a device built into the
     /// chipset): the link's power states it supports and has turned on
     /// (ASPM: bit 0 L0s, bit 1 L1), and whether the link is up.

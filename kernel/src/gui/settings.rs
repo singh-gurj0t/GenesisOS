@@ -53,6 +53,9 @@ pub struct Settings {
     /// Closing the lid puts the laptop to sleep (off until it's been tried
     /// on real laptops: see `sleep`).
     pub lid_sleep: bool,
+    /// The discrete graphics chip (which Genesis never uses) is turned off
+    /// (see `laptop`): off until it's been tried on real laptops.
+    pub discrete_off: bool,
 }
 
 impl Settings {
@@ -68,6 +71,7 @@ impl Settings {
         wifi: true,
         bluetooth: false,
         lid_sleep: false,
+        discrete_off: false,
     };
 
     /// Applies the "name=value" lines in `text`; anything it doesn't
@@ -109,6 +113,8 @@ impl Settings {
                 ("bluetooth", "off") => self.bluetooth = false,
                 ("lid", "sleep") => self.lid_sleep = true,
                 ("lid", "nothing") => self.lid_sleep = false,
+                ("dgpu", "off") => self.discrete_off = true,
+                ("dgpu", "on") => self.discrete_off = false,
                 _ => {}
             }
         }
@@ -144,8 +150,9 @@ impl Settings {
         let wifi = if self.wifi { "on" } else { "off" };
         let bluetooth = if self.bluetooth { "on" } else { "off" };
         let lid = if self.lid_sleep { "sleep" } else { "nothing" };
+        let dgpu = if self.discrete_off { "off" } else { "on" };
         format!(
-            "appearance={appearance}\naccent={accent}\nwallpaper={wallpaper}\npointer={pointer}\nclock={clock}\nvolume={}\nsounds={sounds}\npings={pings}\nwifi={wifi}\nbluetooth={bluetooth}\nlid={lid}\n",
+            "appearance={appearance}\naccent={accent}\nwallpaper={wallpaper}\npointer={pointer}\nclock={clock}\nvolume={}\nsounds={sounds}\npings={pings}\nwifi={wifi}\nbluetooth={bluetooth}\nlid={lid}\ndgpu={dgpu}\n",
             self.volume
         )
     }

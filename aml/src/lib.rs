@@ -196,6 +196,21 @@ impl Interpreter {
         }
     }
 
+    /// What `path` is ("method", "power resource", "device", ...), if it's
+    /// anything.
+    pub fn kind(&self, path: &str) -> Option<&'static str> {
+        Some(match self.objects.get(&normalize(path))? {
+            Object::Method(_) | Object::Osi => "method",
+            Object::PowerResource => "power resource",
+            Object::Device => "device",
+            Object::Integer(_) | Object::String(_) | Object::Buffer(_) | Object::Package(_) | Object::Name(_) => "value",
+            Object::Region(_) => "region",
+            Object::Field(_) | Object::BufferField { .. } => "field",
+            Object::Mutex | Object::Event => "lock",
+            _ => "other",
+        })
+    }
+
     /// Whether `path` is a device.
     pub fn is_device(&self, path: &str) -> bool {
         matches!(self.objects.get(&normalize(path)), Some(Object::Device))

@@ -243,7 +243,25 @@ struct Laptop {
     /// button was pressed (while asleep: it wakes).
     lid_changed: bool,
     power_pressed: bool,
+    /// The discrete graphics, once turned off: the headers of its root port
+    /// and its functions, to put back when it's turned on.
+    discrete_off: Option<DiscreteOff>,
 }
+
+/// What turning the discrete graphics off kept, to turn them on again.
+struct DiscreteOff {
+    port: pci::Device,
+    port_header: [u32; 15],
+    functions: Vec<(pci::Device, [u32; 15])>,
+    resources: Vec<String>,
+    port_node: Option<String>,
+    gpu_node: Option<String>,
+}
+
+/// How long after starting Settings' "turn the discrete graphics off" is
+/// first acted on (so a laptop where it goes wrong has started and
+/// written its report first).
+const DISCRETE_AFTER: u64 = 30_000 / POLL_MS;
 
 /// How often the embedded controller is asked for events while asleep.
 const ASLEEP_POLL_MS: u64 = 200;
@@ -422,6 +440,127 @@ impl Laptop {
         made
     }
 
+    /// The ACPI device for PCI function `slot`.`function` under `parent`
+    /// (whose `_ADR` says so), if the tables describe it.
+    fn node_for(&mut self, parent: &str, slot: u8, function: u8) -> Option<String> {
+        let wanted = (slot as u64) << 16 | function as u64;
+        let children: Vec<String> = self.aml.children(parent).into_iter().filter(|c| self.aml.is_device(c)).collect();
+        children.into_iter().find(|child| self.integer(&format!("{child}._ADR")) == Some(wanted))
+    }
+
+    /// Runs `method` on `node` if it's there, saying how in `steps`.
+    fn run_if_there(&mut self, node: &Option<String>, method: &str, steps: &mut Vec<String>) {
+        let Some(node) = node else { return };
+        let path = format!("{node}.{method}");
+        if !self.aml.exists(&path) {
+            return;
+        }
+        let at = interrupts::ticks();
+        match self.evaluate(&path, &[]) {
+            Ok(_) => steps.push(format!("{path} ({} ms)", interrupts::ticks() - at)),
+            Err(e) => steps.push(format!("{path} failed: {e}")),
+        }
+        self.machine.notified.clear();
+    }
+
+    /// Turns the discrete graphics off (`on` false) or back on, as Linux
+    /// puts an unused PCI Express device into D3cold: its functions into
+    /// D3hot (the audio one first) and its own `_PS3`, then its root port
+    /// into D3hot and the port's `_PS3`, then the power resources the
+    /// port's `_PR3` lists switched off (`_OFF`). On, the reverse, putting
+    /// back the headers kept. Never when the screen is on it. Says how.
+    fn discrete_graphics(&mut self, on: bool) -> String {
+        let Some(gpu) = crate::energy::discrete_graphics() else { return String::from("there's no discrete graphics chip") };
+        if on {
+            let Some(off) = self.discrete_off.take() else { return String::from("it wasn't turned off by Genesis") };
+            let mut steps = Vec::new();
+            for resource in &off.resources {
+                let resource = Some(resource.clone());
+                self.run_if_there(&resource, "_ON", &mut steps);
+            }
+            self.run_if_there(&off.port_node, "_PS0", &mut steps);
+            off.port.power_on();
+            off.port.restore_header(&off.port_header);
+            // The link comes up within a second (Linux waits up to one).
+            let mut up = false;
+            for _ in 0..20 {
+                scheduler::sleep(50);
+                if gpu.read(0) & 0xFFFF != 0xFFFF {
+                    up = true;
+                    break;
+                }
+            }
+            if !up {
+                return format!("turning it on: it didn't answer within a second ({})", steps.join(", "));
+            }
+            self.run_if_there(&off.gpu_node, "_PS0", &mut steps);
+            for (function, header) in &off.functions {
+                function.power_on();
+                function.restore_header(header);
+            }
+            return format!("on again ({}).", steps.join(", "));
+        }
+        if self.discrete_off.is_some() {
+            return String::from("it's off already");
+        }
+        // Never the chip the screen is on.
+        let bars = gpu.memory_bars();
+        if let Some((screen, ..)) = console::screen_memory()
+            && bars.iter().any(|&bar| bar != 0 && screen >= bar && screen < bar + 0x1000_0000)
+        {
+            return String::from("not turned off: the screen is on it");
+        }
+        let all = pci::devices();
+        let Some(port) = all.iter().find(|d| d.class == 0x06 && d.subclass == 0x04 && ((d.read(0x18) >> 8) & 0xFF) as u8 == gpu.bus).copied() else {
+            return String::from("not turned off: its root port wasn't found");
+        };
+        let port_node = self.node_for("\\_SB_.PC00", port.slot, port.function);
+        let gpu_node = port_node.clone().and_then(|node| self.node_for(&node, gpu.slot, 0));
+        let resources: Vec<String> = match port_node.as_ref().map(|node| self.evaluate(&format!("{node}._PR3"), &[])) {
+            Some(Ok(Value::Package(items))) => items.iter().filter_map(|item| match item {
+                Value::Path(path) => Some(path.clone()),
+                _ => None,
+            }).collect(),
+            _ => Vec::new(),
+        };
+        let functions: Vec<(pci::Device, [u32; 15])> = all.iter().filter(|d| d.bus == gpu.bus && d.slot == gpu.slot).map(|d| (*d, d.save_header())).collect();
+        let port_header = port.save_header();
+        let mut steps = Vec::new();
+        // The chip's functions, the audio one (and any other) before the
+        // graphics (function 0).
+        for (function, _) in functions.iter().rev() {
+            match function.to_d3hot() {
+                Ok(()) => steps.push(format!("{:02x}:{:02x}.{} D3hot", function.bus, function.slot, function.function)),
+                Err(why) => steps.push(format!("{:02x}:{:02x}.{}: {why}", function.bus, function.slot, function.function)),
+            }
+        }
+        self.run_if_there(&gpu_node, "_PS3", &mut steps);
+        // (Kept from here on, so `power gpu on` undoes whatever was done.)
+        self.discrete_off = Some(DiscreteOff { port, port_header, functions, resources: resources.clone(), port_node: port_node.clone(), gpu_node });
+        match port.to_d3hot() {
+            Ok(()) => steps.push(String::from("its root port D3hot")),
+            Err(why) => {
+                steps.push(format!("its root port: {why}"));
+                return format!("left in D3hot, not powered off ({})", steps.join(", "));
+            }
+        }
+        self.run_if_there(&port_node, "_PS3", &mut steps);
+        for resource in &resources {
+            let node = Some(resource.clone());
+            self.run_if_there(&node, "_OFF", &mut steps);
+        }
+        let powered: Vec<String> = resources.iter().filter(|r| self.integer(&format!("{r}._STA")) != Some(0)).cloned().collect();
+        let answers = gpu.read(0) & 0xFFFF != 0xFFFF;
+        let how = if resources.is_empty() {
+            "in D3hot (the tables give its port no power resource to switch off)"
+        } else if !powered.is_empty() || answers {
+            "in D3hot; the firmware's power resource didn't switch it off"
+        } else {
+            "powered off (D3cold)"
+        };
+        format!("{how} ({}).", steps.join(", "))
+    }
+
     /// Sleeps until the lid opens, the power button is pressed, or
     /// `seconds` pass (see `sleep`), then wakes everything. `why` is what
     /// started it.
@@ -570,6 +709,7 @@ fn run(_: usize) {
         lps0: None,
         lid_changed: false,
         power_pressed: false,
+        discrete_off: None,
     };
 
     // The embedded controller: its ports (from _CRS), then _REG says the
@@ -642,6 +782,7 @@ fn run(_: usize) {
     note(format!("Ready, {} ms after starting", interrupts::ticks() - started));
 
     let mut round = 0u64;
+    let mut discrete_setting: Option<bool> = None;
     loop {
         scheduler::sleep_in_step(POLL_MS);
         round += 1;
@@ -661,6 +802,27 @@ fn run(_: usize) {
         }
         if let Some(seconds) = sleep::take_request() {
             laptop.sleep("standby", seconds);
+        }
+        // The discrete graphics: off or on when asked (`power gpu`), and
+        // when Settings says so (from 30 s after starting, then as it
+        // changes).
+        let asked = crate::energy::discrete_graphics_asked();
+        let setting = crate::gui::settings::current().discrete_off;
+        let changed = round >= DISCRETE_AFTER && discrete_setting != Some(setting);
+        if changed {
+            discrete_setting = Some(setting);
+        }
+        let wanted = asked.or((changed && (setting || laptop.discrete_off.is_some())).then_some(!setting));
+        if let Some(on) = wanted
+            && crate::energy::discrete_graphics().is_some()
+        {
+            note(format!("Turning the discrete graphics {}...", if on { "on" } else { "off" }));
+            let _ = crate::report::save();
+            let how = laptop.discrete_graphics(on);
+            note(format!("The discrete graphics: {how}"));
+            crate::energy::discrete_graphics_done(how);
+        } else if asked.is_some() {
+            crate::energy::discrete_graphics_done(String::from("there's no discrete graphics chip"));
         }
         if round % BATTERY_EVERY == 0 {
             laptop.read_battery();

@@ -357,7 +357,11 @@ everywhere, apps included:
   [Security](security.md#encrypted-files)).
 - Sound: the volume and the startup chime.
 - Pointer and clock: how fast the pointer moves, and 24- or 12-hour time.
-- Power: how the PC sleeps, and **Sleep when the lid closes** (laptops).
+- Power: how the PC sleeps, **Sleep when the lid closes** (laptops), and
+  **Turn the second graphics chip off** on PCs with one Genesis doesn't use
+  (NVIDIA's, on the Victus): it saves battery, and a screen on that chip's
+  HDMI port stays dark, as it does in Genesis anyway. `power gpu off` tries
+  it once (`power gpu on` turns it back on).
 - About this PC: the processor, memory, screen, network and sound card.
 
 Settings are saved in `/data/genesis/settings.txt` and come back at the

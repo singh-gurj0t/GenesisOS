@@ -638,7 +638,7 @@ fn process_call(process: &Arc<Process>, number: u64, [a1, a2, a3, a4, a5]: [u64;
             let ram = memory::stats();
             let screen = console::screen_surface();
             let info = format!(
-                "version={}\ncores={}\nmemory={}\nmemory_used={}\nscreen={}x{}\nuptime={}\nsound={}\nnetwork={}\nlid={}\nsleep={}\n",
+                "version={}\ncores={}\nmemory={}\nmemory_used={}\nscreen={}x{}\nuptime={}\nsound={}\nnetwork={}\nlid={}\nsleep={}\ndgpu={}\n",
                 crate::OS_VERSION.trim_start_matches('v'),
                 scheduler::cores().iter().flatten().count(),
                 ram.total / (1024 * 1024),
@@ -654,6 +654,7 @@ fn process_call(process: &Arc<Process>, number: u64, [a1, a2, a3, a4, a5]: [u64;
                 },
                 if crate::sleep::has_lid() { "yes" } else { "no" },
                 crate::sleep::how(),
+                if crate::energy::discrete_graphics().is_some() { "yes" } else { "no" },
             );
             copy_out(info.as_bytes(), a1, a2, false)
         }

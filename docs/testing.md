@@ -146,6 +146,15 @@ against test vectors at every boot.
   `\_SB.PEPD` with Intel's functions 0 to 6 and none of Microsoft's. (Each
   of Windows' copies is under HKEY_LOCAL_MACHINE\HARDWARE\ACPI, its bytes
   in the value 00000000.)
+- `cargo run -p genesis-aml --example dgpu -- dsdt.aml ssdt*.aml` lists the
+  PCI Express root ports with power resources (`_PR0`, `_PR3`) and what's
+  under them, and `--trace=\_SB.PC00.PEG1._PS3` runs one of their methods
+  on a pretend machine and shows every access it makes (`--read=` gives a
+  read its value). On the Victus the NVIDIA chip is under `\_SB.PC00.PEG1`
+  (00:01.0), whose power resource `PXP_` is in its `_PR0` and `_PR3`; its
+  `_PS3` asks the link into L2/L3 Ready through the port's configuration
+  space, and `PXP_`'s `_OFF` depends on the firmware's own variables, which
+  only the laptop has.
 - `cargo run -p genesis-tls --example get -- xkcd.com` tries the TLS client
   against a real server.
 - `cargo run -p genesis-js --release --example test262`, driven by

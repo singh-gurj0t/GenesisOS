@@ -61,7 +61,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("bluetooth", "Say what Bluetooth is doing; 'start' turns it on (Intel's controllers, on USB), 'find' lists the devices around, 'pair NAME' pairs with one, 'forget NAME' forgets it, 'off' turns it off; 'simulate' tries it with a simulated controller ('type TEXT' types on its keyboard, 'move X Y' moves its mouse)"),
     ("gpu", "Say what Intel graphics this PC has, reading its registers; 'gpu blit' tries its blitter (an engine) on a test picture, 'gpu render' its render engine too, 'gpu flip' shows pictures by it for a moment, 'gpu screen on' the desktop, for 15 seconds unless 'gpu screen keep' follows; 'gpu node on' shows Linux programs a simulated one, 'gpu calls' what they asked it"),
     ("battery", "Show the battery and charger, and what the firmware's AML did (Fn keys, the power button, the lid, sleeping)"),
-    ("power", "Show where the power goes: the battery's drain, the processor's watts and idle states, and which devices are awake; 'power 60' measures over a minute"),
+    ("power", "Show where the power goes: the battery's drain, the processor's watts and idle states, and which devices are awake; 'power 60' measures over a minute; 'power gpu off' turns the discrete graphics off ('on' again)"),
     ("standby", "Say how this PC sleeps; 'standby 10' sleeps now for 10 seconds, 'standby now' until the lid opens or the power button's pressed"),
     ("report", "Save the hardware report to the GENESIS drive"),
     ("net", "Show the network connection"),
@@ -427,6 +427,11 @@ fn execute(line: &str, cwd: &mut String) {
             ),
             Err(why) => error(format_args!("Couldn't save the hardware report: {why}.")),
         },
+        "power" if matches!(rest.trim(), "gpu off" | "gpu on") => {
+            let on = rest.trim() == "gpu on";
+            println!("Turning the discrete graphics {}...", if on { "on" } else { "off" });
+            println!("  {}", crate::energy::switch_discrete_graphics(on));
+        }
         "power" => {
             let rest = rest.trim();
             let seconds = if rest.is_empty() { Some(2) } else { rest.parse::<u64>().ok().filter(|s| (1..=600).contains(s)) };
