@@ -30,7 +30,7 @@ use core::ptr::NonNull;
 use core::time::Duration;
 
 use common::boot_info::{
-    BootInfo, FileCheck, Framebuffer, MAX_MEMORY_REGIONS, MAX_MODULES, MODULE_NAME_LEN, MemoryKind, MemoryRegion, PixelOrder,
+    BOOT_INFO_MAGIC, BootInfo, FileCheck, Framebuffer, MAX_MEMORY_REGIONS, MAX_MODULES, MODULE_NAME_LEN, MemoryKind, MemoryRegion, PixelOrder,
 };
 use common::elf::{Elf, PF_EXECUTE, PF_WRITE};
 use common::layout::{BOOT_STACK_SIZE, DIRECT_MAP, KERNEL_STACKS, PAGE_SIZE};
@@ -104,6 +104,7 @@ fn boot() -> BootResult<Infallible> {
     // Zero-filled, which is a valid (empty) BootInfo.
     let boot_info = allocate_pages(size_of::<BootInfo>() as u64).ok_or(OUT_OF_MEMORY)?;
     let boot_info = unsafe { &mut *(boot_info as *mut BootInfo) };
+    boot_info.magic = BOOT_INFO_MAGIC;
     boot_info.framebuffer = framebuffer;
     boot_info.rsdp = find_rsdp();
     load_programs(&mut root, boot_info, manifest.as_ref(), secure_boot, &mut matched);
