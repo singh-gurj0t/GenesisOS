@@ -145,6 +145,65 @@ pub trait App: Send {
     /// Files were moved or copied by dragging: look again. `note` says
     /// what happened, for the window they were dropped on.
     fn files_changed(&mut self, _note: Option<&str>) {}
+
+    /// Whether the app draws its own title bar and edges (a Linux program
+    /// that didn't ask Genesis to, as Wine's windows): the desktop then
+    /// draws none, only the shadow and the rounded corners.
+    fn frameless(&self) -> bool {
+        false
+    }
+
+    /// The biggest the window may be resized to (0 for no limit).
+    fn max_size(&self) -> (usize, usize) {
+        (0, 0)
+    }
+
+    /// Where the desktop has the window now; `resized` follows.
+    fn placed(&mut self, _placed: Placed) {}
+
+    /// The window came back out of the dock.
+    fn restored(&mut self) {}
+
+    /// What the app has asked of its window since it was last asked (a
+    /// program with a title bar of its own: to be dragged, maximized...).
+    fn requests(&mut self) -> Vec<Request> {
+        Vec::new()
+    }
+}
+
+/// A window's edges, as bits (Wayland's numbers, from xdg-shell).
+pub mod edge {
+    pub const TOP: u32 = 1;
+    pub const BOTTOM: u32 = 2;
+    pub const LEFT: u32 = 4;
+    pub const RIGHT: u32 = 8;
+}
+
+/// Where the desktop has a window: filling the screen, or snapped against
+/// some of its edges (`edge`'s bits).
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub struct Placed {
+    pub maximized: bool,
+    pub tiled: u32,
+}
+
+/// What a program that draws its own title bar asks of its window.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Request {
+    /// To follow the mouse until its button comes up (the title bar was
+    /// pressed).
+    Move,
+    /// To be resized by the mouse, by these edges (`edge`'s bits).
+    Resize(u32),
+    /// To fill the screen, or to stop.
+    Maximize(bool),
+    /// To go into the dock.
+    Minimize,
+    /// The desktop's menu for the window, at (x, y) in its picture.
+    Menu(i32, i32),
+    /// It drew itself this big, knowing the size it was last given: the
+    /// window becomes that size.
+    Size(usize, usize),
 }
 
 /// The mouse's other buttons.

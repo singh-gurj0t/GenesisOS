@@ -212,6 +212,12 @@ island says when it's saved.
   turns red under the pointer). The title and the app's icon are at the
   left. Double-clicking a title bar maximizes or restores the window.
   **Alt+F4** closes the window in front.
+- Some programs draw their own title bar (Windows programs, through
+  Wine): their windows have no title bar of Genesis's, only its shadow
+  and rounded corners. Their own title bar moves the window when you drag
+  it, and its buttons minimize, maximize, restore and close it; their
+  edges resize it. Snapping and the Windows key shortcuts work on them as
+  on any window.
 - If an app stops responding, click its close button again after a few
   seconds and Genesis ends it.
 
@@ -641,7 +647,8 @@ them, take each key as it's pressed, and draw anywhere on the screen.
   `drive_c`), which takes a few minutes, and offers to download Wine Mono
   for .NET programs (Cancel is fine; `export
   WINEDLLOVERRIDES="mscoree,mshtml="` first and it doesn't ask). Their
-  windows have Windows' own title bar inside Genesis's, for now;
+  windows have Windows' own title bar, and no title bar of Genesis's:
+  drag it to move the window, and use its buttons;
 - full-screen programs: `vi file.txt` (`i` to type, Esc, then `:wq` to save
   and leave), `less file.txt` (Space for the next page, `q` to leave),
   `top` (`q` to leave).

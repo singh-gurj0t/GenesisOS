@@ -194,6 +194,21 @@ against test vectors at every boot.
   `WINEDEBUG`, Wine's log says when each process loaded what: how the
   stalls were told from slowness (a full `trace` of Wine slows it to a
   crawl, the serial port taking every line).
+- Windows' own title bars (part 84), with `-Memory 2G`: after `wine
+  notepad &` (about three minutes the first time in QEMU), a screenshot
+  shows one title bar, Windows'. Its caption pressed (`@down`), dragged
+  (`@move 200 100`) and let go (`@up`) moves the window; its maximize
+  button fills the work area and its restore button puts it back; its
+  bottom-right corner dragged (`@move -200 -150`) resizes it; its X
+  closes it, and so does Alt+F4. `waylandtest`, which makes no
+  decoration object, has no title bar of Genesis's (a screenshot),
+  checks that `set_maximized` and `unset_maximized` are answered with
+  the work area's size and its own, and closes on Alt+F4;
+  `waylandtest keys` (xdg-decoration),
+  `foot` (the same) and `galculator` (KDE's server-decoration) keep
+  Genesis's title bars. On a busy host Wine can give up waiting for its
+  explorer ("The explorer process failed to start"): `wineserver -p`
+  and a `wine cmd /c echo` first let it start.
 - What a Linux program asks Genesis for: `trace NAME` in Genesis's shell
   sends its system calls (with how long each took) to the serial port as
   it makes them, `trace NAME 20` those taking 20 ms or more; `trace off`

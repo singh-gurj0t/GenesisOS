@@ -24,9 +24,11 @@
 //! wl_compositor, wl_surface, wl_region, wl_shm (ARGB8888 and XRGB8888;
 //! alpha is ignored), wl_shm_pool, wl_buffer, wl_output, wl_seat,
 //! wl_keyboard, wl_pointer, xdg-shell's xdg_wm_base, xdg_surface,
-//! xdg_toplevel (a title, a name, a smallest size, and the user resizing
-//! and closing it) and xdg_positioner, and xdg-decoration and KDE's older
-//! server-decoration, which GTK 3 knows (Genesis draws the title bar),
+//! xdg_toplevel (a title, a name, smallest and biggest sizes, the user
+//! resizing and closing it, and the program moving, resizing, maximizing
+//! and minimizing it) and xdg_positioner, and xdg-decoration and KDE's
+//! older server-decoration, which GTK 3 knows (Genesis draws the title
+//! bar; a program that asks for neither draws its own, as Wine does),
 //! wl_subcompositor (a surface's subsurfaces are drawn onto
 //! its window, blended by their alpha), and wl_data_device_manager's
 //! clipboard: Genesis's own, text, which a program copying fills (read
@@ -51,9 +53,9 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use spin::Mutex;
 
-use self::window::{Happened, WaylandWindow, Window};
+use self::window::{Happened, WaylandWindow, Window, state};
 use self::wire::{Args, Bad, Event};
-use super::apps::NewWindow;
+use super::apps::{NewWindow, Request};
 use super::icons::Icon;
 use crate::files::{OpenFile, Shared};
 use crate::linux::unix::{self, UnixSocket};
@@ -96,8 +98,6 @@ const INVALID_METHOD: u32 = 1;
 const ARGB8888: u32 = 0;
 const XRGB8888: u32 = 1;
 
-/// xdg_toplevel's state "activated" (shown as in front).
-const ACTIVATED: u32 = 4;
 /// The left button (Linux's BTN_LEFT).
 pub const BUTTON_LEFT: u32 = 0x110;
 /// How far a notch of the wheel scrolls, in a surface's pixels.
@@ -281,6 +281,9 @@ struct Surface {
     parent: Option<u32>,
     position: (i32, i32),
     children: Vec<u32>,
+    /// Genesis draws its window's title bar: its program made a decoration
+    /// object for it (xdg-decoration's, or KDE's).
+    decorated: bool,
     /// Its viewport, if it has one: what that asks for, and what it's
     /// asked since the last commit. The last buffer's picture as it came,
     /// if the viewport changed it (so a new crop needn't wait for a new
@@ -306,6 +309,7 @@ impl Surface {
             parent: None,
             position: (0, 0),
             children: Vec::new(),
+            decorated: false,
             viewport: None,
             crop: Crop::default(),
             pending_crop: None,
@@ -341,7 +345,9 @@ enum Object {
     Region,
     WmBase,
     XdgSurface(XdgSurface),
-    Toplevel { surface: u32, xdg_surface: u32, title: String, name: String },
+    /// A toplevel, and what it asked for before its window was on screen
+    /// (its smallest and biggest sizes, and to be maximized).
+    Toplevel { surface: u32, xdg_surface: u32, title: String, name: String, min_size: (usize, usize), max_size: (usize, usize), maximize: bool },
     Positioner(Placement),
     Popup(Popup),
     Output,
@@ -352,11 +358,12 @@ enum Object {
     Pointer { version: u32 },
     Touch,
     DecorationManager,
-    Decoration,
+    /// A toplevel's xdg-decoration.
+    Decoration { toplevel: u32 },
     /// KDE's server-decoration (org_kde_kwin_server_decoration_manager)
     /// and one surface's.
     KdeDecorationManager,
-    KdeDecoration,
+    KdeDecoration { surface: u32 },
     DataDeviceManager,
     /// A program's offer of what it copied: the kinds it has it as.
     DataSource { types: Vec<String> },
@@ -495,6 +502,14 @@ struct XdgSurface {
     /// The first configure has been sent, and acknowledged.
     configured: bool,
     acked: bool,
+    /// The last configure's serial, the last acknowledged, and what that
+    /// configure said (a toplevel's size and states).
+    sent: u32,
+    heard: u32,
+    last: (i32, i32, u32),
+    /// A configure that said "resizing", for a size the desktop picked:
+    /// once it's acknowledged, another says the resizing has ended.
+    resizing: Option<u32>,
     /// The part of its buffers that's the window (without shadows a
     /// program draws around it), and one set for the next commit.
     geometry: Option<(i32, i32, i32, i32)>,
@@ -543,6 +558,11 @@ struct Client {
     pastes: Vec<(Shared, Arc<Vec<u8>>, usize)>,
     /// Its popups, in the order they opened (the last on top).
     popups: Vec<u32>,
+    /// The version of xdg_wm_base it bound (2 on knows "tiled").
+    wm_version: u32,
+    /// The serials of the last button press its pointers heard, while the
+    /// button is held: moving or resizing a window needs one.
+    pressed: Vec<u32>,
 }
 
 impl Drop for Client {
@@ -603,6 +623,8 @@ impl Client {
             draining: Vec::new(),
             pastes: Vec::new(),
             popups: Vec::new(),
+            wm_version: 1,
+            pressed: Vec::new(),
         }
     }
 
@@ -823,7 +845,19 @@ impl Client {
                     return Err(Fail(id, 0, "that surface has a role already"));
                 }
                 found.xdg = Some(new);
-                let xdg = XdgSurface { surface, toplevel: None, popup: None, configured: false, acked: false, geometry: None, pending_geometry: None };
+                let xdg = XdgSurface {
+                    surface,
+                    toplevel: None,
+                    popup: None,
+                    configured: false,
+                    acked: false,
+                    sent: 0,
+                    heard: 0,
+                    last: (0, 0, 0),
+                    resizing: None,
+                    geometry: None,
+                    pending_geometry: None,
+                };
                 self.add(new, Object::XdgSurface(xdg))?;
             }
             (Object::WmBase, 3) => {}
@@ -857,28 +891,50 @@ impl Client {
             (Object::Keyboard | Object::Touch, 0) => self.delete(id),
             (Object::Pointer { .. }, 0) => {}
             (Object::Pointer { .. }, 1) => self.delete(id),
-            // zxdg_decoration_manager_v1: destroy, get_toplevel_decoration.
-            (Object::DecorationManager, 0) | (Object::Decoration, 0) => self.delete(id),
+            // zxdg_decoration_manager_v1: destroy, get_toplevel_decoration:
+            // Genesis draws the toplevel's title bar. (Asked for after its
+            // window is on screen, which the protocol calls the program's
+            // mistake, it still gets one.)
+            (Object::DecorationManager, 0) => self.delete(id),
             (Object::DecorationManager, 1) => {
-                let decoration = args.object()?;
-                self.add(decoration, Object::Decoration)?;
+                let (decoration, toplevel) = (args.object()?, args.object()?);
+                let Some(&Object::Toplevel { surface, .. }) = self.objects.get(&toplevel) else {
+                    return Err(Fail(id, INVALID_OBJECT, "that isn't a toplevel"));
+                };
+                self.add(decoration, Object::Decoration { toplevel })?;
+                self.set_decorated(surface, true);
                 self.send(Event::new(decoration, 0).uint(SERVER_SIDE));
             }
             // org_kde_kwin_server_decoration_manager: create (one for a
             // surface): Genesis draws its title bar.
             (Object::KdeDecorationManager, 0) => {
-                let (decoration, _surface) = (args.object()?, args.object()?);
-                self.add(decoration, Object::KdeDecoration)?;
+                let (decoration, surface) = (args.object()?, args.object()?);
+                if !matches!(self.objects.get(&surface), Some(Object::Surface(_))) {
+                    return Err(Fail(id, INVALID_OBJECT, "that isn't a surface"));
+                }
+                self.add(decoration, Object::KdeDecoration { surface })?;
+                self.set_decorated(surface, true);
                 self.send(Event::new(decoration, 0).uint(SERVER_SIDE));
             }
-            // org_kde_kwin_server_decoration: release; request_mode: it's
-            // Genesis's, whatever's asked.
-            (Object::KdeDecoration, 0) => self.delete(id),
-            (Object::KdeDecoration, 1) => self.send(Event::new(id, 0).uint(SERVER_SIDE)),
-            (Object::KdeDecorationManager | Object::KdeDecoration, _) => return Err(bad_opcode),
-            // zxdg_toplevel_decoration_v1: set_mode, unset_mode: Genesis
-            // draws it, whatever the program would like.
-            (Object::Decoration, 1 | 2) => self.send(Event::new(id, 0).uint(SERVER_SIDE)),
+            // org_kde_kwin_server_decoration: release (the program draws
+            // its own title bar again); request_mode: it's Genesis's,
+            // whatever's asked.
+            (&Object::KdeDecoration { surface }, 0) => {
+                self.set_decorated(surface, false);
+                self.delete(id);
+            }
+            (Object::KdeDecoration { .. }, 1) => self.send(Event::new(id, 0).uint(SERVER_SIDE)),
+            (Object::KdeDecorationManager | Object::KdeDecoration { .. }, _) => return Err(bad_opcode),
+            // zxdg_toplevel_decoration_v1: destroy (the program draws its
+            // own title bar again); set_mode, unset_mode: Genesis draws it,
+            // whatever the program would like.
+            (&Object::Decoration { toplevel }, 0) => {
+                if let Some(&Object::Toplevel { surface, .. }) = self.objects.get(&toplevel) {
+                    self.set_decorated(surface, false);
+                }
+                self.delete(id);
+            }
+            (Object::Decoration { .. }, 1 | 2) => self.send(Event::new(id, 0).uint(SERVER_SIDE)),
             // wl_data_device_manager: create_data_source, get_data_device
             // (offered the clipboard at once).
             (Object::DataDeviceManager, 0) => self.add(args.object()?, Object::DataSource { types: Vec::new() })?,
@@ -1018,7 +1074,10 @@ impl Client {
                 self.send(Event::new(new, 0).uint(ARGB8888));
                 self.send(Event::new(new, 0).uint(XRGB8888));
             }
-            3 => self.add(new, Object::WmBase)?,
+            3 => {
+                self.add(new, Object::WmBase)?;
+                self.wm_version = self.wm_version.max(version);
+            }
             5 => {
                 self.add(new, Object::Seat { version })?;
                 // A pointer and a keyboard; its name.
@@ -1141,7 +1200,7 @@ impl Client {
             }
         }
         if first_configure && let Some(xdg) = xdg {
-            self.configure(xdg, 0, 0);
+            self.configure(xdg, 0, 0, state::ACTIVATED);
         }
         match attached {
             Some(Some(buffer_id)) => {
@@ -1372,7 +1431,7 @@ impl Client {
                 }
                 self.place_popup(id);
                 self.send(Event::new(id, 2).uint(token));
-                self.configure(xdg, 0, 0);
+                self.configure(xdg, 0, 0, 0);
             }
             _ => return Err(Fail(id, INVALID_METHOD, "no such request")),
         }
@@ -1419,6 +1478,9 @@ impl Client {
             _ => (0, 0, bw, bh),
         };
         let (width, height) = (width as usize, height as usize);
+        // (Drawn after hearing the last configure.)
+        let current = state.heard == state.sent;
+        let decorated = surface.decorated;
         let (window, new) = match &surface.window {
             Some(window) => (window.clone(), false),
             None => (Window::new(self.pid), true),
@@ -1440,7 +1502,7 @@ impl Client {
             })
             .collect();
         let this = &*self;
-        window.present(width, height, |picture| {
+        window.present(width, height, current, |picture| {
             this.draw(root, (-gx, -gy), picture, (width, height), 0);
             // Its popups over it, each as their alpha says.
             for &(surface, at) in &popups {
@@ -1449,8 +1511,17 @@ impl Client {
         });
         if new {
             self.surface_mut(root).window = Some(window.clone());
+            window.set_decorated(decorated);
             let (title, name) = match self.objects.get(&toplevel) {
-                Some(Object::Toplevel { title, name, .. }) => (title.clone(), name.clone()),
+                Some(Object::Toplevel { title, name, min_size, max_size, maximize, .. }) => {
+                    // What it asked for before it was on screen.
+                    window.set_min_size(min_size.0, min_size.1);
+                    window.set_max_size(max_size.0, max_size.1);
+                    if *maximize {
+                        window.request(Request::Maximize(true));
+                    }
+                    (title.clone(), name.clone())
+                }
                 _ => (String::new(), String::new()),
             };
             let title = match (title.is_empty(), name.is_empty()) {
@@ -1499,12 +1570,16 @@ impl Client {
     }
 
     /// Sends xdg_surface `xdg` a configure: its toplevel's size (0 by 0:
-    /// the program picks) and state, then the serial to acknowledge.
-    fn configure(&mut self, xdg: u32, width: i32, height: i32) {
-        let Some(Object::XdgSurface(state)) = self.objects.get(&xdg) else { return };
-        let (toplevel, popup) = (state.toplevel, state.popup);
+    /// the program picks) and states (`state`'s bits), then the serial to
+    /// acknowledge.
+    fn configure(&mut self, xdg: u32, width: i32, height: i32, states: u32) {
+        let Some(Object::XdgSurface(found)) = self.objects.get(&xdg) else { return };
+        let (toplevel, popup) = (found.toplevel, found.popup);
         if let Some(toplevel) = toplevel {
-            self.send(Event::new(toplevel, 0).int(width).int(height).array(&ACTIVATED.to_le_bytes()));
+            // As a list of the states' numbers ("tiled" only from version 2).
+            let highest = if self.wm_version >= 2 { 8 } else { 4 };
+            let list: Vec<u8> = (1..=highest).filter(|n| states & 1 << n != 0).flat_map(|n: u32| n.to_le_bytes()).collect();
+            self.send(Event::new(toplevel, 0).int(width).int(height).array(&list));
         }
         // A popup: where it is on its parent, and its size.
         if let Some(popup) = popup
@@ -1516,6 +1591,23 @@ impl Client {
         }
         let serial = self.next_serial();
         self.send(Event::new(xdg, 0).uint(serial));
+        if let Some(Object::XdgSurface(found)) = self.objects.get_mut(&xdg) {
+            found.sent = serial;
+            if toplevel.is_some() {
+                found.last = (width, height, states);
+                found.resizing = (states & state::RESIZING != 0).then_some(serial);
+            }
+        }
+    }
+
+    /// Genesis draws surface `id`'s title bar, or its program does.
+    fn set_decorated(&mut self, id: u32, decorated: bool) {
+        if let Some(Object::Surface(surface)) = self.objects.get_mut(&id) {
+            surface.decorated = decorated;
+            if let Some(window) = &surface.window {
+                window.set_decorated(decorated);
+            }
+        }
     }
 
     /// xdg_surface's requests.
@@ -1538,7 +1630,16 @@ impl Client {
                     return Err(Fail(id, 0, "it's a toplevel already"));
                 }
                 state.toplevel = Some(new);
-                self.add(new, Object::Toplevel { surface, xdg_surface: id, title: String::new(), name: String::new() })?;
+                let toplevel = Object::Toplevel {
+                    surface,
+                    xdg_surface: id,
+                    title: String::new(),
+                    name: String::new(),
+                    min_size: (1, 1),
+                    max_size: (0, 0),
+                    maximize: false,
+                };
+                self.add(new, toplevel)?;
             }
             // get_popup: placed now, shown once it's committed a picture.
             2 => {
@@ -1565,11 +1666,31 @@ impl Client {
             }
             // set_window_geometry
             3 => state.pending_geometry = Some((args.int()?, args.int()?, args.int()?, args.int()?)),
-            // ack_configure
-            4 => state.acked = true,
+            // ack_configure. A resize the desktop gave (to a program with its
+            // own title bar: see `WaylandWindow::states`) is over once heard.
+            4 => {
+                let serial = args.uint()?;
+                (state.acked, state.heard) = (true, serial);
+                if let Some(resizing) = state.resizing
+                    && serial.wrapping_sub(resizing) < 1 << 31
+                {
+                    state.resizing = None;
+                    let (width, height, states) = state.last;
+                    self.configure(id, width, height, states & !state::RESIZING);
+                }
+            }
             _ => return Err(Fail(id, INVALID_METHOD, "no such request")),
         }
         Ok(())
+    }
+
+    /// Where toplevel `id`'s window geometry starts on its surface.
+    fn geometry_origin(&self, id: u32) -> (i32, i32) {
+        let Some(Object::Toplevel { xdg_surface, .. }) = self.objects.get(&id) else { return (0, 0) };
+        match self.objects.get(xdg_surface) {
+            Some(Object::XdgSurface(XdgSurface { geometry: Some((x, y, _, _)), .. })) => (*x, *y),
+            _ => (0, 0),
+        }
     }
 
     /// The window of toplevel `id`, if it has one yet.
@@ -1624,17 +1745,68 @@ impl Client {
                     *kept = name;
                 }
             }
-            // set_min_size
-            8 => {
-                let (width, height) = (args.int()?, args.int()?);
-                if let Some(window) = self.window_of(id) {
-                    window.set_min_size(width.max(1) as usize, height.max(1) as usize);
+            // show_window_menu: the desktop's menu for the window, at a
+            // point on its surface (after a press there).
+            4 => {
+                let (_seat, serial, x, y) = (args.object()?, args.uint()?, args.int()?, args.int()?);
+                if self.pressed.contains(&serial)
+                    && let Some(window) = self.window_of(id)
+                {
+                    let (gx, gy) = self.geometry_origin(id);
+                    window.request(Request::Menu(x - gx, y - gy));
                 }
             }
-            // set_parent, set_app_id, show_window_menu, move, resize,
-            // set_max_size, (un)set_maximized, (un)set_fullscreen,
-            // set_minimized: not yet.
-            1 | 4..=7 | 9..=13 => {}
+            // move, resize: the desktop moves or resizes the window with the
+            // mouse, for as long as the button pressed (`serial`) is held.
+            5 | 6 => {
+                let (_seat, serial) = (args.object()?, args.uint()?);
+                let edges = if opcode == 6 { args.uint()? } else { 0 };
+                if edges > 10 || edges & 3 == 3 || edges & 12 == 12 {
+                    return Err(Fail(id, 0, "not a window's edge"));
+                }
+                if (opcode == 5 || edges != 0)
+                    && self.pressed.contains(&serial)
+                    && let Some(window) = self.window_of(id)
+                {
+                    window.request(if opcode == 5 { Request::Move } else { Request::Resize(edges) });
+                }
+            }
+            // set_max_size, set_min_size (0: no limit).
+            7 | 8 => {
+                let (width, height) = (args.int()?, args.int()?);
+                if width < 0 || height < 0 {
+                    return Err(Fail(id, 2, "a size can't be less than nothing"));
+                }
+                let size = (width as usize, height as usize);
+                if let Some(window) = self.window_of(id) {
+                    if opcode == 7 {
+                        window.set_max_size(size.0, size.1);
+                    } else {
+                        window.set_min_size(size.0, size.1);
+                    }
+                }
+                if let Some(Object::Toplevel { min_size, max_size, .. }) = self.objects.get_mut(&id) {
+                    *(if opcode == 7 { max_size } else { min_size }) = size;
+                }
+            }
+            // set_maximized, unset_maximized: the desktop answers with a
+            // configure.
+            9 | 10 => match self.window_of(id) {
+                Some(window) => window.request(Request::Maximize(opcode == 9)),
+                None => {
+                    if let Some(Object::Toplevel { maximize, .. }) = self.objects.get_mut(&id) {
+                        *maximize = opcode == 9;
+                    }
+                }
+            },
+            // set_minimized: into the dock.
+            13 => {
+                if let Some(window) = self.window_of(id) {
+                    window.request(Request::Minimize);
+                }
+            }
+            // set_parent, (un)set_fullscreen: not yet.
+            1 | 11 | 12 => {}
             _ => return Err(Fail(id, INVALID_METHOD, "no such request")),
         }
         Ok(())
@@ -1868,13 +2040,13 @@ impl Client {
                     _ => None,
                 });
                 match happened {
-                    Happened::Resized(width, height) => {
+                    Happened::Configure(width, height, states) => {
                         // (Its menus are closed: they'd be in the wrong place.)
                         if !self.popups_of(surface).is_empty() {
                             self.dismiss(surface);
                         }
                         if let Some(xdg) = xdg {
-                            self.configure(xdg, width as i32, height as i32);
+                            self.configure(xdg, width as i32, height as i32, states);
                         }
                     }
                     Happened::Close => {
@@ -1922,10 +2094,14 @@ impl Client {
                         }
                         self.pointer_motion(to, sx, sy);
                         let time = now_ms();
+                        self.pressed.clear();
                         for (pointer, version) in self.pointers() {
                             let serial = self.next_serial();
                             self.send(Event::new(pointer, 3).uint(serial).uint(time).uint(button).uint(pressed as u32));
                             self.pointer_frame(pointer, version);
+                            if pressed {
+                                self.pressed.push(serial);
+                            }
                         }
                     }
                     Happened::Scroll(rows) => {

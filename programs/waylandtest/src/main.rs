@@ -10,6 +10,10 @@
 //! `waylandtest N` then keeps its window open N seconds (or until it's
 //! closed), redrawing it at whatever size the user makes it.
 //!
+//! It makes no decoration object, so its window has no title bar of
+//! Genesis's: its picture is all of it, as Wine's windows are. It asks to
+//! be maximized and back, as a program's own maximize button would.
+//!
 //! It also puts a half-clear square over its picture (a subsurface),
 //! copies text and pastes it back (the clipboard, which is Genesis's: what
 //! it copied is left there, `echo pasted from the clipboard`), and opens a
@@ -258,9 +262,11 @@ struct Client {
     xrgb: bool,
     screen: (i32, i32),
     /// The last configure's serial (0: none waiting to be acknowledged),
-    /// and the size it asked for (0: ours to pick).
+    /// the size it asked for (0: ours to pick), and whether it said the
+    /// window is maximized.
     configure: u32,
     asked: (i32, i32),
+    maximized: bool,
     /// The callback that's done once the last picture is shown.
     callback: u32,
     callback_done: bool,
@@ -358,7 +364,12 @@ impl Client {
             (WM_BASE, 0) => self.send(Message::new(WM_BASE, 3).uint(args[0])),
             (OUTPUT, 1) => self.screen = (args[1] as i32, args[2] as i32),
             (XDG_SURFACE, 0) => self.configure = args[0],
-            (TOPLEVEL, 0) => self.asked = (args[0] as i32, args[1] as i32),
+            (TOPLEVEL, 0) => {
+                // configure: a size, and an array of states (1: maximized).
+                self.asked = (args[0] as i32, args[1] as i32);
+                let count = (args[2] as usize / 4).min(5);
+                self.maximized = args[3..3 + count].contains(&1);
+            }
             (TOPLEVEL, 1) => self.closed = true,
             (9 | 10, 0) => self.released[(object - 9) as usize] = true,
             (DATA_SOURCE, 1) => {
@@ -595,6 +606,7 @@ extern "C" fn start(stack: *const u64) -> ! {
         screen: (0, 0),
         configure: 0,
         asked: (0, 0),
+        maximized: false,
         callback: 0,
         callback_done: false,
         released: [false; 2],
@@ -698,6 +710,40 @@ extern "C" fn start(stack: *const u64) -> ! {
     }
     let took = now_ms() - started;
     check(frames == 60, format_args!("{frames} more frames, each drawn when the last was shown: {took} ms"));
+    if !keys {
+        // Maximized, as its own maximize button would ask: the desktop
+        // answers with the work area's size; then back to its own.
+        let mut resize = |client: &mut Client, frame: u32, current: &mut usize| -> (usize, usize) {
+            client.send(Message::new(XDG_SURFACE, 4).uint(client.configure));
+            client.configure = 0;
+            let (w, h) = ((client.asked.0.max(1) as usize).min(MAX_WIDTH), (client.asked.1.max(1) as usize).min(MAX_HEIGHT));
+            for id in BUFFERS {
+                client.send(Message::new(id, 0));
+            }
+            make_buffers(client, w, h);
+            *current = 1 - *current;
+            show(client, w, h, frame, *current);
+            client.until(5000, |c| c.callback_done);
+            (w, h)
+        };
+        client.send(Message::new(TOPLEVEL, 9));
+        let maximized = client.until(5000, |c| c.configure != 0 && c.maximized);
+        let (mw, mh) = client.asked;
+        let fits = mw > WIDTH as i32 && mh > HEIGHT as i32 && mw <= client.screen.0 && mh <= client.screen.1;
+        check(maximized && fits, format_args!("set_maximized: a configure saying it's maximized, at the work area's size ({mw}x{mh})"));
+        if maximized {
+            frame += 1;
+            resize(&mut client, frame, &mut current);
+        }
+        client.send(Message::new(TOPLEVEL, 10));
+        let back = client.until(5000, |c| c.configure != 0 && !c.maximized);
+        let (bw, bh) = client.asked;
+        check(back && (bw, bh) == (WIDTH as i32, HEIGHT as i32), format_args!("unset_maximized: a configure without it, back to {bw}x{bh}"));
+        if back {
+            frame += 1;
+            (width, height) = resize(&mut client, frame, &mut current);
+        }
+    }
     if keys {
         check(client.decoration_mode == 2, format_args!("xdg-decoration: Genesis draws the title bar (mode {})", client.decoration_mode));
         let good = client.keymap == Some(true);

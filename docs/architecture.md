@@ -518,6 +518,31 @@ Linux program:
   viewport crops its buffer and gives the size it's shown at, applied as
   the picture's copied at commit (the nearest pixel), so a viewport that
   changes nothing, as Wine's usually, costs nothing.
+  Since part 84, a window whose program made no decoration object (not
+  xdg-decoration's, nor KDE's) draws its own title bar and edges, as
+  Wine's do: the desktop draws none of its own, only the shadow and the
+  rounded corners (`App::frameless`). A program that asks for a
+  decoration after its window is on screen (the protocol calls that its
+  mistake) gets Genesis's title bar from then on; one that destroys its
+  decoration object draws its own again. Such a program runs its window
+  with xdg_toplevel's requests, which the desktop takes as `Request`s:
+  `move` and `resize` (with the serial of a button press, while the
+  button is held) make the desktop move the window, or resize it by those
+  edges, with the mouse until the button comes up, the program seeing
+  the mouse leave meanwhile; `set_maximized` and `unset_maximized` are
+  answered with a configure, at the work area's size or the size before;
+  `set_minimized` puts it in the dock; `show_window_menu` opens the
+  desktop's menu for it; `set_min_size` and `set_max_size` limit
+  resizing (asked before the window is on screen, they're kept for it).
+  Configures say the window's states: maximized, snapped (`tiled_left`
+  and the rest, to programs that bound xdg_wm_base 2 or later) and in
+  front. Wine takes a size only with one of those or "resizing", so a
+  size the desktop picks for such a window otherwise (back from
+  maximized, say) is sent as a resize, and once the program has
+  acknowledged it, a second configure ends the resize. The other way
+  round, the window takes the size its program draws once the program
+  has acknowledged the last size it was given (Wine's restore button
+  puts its window back to a size of Wine's).
 - **Files to change, and files replaced while open** (since part 81;
   `fs.rs`, `files.rs`). A Linux program's file opened to read and write
   (O_RDWR), or to write into as it is, is a `FileEditor`: read whole
@@ -618,7 +643,9 @@ clicks and wheel. Since part 78, Alpine's own Wayland programs run: `wev`
 (the event viewer, whose libxkbcommon reads Genesis's keymap: Shift+H is
 `H`) and `foot`, a terminal, with Alpine's shell in it, in colour and
 bold, with Noto Sans Mono; `apk add foot` (20 packages, thousands of
-files) takes 40 seconds in QEMU where it was minutes.
+files) takes 40 seconds in QEMU where it was minutes. Since part 84,
+Windows' Notepad, through Wine, has one title bar, Windows' own, and is
+moved, maximized, restored, resized and closed by it.
 
 ## Floating point in apps
 

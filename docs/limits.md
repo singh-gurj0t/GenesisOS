@@ -245,21 +245,22 @@ picture.
   repeats it, but a game can't tell it's held), the keymap is the US one
   (typing in Hindi or Punjabi doesn't reach it), the clipboard holds
   text only (no pictures, no files), and nothing is dragged between
-  windows. Its menus (popups) open, but within its window: one that
-  doesn't fit there is flipped or slid inside it (or cut shorter), never
-  drawn past the window's edge. The window itself is drawn without
-  transparency (its own alpha is ignored; its subsurfaces'
-  counts), and there's no scaling of the screen (HiDPI); a buffer shown
-  bigger or smaller (a viewport) takes the nearest pixel, not a smooth
-  blend. Programs made only for X11 don't run
+  windows. A program can maximize its window but not make it fill the
+  whole screen (fullscreen). Its menus (popups) open, but within its
+  window: one that doesn't fit there is flipped or slid inside it (or
+  cut shorter), never drawn past the window's edge. The window itself
+  is drawn without transparency (its own alpha is ignored; its
+  subsurfaces' counts), and there's no scaling of the screen (HiDPI);
+  a buffer shown bigger or smaller (a viewport) takes the nearest pixel,
+  not a smooth blend. Programs made only for X11 don't run
   (there's no Xwayland), nor, yet, GTK 4 or Qt ones that want a graphics
   card (there's no GPU driver); GTK 3 ones do (`galculator`). Holes can't
   be punched in shared memory (`fallocate`), which `foot` notes and does
   without.
 - **Windows programs, a start.** Wine runs Windows programs (`cmd`,
   Notepad), but making a new Wine folder takes minutes, not seconds (five
-  in QEMU); their windows have two title bars (Windows' own, which Wine
-  draws, and Genesis's), and dragging Wine's moves nothing yet; there's
+  in QEMU); the pointer shows no resize arrows over their windows' edges
+  (Genesis draws its own pointer, not the program's); there's
   no GPU, so no Direct3D or Vulkan; Wine Mono (for .NET programs) and
   Gecko (its HTML engine) aren't installed; and Wine says RpcSs,
   Windows' COM service, didn't start, so programs that use COM between

@@ -10,16 +10,27 @@ use alloc::vec::Vec;
 
 use spin::Mutex;
 
-use super::super::apps::{Action, App, Button};
+use super::super::apps::{Action, App, Button, Placed, Request, edge};
 use super::super::surface::{self, Surface};
 use super::super::theme::palette;
 use super::keymap;
 use crate::{interrupts, keyboard};
 
+/// xdg_toplevel's states, as bits (1 shifted by the state's number).
+pub mod state {
+    pub const MAXIMIZED: u32 = 1 << 1;
+    pub const RESIZING: u32 = 1 << 3;
+    pub const ACTIVATED: u32 = 1 << 4;
+    pub const TILED_LEFT: u32 = 1 << 5;
+    pub const TILED_RIGHT: u32 = 1 << 6;
+    pub const TILED_TOP: u32 = 1 << 7;
+    pub const TILED_BOTTOM: u32 = 1 << 8;
+}
+
 /// What happened to a window, for the server to tell its program.
 pub enum Happened {
-    /// The user made it this big.
-    Resized(usize, usize),
+    /// It's this big now, and in these states (`state`'s bits): a configure.
+    Configure(usize, usize, u32),
     /// The user clicked its close button.
     Close,
     /// The picture committed last is going on screen: the program may
@@ -53,33 +64,57 @@ struct Inner {
     size: (usize, usize),
     /// The picture before, kept to fill with the next.
     spare: Vec<u32>,
-    /// A picture committed that the desktop hasn't shown yet.
+    /// A picture committed that the desktop hasn't shown yet, and whether
+    /// its program had heard the last size it was given when it drew it.
     presented: bool,
+    current: bool,
     /// Closed by its program, or the program has gone.
     closed: bool,
     /// When the user asked it to close (in timer ticks), until it does.
     close_asked: Option<u64>,
     new_title: Option<String>,
     min_size: (usize, usize),
+    /// The biggest it may be (0 for no limit).
+    max_size: (usize, usize),
+    /// Genesis draws its title bar: its program asked (xdg-decoration, or
+    /// KDE's server-decoration). Otherwise the program draws its own.
+    decorated: bool,
     happened: VecDeque<Happened>,
+    /// What its program asked of the desktop, not yet taken.
+    requests: VecDeque<Request>,
 }
 
 impl Window {
     pub fn new(pid: u32) -> Arc<Window> {
-        let inner = Inner { shown: Vec::new(), size: (0, 0), spare: Vec::new(), presented: false, closed: false, close_asked: None, new_title: None, min_size: (1, 1), happened: VecDeque::new() };
+        let inner = Inner {
+            shown: Vec::new(),
+            size: (0, 0),
+            spare: Vec::new(),
+            presented: false,
+            current: true,
+            closed: false,
+            close_asked: None,
+            new_title: None,
+            min_size: (1, 1),
+            max_size: (0, 0),
+            decorated: false,
+            happened: VecDeque::new(),
+            requests: VecDeque::new(),
+        };
         Arc::new(Window { inner: Mutex::new(inner), pid })
     }
 
     /// A new picture, `width` by `height`: `fill` puts it into the buffer
     /// given (already that big), while the desktop may go on showing the
-    /// last.
-    pub fn present(&self, width: usize, height: usize, fill: impl FnOnce(&mut [u32])) {
+    /// last. `current`: drawn after its program heard the last size it
+    /// was given.
+    pub fn present(&self, width: usize, height: usize, current: bool, fill: impl FnOnce(&mut [u32])) {
         let mut picture = core::mem::take(&mut self.inner.lock().spare);
         picture.resize(width * height, 0);
         fill(&mut picture);
         let mut inner = self.inner.lock();
         let last = core::mem::replace(&mut inner.shown, picture);
-        (inner.spare, inner.size, inner.presented) = (last, (width, height), true);
+        (inner.spare, inner.size, inner.presented, inner.current) = (last, (width, height), true, current);
     }
 
     pub fn set_title(&self, title: &str) {
@@ -88,6 +123,22 @@ impl Window {
 
     pub fn set_min_size(&self, width: usize, height: usize) {
         self.inner.lock().min_size = (width.max(1), height.max(1));
+    }
+
+    pub fn set_max_size(&self, width: usize, height: usize) {
+        self.inner.lock().max_size = (width, height);
+    }
+
+    pub fn set_decorated(&self, decorated: bool) {
+        self.inner.lock().decorated = decorated;
+    }
+
+    /// Its program asks the desktop for something.
+    pub fn request(&self, request: Request) {
+        let mut inner = self.inner.lock();
+        if inner.requests.len() < 64 {
+            inner.requests.push_back(request);
+        }
     }
 
     /// The program closed it (or has gone).
@@ -120,11 +171,38 @@ pub struct WaylandWindow {
     pub window: Arc<Window>,
     /// The desktop's picture of it is new and empty (just resized).
     blank: bool,
+    /// The size it was last given (or, drawing its own title bar, took),
+    /// and where the desktop has it.
+    size: (usize, usize),
+    placed: Placed,
 }
 
 impl WaylandWindow {
     pub fn new(window: Arc<Window>) -> WaylandWindow {
-        WaylandWindow { window, blank: true }
+        let size = window.inner.lock().size;
+        WaylandWindow { window, blank: true, size, placed: Placed::default() }
+    }
+
+    /// Its states, for a configure.
+    fn states(&self) -> u32 {
+        let mut states = state::ACTIVATED;
+        if self.placed.maximized {
+            states |= state::MAXIMIZED;
+        }
+        let tiled = [(edge::LEFT, state::TILED_LEFT), (edge::RIGHT, state::TILED_RIGHT), (edge::TOP, state::TILED_TOP), (edge::BOTTOM, state::TILED_BOTTOM)];
+        for (edge, bit) in tiled {
+            if self.placed.tiled & edge != 0 {
+                states |= bit;
+            }
+        }
+        // A program with its own title bar may only take a size it's given
+        // while maximized, snapped or being resized (Wine's windows do): a
+        // size the desktop picked is given as a resize, which ends once
+        // it's been heard (see the server's `ack_configure`).
+        if self.frameless() && !self.placed.maximized && self.placed.tiled == 0 {
+            states |= state::RESIZING;
+        }
+        states
     }
 }
 
@@ -153,16 +231,37 @@ impl App for WaylandWindow {
     }
 
     fn refresh(&mut self, _second: bool) -> bool {
-        let presented = core::mem::take(&mut self.window.inner.lock().presented);
+        let (presented, current, size) = {
+            let mut inner = self.window.inner.lock();
+            (core::mem::take(&mut inner.presented), inner.current, inner.size)
+        };
         if presented {
             self.window.tell(Happened::Shown);
+            // A program with its own title bar picks its size (Wine's
+            // windows go back to theirs when un-maximized): once it's heard
+            // the last size it was given, the window takes the one it drew.
+            if current && size != self.size && size.0 > 0 && self.frameless() {
+                self.size = size;
+                self.window.request(Request::Size(size.0, size.1));
+            }
         }
         presented
     }
 
     fn resized(&mut self, width: usize, height: usize) {
         self.blank = true;
-        self.window.tell(Happened::Resized(width, height));
+        self.size = (width, height);
+        self.window.tell(Happened::Configure(width, height, self.states()));
+    }
+
+    fn placed(&mut self, placed: Placed) {
+        self.placed = placed;
+    }
+
+    /// Back from the dock: its program hears so (Wine's windows restore
+    /// themselves then).
+    fn restored(&mut self) {
+        self.window.tell(Happened::Configure(self.size.0, self.size.1, self.states()));
     }
 
     fn resizable(&self) -> bool {
@@ -171,6 +270,18 @@ impl App for WaylandWindow {
 
     fn min_size(&self) -> (usize, usize) {
         self.window.inner.lock().min_size
+    }
+
+    fn max_size(&self) -> (usize, usize) {
+        self.window.inner.lock().max_size
+    }
+
+    fn frameless(&self) -> bool {
+        !self.window.inner.lock().decorated
+    }
+
+    fn requests(&mut self) -> Vec<Request> {
+        core::mem::take(&mut self.window.inner.lock().requests).into()
     }
 
     fn closed(&self) -> bool {

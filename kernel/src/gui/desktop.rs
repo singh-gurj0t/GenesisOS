@@ -19,7 +19,9 @@
 //! - Windows with their buttons in a small capsule at the right of their
 //!   title bar, which is frosted glass over the wallpaper in the window in
 //!   front, and soft deep shadows. They snap to half the screen or all of
-//!   it, dragged to an edge or with the Genesis key and the arrows.
+//!   it, dragged to an edge or with the Genesis key and the arrows. A
+//!   program that draws its own title bar (Wine's windows) gets only the
+//!   shadow and the rounded corners, and asks for the rest (`Request`).
 //!
 //! Everything that moves does it on springs (see `anim`): windows grow in
 //! and shrink away, slide between places, and minimize into the dock. Only
@@ -40,7 +42,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use super::anim::{self, Spring, lerp};
-use super::apps::{self, Action, App, Button, Kind, NewWindow};
+use super::apps::{self, Action, App, Button, Kind, NewWindow, Placed, Request, edge};
 use super::client;
 use super::cursor;
 use super::icons::{Icon, Symbol};
@@ -182,8 +184,10 @@ const TITLE_BUTTONS: [TitleButton; 3] = [TitleButton::Minimize, TitleButton::Max
 enum Drag {
     /// Moving the front window, grabbed at this point of its title bar.
     Move { grab_x: i32, grab_y: i32 },
-    /// Resizing the front window; this is the size it will get on release.
-    Resize { width: usize, height: usize },
+    /// Resizing the front window by some of its edges (`edge`'s bits),
+    /// from where the mouse was pressed and how the window was then (its
+    /// top left, and its content's size): how it will be on release.
+    Resize { edges: u32, from: (i32, i32), start: (i32, i32, usize, usize), to: (i32, i32, usize, usize) },
     /// Pressed inside window `id`'s content: it follows the mouse until
     /// the button comes up.
     Content { id: usize },
@@ -206,6 +210,9 @@ struct Window {
     content: Surface,
     app: Box<dyn App>,
     resizable: bool,
+    /// Its program draws its title bar and edges: the desktop draws only
+    /// the shadow and rounds the corners.
+    frameless: bool,
     minimized: bool,
     /// Filling the screen, or half of it.
     snap: Option<Snap>,
@@ -286,12 +293,43 @@ fn lerp_rect(a: Rect, b: Rect, amount: i32) -> Rect {
 }
 
 impl Window {
+    /// How tall its title bar is, and how wide its edges (none for a
+    /// window whose program draws its own).
+    fn top(&self) -> i32 {
+        if self.frameless { 0 } else { TITLE_HEIGHT }
+    }
+
+    fn side(&self) -> i32 {
+        if self.frameless { 0 } else { 1 }
+    }
+
     fn width(&self) -> i32 {
-        self.content.width as i32 + 2
+        self.content.width as i32 + 2 * self.side()
     }
 
     fn height(&self) -> i32 {
-        self.content.height as i32 + TITLE_HEIGHT + 1
+        self.content.height as i32 + self.top() + self.side()
+    }
+
+    /// The whole window, title bar and edges included, with its top left
+    /// at (x, y) and content `width` by `height`.
+    fn frame_for(&self, (x, y, width, height): (i32, i32, usize, usize)) -> Rect {
+        (x, y, width as i32 + 2 * self.side(), height as i32 + self.top() + self.side())
+    }
+
+    /// Where the desktop has it, for its program.
+    fn placed(&self) -> Placed {
+        let tiled = match self.snap {
+            None | Some(Snap::Full) => 0,
+            Some(Snap::Left | Snap::LeftThird) => edge::LEFT | edge::TOP | edge::BOTTOM,
+            Some(Snap::Right | Snap::RightThird) => edge::RIGHT | edge::TOP | edge::BOTTOM,
+            Some(Snap::MiddleThird) => edge::TOP | edge::BOTTOM,
+            Some(Snap::TopLeft) => edge::TOP | edge::LEFT,
+            Some(Snap::TopRight) => edge::TOP | edge::RIGHT,
+            Some(Snap::BottomLeft) => edge::BOTTOM | edge::LEFT,
+            Some(Snap::BottomRight) => edge::BOTTOM | edge::RIGHT,
+        };
+        Placed { maximized: self.maximized(), tiled }
     }
 
     fn rect(&self) -> Rect {
@@ -323,8 +361,11 @@ impl Window {
         (x + index * CONTROL_W, y, CONTROL_W, h)
     }
 
-    /// The capsule holding the window's buttons.
+    /// The capsule holding the window's buttons (nowhere, if it has none).
     fn controls(&self) -> Rect {
+        if self.frameless {
+            return (self.x, self.y, 0, 0);
+        }
         controls_at((self.x, self.y), self.width())
     }
 
@@ -334,11 +375,16 @@ impl Window {
         TITLE_BUTTONS
             .iter()
             .copied()
-            .filter(|&b| b != TitleButton::Maximize || self.resizable)
+            .filter(|&b| !self.frameless && (b != TitleButton::Maximize || self.resizable))
             .find(|&button| inside(self.title_button(button), x, y))
     }
 
+    /// The corner it's resized by (none on a window whose program draws
+    /// its own edges: it asks to be resized by them).
     fn grip(&self) -> Rect {
+        if self.frameless {
+            return (self.x, self.y, 0, 0);
+        }
         (self.x + self.width() - GRIP, self.y + self.height() - GRIP, GRIP, GRIP)
     }
 
@@ -356,17 +402,17 @@ impl Window {
     }
 
     fn title_bar(&self) -> Rect {
-        (self.x, self.y, self.width(), TITLE_HEIGHT)
+        (self.x, self.y, self.width(), self.top())
     }
 
     /// Where the app's picture is.
     fn content_rect(&self) -> Rect {
-        (self.x + 1, self.y + TITLE_HEIGHT, self.content.width as i32, self.content.height as i32)
+        (self.x + self.side(), self.y + self.top(), self.content.width as i32, self.content.height as i32)
     }
 
     /// Where screen point (x, y) falls in the window's content.
     fn content_point(&self, x: i32, y: i32) -> (i32, i32) {
-        (x - self.x - 1, y - self.y - TITLE_HEIGHT)
+        (x - self.x - self.side(), y - self.y - self.top())
     }
 
     fn content_contains(&self, x: i32, y: i32) -> bool {
@@ -374,10 +420,20 @@ impl Window {
         !self.minimized && (0..self.content.width as i32).contains(&cx) && (0..self.content.height as i32).contains(&cy)
     }
 
-    /// Gives the window's content a new size and lets the app redraw.
+    /// Gives the window's content a new size and lets the app redraw (it
+    /// hears where the window is first).
     fn resize(&mut self, width: usize, height: usize) {
         self.content = Surface::new(width, height);
+        self.app.placed(self.placed());
         self.app.resized(width, height);
+        self.app.paint(&mut self.content);
+    }
+
+    /// Tells the app its size and place again, as they are (a program
+    /// asking to be maximized when it is still needs an answer).
+    fn reconfigure(&mut self) {
+        self.app.placed(self.placed());
+        self.app.resized(self.content.width, self.content.height);
         self.app.paint(&mut self.content);
     }
 
@@ -781,9 +837,12 @@ impl Desktop {
                 (140 + step, top + 60 + step)
             }
         };
-        // Keep as much of the window on screen as possible.
-        let x = x.min(self.width - width as i32 - 2).max(0);
-        let y = y.min(top + work_height - TITLE_HEIGHT - height as i32 - 1).max(top);
+        // Keep as much of the window on screen as possible (a program
+        // drawing its own title bar has none of Genesis's).
+        let frameless = app.frameless();
+        let (title_height, side) = if frameless { (0, 0) } else { (TITLE_HEIGHT, 1) };
+        let x = x.min(self.width - width as i32 - 2 * side).max(0);
+        let y = y.min(top + work_height - title_height - height as i32 - side).max(top);
         let mut content = Surface::new(width, height);
         app.paint(&mut content);
         let id = self.next_id;
@@ -805,6 +864,7 @@ impl Desktop {
             content,
             app,
             resizable,
+            frameless,
             minimized: false,
             snap: None,
             restore: None,
@@ -873,6 +933,7 @@ impl Desktop {
             let from = self.dock_icon_for(index);
             let window = &mut self.windows[index];
             window.minimized = false;
+            window.app.restored();
             if let Some(from) = from {
                 let mut progress = Spring::new(0, anim::SNAPPY);
                 progress.set(1000);
@@ -1038,8 +1099,8 @@ impl Desktop {
                 window.snap = snap;
                 // An app that can't be that narrow sticks out past the edge.
                 let (min_width, min_height) = window.app.min_size();
-                let width = ((w - 2).max(1) as usize).max(min_width);
-                let height = ((h - TITLE_HEIGHT - 1).max(1) as usize).max(min_height);
+                let width = ((w - 2 * window.side()).max(1) as usize).max(min_width);
+                let height = ((h - window.top() - window.side()).max(1) as usize).max(min_height);
                 (window.x, window.y) = (x, y);
                 window.resize(width, height);
             }
@@ -1622,12 +1683,35 @@ impl Desktop {
                 // Keep the title bar below the menu bar, where it can be grabbed.
                 window.y = (y - *grab_y).clamp(WORK_TOP, max_y);
             }
-            Some(Drag::Resize { width, height }) => {
-                let right = x.min(screen_width - 1) - window.x - 1;
-                let bottom = y.min(screen_height - 1) - window.y - TITLE_HEIGHT;
+            Some(Drag::Resize { edges, from, start, to }) => {
+                // The edges held follow the mouse; the others stay put.
+                let (dx, dy) = (x.min(screen_width - 1) - from.0, y.min(screen_height - 1) - from.1);
+                let (sx, sy, sw, sh) = (start.0, start.1, start.2 as i32, start.3 as i32);
+                let mut width = match () {
+                    _ if *edges & edge::RIGHT != 0 => sw + dx,
+                    _ if *edges & edge::LEFT != 0 => sw - dx,
+                    _ => sw,
+                };
+                let mut height = match () {
+                    _ if *edges & edge::BOTTOM != 0 => sh + dy,
+                    _ if *edges & edge::TOP != 0 => sh - dy,
+                    _ => sh,
+                };
+                // (A top edge stops at the menu bar.)
+                if *edges & edge::TOP != 0 {
+                    height = height.min(sy + sh - WORK_TOP);
+                }
                 let (min_width, min_height) = window.app.min_size();
-                *width = (right.max(0) as usize).max(min_width).max(MIN_SIZE.0);
-                *height = (bottom.max(0) as usize).max(min_height).max(MIN_SIZE.1);
+                let (max_width, max_height) = window.app.max_size();
+                let limit = |size: i32, min: usize, max: usize, least: usize| {
+                    let size = (size.max(0) as usize).max(min).max(least);
+                    if max > 0 { size.min(max.max(least)) } else { size }
+                };
+                width = limit(width, min_width, max_width, MIN_SIZE.0) as i32;
+                height = limit(height, min_height, max_height, MIN_SIZE.1) as i32;
+                let nx = if *edges & edge::LEFT != 0 { sx + sw - width } else { sx };
+                let ny = if *edges & edge::TOP != 0 { sy + sh - height } else { sy };
+                *to = (nx, ny, width as usize, height as usize);
             }
             Some(Drag::Content { .. } | Drag::Volume | Drag::Panel(_) | Drag::Carry) | None => return,
         }
@@ -1643,9 +1727,7 @@ impl Desktop {
     fn drag_area(&self, index: usize) -> Rect {
         let window = &self.windows[index];
         match self.dragging {
-            Some(Drag::Resize { width, height }) => {
-                union(window.reach(), grow((window.x, window.y, width as i32 + 2, height as i32 + TITLE_HEIGHT + 1), 2))
-            }
+            Some(Drag::Resize { to, .. }) => union(window.reach(), grow(window.frame_for(to), 2)),
             _ => window.reach(),
         }
     }
@@ -1653,14 +1735,15 @@ impl Desktop {
     fn release(&mut self) {
         self.shelf.press = None;
         match self.dragging.take() {
-            Some(Drag::Resize { width, height }) => {
+            Some(Drag::Resize { to, .. }) => {
                 if let Some(index) = self.focused() {
-                    let outline = (self.windows[index].x, self.windows[index].y, width as i32 + 2, height as i32 + TITLE_HEIGHT + 1);
+                    let outline = self.windows[index].frame_for(to);
                     self.damage(grow(outline, 2));
                     self.damage_window(index);
                     let window = &mut self.windows[index];
                     (window.restore, window.snap) = (None, None);
-                    window.resize(width, height);
+                    (window.x, window.y) = (to.0, to.1);
+                    window.resize(to.2, to.3);
                     self.damage_window(index);
                 }
             }
@@ -1715,11 +1798,11 @@ impl Desktop {
             None => {}
         }
         if window.resizable && inside(window.grip(), x, y) {
-            let (width, height) = (window.content.width, window.content.height);
-            self.dragging = Some(Drag::Resize { width, height });
+            let start = (window.x, window.y, window.content.width, window.content.height);
+            self.dragging = Some(Drag::Resize { edges: edge::RIGHT | edge::BOTTOM, from: (x, y), start, to: start });
             return;
         }
-        if y < window.y + TITLE_HEIGHT {
+        if y < window.y + window.top() {
             let now = interrupts::ticks();
             let id = window.id;
             let (grab_x, grab_y) = (x - window.x, y - window.y);
@@ -1826,6 +1909,94 @@ impl Desktop {
                 window.app.paint(&mut window.content);
                 let content = window.content_rect();
                 self.damage(content);
+            }
+            // A program can ask Genesis to draw its title bar late, or stop.
+            let frameless = self.windows[index].app.frameless();
+            if frameless != self.windows[index].frameless {
+                self.damage_window(index);
+                let window = &mut self.windows[index];
+                (window.frameless, window.snapshot) = (frameless, None);
+                self.damage_window(index);
+            }
+        }
+        self.window_requests();
+    }
+
+    /// Does what programs drawing their own title bars asked of their
+    /// windows.
+    fn window_requests(&mut self) {
+        let mut asked: Vec<(usize, Request)> = Vec::new();
+        for window in &mut self.windows {
+            let id = window.id;
+            asked.extend(window.app.requests().into_iter().map(|request| (id, request)));
+        }
+        for (id, request) in asked {
+            if let Some(index) = self.windows.iter().position(|w| w.id == id) {
+                self.window_request(index, request);
+            }
+        }
+    }
+
+    fn window_request(&mut self, index: usize, request: Request) {
+        let id = self.windows[index].id;
+        // Moving and resizing go with the mouse: only while its left button
+        // is still held from a press in the window.
+        let held = self.buttons & mouse::LEFT_BUTTON != 0 && matches!(self.dragging, Some(Drag::Content { id: on }) if on == id);
+        match request {
+            Request::Move | Request::Resize(_) if !held || self.lock.is_some() => {}
+            Request::Move => {
+                // The mouse is the desktop's until the button comes up: the
+                // program sees it leave.
+                let window = &mut self.windows[index];
+                window.app.mouse_left();
+                let (x, y) = self.cursor;
+                self.dragging = Some(Drag::Move { grab_x: x - window.x, grab_y: y - window.y });
+                self.pointer_in = None;
+            }
+            Request::Resize(edges) => {
+                let window = &mut self.windows[index];
+                if window.resizable {
+                    window.app.mouse_left();
+                    let start = (window.x, window.y, window.content.width, window.content.height);
+                    self.dragging = Some(Drag::Resize { edges, from: self.cursor, start, to: start });
+                    self.pointer_in = None;
+                }
+            }
+            // (Asked to be as it is, it's told again: it waits to hear.)
+            Request::Maximize(maximize) => {
+                let window = &self.windows[index];
+                if maximize != window.maximized() && window.resizable {
+                    self.snap(index, maximize.then_some(Snap::Full));
+                } else {
+                    self.windows[index].reconfigure();
+                    let content = self.windows[index].content_rect();
+                    self.damage(content);
+                }
+            }
+            Request::Minimize => {
+                if !self.windows[index].minimized {
+                    self.minimize(index);
+                }
+            }
+            Request::Menu(x, y) => {
+                let (cx, cy, _, _) = self.windows[index].content_rect();
+                let items = self.window_menu(id);
+                if !self.windows[index].minimized && !items.is_empty() {
+                    self.open_popup(PopupKind::Menu(popup::Menu { at: (cx + x, cy + y), items }));
+                }
+            }
+            // It drew itself another size: the window becomes that size,
+            // where it is.
+            Request::Size(width, height) => {
+                let window = &self.windows[index];
+                if (width, height) != (window.content.width, window.content.height) {
+                    self.damage_window(index);
+                    let window = &mut self.windows[index];
+                    window.content = Surface::new(width, height);
+                    window.app.paint(&mut window.content);
+                    window.snapshot = None;
+                    self.damage_window(index);
+                }
             }
         }
     }
@@ -2166,7 +2337,7 @@ impl Desktop {
             return;
         } else if let Some(window) = self.windows.iter().rev().find(|w| w.contains(x, y)) {
             // On its content: the app's (a Linux program's menu, say).
-            if y >= window.y + TITLE_HEIGHT {
+            if y >= window.y + window.top() {
                 return self.other_button(x, y, Button::Right, true);
             }
             items = self.window_menu(window.id);
@@ -2255,11 +2426,10 @@ impl Desktop {
             self.frame.round_outline(x, y, w, h, WINDOW_RADIUS, p.accent, 200);
             self.frame.round_outline(x + 1, y + 1, w - 2, h - 2, WINDOW_RADIUS - 1, WHITE, 40);
         }
-        if let (Some(Drag::Resize { width, height }), Some(index)) = (self.dragging, focused) {
-            let window = &self.windows[index];
-            let (w, h) = (width as i32 + 2, height as i32 + TITLE_HEIGHT + 1);
-            self.frame.round_rect(window.x, window.y, w, h, WINDOW_RADIUS, palette().accent, 24, corners::ALL);
-            self.frame.round_outline(window.x, window.y, w, h, WINDOW_RADIUS, palette().accent, 255);
+        if let (Some(Drag::Resize { to, .. }), Some(index)) = (self.dragging, focused) {
+            let (x, y, w, h) = self.windows[index].frame_for(to);
+            self.frame.round_rect(x, y, w, h, WINDOW_RADIUS, palette().accent, 24, corners::ALL);
+            self.frame.round_outline(x, y, w, h, WINDOW_RADIUS, palette().accent, 255);
         }
         // (Only what the area reaches: glass costs a blur each time.)
         {
@@ -2474,6 +2644,16 @@ fn draw_window_body(target: &mut Surface, glass: &Surface, window: &Window, (x, 
     let (w, h) = (window.width(), window.height());
     // Where things are on the screen, for the glass and the pointer.
     let (dx, dy) = (window.x - x, window.y - y);
+    if window.frameless {
+        // Its program's picture is all of it, its corners rounded, with
+        // the same hairline edge as every window.
+        target.blit_round(&window.content, (0, 0), (x, y, w, h), radius, corners::ALL);
+        if focused {
+            target.see_through((x, y, w, h), p.sidebar, glass, (dx, dy));
+        }
+        draw_window_edge(target, (x, y, w, h), radius, focused);
+        return;
+    }
     let title_bar = (x, y, w, TITLE_HEIGHT);
     if focused {
         target.blit_round(glass, (title_bar.0 + dx, title_bar.1 + dy), title_bar, radius, corners::TOP);
@@ -2552,9 +2732,13 @@ fn draw_window_body(target: &mut Surface, glass: &Surface, window: &Window, (x, 
     if focused {
         target.see_through((x + 1, y + TITLE_HEIGHT, cw, ch), p.sidebar, glass, (dx, dy));
     }
-    // The edge: a hairline, a little lighter along the top in dark mode,
-    // like the rim of a pane of glass.
-    if p.dark {
+    draw_window_edge(target, (x, y, w, h), radius, focused);
+}
+
+/// A window's edge: a hairline, a little lighter along the top in dark
+/// mode, like the rim of a pane of glass.
+fn draw_window_edge(target: &mut Surface, (x, y, w, h): Rect, radius: i32, focused: bool) {
+    if palette().dark {
         target.round_outline(x, y, w, h, radius, BLACK, 140);
         target.round_outline(x + 1, y + 1, w - 2, h - 2, (radius - 1).max(0), WHITE, if focused { 30 } else { 16 });
     } else {
