@@ -1,23 +1,26 @@
 //! Browser: reads web pages, over HTTPS (Genesis's own TLS 1.3) or HTTP, in
 //! tabs.
 //!
-//! Pages are shown the way a reader view shows them: their text, headings,
-//! lists, links and code, in the desktop's fonts and colours, without
-//! style sheets. Pictures (PNG, JPEG, GIF) come in after the page, one by
-//! one. Forms work: type in their boxes and press Enter or their button
-//! (search boxes, mostly). Type an address, or words to search for, in the
-//! bar at the top; it suggests bookmarks and pages visited before as you
-//! type.
+//! Pages are laid out from their own style sheets (or, without any, the way
+//! a reader view shows them), with their pictures and forms; their scripts
+//! run on Genesis's own JavaScript engine (see genesis_web::script).
 //!
-//! Pages' scripts run, on Genesis's own JavaScript engine (see
-//! genesis_web::script): they can change the page, clicks and forms go to
-//! them first, and their timers run while the page is shown. Ctrl+J shows
-//! what they logged, and their errors.
+//! Loading never makes the window wait: requests go to the loader's worker
+//! threads (see `loader`), up to six at a time to each server over
+//! connections that are kept open, through an HTTP cache in memory and on
+//! disk. A page is shown as soon as its first part is in (once the style
+//! sheets found so far have come), then filled in as the rest arrives;
+//! its style sheets and scripts are fetched all at once, its pictures in
+//! parallel. Each tab loads on its own, with a spinner in its tab and a
+//! bar under the toolbar; Esc or the Stop button stops it. Scripts'
+//! requests are answered later, through the event loop (see `scriptnet`),
+//! and WebSockets work. Files that aren't pages are saved in
+//! /data/Downloads as they come (see `downloads`; Ctrl+Shift+Y lists them).
 //!
 //! Like other browsers: Ctrl+click opens a link in a new tab, Ctrl+F finds
 //! words on the page, the star (or Ctrl+D) bookmarks it, Ctrl+H shows the
-//! history, and files that aren't pages are saved in /data/Downloads.
-//! Bookmarks and history are kept in /data/Browser (see `saved`).
+//! history, Ctrl+J what the page's scripts logged. Bookmarks and history
+//! are kept in /data/Browser (see `saved`).
 //!
 //!   browser                  a new tab
 //!   browser example.com      opens an address
@@ -27,34 +30,42 @@
 
 extern crate alloc;
 
+mod downloads;
+mod loader;
+mod random;
 mod saved;
+mod scriptnet;
 
 use alloc::boxed::Box;
-use alloc::collections::VecDeque;
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::rc::Rc;
-use core::cell::RefCell;
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 
 use genesis::gui::{Color, fonts, keys};
 use genesis::ui::{Rect, Style, TextField, Ui};
 use genesis::{Event, Window};
 use genesis_image::Image;
-use genesis_web::cookies::{self, Context, Jar};
 use genesis_web::boxes;
+use genesis_web::cache::Mode;
+use genesis_web::cookies::{self, Context, Jar};
 use genesis_web::css::{self, Env, Sheet, Styles};
-use genesis_web::fetch::{self as script_fetch, Fetcher, Reply};
 use genesis_web::dom;
 use genesis_web::form;
 use genesis_web::html::{self, Block, Control, Document, Field, Kind, Run};
 use genesis_web::http::Response;
 use genesis_web::layout::{self, Decoration, Page, Role, Shown};
+use genesis_web::network::decode_text;
 use genesis_web::script::{self, Scripts};
 use genesis_web::url::{self, Url};
 use genesis_web::youtube;
+use loader::{Inbox, Job, JobId, Loader};
 use saved::{Entry, Saved};
+use scriptnet::ScriptNet;
 
 genesis::entry!(main);
 
@@ -85,23 +96,48 @@ const FIELD: u32 = 1000;
 /// Browser's own pages (the history, the bookmarks) are at addresses like
 /// genesis://history.
 const INTERNAL: &str = "genesis";
-/// Where downloads go, and the most that can come (the network keeps no
-/// more of an answer than this).
-const DOWNLOADS: &str = "/data/Downloads";
-const MAX_DOWNLOAD: usize = 8 << 20;
 /// The most bookmarks and recent pages the new tab page lists.
 const NEW_TAB_BOOKMARKS: usize = 12;
 const NEW_TAB_RECENT: usize = 8;
 
 /// The most style sheets fetched for one page (with those they bring in),
 /// and the biggest.
-const MAX_SHEETS: usize = 12;
+const MAX_SHEETS: usize = 16;
 const MAX_SHEET_SIZE: usize = 2 << 20;
+/// The biggest page read (a bigger one shows as far as this).
+const MAX_PAGE: usize = 16 << 20;
 
 /// The most pictures fetched for one page, and the widest kept (bigger
 /// ones are shrunk as they arrive).
-const MAX_PICTURES: usize = 60;
+const MAX_PICTURES: usize = 200;
 const MAX_PICTURE_WIDTH: usize = 1400;
+
+/// A page is first shown once this much of it is in (or all of it), and
+/// again each time twice as much is; no more often than every
+/// `PARTIAL_EVERY_MS`.
+const PARTIAL_FIRST: usize = 16 * 1024;
+const PARTIAL_EVERY_MS: u64 = 250;
+/// The most times a page is shown before all of it is in (each showing
+/// reads and lays out what's come so far again).
+const MAX_PARTIALS: u8 = 3;
+/// What a showing before all of it is in reads at most: plenty to fill the
+/// window, and it keeps those showings quick on a big page (the whole of
+/// it is read once it's all in).
+const PARTIAL_MOST: usize = 256 * 1024;
+/// How long (after the page's head came, or all of it) showing it waits
+/// for the style sheets found so far; and how long, once all of it is in,
+/// running its scripts waits for theirs.
+const SHEETS_WAIT_MS: u64 = 3_000;
+const SCRIPTS_WAIT_MS: u64 = 30_000;
+/// Laying the page out again for pictures as they arrive happens at most
+/// this often.
+const PICTURE_LAYOUT_MS: u64 = 200;
+/// Job priorities: the page, then its style sheets and scripts, then its
+/// pictures.
+const PAGE_FIRST: u8 = 0;
+const SHEETS_NEXT: u8 = 1;
+const SCRIPTS_NEXT: u8 = 2;
+const PICTURES_LAST: u8 = 3;
 
 /// How far a picture on the page has got.
 enum Slot {
@@ -120,8 +156,8 @@ const NEW_TAB_TOP: &str = r#"<title>New tab</title>
 const NEW_TAB_REST: &str = r#"<h3>Search a site</h3>
 <form action="https://en.wikipedia.org/w/index.php"><input name=search placeholder="Search Wikipedia"><input type=submit value="Wikipedia"></form>
 <form action="https://www.youtube.com/results"><input name=search_query placeholder="Search YouTube"><input type=submit value="YouTube"></form>
-<h3>Sites that read well</h3>
-<p>Pages show as their text, without style sheets, so sites made of text read best. Their scripts run on Genesis's own JavaScript engine, though big sites' scripts mostly need more than it has yet.</p>
+<h3>Sites to try</h3>
+<p>Pages are laid out from their own style sheets, and their scripts run on Genesis's own JavaScript engine, though big sites' scripts mostly need more than it has yet.</p>
 <ul>
 <li><a href="https://en.wikipedia.org/wiki/Special:Random">Wikipedia: a random article</a></li>
 <li><a href="https://lite.cnn.com/">CNN, text only</a></li>
@@ -136,11 +172,24 @@ const NEW_TAB_REST: &str = r#"<h3>Search a site</h3>
 <li>Ctrl+L goes to the address bar; Enter opens what's typed there. Words search the web; yt and some words search YouTube. As you type, it suggests bookmarks and pages you've visited: pick one with the arrow keys or the mouse.</li>
 <li>Ctrl+F finds words on the page: Enter goes to the next, Shift+Enter the one before, Esc stops.</li>
 <li>Ctrl+D (or the star) bookmarks the page; Ctrl+H shows the pages you've visited. Sites' cookies (which keep you signed in) are at <a href="genesis://cookies">genesis://cookies</a>.</li>
-<li>Alt+Left and Alt+Right go back and forward; Ctrl+R loads the page again.</li>
-<li>Ctrl+J shows what the page's scripts logged, and their errors.</li>
+<li>Alt+Left and Alt+Right go back and forward; Ctrl+R loads the page again; Esc (or Stop) stops loading.</li>
+<li>Ctrl+J shows what the page's scripts logged, and their errors. Ctrl+Shift+Y lists downloads.</li>
 <li>Page Up, Page Down, Space and the arrow keys scroll.</li>
 </ul>
-<p>Files that aren't pages (a PDF, say) are saved in the Downloads folder; open them from Files.</p>"#;
+<p>Files that aren't pages (a PDF, say) are saved in the Downloads folder as they come; open them from Files.</p>"#;
+
+/// How going somewhere changes the tab's history (once the page shows).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum History {
+    /// A new page: the one shown goes on the Back list.
+    New,
+    Back,
+    Forward,
+    /// The same page again (asking whether it changed).
+    Reload,
+    /// A tab's first page: nothing goes on the Back list.
+    First,
+}
 
 /// What a tab is to load: an address (none for a new tab), a form's
 /// answers to send there (a POST), and the page whose link or form asked
@@ -150,10 +199,142 @@ struct Request {
     url: Option<Url>,
     form: Option<String>,
     from: Option<Url>,
+    history: History,
+}
+
+/// What a job the window's thread is waiting on is for.
+enum Route {
+    /// The page a tab is loading.
+    Page,
+    /// A style sheet (by address), or one it brings in (the sheet's, and
+    /// its own).
+    Sheet(String),
+    Import(String, String),
+    /// A script the page links to.
+    Script(String),
+    /// A picture (by address).
+    Picture(String),
+    /// A page that turned out to be a file to keep.
+    Download,
+}
+
+/// A style sheet being fetched for a page: its address, the sheet once
+/// read (or that it couldn't be), and those it brings in.
+struct SheetLoad {
+    url: String,
+    sheet: Option<Sheet>,
+    failed: bool,
+    imports: Vec<ImportLoad>,
+}
+
+struct ImportLoad {
+    url: String,
+    sheet: Option<Sheet>,
+    done: bool,
+}
+
+impl SheetLoad {
+    fn done(&self) -> bool {
+        (self.sheet.is_some() || self.failed) && self.imports.iter().all(|i| i.done)
+    }
+}
+
+/// A script a page links to, being fetched: its address, and its text once
+/// it's come (`Some(None)` if it couldn't be fetched).
+struct ScriptLoad {
+    url: String,
+    text: Option<Option<String>>,
+}
+
+/// A page being loaded.
+struct Load {
+    request: Request,
+    /// Where it's being fetched from now (after any redirects), and the job.
+    url: Url,
+    job: Option<JobId>,
+    redirects: usize,
+    cross_site: bool,
+    /// The answer: status, headers, body so far, its length if the server
+    /// said, and whether it's all in.
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    total: Option<u64>,
+    complete: bool,
+    /// When the head came, and how much there was at the last showing (and
+    /// when).
+    head_at: Option<u64>,
+    shown_len: usize,
+    shown_at: u64,
+    partials: u8,
+    /// The part in so far, read, waiting to be shown once its style sheets
+    /// come.
+    preview: Option<dom::Tree>,
+    /// All of it, read, waiting for its style sheets and scripts (since
+    /// when).
+    whole: Option<(dom::Tree, u64)>,
+    sheets: Vec<SheetLoad>,
+    scripts: Vec<ScriptLoad>,
+    /// The page shown is this one now (rather than the one before).
+    committed: bool,
+    /// It came from the cache.
+    cached: bool,
+    /// When it started (cycles), and what happened when, for the timing
+    /// line in the terminal (and serial log).
+    started: u64,
+    marks: Vec<String>,
+}
+
+impl Load {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
+    }
+
+    fn content_type(&self) -> String {
+        self.header("content-type").unwrap_or("text/html").split(';').next().unwrap_or("").trim().to_ascii_lowercase()
+    }
+
+    fn is_html(&self) -> bool {
+        let kind = self.content_type();
+        kind.contains("html") || kind.contains("xml")
+    }
+
+    fn sheets_done(&self) -> bool {
+        self.sheets.iter().all(SheetLoad::done)
+    }
+
+    fn scripts_done(&self) -> bool {
+        self.scripts.iter().all(|s| s.text.is_some())
+    }
+
+    /// Notes when something happened (ms since the load started, by the
+    /// cycle counter at 2688 MHz).
+    fn mark(&mut self, what: &str) {
+        let at = genesis::cycles().saturating_sub(self.started) / 2_688_000;
+        self.marks.push(format!("{what} {at}"));
+    }
+
+    /// How far along it is (for the bar under the toolbar), if that can be
+    /// told.
+    fn fraction(&self) -> Option<f32> {
+        let total = self.total.filter(|&t| t > 0)?;
+        Some((self.body.len() as f32 / total as f32).min(1.0))
+    }
+}
+
+/// How long a page took: when it started (cycles, uptime), when it showed
+/// whole, and whether the time its pictures took has been told.
+#[derive(Default)]
+struct Timings {
+    started: Option<(u64, u64)>,
+    shown: Option<(u64, u64)>,
+    reported: bool,
 }
 
 /// A tab: its page, and how it got there.
 struct Tab {
+    /// Its own number (jobs are routed to it by this).
+    uid: u64,
     /// Where the page shown came from (`None` for a new tab).
     url: Option<Url>,
     document: Document,
@@ -166,16 +347,22 @@ struct Tab {
     aim: i32,
     back: Vec<Option<Url>>,
     forward: Vec<Option<Url>>,
-    /// What to load once the window shows it's loading.
+    /// Where to go once the main loop gets to it, and the page being
+    /// loaded meanwhile.
     pending: Option<Request>,
+    load: Option<Load>,
     status: String,
     hovered: Option<usize>,
-    /// The page's pictures, those still to fetch (and how many there were),
-    /// and each one at the size it's shown.
+    /// The page's pictures, each at the size it's shown, and those being
+    /// fetched (by address).
     pictures: Vec<Slot>,
-    queue: VecDeque<usize>,
-    queued: usize,
     scaled: Vec<Option<(i32, i32, Vec<u32>)>>,
+    picture_jobs: Vec<(JobId, String)>,
+    /// Pictures came since the page was last laid out (and when that was),
+    /// and how long its last layout took (ms, by the cycle counter).
+    pictures_changed: bool,
+    pictures_laid_out: u64,
+    layout_ms: u64,
     /// What's typed in the page's boxes, by field (`None` for fields that
     /// aren't boxes).
     boxes: Vec<Option<TextField>>,
@@ -196,6 +383,7 @@ struct Tab {
     tree: Option<dom::Tree>,
     styles: Option<Styles>,
     reader: bool,
+    timings: Timings,
 }
 
 /// Finding words on the page (Ctrl+F).
@@ -211,11 +399,57 @@ struct Find {
     found_for: Option<(String, usize, i32, usize)>,
 }
 
+/// The network as the window's thread sees it: the loader, where its
+/// answers for tabs come, and what each job is for.
+struct Net {
+    loader: Loader,
+    inbox: Arc<Inbox>,
+    routes: BTreeMap<JobId, (u64, Route)>,
+}
+
+impl Net {
+    fn submit(&mut self, job: Job, tab: u64, route: Route) -> JobId {
+        let id = self.loader.submit(job, &self.inbox);
+        self.routes.insert(id, (tab, route));
+        id
+    }
+
+    fn cancel(&mut self, id: JobId) {
+        self.loader.cancel(id);
+        self.routes.remove(&id);
+    }
+
+    /// Stops jobs tab `uid` is waiting for that `which` picks (never
+    /// downloads, which go on by themselves).
+    fn cancel_where(&mut self, uid: u64, which: impl Fn(&Route) -> bool) {
+        let ids: Vec<JobId> = self.routes.iter().filter(|(_, (tab, route))| *tab == uid && !matches!(route, Route::Download) && which(route)).map(|(id, _)| *id).collect();
+        for id in ids {
+            self.cancel(id);
+        }
+    }
+
+    /// Stops all a tab is waiting for (but downloads).
+    fn cancel_tab(&mut self, uid: u64) {
+        self.cancel_where(uid, |_| true);
+    }
+
+    /// Stops a tab's pictures.
+    fn cancel_pictures(&mut self, uid: u64) {
+        self.cancel_where(uid, |route| matches!(route, Route::Picture(_)));
+    }
+
+    /// Stops what a tab's page load is waiting for (but its pictures).
+    fn cancel_load(&mut self, uid: u64) {
+        self.cancel_where(uid, |route| !matches!(route, Route::Picture(_)));
+    }
+}
+
 struct Browser {
     ui: Ui,
     address: TextField,
     tabs: Vec<Tab>,
     current: usize,
+    next_uid: u64,
     title: String,
     mouse: (i32, i32),
     /// Where each tab is in the strip, and its close button; and the button
@@ -223,6 +457,8 @@ struct Browser {
     tab_rects: Vec<(Rect, Rect)>,
     new_tab: Rect,
     saved: Saved,
+    net: Net,
+    downloads: downloads::Downloads,
     /// Pages to suggest under the address bar while typing in it, the one
     /// picked with the arrow keys, and where each is drawn.
     typing: bool,
@@ -240,6 +476,10 @@ struct Browser {
     console: (String, Option<Vec<String>>),
     /// How long drawing took (Ctrl+Shift+P prints it).
     timing: Timing,
+    /// When the window was last drawn (uptime), and the cache's list last
+    /// saved.
+    drawn_at: u64,
+    cache_saved_at: u64,
 }
 
 /// How long the window took to draw since last asked: every frame, the
@@ -287,6 +527,17 @@ impl Timing {
     }
 }
 
+/// How long since `since` (cycles, uptime): in milliseconds by the clock,
+/// and by the processor's counter at the Victus's 2688 MHz (in QEMU the
+/// clock runs slow, so the counter tells real time there).
+fn elapsed(since: (u64, u64)) -> (u64, u64) {
+    (genesis::uptime_ms().saturating_sub(since.1), genesis::cycles().saturating_sub(since.0) / 2_688_000)
+}
+
+fn seconds_text(ms: u64) -> String {
+    format!("{}.{} s", ms / 1000, ms % 1000 / 100)
+}
+
 fn main() {
     let window = match Window::new("Browser", 1100, 760) {
         Ok(window) => window,
@@ -301,11 +552,14 @@ fn main() {
         address: TextField::new("Search, or type an address"),
         tabs: Vec::new(),
         current: 0,
+        next_uid: 1,
         title: String::new(),
         mouse: (-1, -1),
         tab_rects: Vec::new(),
         new_tab: Rect::new(0, 0, 0, 0),
         saved: Saved::load(),
+        net: Net { loader: Loader::start(), inbox: Inbox::new(), routes: BTreeMap::new() },
+        downloads: downloads::Downloads::default(),
         typing: false,
         suggestions: Vec::new(),
         picked: None,
@@ -315,24 +569,28 @@ fn main() {
         redraw: false,
         console: (String::new(), None),
         timing: Timing::new(),
+        drawn_at: 0,
+        cache_saved_at: genesis::uptime_ms(),
     };
     let typed = genesis::args().trim();
-    browser.open_tab(if typed.is_empty() { None } else { Some(url::from_typed(typed)) });
+    browser.open_tab(if typed.is_empty() { None } else { typed_target(typed) });
     browser.draw();
     // An event taken in while gathering pointer movements, still to handle.
     let mut waiting: Option<Event> = None;
     let mut last_glide = genesis::uptime_ms();
     loop {
-        if let Some(request) = browser.tab().pending.take() {
-            browser.load(request);
+        // Navigations asked for start (without waiting), and what has come
+        // from the network is taken in.
+        let started = browser.start_pending();
+        let changed = browser.pump();
+        if started || changed {
             browser.draw();
-            continue;
         }
-        // While the page glides, pictures are still to come, or the page's
-        // scripts are waiting for a timer, do that whenever nothing else is
-        // happening.
+        // While the page glides, anything is loading, or the page's scripts
+        // are waiting for a timer or the network, do that whenever nothing
+        // else is happening.
         let gliding = browser.tab().scroll != browser.tab().aim;
-        let busy = gliding || !browser.tab().queue.is_empty() || browser.tab().next_timer.is_some();
+        let busy = gliding || browser.busy();
         let event = match waiting.take() {
             Some(event) => event,
             None if !busy => browser.ui.next_event(),
@@ -347,11 +605,11 @@ fn main() {
                         genesis::sleep(6);
                         continue;
                     }
-                    let tab = browser.tab();
-                    if tab.run_timers() {
+                    let current = browser.current;
+                    if browser.tabs[current].run_timers() {
                         browser.draw();
-                    } else if !tab.queue.is_empty() {
-                        tab.load_next_picture();
+                    } else if browser.tabs.iter().any(Tab::loading) && now.saturating_sub(browser.drawn_at) >= 100 {
+                        // (The spinner turns.)
                         browser.draw();
                     } else {
                         genesis::sleep(8);
@@ -393,6 +651,7 @@ fn main() {
         browser.handle(event);
         browser.draw();
     }
+    browser.net.loader.save_cache_index();
 }
 
 /// A document saying something went wrong.
@@ -418,114 +677,20 @@ fn made_by_scripts(url: &Url, page: Document) -> Document {
     document
 }
 
-/// Runs a page's scripts (fetching those it gives the address of), with
-/// Genesis's clock, the cookies, and the network for their requests.
-fn start_scripts(tree: dom::Tree, url: &Url, jar: &Rc<RefCell<Jar>>) -> Scripts {
+/// Runs a page's scripts (with the texts of those it links to, fetched
+/// already), with Genesis's clock, the cookies, and the network for their
+/// requests (answered later: see `scriptnet`).
+fn start_scripts(tree: dom::Tree, url: &Url, jar: &Rc<RefCell<Jar>>, loader: &Loader, fetched: &[ScriptLoad]) -> Scripts {
     let mut scripts = Scripts::new(tree, &url.to_string());
     scripts.share_jar(jar.clone());
-    scripts.set_fetcher(script_requests(jar.clone(), url.clone()));
+    let net = Rc::new(RefCell::new(ScriptNet::new(loader.clone(), jar.clone(), url.clone())));
+    scripts.set_network(Box::new(move |outgoing| net.borrow_mut().drive(outgoing)));
     scripts.interp.clock = Box::new(|| genesis::clock() as f64 * 1000.0);
-    // (Waiting is only for `await`ing a timer.)
+    // (Waiting is for `await`ing a timer, or an answer from the network.)
     scripts.interp.wait = Box::new(|ms| genesis::sleep(ms as u64));
     scripts.interp.random ^= genesis::uptime_ms().wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-    scripts.run_page(&mut |address| fetch_script(address));
+    scripts.run_page(&mut |address| fetched.iter().find(|s| s.url == address).and_then(|s| s.text.clone().flatten()));
     scripts
-}
-
-/// How a page's scripts' requests (`fetch`, `XMLHttpRequest`) are sent:
-/// following redirects, with the cookies the rules allow (only those a site
-/// marks SameSite=None go with requests from another site's page), keeping
-/// those the answers set. (What may be sent at all, and read, is decided
-/// in genesis_web::fetch.)
-fn script_requests(jar: Rc<RefCell<Jar>>, page: Url) -> Fetcher {
-    Box::new(move |request: &script_fetch::Request| {
-        let mut url = Url::parse(&request.url).ok_or_else(|| String::from("that isn't a web address"))?;
-        let (mut method, mut body, mut headers) = (request.method.clone(), request.body.clone(), request.headers.clone());
-        for _ in 0..10 {
-            let cross_site = cookies::site(page.host()) != cookies::site(url.host());
-            let cookie = if request.credentials { jar.borrow().header(&url, genesis::clock(), Context { cross_site, post: cross_site }) } else { None };
-            let named: Vec<(&str, &str)> = headers.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
-            let raw = genesis::net::send(&url.to_string(), &method, &named, body.as_deref(), cookie.as_deref()).map_err(|e| format!("{} couldn't be reached: {}", url, e.message()))?;
-            let response = Response::parse(&raw).ok_or_else(|| format!("{url} didn't answer like a web server"))?;
-            if request.credentials {
-                let now = genesis::clock();
-                let date = response.header("date").and_then(cookies::parse_date);
-                let mut lasting = false;
-                for (name, value) in &response.headers {
-                    if name == "set-cookie" {
-                        lasting |= jar.borrow_mut().store(&url, value, now, date);
-                    }
-                }
-                if lasting {
-                    saved::save_jar(&jar.borrow());
-                }
-            }
-            if let Some(next) = response.redirect().and_then(|location| url.join(location)) {
-                // After a POST, 301, 302 and 303 go on with a GET.
-                if matches!(response.status, 301..=303) && !matches!(method.as_str(), "GET" | "HEAD") {
-                    method = String::from("GET");
-                    body = None;
-                    headers.retain(|(name, _)| !name.eq_ignore_ascii_case("content-type"));
-                }
-                url = next;
-                continue;
-            }
-            return Ok(Reply { status: response.status, status_text: String::new(), headers: response.headers.clone(), body: response.text(), url: url.to_string() });
-        }
-        Err(format!("{} sent Browser round too many redirects", request.url))
-    })
-}
-
-/// A script's text, from its address (fetched without cookies, as
-/// pictures are).
-fn fetch_script(address: &str) -> Option<String> {
-    fetch_text(address, script::MAX_SCRIPT_SIZE)
-}
-
-/// Text from an address (fetched without cookies, as pictures are), if it
-/// comes and is no longer than `limit`.
-fn fetch_text(address: &str, limit: usize) -> Option<String> {
-    let mut target = Url::parse(address)?;
-    for _ in 0..4 {
-        let raw = genesis::net::fetch(&target.to_string()).ok()?;
-        let response = Response::parse(&raw)?;
-        match response.redirect().and_then(|location| target.join(location)) {
-            Some(next) => target = next,
-            None if response.status == 200 && response.body.len() <= limit => return Some(response.text()),
-            None => return None,
-        }
-    }
-    None
-}
-
-/// The style sheets a page links to (and those they `@import`), fetched
-/// and read, by their `<link>` element.
-fn fetch_style_sheets(tree: &dom::Tree, page: &Url, env: &Env) -> Vec<(dom::NodeId, Sheet)> {
-    let mut sheets = Vec::new();
-    let mut fetched = 0;
-    for (node, href) in css::links(tree, env) {
-        let Some(address) = page.join(&href) else { continue };
-        if fetched >= MAX_SHEETS {
-            break;
-        }
-        fetched += 1;
-        let Some(text) = fetch_text(&address.to_string(), MAX_SHEET_SIZE) else { continue };
-        let sheet = css::parse(&text);
-        // What it brings in comes before its own rules.
-        for (import, media) in &sheet.imports {
-            if fetched < MAX_SHEETS
-                && css::media_matches(media, env)
-                && let Some(target) = address.join(import)
-            {
-                fetched += 1;
-                if let Some(text) = fetch_text(&target.to_string(), MAX_SHEET_SIZE) {
-                    sheets.push((node, css::parse(&text)));
-                }
-            }
-        }
-        sheets.push((node, sheet));
-    }
-    sheets
 }
 
 /// A page's tree as a document to show, in the styles its style sheets
@@ -538,6 +703,45 @@ fn render(tree: &dom::Tree, sheets: &[(dom::NodeId, Sheet)], env: &Env, reader: 
         (html::document_whole(tree, &styles), Some(styles))
     } else {
         (html::document_styled(tree, Some(&styles)), None)
+    }
+}
+
+/// Lends a loading page's style sheets (those fetched so far) to `f`, in
+/// the order the page links them, each by its `<link>` in `tree`; then
+/// takes them back.
+fn with_sheets<R>(load: &mut Load, tree: &dom::Tree, env: &Env, f: impl FnOnce(&[(dom::NodeId, Sheet)]) -> R) -> R {
+    let mut lent = Vec::new();
+    let mut from = Vec::new();
+    for (node, href) in css::links(tree, env) {
+        let Some(address) = load.url.join(&href).map(|u| u.to_string()) else { continue };
+        let Some(at) = load.sheets.iter().position(|s| s.url == address) else { continue };
+        let sheet = &mut load.sheets[at];
+        for (n, import) in sheet.imports.iter_mut().enumerate() {
+            if let Some(taken) = import.sheet.take() {
+                lent.push((node, taken));
+                from.push((at, Some(n)));
+            }
+        }
+        if let Some(taken) = sheet.sheet.take() {
+            lent.push((node, taken));
+            from.push((at, None));
+        }
+    }
+    let result = f(&lent);
+    for ((_, sheet), (at, import)) in lent.into_iter().zip(from) {
+        match import {
+            Some(n) => load.sheets[at].imports[n].sheet = Some(sheet),
+            None => load.sheets[at].sheet = Some(sheet),
+        }
+    }
+    result
+}
+
+/// The part of a page come so far that's whole tags: up to its last `>`.
+fn whole_tags(body: &[u8]) -> &[u8] {
+    match body.iter().rposition(|&b| b == b'>') {
+        Some(at) => &body[..=at],
+        None => &[],
     }
 }
 
@@ -623,54 +827,6 @@ fn page_list(entries: &[Entry], remove: Option<&str>) -> String {
     html
 }
 
-/// What to call a download: the name the server gives it, or the last part
-/// of its address; with only letters, digits and a little punctuation.
-fn file_name(url: &Url, disposition: Option<&str>) -> String {
-    let given = disposition.and_then(|text| {
-        let lower = text.to_ascii_lowercase();
-        let (at, extended) = match lower.find("filename*=") {
-            Some(at) => (at + 10, true),
-            None => (lower.find("filename=")? + 9, false),
-        };
-        let value = text[at..].split(';').next()?.trim().trim_matches('"');
-        // filename*=UTF-8''name%20here
-        let value = if extended { value.rsplit("''").next()? } else { value };
-        Some(url::decode_query(value))
-    });
-    let path = url.path.split('?').next().unwrap_or("");
-    let last = url::decode_query(path.rsplit('/').next().unwrap_or(""));
-    let raw = given.filter(|name| !name.trim().is_empty()).unwrap_or(last);
-    let clean: String = raw.chars().map(|c| if c.is_alphanumeric() || " ._-()".contains(c) { c } else { '_' }).collect();
-    let clean: String = clean.trim_matches(['.', ' ']).chars().take(80).collect();
-    if clean.is_empty() { String::from("download") } else { clean }
-}
-
-/// Saves `body` in the Downloads folder as `name` (or "name (2)" and so
-/// on, if that's taken). Returns where.
-fn save_download(name: &str, body: &[u8]) -> Result<String, String> {
-    let _ = genesis::make_dir(DOWNLOADS);
-    let (stem, extension) = match name.rfind('.') {
-        Some(dot) if dot > 0 => (&name[..dot], &name[dot..]),
-        _ => (name, ""),
-    };
-    let path = (1..100)
-        .map(|n| if n == 1 { format!("{DOWNLOADS}/{name}") } else { format!("{DOWNLOADS}/{stem} ({n}){extension}") })
-        .find(|path| genesis::File::open(path).is_err())
-        .ok_or_else(|| String::from("there are too many files of that name"))?;
-    let mut file = genesis::File::create(&path).map_err(|e| e.message().to_string())?;
-    file.write_bytes(body).map_err(|e| e.message().to_string())?;
-    file.close().map_err(|e| e.message().to_string())?;
-    Ok(path)
-}
-
-fn size_text(bytes: usize) -> String {
-    match bytes {
-        0..1024 => format!("{bytes} bytes"),
-        n if n < 1 << 20 => format!("{} KB", n.div_ceil(1024)),
-        n => format!("{:.1} MB", n as f32 / (1 << 20) as f32),
-    }
-}
-
 /// Whether two rectangles overlap.
 fn overlaps(a: Rect, b: Rect) -> bool {
     a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
@@ -718,9 +874,21 @@ fn draw_star(window: &mut Window, cx: i32, cy: i32, radius: f32, filled: bool, c
     }
 }
 
+/// A loading spinner: eight dots round (cx, cy), the brightest going round.
+fn draw_spinner(window: &mut Window, cx: i32, cy: i32, color: Color, background: Color) {
+    const DOTS: [(i32, i32); 8] = [(0, -5), (4, -4), (5, 0), (4, 4), (0, 5), (-4, 4), (-5, 0), (-4, -4)];
+    let lead = (genesis::uptime_ms() / 90) as usize % DOTS.len();
+    for (n, (dx, dy)) in DOTS.iter().enumerate() {
+        let behind = (lead + DOTS.len() - n) % DOTS.len();
+        let shade = color.mix(background, (behind * 30).min(220) as u8);
+        window.fill_round_rect(cx + dx - 1, cy + dy - 1, 3, 3, 1, shade);
+    }
+}
+
 impl Tab {
-    fn new(target: Option<Url>, from: Option<Url>) -> Tab {
+    fn new(uid: u64, target: Option<Url>, from: Option<Url>) -> Tab {
         Tab {
+            uid,
             url: None,
             document: Document::default(),
             page: Page::default(),
@@ -729,13 +897,16 @@ impl Tab {
             aim: 0,
             back: Vec::new(),
             forward: Vec::new(),
-            pending: Some(Request { url: target, form: None, from }),
+            pending: Some(Request { url: target, form: None, from, history: History::First }),
+            load: None,
             status: String::new(),
             hovered: None,
             pictures: Vec::new(),
-            queue: VecDeque::new(),
-            queued: 0,
             scaled: Vec::new(),
+            picture_jobs: Vec::new(),
+            pictures_changed: false,
+            pictures_laid_out: 0,
+            layout_ms: 0,
             boxes: Vec::new(),
             scripts: None,
             opened: 0,
@@ -746,14 +917,15 @@ impl Tab {
             tree: None,
             styles: None,
             reader: false,
+            timings: Timings::default(),
         }
     }
 
     /// What the strip calls it.
     fn name(&self) -> String {
-        if let Some(request) = &self.pending {
-            // (A tab opened behind this one loads once it's shown.)
-            return match &request.url {
+        let loading = self.pending.as_ref().map(|r| &r.url).or(self.load.as_ref().filter(|l| !l.committed).map(|l| &l.request.url));
+        if let Some(target) = loading {
+            return match target {
                 Some(url) if url.scheme != INTERNAL => url.host().to_string(),
                 _ => String::from("Loading…"),
             };
@@ -763,6 +935,10 @@ impl Tab {
             ("", None) => String::from("New tab"),
             (title, _) => title.to_string(),
         }
+    }
+
+    fn loading(&self) -> bool {
+        self.pending.is_some() || self.load.is_some()
     }
 
     /// Moves the page on toward where it's scrolling to, `ms` milliseconds
@@ -783,25 +959,27 @@ impl Tab {
         (self.page.height - view).max(0)
     }
 
-    /// Goes to `target`, remembering where we were for Back.
+    /// Goes to `target` (the page shown goes on the Back list once the new
+    /// one shows).
     fn go(&mut self, target: Option<Url>, form: Option<String>, from: Option<Url>) {
-        self.back.push(self.url.clone());
-        self.forward.clear();
-        self.pending = Some(Request { url: target, form, from });
+        self.pending = Some(Request { url: target, form, from, history: History::New });
     }
 
     fn go_back(&mut self) {
-        if let Some(previous) = self.back.pop() {
-            self.forward.push(self.url.clone());
-            self.pending = Some(Request { url: previous, form: None, from: None });
+        if let Some(previous) = self.back.last() {
+            self.pending = Some(Request { url: previous.clone(), form: None, from: None, history: History::Back });
         }
     }
 
     fn go_forward(&mut self) {
-        if let Some(next) = self.forward.pop() {
-            self.back.push(self.url.clone());
-            self.pending = Some(Request { url: next, form: None, from: None });
+        if let Some(next) = self.forward.last() {
+            self.pending = Some(Request { url: next.clone(), form: None, from: None, history: History::Forward });
         }
+    }
+
+    fn reload(&mut self) {
+        let url = self.url.clone();
+        self.pending = Some(Request { url, form: None, from: None, history: History::Reload });
     }
 
     /// Where the page's links are relative to.
@@ -820,137 +998,23 @@ impl Tab {
         }
     }
 
-    /// Fetches and shows a page from the web (sending `answers`, a form's,
-    /// if there are some), following redirects, with the site's cookies
-    /// (`from` is the page that asked for it). Waits until it's done; the
-    /// window says it's loading meanwhile. Returns whether a page came
-    /// (rather than an error, or a download).
-    fn load(&mut self, mut url: Url, mut answers: Option<String>, from: Option<Url>, saved: &mut Saved) -> bool {
-        // Asked for by another site's page? (Browser's own pages count as
-        // the user's.)
-        let cross_site = from.is_some_and(|from| from.scheme != INTERNAL && cookies::site(from.host()) != cookies::site(url.host()));
-        for _ in 0..8 {
-            let mut page_scripts = None;
-            let mut page_sheets = Vec::new();
-            let (mut page_tree, mut page_styles) = (None, None);
-            url = url::unwrap_redirect(url);
-            let address = url.to_string();
-            // (Only the first request sends the form; a redirect after it
-            // is followed by just asking.)
-            let context = Context { cross_site, post: answers.is_some() };
-            let cookie = saved.cookie_header(&url, context);
-            let fetched = genesis::net::request(&address, answers.take().as_deref(), cookie.as_deref());
-            let raw = match fetched {
-                Ok(raw) => raw,
-                Err(problem) => {
-                    let lines = [format!("Browser couldn't get {address}: {problem}."), String::from("Check the network with 'net' in the terminal, or try again.")];
-                    self.show(Some(url), message("Couldn't open this page", &lines), String::from("Couldn't open the page"));
-                    return false;
-                }
-            };
-            let Some(response) = Response::parse(&raw) else {
-                self.show(Some(url), message("That isn't a web page", &[format!("{address} didn't answer like a web server.")]), String::new());
-                return false;
-            };
-            saved.take_cookies(&url, &response);
-            if let Some(location) = response.redirect()
-                && let Some(next) = url.join(location)
-            {
-                url = next;
-                continue;
+    /// Shows a new page in the tab (its history changed as `history` says).
+    fn show(&mut self, url: Option<Url>, document: Document, status: String, history: History) {
+        match history {
+            History::New => {
+                self.back.push(self.url.clone());
+                self.forward.clear();
             }
-            let kind = response.content_type();
-            let mut page = response.status < 400;
-            let document = if kind.contains("html") || kind.contains("xml") {
-                let text = response.text();
-                // Sites that are only scripts and data are read from the
-                // data (YouTube); other pages as their HTML, once their
-                // scripts have run.
-                let document = match youtube::read(&url, &text) {
-                    Some(document) => document,
-                    None => {
-                        let tree = dom::parse(&text);
-                        page_sheets = fetch_style_sheets(&tree, &url, &self.env);
-                        if Scripts::wanted(&tree) && response.status < 400 {
-                            let mut scripts = start_scripts(tree, &url, &saved.jar);
-                            // A page whose script sends the reader on.
-                            if let Some(next) = scripts.take_navigation().and_then(|target| Url::parse(&target)) {
-                                url = next;
-                                continue;
-                            }
-                            let (document, styles) = render(&scripts.page.borrow().tree, &page_sheets, &self.env, self.reader);
-                            page_styles = styles;
-                            page_scripts = Some(scripts);
-                            document
-                        } else {
-                            let (document, styles) = render(&tree, &page_sheets, &self.env, self.reader);
-                            page_styles = styles;
-                            page_tree = Some(tree);
-                            document
-                        }
-                    }
-                };
-                if document.blocks.is_empty() && document.refresh.is_none() { made_by_scripts(&url, document) } else { document }
-            } else if kind.starts_with("text/") || kind.contains("json") || kind.contains("javascript") {
-                let run = Run { text: response.text(), code: true, ..Run::default() };
-                Document { blocks: vec![Block { kind: Kind::Preformatted, runs: vec![run], ..Block::default() }], ..Document::default() }
-            } else if kind.starts_with("image/") && response.status < 400 {
-                // A picture on its own: shown as a page of just it.
-                let name = file_name(&url, None);
-                html::parse(&format!("<title>{}</title><p><img src=\"{}\"></p>", escape(&name), escape(&address)))
-            } else if response.status < 400 {
-                // Anything else is a file to keep: if it all came. (The
-                // network keeps only so much of an answer.)
-                page = false;
-                let name = file_name(&url, response.header("content-disposition"));
-                let expected = response.header("content-length").and_then(|length| length.trim().parse::<usize>().ok());
-                let cut_short = match expected {
-                    Some(length) => response.body.len() < length,
-                    None => raw.len() >= MAX_DOWNLOAD,
-                };
-                let saved = if cut_short {
-                    Err(format!("it's bigger than Browser can download ({} MB), or the connection ended before it all came", MAX_DOWNLOAD >> 20))
-                } else {
-                    save_download(&name, &response.body)
-                };
-                match saved {
-                    Ok(path) => {
-                        let mut document = message(&format!("Downloaded {name}"), &[
-                            format!("Saved {} to {path}.", size_text(response.body.len())),
-                            String::from("Open it from Files, in the Downloads folder."),
-                        ]);
-                        document.title = format!("Downloaded {name}");
-                        document
-                    }
-                    Err(problem) => message("Couldn't save the download", &[format!("Browser couldn't save {name} in {DOWNLOADS}: {problem}.")]),
-                }
-            } else {
-                message("Browser can't show this", &[format!("{address} is a file of type {kind}, and the server said {}.", response.status)])
-            };
-            // Pages that only send the reader on elsewhere.
-            if let Some(refresh) = &document.refresh
-                && document.blocks.len() < 4
-                && let Some(next) = url.join(refresh)
-            {
-                url = next;
-                continue;
+            History::Back => {
+                self.back.pop();
+                self.forward.push(self.url.clone());
             }
-            let size = size_text(raw.len());
-            let note = if response.status >= 400 { format!("The server said {} · {size}", response.status) } else { format!("Done · {size}") };
-            self.show(Some(url), document, note);
-            self.sheets = page_sheets;
-            self.tree = page_tree;
-            self.styles = page_styles;
-            if let Some(scripts) = page_scripts {
-                self.attach_scripts(scripts, saved.jar.clone());
+            History::Forward => {
+                self.forward.pop();
+                self.back.push(self.url.clone());
             }
-            return page;
+            History::Reload | History::First => {}
         }
-        self.show(Some(url), message("Too many redirects", &[String::from("The site kept sending Browser elsewhere.")]), String::new());
-        false
-    }
-
-    fn show(&mut self, url: Option<Url>, document: Document, status: String) {
         self.scripts = None;
         self.sheets = Vec::new();
         self.tree = None;
@@ -962,10 +1026,9 @@ impl Tab {
         (self.scroll, self.aim) = (0, 0);
         self.hovered = None;
         self.status = status;
+        self.picture_jobs.clear();
         let count = self.document.images.len();
         self.pictures = (0..count).map(|i| if i < MAX_PICTURES { Slot::Waiting } else { Slot::Failed }).collect();
-        self.queue = (0..count.min(MAX_PICTURES)).collect();
-        self.queued = self.queue.len();
         self.scaled = (0..count).map(|_| None).collect();
         self.boxes = self
             .document
@@ -1036,6 +1099,16 @@ impl Tab {
         self.after_scripts()
     }
 
+    /// Hands the page's scripts what the network has brought them. Returns
+    /// whether the page shows differently.
+    fn pump_scripts(&mut self) -> bool {
+        let Some(scripts) = &mut self.scripts else { return false };
+        if !scripts.network_busy() {
+            return false;
+        }
+        if scripts.pump_network() { self.after_scripts() } else { false }
+    }
+
     /// What the scripts did: the page shown again if they changed it, where
     /// they sent it, what they said. Returns whether that shows.
     fn after_scripts(&mut self) -> bool {
@@ -1089,37 +1162,27 @@ impl Tab {
         }
     }
 
-    /// Shows the page again as its scripts left it. Pictures already
-    /// fetched stay, and so do boxes whose words the scripts didn't change.
+    /// Shows the page again, changed (by its scripts, or as more of it
+    /// came). Pictures already fetched stay, and so do boxes whose words
+    /// the scripts didn't change.
     fn replace_document(&mut self, document: Document) {
         let old_sources: Vec<String> = self.document.images.iter().map(|p| p.source.clone()).collect();
         let mut old_pictures: Vec<Option<Slot>> = core::mem::take(&mut self.pictures).into_iter().map(Some).collect();
         let mut old_scaled = core::mem::take(&mut self.scaled);
         let mut old_boxes: Vec<(Option<usize>, Option<TextField>)> = self.document.fields.iter().map(|f| f.node).zip(core::mem::take(&mut self.boxes)).collect();
-        self.queue.clear();
         for (i, picture) in document.images.iter().enumerate() {
             let kept = (0..old_sources.len()).find(|&j| old_sources[j] == picture.source && old_pictures[j].is_some());
             match kept {
                 Some(j) => {
-                    let slot = old_pictures[j].take().unwrap_or(Slot::Failed);
-                    if matches!(slot, Slot::Waiting) {
-                        self.queue.push_back(i);
-                    }
-                    self.pictures.push(slot);
+                    self.pictures.push(old_pictures[j].take().unwrap_or(Slot::Failed));
                     self.scaled.push(old_scaled.get_mut(j).and_then(Option::take));
                 }
-                None if i < MAX_PICTURES => {
-                    self.pictures.push(Slot::Waiting);
-                    self.queue.push_back(i);
-                    self.scaled.push(None);
-                }
                 None => {
-                    self.pictures.push(Slot::Failed);
+                    self.pictures.push(if i < MAX_PICTURES { Slot::Waiting } else { Slot::Failed });
                     self.scaled.push(None);
                 }
             }
         }
-        self.queued = self.pictures.iter().filter(|slot| !matches!(slot, Slot::Failed)).count().max(self.queue.len());
         self.boxes = document
             .fields
             .iter()
@@ -1137,51 +1200,21 @@ impl Tab {
         self.hovered = None;
     }
 
-    /// Fetches the next picture on the page, and lays the page out again
-    /// with it.
-    fn load_next_picture(&mut self) {
-        let Some(index) = self.queue.pop_front() else { return };
-        let source = self.document.images[index].source.clone();
-        self.pictures[index] = match self.fetch_picture(&source) {
-            Ok(image) if image.width * image.height > 1 => {
-                // Big ones are kept no wider than they'll ever be shown.
-                let image = if image.width > MAX_PICTURE_WIDTH {
-                    let height = (image.height * MAX_PICTURE_WIDTH / image.width).max(1);
-                    image.resized(MAX_PICTURE_WIDTH, height)
-                } else {
-                    image
-                };
-                Slot::Loaded(image)
-            }
-            _ => Slot::Failed,
-        };
-        self.laid_out = 0;
+    /// The address picture `index` comes from (`None` for one held in a
+    /// data: address, or one that isn't an address).
+    fn picture_address(&self, index: usize) -> Option<String> {
+        let source = &self.document.images.get(index)?.source;
+        if source.trim_start().starts_with("data:") {
+            return None;
+        }
+        self.base().and_then(|base| base.join(source)).or_else(|| Url::parse(source)).map(|u| u.to_string())
     }
 
-    /// A picture, from the address the page gives it (or held in a data:
-    /// address).
-    fn fetch_picture(&self, source: &str) -> Result<Image, &'static str> {
-        let bytes = match url::data(source) {
-            Some(bytes) => bytes,
-            None => {
-                let mut target = self.base().and_then(|base| base.join(source)).or_else(|| Url::parse(source)).ok_or("not an address")?;
-                let mut body = None;
-                for _ in 0..4 {
-                    let raw = genesis::net::fetch(&target.to_string()).map_err(|_| "couldn't fetch it")?;
-                    let response = Response::parse(&raw).ok_or("not a web server's answer")?;
-                    match response.redirect().and_then(|location| target.join(location)) {
-                        Some(next) => target = next,
-                        None if response.status == 200 => {
-                            body = Some(response.body);
-                            break;
-                        }
-                        None => return Err("the server didn't send it"),
-                    }
-                }
-                body.ok_or("too many redirects")?
-            }
-        };
-        genesis_image::decode(&bytes)
+    /// How many pictures are still coming, and how many are to come at
+    /// all (those beyond the most fetched don't count).
+    fn picture_counts(&self) -> (usize, usize) {
+        let waiting = self.pictures.iter().filter(|s| matches!(s, Slot::Waiting)).count();
+        (waiting, self.pictures.len().min(MAX_PICTURES))
     }
 
     /// The first box to type in, if the page has one.
@@ -1199,6 +1232,10 @@ impl Tab {
 impl Browser {
     fn tab(&mut self) -> &mut Tab {
         &mut self.tabs[self.current]
+    }
+
+    fn tab_index(&self, uid: u64) -> Option<usize> {
+        self.tabs.iter().position(|t| t.uid == uid)
     }
 
     fn page_rect(&self) -> Rect {
@@ -1222,21 +1259,40 @@ impl Browser {
         (self.tabs[self.current].hovered, on_page)
     }
 
+    /// Whether anything is going on that the main loop should keep
+    /// looking after (rather than wait for the next event).
+    fn busy(&self) -> bool {
+        let tab = &self.tabs[self.current];
+        self.tabs.iter().any(|t| t.loading() || !t.picture_jobs.is_empty() || t.pictures_changed || t.scripts.as_ref().is_some_and(Scripts::network_busy))
+            || tab.next_timer.is_some()
+            || self.downloads.going() > 0
+            || !self.net.inbox.is_empty()
+    }
+
+    fn new_uid(&mut self) -> u64 {
+        self.next_uid += 1;
+        self.next_uid
+    }
+
     /// Opens a tab, shown at once, for `target` (a new tab's page if none).
     fn open_tab(&mut self, target: Option<Url>) {
         if self.tabs.len() >= MAX_TABS {
             self.tab().status = format!("That's the most tabs Browser keeps open ({MAX_TABS}): close one first");
             return;
         }
-        self.tabs.insert((self.current + 1).min(self.tabs.len()), Tab::new(target, None));
+        let uid = self.new_uid();
+        self.tabs.insert((self.current + 1).min(self.tabs.len()), Tab::new(uid, target, None));
         self.current = if self.tabs.len() == 1 { 0 } else { self.current + 1 };
         self.address.set_text("");
     }
 
     /// Closes tab `index`; the last one closing leaves a new tab.
     fn close_tab(&mut self, index: usize) {
+        let uid = self.tabs[index].uid;
+        self.net.cancel_tab(uid);
         if self.tabs.len() == 1 {
-            self.tabs[0] = Tab::new(None, None);
+            let uid = self.new_uid();
+            self.tabs[0] = Tab::new(uid, None, None);
         } else {
             self.tabs.remove(index);
             if self.current > index || self.current == self.tabs.len() {
@@ -1248,41 +1304,716 @@ impl Browser {
 
     fn switch_to(&mut self, index: usize) {
         self.current = index.min(self.tabs.len() - 1);
-        let text = self.tab().url.as_ref().map(ToString::to_string).unwrap_or_default();
+        let tab = &self.tabs[self.current];
+        let shown = tab.load.as_ref().map(|l| l.url.clone()).or_else(|| tab.url.clone());
+        let text = shown.as_ref().map(ToString::to_string).unwrap_or_default();
         self.address.set_text(&text);
         self.ui.focus(PAGE);
     }
 
-    /// Loads the current tab's page; the address bar follows it, and a
-    /// new tab's search box gets the keyboard. Pages from the web go in the
-    /// history.
-    fn load(&mut self, request: Request) {
+    /// Starts the navigations tabs asked for. Returns whether any did.
+    fn start_pending(&mut self) -> bool {
+        let mut any = false;
+        for index in 0..self.tabs.len() {
+            if let Some(request) = self.tabs[index].pending.take() {
+                self.start(index, request);
+                any = true;
+            }
+        }
+        any
+    }
+
+    /// Starts loading `request` in tab `index`: Browser's own pages at
+    /// once; pages from the web by handing the request to the loader.
+    fn start(&mut self, index: usize, request: Request) {
+        let uid = self.tabs[index].uid;
+        // Whatever it was loading stops.
+        self.stop(index, false);
         let new_tab = request.url.is_none();
-        match request.url {
+        match request.url.clone() {
             None => {
                 let document = html::parse(&self.new_tab_page());
-                self.tab().show(None, document, String::new());
+                self.net.cancel_tab(uid);
+                self.tabs[index].show(None, document, String::new(), request.history);
             }
             Some(url) if url.scheme == INTERNAL => {
                 let (url, html) = self.internal_page(&url);
-                self.tab().show(Some(url), html::parse(&html), String::new());
+                self.net.cancel_tab(uid);
+                self.tabs[index].show(Some(url), html::parse(&html), String::new(), request.history);
             }
             Some(url) => {
-                let tab = &mut self.tabs[self.current];
-                if tab.load(url, request.form, request.from, &mut self.saved) {
-                    let tab = &self.tabs[self.current];
-                    if let Some(url) = &tab.url {
-                        let (address, title) = (url.to_string(), tab.name());
-                        self.saved.visited(&address, &title);
+                let url = url::unwrap_redirect(url);
+                // Asked for by another site's page? (Browser's own pages
+                // count as the user's.)
+                let cross_site = request.from.as_ref().is_some_and(|from| from.scheme != INTERNAL && cookies::site(from.host()) != cookies::site(url.host()));
+                let mut load = Load {
+                    request,
+                    url,
+                    job: None,
+                    redirects: 0,
+                    cross_site,
+                    status: 0,
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                    total: None,
+                    complete: false,
+                    head_at: None,
+                    shown_len: 0,
+                    shown_at: 0,
+                    partials: 0,
+                    preview: None,
+                    whole: None,
+                    sheets: Vec::new(),
+                    scripts: Vec::new(),
+                    committed: false,
+                    cached: false,
+                    started: genesis::cycles(),
+                    marks: Vec::new(),
+                };
+                let form = load.request.form.clone();
+                self.request_page(uid, &mut load, form);
+                let tab = &mut self.tabs[index];
+                tab.load = Some(load);
+                tab.timings = Timings { started: Some((genesis::cycles(), genesis::uptime_ms())), ..Timings::default() };
+            }
+        }
+        if index == self.current {
+            self.typing = false;
+            let tab = &self.tabs[index];
+            let shown = tab.load.as_ref().map(|l| l.url.clone()).or_else(|| tab.url.clone());
+            self.address.set_text(&shown.as_ref().map(ToString::to_string).unwrap_or_default());
+            let first = tab.first_box().filter(|_| new_tab);
+            self.ui.focus(first.map_or(PAGE, |field| FIELD + field as u32));
+        }
+    }
+
+    /// Asks for the page `load` is at now (sending `form`, a form's
+    /// answers, if there are some), with the site's cookies.
+    fn request_page(&mut self, uid: u64, load: &mut Load, form: Option<String>) {
+        let context = Context { cross_site: load.cross_site, post: form.is_some() };
+        let cookie = self.saved.cookie_header(&load.url, context);
+        let mut headers = vec![(String::from("Accept"), String::from("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"))];
+        if form.is_some() {
+            headers.push((String::from("Content-Type"), String::from("application/x-www-form-urlencoded")));
+        }
+        let job = Job {
+            url: load.url.to_string(),
+            method: String::from(if form.is_some() { "POST" } else { "GET" }),
+            headers,
+            body: form,
+            cookie,
+            kind: loader::Kind::Page,
+            follow: false,
+            cache: if load.request.history == History::Reload && load.redirects == 0 { Mode::Revalidate } else { Mode::Normal },
+            priority: PAGE_FIRST,
+        };
+        load.job = Some(self.net.submit(job, uid, Route::Page));
+    }
+
+    /// Stops tab `index` loading (Esc, Stop): the page shown stays (with
+    /// what's come of it, if it's the new one). With `say`, its pictures
+    /// stop too and the status bar says so.
+    fn stop(&mut self, index: usize, say: bool) {
+        let uid = self.tabs[index].uid;
+        let Some(load) = self.tabs[index].load.take() else { return };
+        self.net.cancel_load(uid);
+        let tab = &mut self.tabs[index];
+        if say {
+            tab.status = String::from(if load.committed { "Stopped: the page is as far as it had come" } else { "Stopped" });
+            self.net.cancel_pictures(uid);
+            let tab = &mut self.tabs[index];
+            tab.picture_jobs.clear();
+            for slot in &mut tab.pictures {
+                if matches!(slot, Slot::Waiting) {
+                    *slot = Slot::Failed;
+                }
+            }
+            tab.laid_out = 0;
+        }
+        if index == self.current {
+            let text = self.tabs[index].url.as_ref().map(ToString::to_string).unwrap_or_default();
+            self.address.set_text(&text);
+        }
+    }
+
+    /// Takes in what the network has brought, and moves each tab's loading
+    /// on. Returns whether anything shows differently.
+    fn pump(&mut self) -> bool {
+        let mut changed = false;
+        for (id, event) in self.net.inbox.take() {
+            let Some((uid, route)) = self.net.routes.remove(&id) else { continue };
+            changed |= self.arrived(id, uid, route, event);
+        }
+        for index in 0..self.tabs.len() {
+            let shown = index == self.current;
+            changed |= self.advance(index) && shown;
+            changed |= self.tabs[index].pump_scripts() && shown;
+            changed |= self.settle_pictures(index) && shown;
+        }
+        // The downloads list follows its downloads.
+        let showing_downloads = self.tabs[self.current].url.as_ref().is_some_and(|u| u.scheme == INTERNAL && u.authority == "downloads");
+        if self.downloads.changed && showing_downloads && genesis::uptime_ms().saturating_sub(self.drawn_at) >= 400 {
+            self.downloads.changed = false;
+            let html = self.downloads.page();
+            self.tab().replace_document(html::parse(&html));
+            changed = true;
+        }
+        // The cache's list is saved now and then.
+        if genesis::uptime_ms().saturating_sub(self.cache_saved_at) > 30_000 {
+            self.cache_saved_at = genesis::uptime_ms();
+            self.net.loader.save_cache_index();
+        }
+        changed
+    }
+
+    /// What came for job `id`, which is for tab `uid`'s `route`. Returns
+    /// whether it shows (if that tab is shown).
+    fn arrived(&mut self, id: JobId, uid: u64, route: Route, event: loader::Event) -> bool {
+        use loader::Event as E;
+        if let Route::Download = route {
+            return self.download_event(id, event);
+        }
+        let Some(index) = self.tab_index(uid) else {
+            self.net.loader.cancel(id);
+            return false;
+        };
+        let shown = index == self.current;
+        let env = self.tabs[index].env;
+        match route {
+            Route::Page => {
+                if self.tabs[index].load.as_ref().is_none_or(|load| load.job != Some(id)) {
+                    return false;
+                }
+                match event {
+                    E::Head { status, headers, url, cached } => {
+                        let load = self.tabs[index].load.as_mut().expect("loading");
+                        load.cached = cached;
+                        let response = Response { status, headers, body: Vec::new() };
+                        let at = Url::parse(&url).unwrap_or_else(|| load.url.clone());
+                        self.saved.take_cookies(&at, &response);
+                        if let Some(next) = response.redirect().and_then(|location| at.join(location)) {
+                            // Followed here (with the cookies it set).
+                            self.net.cancel(id);
+                            let mut load = self.tabs[index].load.take().expect("loading");
+                            load.redirects += 1;
+                            load.url = url::unwrap_redirect(next);
+                            if load.redirects > 8 {
+                                self.tabs[index].load = Some(load);
+                                self.fail_load(index, message("Too many redirects", &[String::from("The site kept sending Browser elsewhere.")]));
+                                return shown;
+                            }
+                            self.request_page(uid, &mut load, None);
+                            if shown {
+                                self.address.set_text(&load.url.to_string());
+                            }
+                            self.tabs[index].load = Some(load);
+                            return shown;
+                        }
+                        load.status = status;
+                        load.total = response.header("content-length").and_then(|v| v.trim().parse().ok());
+                        load.headers = response.headers;
+                        load.head_at = Some(genesis::uptime_ms());
+                        load.mark("head");
+                        self.net.routes.insert(id, (uid, Route::Page));
+                        shown
                     }
+                    E::Data(bytes) => {
+                        let load = self.tabs[index].load.as_mut().expect("loading");
+                        if load.body.len() < MAX_PAGE {
+                            load.body.extend_from_slice(&bytes);
+                        }
+                        self.net.routes.insert(id, (uid, Route::Page));
+                        // (The bar and the status bar follow every 100 ms,
+                        // with the spinner.)
+                        false
+                    }
+                    E::Done(_) => {
+                        let load = self.tabs[index].load.as_mut().expect("loading");
+                        load.complete = true;
+                        load.job = None;
+                        let size = load.body.len() / 1024;
+                        load.mark(&format!("all-in({size}KB)"));
+                        shown
+                    }
+                    E::Downloading { path, name, total } => {
+                        let load = self.tabs[index].load.take().expect("loading");
+                        self.net.cancel_load(uid);
+                        let tab = &mut self.tabs[index];
+                        tab.status = format!("Downloading {name} to {}", downloads::FOLDER);
+                        self.downloads.list.push(downloads::Download {
+                            job: id,
+                            url: load.url.to_string(),
+                            name,
+                            path,
+                            received: 0,
+                            total,
+                            state: downloads::State::Going,
+                            started: genesis::uptime_ms(),
+                            finished: None,
+                        });
+                        self.downloads.changed = true;
+                        self.net.routes.insert(id, (uid, Route::Download));
+                        if shown {
+                            let text = self.tabs[index].url.as_ref().map(ToString::to_string).unwrap_or_default();
+                            self.address.set_text(&text);
+                        }
+                        shown
+                    }
+                    E::Failed(why) => {
+                        let address = self.tabs[index].load.as_ref().map(|l| l.url.to_string()).unwrap_or_default();
+                        let document = if why.starts_with("Browser can't download") {
+                            message("Can't download this", &[format!("{why}."), format!("({address})")])
+                        } else {
+                            message("Couldn't open this page", &[format!("Browser couldn't get {address}: {why}."), String::from("Check the network with 'net' in the terminal, or try again.")])
+                        };
+                        self.fail_load(index, document);
+                        shown
+                    }
+                    _ => false,
+                }
+            }
+            Route::Sheet(url) => {
+                let Some(load) = &mut self.tabs[index].load else { return false };
+                let Some(at) = load.sheets.iter().position(|s| s.url == url) else { return false };
+                match event {
+                    E::Head { status, .. } if status != 200 => {
+                        self.net.cancel(id);
+                        load.sheets[at].failed = true;
+                    }
+                    E::Head { .. } => {
+                        self.net.routes.insert(id, (uid, Route::Sheet(url)));
+                    }
+                    E::Done(Some(body)) => {
+                        let sheet = css::parse(&decode_text(&body, "text/css"));
+                        let base = Url::parse(&url);
+                        let mut count = load.sheets.len() + load.sheets.iter().map(|s| s.imports.len()).sum::<usize>();
+                        let mut imports = Vec::new();
+                        for (import, media) in &sheet.imports {
+                            if count < MAX_SHEETS
+                                && css::media_matches(media, &env)
+                                && let Some(target) = base.as_ref().and_then(|b| b.join(import))
+                            {
+                                count += 1;
+                                let address = target.to_string();
+                                self.net.submit(Job::get(&address, loader::Kind::Whole { limit: MAX_SHEET_SIZE }, SHEETS_NEXT), uid, Route::Import(url.clone(), address.clone()));
+                                imports.push(ImportLoad { url: address, sheet: None, done: false });
+                            }
+                        }
+                        let load = self.tabs[index].load.as_mut().expect("loading");
+                        load.sheets[at].sheet = Some(sheet);
+                        load.sheets[at].imports = imports;
+                    }
+                    E::Done(None) | E::Failed(_) => load.sheets[at].failed = true,
+                    _ => {}
+                }
+                false
+            }
+            Route::Import(sheet, url) => {
+                let Some(load) = &mut self.tabs[index].load else { return false };
+                let Some(import) = load.sheets.iter_mut().find(|s| s.url == sheet).and_then(|s| s.imports.iter_mut().find(|i| i.url == url)) else { return false };
+                match event {
+                    E::Head { status, .. } if status != 200 => {
+                        self.net.cancel(id);
+                        import.done = true;
+                    }
+                    E::Head { .. } => {
+                        self.net.routes.insert(id, (uid, Route::Import(sheet, url)));
+                    }
+                    E::Done(body) => {
+                        import.sheet = body.map(|b| css::parse(&decode_text(&b, "text/css")));
+                        import.done = true;
+                    }
+                    E::Failed(_) => import.done = true,
+                    _ => {}
+                }
+                false
+            }
+            Route::Script(url) => {
+                let Some(load) = &mut self.tabs[index].load else { return false };
+                let Some(script) = load.scripts.iter_mut().find(|s| s.url == url) else { return false };
+                match event {
+                    E::Head { status, .. } if status != 200 => {
+                        self.net.cancel(id);
+                        script.text = Some(None);
+                    }
+                    E::Head { .. } => {
+                        self.net.routes.insert(id, (uid, Route::Script(url)));
+                    }
+                    E::Done(body) => script.text = Some(body.map(|b| decode_text(&b, ""))),
+                    E::Failed(_) => script.text = Some(None),
+                    _ => {}
+                }
+                false
+            }
+            Route::Picture(address) => {
+                let tab = &mut self.tabs[index];
+                tab.picture_jobs.retain(|(job, _)| *job != id);
+                let image = match event {
+                    E::Picture(image) => Some(image),
+                    _ => None,
+                };
+                for i in 0..tab.document.images.len() {
+                    if matches!(tab.pictures.get(i), Some(Slot::Waiting)) && tab.picture_address(i).as_deref() == Some(address.as_str()) {
+                        tab.pictures[i] = match &image {
+                            Some(image) => Slot::Loaded(image.clone()),
+                            None => Slot::Failed,
+                        };
+                    }
+                }
+                tab.pictures_changed = true;
+                false
+            }
+            Route::Download => false,
+        }
+    }
+
+    /// What came for a download. Returns whether it shows.
+    fn download_event(&mut self, id: JobId, event: loader::Event) -> bool {
+        use loader::Event as E;
+        let Some(download) = self.downloads.find(id) else { return false };
+        let mut finished = false;
+        match event {
+            E::Progress(saved) => download.received = saved,
+            E::Done(_) => {
+                download.state = downloads::State::Done;
+                download.finished = Some(genesis::uptime_ms());
+                finished = true;
+            }
+            E::Failed(why) => {
+                download.state = downloads::State::Failed(why);
+                download.finished = Some(genesis::uptime_ms());
+                finished = true;
+            }
+            _ => {}
+        }
+        if finished {
+            let line = format!("{}: {}", download.name, download.describe());
+            genesis::println!("browser-download: {line}");
+            self.tab().status = line;
+        } else {
+            self.net.routes.insert(id, (0, Route::Download));
+        }
+        self.downloads.changed = true;
+        true
+    }
+
+    /// Ends tab `index`'s loading with `document` (an error, say), shown.
+    fn fail_load(&mut self, index: usize, document: Document) {
+        let uid = self.tabs[index].uid;
+        let Some(load) = self.tabs[index].load.take() else { return };
+        self.net.cancel_tab(uid);
+        let history = if load.committed { History::Reload } else { load.request.history };
+        self.tabs[index].show(Some(load.url), document, String::new(), history);
+        if index == self.current {
+            let text = self.tabs[index].url.as_ref().map(ToString::to_string).unwrap_or_default();
+            self.address.set_text(&text);
+        }
+    }
+
+    /// Moves tab `index`'s loading on: shows what's come of the page once
+    /// there's enough (and its style sheets so far), and once it's all in
+    /// (with its style sheets and scripts), runs its scripts and shows it
+    /// whole. Returns whether it shows differently.
+    fn advance(&mut self, index: usize) -> bool {
+        let uid = self.tabs[index].uid;
+        let env = self.tabs[index].env;
+        let reader = self.tabs[index].reader;
+        let Some(load) = &mut self.tabs[index].load else { return false };
+        if load.head_at.is_none() {
+            return false;
+        }
+        let now = genesis::uptime_ms();
+        let youtube = youtube::is_youtube(load.url.host());
+        if !load.complete {
+            if !load.is_html() || youtube || load.status >= 400 {
+                return false;
+            }
+            // More of the page to show?
+            let enough = load.partials < MAX_PARTIALS
+                && load.shown_len < PARTIAL_MOST
+                && load.body.len() >= PARTIAL_FIRST
+                && load.body.len() >= load.shown_len * 2
+                && now.saturating_sub(load.shown_at) >= PARTIAL_EVERY_MS;
+            if enough {
+                load.partials += 1;
+                let part = &load.body[..load.body.len().min(PARTIAL_MOST)];
+                let text = decode_text(whole_tags(part), load.header("content-type").unwrap_or(""));
+                let tree = dom::parse(&text);
+                discover(&mut self.net, uid, load, &tree, &env);
+                load.shown_len = load.body.len().min(PARTIAL_MOST);
+                load.shown_at = now;
+                load.preview = Some(tree);
+            }
+            // (First showing waits for the style sheets found so far, so
+            // the page doesn't show unstyled and then jump.)
+            let sheets_waited = load.sheets_done() || load.head_at.is_some_and(|at| now.saturating_sub(at) > SHEETS_WAIT_MS);
+            if load.preview.is_some() && sheets_waited {
+                let tree = load.preview.take().expect("a preview");
+                let before = genesis::cycles();
+                let (document, styles) = with_sheets(load, &tree, &env, |sheets| render(&tree, sheets, &env, reader));
+                let took = (genesis::cycles() - before) / 2_688_000;
+                let size = load.shown_len / 1024;
+                load.mark(&format!("shown-so-far({size}KB,styled-in-{took}ms)"));
+                self.show_progress(index, tree, document, styles);
+                return true;
+            }
+            return false;
+        }
+        // All of it is in.
+        if load.whole.is_none() {
+            if !load.is_html() {
+                let document = self.plain_document(index);
+                self.finish(index, document, None, None, None);
+                return true;
+            }
+            let text = decode_text(&load.body, load.header("content-type").unwrap_or(""));
+            if let Some(document) = youtube::read(&load.url, &text) {
+                self.finish(index, document, None, None, None);
+                return true;
+            }
+            let tree = dom::parse(&text);
+            load.mark("read-whole");
+            discover(&mut self.net, uid, load, &tree, &env);
+            load.whole = Some((tree, now));
+        }
+        let Some((_, since)) = &load.whole else { return false };
+        let waited = now.saturating_sub(*since);
+        let sheets_ready = load.sheets_done() || waited > SHEETS_WAIT_MS;
+        let scripts_ready = load.scripts_done() || waited > SCRIPTS_WAIT_MS;
+        if !(sheets_ready && scripts_ready) {
+            return false;
+        }
+        load.mark(&format!("sheets({})-scripts({})-in", load.sheets.len(), load.scripts.len()));
+        self.finish_html(index);
+        true
+    }
+
+    /// A page that isn't HTML, all in, as a document to show.
+    fn plain_document(&mut self, index: usize) -> Document {
+        let load = self.tabs[index].load.as_ref().expect("loading");
+        let kind = load.content_type();
+        let address = load.url.to_string();
+        if kind.starts_with("text/") || kind.contains("json") || kind.contains("javascript") {
+            let run = Run { text: decode_text(&load.body, load.header("content-type").unwrap_or("")), code: true, ..Run::default() };
+            Document { blocks: vec![Block { kind: Kind::Preformatted, runs: vec![run], ..Block::default() }], ..Document::default() }
+        } else if kind.starts_with("image/") && load.status < 400 {
+            // A picture on its own: shown as a page of just it.
+            let name = downloads::file_name(&load.url, None);
+            html::parse(&format!("<title>{}</title><p><img src=\"{}\"></p>", escape(&name), escape(&address)))
+        } else {
+            message("Browser can't show this", &[format!("{address} is a file of type {kind}, and the server said {}.", load.status)])
+        }
+    }
+
+    /// Shows what's come of a page so far (the first time, in place of the
+    /// page before).
+    fn show_progress(&mut self, index: usize, tree: dom::Tree, document: Document, styles: Option<Styles>) {
+        let uid = self.tabs[index].uid;
+        let load = self.tabs[index].load.as_mut().expect("loading");
+        let committed = core::mem::replace(&mut load.committed, true);
+        let (url, history) = (load.url.clone(), load.request.history);
+        if committed {
+            self.tabs[index].replace_document(document);
+        } else {
+            // The page before goes, with the pictures it was waiting for.
+            self.net.cancel_pictures(uid);
+            self.tabs[index].show(Some(url), document, String::new(), history);
+        }
+        let tab = &mut self.tabs[index];
+        tab.tree = Some(tree);
+        tab.styles = styles;
+        self.request_pictures(index);
+    }
+
+    /// The page is all in, with its style sheets and scripts: runs its
+    /// scripts and shows it.
+    fn finish_html(&mut self, index: usize) {
+        let env = self.tabs[index].env;
+        let reader = self.tabs[index].reader;
+        let jar = self.saved.jar.clone();
+        let load = self.tabs[index].load.as_mut().expect("loading");
+        let (tree, _) = load.whole.take().expect("the page, read");
+        // The style sheets, in the order the page links them.
+        let mut sheets = Vec::new();
+        for (node, href) in css::links(&tree, &env) {
+            let Some(address) = load.url.join(&href).map(|u| u.to_string()) else { continue };
+            let Some(sheet) = load.sheets.iter_mut().find(|s| s.url == address) else { continue };
+            for import in &mut sheet.imports {
+                if let Some(taken) = import.sheet.take() {
+                    sheets.push((node, taken));
+                }
+            }
+            if let Some(taken) = sheet.sheet.take() {
+                sheets.push((node, taken));
+            }
+        }
+        let url = load.url.clone();
+        if Scripts::wanted(&tree) && load.status < 400 {
+            let mut scripts = start_scripts(tree, &url, &jar, &self.net.loader, &load.scripts);
+            load.mark("scripts-ran");
+            // A page whose script sends the reader on.
+            if let Some(next) = scripts.take_navigation().and_then(|target| Url::parse(&target)) {
+                self.restart(index, next);
+                return;
+            }
+            let (document, styles) = render(&scripts.page.borrow().tree, &sheets, &env, reader);
+            if let Some(load) = self.tabs[index].load.as_mut() {
+                load.mark("styled");
+            }
+            self.finish(index, document, Some(sheets), styles, Some(Ok(scripts)));
+        } else {
+            let (document, styles) = render(&tree, &sheets, &env, reader);
+            load.mark("styled");
+            self.finish(index, document, Some(sheets), styles, Some(Err(tree)));
+        }
+    }
+
+    /// Loads `next` in place of the page being loaded (one that sends the
+    /// reader on).
+    fn restart(&mut self, index: usize, next: Url) {
+        let uid = self.tabs[index].uid;
+        let Some(mut load) = self.tabs[index].load.take() else { return };
+        self.net.cancel_load(uid);
+        load.redirects += 1;
+        if load.redirects > 8 {
+            self.tabs[index].load = Some(load);
+            self.fail_load(index, message("Too many redirects", &[String::from("The site kept sending Browser elsewhere.")]));
+            return;
+        }
+        load.url = url::unwrap_redirect(next);
+        load.status = 0;
+        load.headers.clear();
+        load.body.clear();
+        load.total = None;
+        load.complete = false;
+        load.head_at = None;
+        load.shown_len = 0;
+        load.partials = 0;
+        load.preview = None;
+        load.whole = None;
+        load.sheets.clear();
+        load.scripts.clear();
+        self.request_page(uid, &mut load, None);
+        self.tabs[index].load = Some(load);
+    }
+
+    /// Shows the page, all in: its document, style sheets and styles, and
+    /// its scripts (which have run) or its tree.
+    fn finish(&mut self, index: usize, document: Document, sheets: Option<Vec<(dom::NodeId, Sheet)>>, styles: Option<Styles>, page: Option<Result<Scripts, dom::Tree>>) {
+        let uid = self.tabs[index].uid;
+        let jar = self.saved.jar.clone();
+        let Some(load) = self.tabs[index].load.take() else { return };
+        // Pages that only send the reader on elsewhere.
+        if let Some(refresh) = &document.refresh
+            && document.blocks.len() < 4
+            && let Some(next) = load.url.join(refresh)
+        {
+            self.tabs[index].load = Some(load);
+            self.restart(index, next);
+            return;
+        }
+        self.net.cancel_load(uid);
+        let document = if load.is_html() && document.blocks.is_empty() && document.refresh.is_none() { made_by_scripts(&load.url, document) } else { document };
+        let size = downloads::size_text(load.body.len() as u64);
+        let kept = if load.cached { " (kept from before)" } else { "" };
+        let note = if load.status >= 400 { format!("The server said {} · {size}{kept}", load.status) } else { format!("Done · {size}{kept}") };
+        if load.committed {
+            self.tabs[index].replace_document(document);
+            self.tabs[index].status = note;
+        } else {
+            self.net.cancel_pictures(uid);
+            self.tabs[index].show(Some(load.url.clone()), document, note, load.request.history);
+        }
+        let tab = &mut self.tabs[index];
+        tab.sheets = sheets.unwrap_or_default();
+        tab.styles = styles;
+        tab.tree = None;
+        match page {
+            Some(Ok(scripts)) => tab.attach_scripts(scripts, jar),
+            Some(Err(tree)) => tab.tree = Some(tree),
+            None => {}
+        }
+        tab.timings.shown = Some((genesis::cycles(), genesis::uptime_ms()));
+        if let Some(started) = tab.timings.started {
+            let (clock, counter) = elapsed(started);
+            genesis::println!(
+                "browser-timing: {} shown in {counter} ms ({clock} ms by the clock), {} bytes, {} pictures; {}",
+                load.url,
+                load.body.len(),
+                tab.document.images.len().min(MAX_PICTURES),
+                load.marks.join(", ")
+            );
+        }
+        if load.status < 400 {
+            let (address, title) = (load.url.to_string(), tab.name());
+            self.saved.visited(&address, &title);
+        }
+        self.request_pictures(index);
+        if index == self.current && !self.typing {
+            let text = self.tabs[index].url.as_ref().map(ToString::to_string).unwrap_or_default();
+            self.address.set_text(&text);
+        }
+    }
+
+    /// Asks for the pictures on tab `index`'s page that aren't being
+    /// fetched yet (those in data: addresses are read at once).
+    fn request_pictures(&mut self, index: usize) {
+        let uid = self.tabs[index].uid;
+        let tab = &mut self.tabs[index];
+        for i in 0..tab.pictures.len() {
+            if !matches!(tab.pictures[i], Slot::Waiting) {
+                continue;
+            }
+            match tab.picture_address(i) {
+                Some(address) => {
+                    if !tab.picture_jobs.iter().any(|(_, a)| *a == address) {
+                        let job = self.net.submit(Job::get(&address, loader::Kind::Picture { max_width: MAX_PICTURE_WIDTH }, PICTURES_LAST), uid, Route::Picture(address.clone()));
+                        tab.picture_jobs.push((job, address));
+                    }
+                }
+                None => {
+                    let source = tab.document.images[i].source.clone();
+                    tab.pictures[i] = match url::data(&source).map(|bytes| genesis_image::decode(&bytes)) {
+                        Some(Ok(image)) if image.width * image.height > 1 => Slot::Loaded(image),
+                        _ => Slot::Failed,
+                    };
+                    tab.pictures_changed = true;
                 }
             }
         }
-        self.typing = false;
-        let text = self.tab().url.as_ref().map(ToString::to_string).unwrap_or_default();
-        self.address.set_text(&text);
-        let first = self.tab().first_box().filter(|_| new_tab);
-        self.ui.focus(first.map_or(PAGE, |field| FIELD + field as u32));
+    }
+
+    /// Lays tab `index`'s page out again for the pictures that came (at
+    /// most every `PICTURE_LAYOUT_MS`), and tells how long they took once
+    /// they're all in. Returns whether it shows differently.
+    fn settle_pictures(&mut self, index: usize) -> bool {
+        let tab = &mut self.tabs[index];
+        let now = genesis::uptime_ms();
+        let mut changed = false;
+        // (A page that takes long to lay out waits longer between, so the
+        // window stays quick to answer while its pictures come.)
+        let every = PICTURE_LAYOUT_MS.max(tab.layout_ms * 3);
+        if tab.pictures_changed && (now.saturating_sub(tab.pictures_laid_out) >= every || tab.picture_jobs.is_empty()) {
+            tab.pictures_changed = false;
+            tab.pictures_laid_out = now;
+            tab.laid_out = 0;
+            changed = true;
+        }
+        if tab.load.is_none() && tab.picture_jobs.is_empty() && !tab.timings.reported && tab.timings.shown.is_some() {
+            tab.timings.reported = true;
+            if let Some(started) = tab.timings.started
+                && !tab.pictures.is_empty()
+            {
+                let (clock, counter) = elapsed(started);
+                let loaded = tab.pictures.iter().filter(|s| matches!(s, Slot::Loaded(_))).count();
+                genesis::println!("browser-timing: pictures {loaded} of {} done at {counter} ms ({clock} ms by the clock)", tab.pictures.len().min(MAX_PICTURES));
+                if loaded > 0 {
+                    tab.status = format!("{} · {loaded} pictures in {}", tab.status, seconds_text(counter));
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 
     /// The page a new tab shows: search boxes, the bookmarks and the pages
@@ -1321,7 +2052,7 @@ impl Browser {
                 if self.saved.history.is_empty() {
                     html.push_str("<p>No pages visited yet, or the history has been cleared.</p>");
                 } else {
-                    html.push_str("<p>The pages you've visited, newest first. Browser keeps them in /data/Browser on your GENESIS drive (encrypted, if your files are). <a href=\"genesis://history/clear\">Clear the history</a>, or see the <a href=\"genesis://cookies\">cookies</a> sites have left.</p>");
+                    html.push_str("<p>The pages you've visited, newest first. Browser keeps them in /data/Browser on your GENESIS drive (encrypted, if your files are). <a href=\"genesis://history/clear\">Clear the history</a>, or see the <a href=\"genesis://cookies\">cookies</a> sites have left and the <a href=\"genesis://cache\">files kept</a> to load pages faster.</p>");
                     html.push_str(&page_list(&self.saved.history, None));
                 }
                 (internal("history", ""), html)
@@ -1359,6 +2090,35 @@ impl Browser {
                 }
                 (internal("cookies", ""), html)
             }
+            "cache" => {
+                let cleared = (action == "clear").then(|| self.net.loader.clear_cache());
+                let (memory, memory_bytes, disk, disk_bytes) = self.net.loader.cache_size();
+                let mut html = String::from("<title>Cache</title><h1>Files kept</h1>");
+                if let Some(count) = cleared {
+                    html.push_str(&format!("<p>Cleared {count} files.</p>"));
+                }
+                html.push_str(&format!(
+                    "<p>Browser keeps pages' files (style sheets, scripts, pictures) for as long as their sites say they stay good, so pages come faster the next time; for those that may have changed, it asks the site, which answers in a few bytes if they haven't. {disk} files, {}, are kept in /data/Browser/cache (at most 64 MB), and {memory}, {}, in memory.</p><p><a href=\"genesis://cache/clear\">Clear them</a></p>",
+                    downloads::size_text(disk_bytes),
+                    downloads::size_text(memory_bytes as u64)
+                ));
+                (internal("cache", ""), html)
+            }
+            "downloads" => {
+                if action == "clear" {
+                    self.downloads.clear();
+                } else if let Some(n) = action.strip_prefix("stop?").and_then(|n| n.parse::<usize>().ok())
+                    && let Some(download) = self.downloads.list.get_mut(n)
+                    && download.state == downloads::State::Going
+                {
+                    download.state = downloads::State::Stopped;
+                    download.finished = Some(genesis::uptime_ms());
+                    let job = download.job;
+                    self.net.cancel(job);
+                }
+                self.downloads.changed = false;
+                (internal("downloads", ""), self.downloads.page())
+            }
             "console" => {
                 let (page, lines) = &self.console;
                 let mut html = format!("<title>Console</title><h1>Console</h1><p>What the scripts on {} logged, and their errors, oldest first.</p>", escape(page));
@@ -1377,14 +2137,16 @@ impl Browser {
                 (internal("console", ""), html)
             }
             name => {
-                let html = format!("<title>Not found</title><h1>No such page</h1><p>Browser has no page called genesis://{}. It has genesis://history, genesis://bookmarks and genesis://cookies.</p>", escape(name));
+                let html = format!(
+                    "<title>Not found</title><h1>No such page</h1><p>Browser has no page called genesis://{}. It has genesis://history, genesis://bookmarks, genesis://cookies, genesis://downloads and genesis://cache.</p>",
+                    escape(name)
+                );
                 (url.clone(), html)
             }
         }
     }
 
-    /// Opens `target` in a new tab behind this one; it loads once it's
-    /// shown.
+    /// Opens `target` in a new tab behind this one (it loads at once).
     fn open_behind(&mut self, target: Url) {
         if self.tabs.len() >= MAX_TABS {
             self.tab().status = format!("That's the most tabs Browser keeps open ({MAX_TABS}): close one first");
@@ -1392,8 +2154,22 @@ impl Browser {
         }
         let host = if target.scheme == INTERNAL { target.to_string() } else { target.host().to_string() };
         let from = self.tabs[self.current].url.clone();
-        self.tabs.insert(self.current + 1, Tab::new(Some(target), from));
+        let uid = self.new_uid();
+        self.tabs.insert(self.current + 1, Tab::new(uid, Some(target), from));
         self.tab().status = format!("Opened {host} in a new tab (Ctrl+Tab goes to it)");
+    }
+
+    /// Goes to Browser's own page `name`: in the tab showing it already, if
+    /// there's one, else in a new tab.
+    fn open_internal(&mut self, name: &str) {
+        let showing = self.tabs.iter().position(|t| t.url.as_ref().is_some_and(|u| u.scheme == INTERNAL && u.authority == name));
+        match showing {
+            Some(index) => {
+                self.switch_to(index);
+                self.tab().reload();
+            }
+            None => self.open_tab(Some(internal(name, ""))),
+        }
     }
 
     /// Bookmarks the page shown, or takes its bookmark away.
@@ -1582,8 +2358,7 @@ impl Browser {
             self.address.buffer.select_all();
         }
         if self.ui.shortcut(b'r') {
-            let url = self.tab().url.clone();
-            self.tab().pending = Some(Request { url, form: None, from: None });
+            self.tab().reload();
         }
         if self.ui.shortcut(b'f') {
             self.open_find();
@@ -1608,18 +2383,26 @@ impl Browser {
             genesis::println!("Browser drawing: {report}");
             self.tab().status = report;
         }
+        // Ctrl+Shift+Y: the downloads (Ctrl+J is the console here).
+        if self.ui.key().is_some_and(|key| key.shift) && self.ui.shortcut(b'y') {
+            self.open_internal("downloads");
+        }
         if self.ui.shortcut(b'j') {
             let tab = &self.tabs[self.current];
             let lines = tab.scripts.as_ref().map(|scripts| scripts.page.borrow().console.clone());
             self.console = (tab.name(), lines);
             self.open_tab(Some(internal("console", "")));
         }
-        // Esc: away with the suggestions, or the find bar.
+        // Esc: away with the suggestions, or the find bar; else stop
+        // loading.
         if self.ui.take_key(keys::ESCAPE) {
             if self.typing && self.ui.focused() == Some(ADDRESS) {
                 self.typing = false;
             } else if self.find.open {
                 self.close_find();
+            } else if self.tabs[self.current].loading() {
+                self.tab().pending = None;
+                self.stop(self.current, true);
             }
         }
         // Enter in the find bar goes to the next match (Shift+Enter, the
@@ -1673,6 +2456,7 @@ impl Browser {
         self.timing.frames += 1;
         self.timing.total += took;
         self.timing.longest = self.timing.longest.max(took);
+        self.drawn_at = genesis::uptime_ms();
     }
 
     fn paint(&mut self) {
@@ -1685,7 +2469,6 @@ impl Browser {
         let (width, height) = (self.ui.width(), self.ui.height());
         let page = self.page_rect();
         let current = self.current;
-        let loading = self.tabs[current].pending.is_some();
 
         // The page, laid out for the window's width.
         let tab = &mut self.tabs[current];
@@ -1717,6 +2500,11 @@ impl Browser {
             tab.aim = tab.aim.clamp(0, tab.max_scroll(page.h));
             self.timing.layouts += 1;
             self.timing.layout += genesis::cycles() - started;
+            let took = (genesis::cycles() - started) / 2_688_000;
+            tab.layout_ms = took;
+            if took >= 100 {
+                genesis::println!("browser-timing: laid out {} pieces in {took} ms", tab.page.pieces.len());
+            }
         }
         if self.find.open {
             self.update_matches();
@@ -1841,7 +2629,7 @@ impl Browser {
                 continue;
             }
             let rect = Rect::new(placed.x, y, placed.width, placed.height);
-            let whole = y >= page.y && y + placed.height <= page.bottom() && !loading && !covered.iter().any(|&over| overlaps(over, rect));
+            let whole = y >= page.y && y + placed.height <= page.bottom() && !covered.iter().any(|&over| overlaps(over, rect));
             let field = &tab.document.fields[placed.field];
             let (id, form) = (FIELD + placed.field as u32, field.form);
             if matches!(field.control, Control::Submit | Control::Button) {
@@ -1906,13 +2694,6 @@ impl Browser {
             window.fill_round_rect(page.right() - SCROLLBAR + 3, at + 2, SCROLLBAR - 6, thumb - 4, 3, p.stroke_strong);
         }
         window.reset_clip();
-        let loading = tab.pending.is_some();
-        if loading {
-            window.blend_rect(page.x, page.y, page.w, page.h, p.card, 140);
-            let text = "Loading…";
-            let x = page.x + (page.w - fonts::SUBTITLE.width(text) as i32) / 2;
-            window.draw_text_in(x, page.y + page.h / 2 - 20, text, &fonts::SUBTITLE, p.text_secondary);
-        }
         if self.find.open {
             self.find_bar(page);
         }
@@ -1923,6 +2704,21 @@ impl Browser {
         let window = self.ui.window();
         window.fill_rect(0, TOP - 1, width, 1, p.stroke);
         let tab = &self.tabs[current];
+        let loading = tab.loading();
+        // How far the page has come: a bar along the toolbar's foot (a
+        // stretch going to and fro when there's no telling how far).
+        if loading {
+            match tab.load.as_ref().and_then(Load::fraction) {
+                Some(fraction) => window.fill_rect(0, TOP - 2, ((width as f32) * fraction.max(0.04)) as i32, 2, p.accent),
+                None => {
+                    let span = width / 4;
+                    let phase = (genesis::uptime_ms() / 4) as i32 % ((width + span) * 2);
+                    let x = if phase < width + span { phase - span } else { 2 * (width + span) - phase - span };
+                    let from = x.max(0);
+                    window.fill_rect(from, TOP - 2, (x + span).min(width) - from, 2, p.accent);
+                }
+            }
+        }
         let (can_go_back, can_go_forward) = (!tab.back.is_empty(), !tab.forward.is_empty());
         let y = TABS + 8;
         if self.ui.button(BACK, Rect::new(12, y, 40, 36), "←", Style::Quiet) && can_go_back {
@@ -1931,9 +2727,14 @@ impl Browser {
         if self.ui.button(FORWARD, Rect::new(56, y, 40, 36), "→", Style::Quiet) && can_go_forward {
             self.tab().go_forward();
         }
-        if self.ui.button(RELOAD, Rect::new(100, y, 74, 36), "Reload", Style::Quiet) {
-            let url = self.tab().url.clone();
-            self.tab().pending = Some(Request { url, form: None, from: None });
+        // Reload, or Stop while loading.
+        if self.ui.button(RELOAD, Rect::new(100, y, 74, 36), if loading { "Stop" } else { "Reload" }, Style::Quiet) {
+            if loading {
+                self.tab().pending = None;
+                self.stop(current, true);
+            } else {
+                self.tab().reload();
+            }
         }
         let address = Rect::new(182, y, (width - 182 - 12 - 60 - 8 - 44 - 86).max(80), 36);
         let field = self.ui.text_field(ADDRESS, address, &mut self.address);
@@ -1979,17 +2780,33 @@ impl Browser {
             self.draw_suggestions(address);
         }
 
-        // The status bar: where a link goes, or how loading went.
+        // The status bar: where a link goes, or how loading is going.
         let tab = &self.tabs[current];
         let bar = height - STATUS_BAR;
+        let (waiting, pictures) = tab.picture_counts();
         let status = match tab.hovered {
             Some(link) => {
                 let href = &tab.document.links[link];
                 tab.base().and_then(|b| b.join(href)).map_or_else(|| href.clone(), |u| u.to_string())
             }
-            None if loading => String::from("Loading…"),
-            None if !tab.queue.is_empty() => format!("{} · Pictures: {} of {}", tab.status, tab.queued - tab.queue.len(), tab.queued),
-            None => tab.status.clone(),
+            None if tab.pending.is_some() => String::from("Loading…"),
+            None => match &tab.load {
+                Some(load) if load.head_at.is_none() => format!("Waiting for {}…", load.url.host()),
+                Some(load) if !load.complete => match load.total {
+                    Some(total) => format!("Loading {}: {} of {}", load.url.host(), downloads::size_text(load.body.len() as u64), downloads::size_text(total)),
+                    None => format!("Loading {}: {}", load.url.host(), downloads::size_text(load.body.len() as u64)),
+                },
+                Some(load) => {
+                    let sheets = load.sheets.iter().filter(|s| !s.done()).count();
+                    let scripts = load.scripts.iter().filter(|s| s.text.is_none()).count();
+                    format!("Loading {}: {sheets} style sheets and {scripts} scripts to come", load.url.host())
+                }
+                None if waiting > 0 => format!("{} · Pictures: {} of {}", tab.status, pictures - waiting, pictures),
+                None => match self.downloads.summary() {
+                    Some(summary) if tab.status.is_empty() || tab.status.starts_with("Downloading") || tab.status.starts_with("Done") => summary,
+                    _ => tab.status.clone(),
+                },
+            },
         };
         let status = genesis::gui::ellipsize(&fonts::CAPTION, &status, (width - 28) as usize);
         let window = self.ui.window();
@@ -2064,12 +2881,12 @@ impl Browser {
         }
     }
 
-    /// The strip of tabs, and the toolbar's background joined to the one
-    /// shown.
+    /// The strip of tabs (a spinner on each that's loading), and the
+    /// toolbar's background joined to the one shown.
     fn draw_tabs(&mut self) {
         let p = self.ui.palette();
         let width = self.ui.width();
-        let names: Vec<String> = self.tabs.iter().map(Tab::name).collect();
+        let names: Vec<(String, bool)> = self.tabs.iter().map(|t| (t.name(), t.loading())).collect();
         let (current, mouse) = (self.current, self.mouse);
         let window = self.ui.window();
         window.fill_rect(0, 0, width, TABS, p.layer);
@@ -2077,22 +2894,31 @@ impl Browser {
         let tab_w = ((width - 16 - plus - 8) / names.len().max(1) as i32).clamp(56, 240);
         let mut rects = Vec::new();
         let mut x = 8;
-        for (i, name) in names.iter().enumerate() {
+        for (i, (name, loading)) in names.iter().enumerate() {
             if x + tab_w > width - plus - 8 {
                 break;
             }
             let rect = Rect::new(x, 6, tab_w - 4, TABS - 6);
             let close = Rect::new(rect.right() - 28, rect.y + (rect.h - 22) / 2, 22, 22);
-            if i == current {
+            let background = if i == current {
                 // Joined to the toolbar below it.
                 window.fill_round_rect(rect.x, rect.y, rect.w, rect.h + 12, 8, p.chrome);
+                p.chrome
             } else if rect.contains(mouse) {
                 window.fill_round_rect(rect.x, rect.y + 2, rect.w, rect.h - 6, 8, p.card);
-            }
-            let text_w = (close.x - rect.x - 18).max(8) as usize;
-            let name = genesis::gui::ellipsize(&fonts::UI, name, text_w);
+                p.card
+            } else {
+                p.layer
+            };
             let color = if i == current { p.text } else { p.text_secondary };
-            window.draw_text_in(rect.x + 14, fonts::UI.centered_top(rect.y, rect.h), &name, &fonts::UI, color);
+            let mut text_x = rect.x + 14;
+            if *loading {
+                draw_spinner(window, rect.x + 17, rect.y + rect.h / 2, p.accent, background);
+                text_x += 16;
+            }
+            let text_w = (close.x - text_x - 4).max(8) as usize;
+            let name = genesis::gui::ellipsize(&fonts::UI, name, text_w);
+            window.draw_text_in(text_x, fonts::UI.centered_top(rect.y, rect.h), &name, &fonts::UI, color);
             if close.contains(mouse) {
                 window.fill_round_rect(close.x, close.y, close.w, close.h, 6, p.stroke);
             }
@@ -2108,5 +2934,32 @@ impl Browser {
         window.fill_rect(0, TABS, width, TOOLBAR - 1, p.chrome);
         self.tab_rects = rects;
         self.new_tab = new_tab;
+    }
+}
+
+/// Starts fetching the style sheets and scripts a page's `tree` links to
+/// that aren't being fetched yet (all at once: the loader takes six at a
+/// time to each server).
+fn discover(net: &mut Net, uid: u64, load: &mut Load, tree: &dom::Tree, env: &Env) {
+    for (_, href) in css::links(tree, env) {
+        let count = load.sheets.len() + load.sheets.iter().map(|s| s.imports.len()).sum::<usize>();
+        if count >= MAX_SHEETS {
+            break;
+        }
+        let Some(address) = load.url.join(&href).map(|u| u.to_string()) else { continue };
+        if load.sheets.iter().any(|s| s.url == address) {
+            continue;
+        }
+        net.submit(Job::get(&address, loader::Kind::Whole { limit: MAX_SHEET_SIZE }, SHEETS_NEXT), uid, Route::Sheet(address.clone()));
+        load.sheets.push(SheetLoad { url: address, sheet: None, failed: false, imports: Vec::new() });
+    }
+    if load.status < 400 && Scripts::wanted(tree) {
+        for address in Scripts::sources(tree, &load.url.to_string()) {
+            if load.scripts.iter().any(|s| s.url == address) {
+                continue;
+            }
+            net.submit(Job::get(&address, loader::Kind::Whole { limit: script::MAX_SCRIPT_SIZE }, SCRIPTS_NEXT), uid, Route::Script(address.clone()));
+            load.scripts.push(ScriptLoad { url: address, text: None });
+        }
     }
 }

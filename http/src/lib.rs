@@ -10,6 +10,11 @@
 //!   and headers), then its body however it's framed (a length, chunks,
 //!   or until the connection closes), a piece at a time; and whether the
 //!   connection may carry another request after it.
+//! - Upgrades to a WebSocket: a request with an `Upgrade: websocket` line
+//!   asks for one (Genesis writes the `Upgrade` and `Connection` headers
+//!   itself; the program adds the `Sec-WebSocket-*` ones), and if the
+//!   server agrees (101 Switching Protocols), everything after the head
+//!   is the new protocol's bytes, passed on as they come.
 
 #![cfg_attr(not(test), no_std)]
 
@@ -67,14 +72,20 @@ pub struct Request<'a> {
     pub cookie: Option<&'a str>,
     /// What's sent, and its type unless a header says.
     pub body: Option<(&'a str, &'a str)>,
+    /// The protocol to switch to ("websocket"), if one is asked for.
+    pub upgrade: Option<&'a str>,
+    /// Ask for the body compressed with gzip (the program unpacks it).
+    pub gzip: bool,
 }
 
 impl<'a> Request<'a> {
     /// Reads a request: the address (http:// or https://), then lines of
     /// "Method: PUT" (GET, HEAD, POST, PUT, PATCH, DELETE or OPTIONS),
     /// "Cookie: ..." (the site's cookies), "Header: Name: value" (one per
-    /// header), a form's answer (URL-encoded: sent as a POST), and last
-    /// "Body: <length>", a line break and the body (any text).
+    /// header), "Upgrade: websocket" (to switch to a WebSocket),
+    /// "Encoding: gzip" (to take the body compressed), a form's
+    /// answer (URL-encoded: sent as a POST), and last "Body: <length>", a
+    /// line break and the body (any text).
     pub fn parse(text: &'a str) -> Result<Request<'a>, String> {
         // The body comes last, and may hold line breaks of its own.
         let (head, body) = match text.find("\nBody: ") {
@@ -89,7 +100,8 @@ impl<'a> Request<'a> {
         };
         let mut lines = head.split('\n');
         let url = lines.next().unwrap_or("");
-        let (mut form, mut cookie, mut method) = (None, None, None);
+        let (mut form, mut cookie, mut method, mut upgrade) = (None, None, None, None);
+        let mut gzip = false;
         let mut headers: Vec<(&str, &str)> = Vec::new();
         for line in lines {
             // (A form's answer is URL-encoded, so it can't look like these.)
@@ -97,6 +109,13 @@ impl<'a> Request<'a> {
                 cookie = Some(value);
             } else if let Some(value) = line.strip_prefix("Method: ") {
                 method = Some(value);
+            } else if let Some(protocol) = line.strip_prefix("Upgrade: ") {
+                upgrade = Some(protocol);
+            } else if let Some(encoding) = line.strip_prefix("Encoding: ") {
+                if encoding != "gzip" {
+                    return Err(String::from("Genesis only takes bodies compressed with gzip"));
+                }
+                gzip = true;
             } else if let Some(header) = line.strip_prefix("Header: ") {
                 let (name, value) = header.split_once(':').ok_or("a header has no value")?;
                 headers.push((name.trim(), value.trim()));
@@ -115,6 +134,9 @@ impl<'a> Request<'a> {
             && !METHODS.contains(&method)
         {
             return Err(String::from("that isn't a method Genesis sends"));
+        }
+        if upgrade.is_some_and(|protocol| !protocol.eq_ignore_ascii_case("websocket")) {
+            return Err(String::from("Genesis only upgrades connections to WebSockets"));
         }
         if headers.len() > MAX_HEADERS {
             return Err(String::from("the request has too many headers"));
@@ -151,7 +173,10 @@ impl<'a> Request<'a> {
         if path.bytes().any(|b| b <= b' ' || b == 0x7F) {
             return Err(String::from("that address has spaces or control characters in it"));
         }
-        Ok(Request { method, secure, host, port, path, headers, cookie, body })
+        if upgrade.is_some() && (method != "GET" || body.is_some()) {
+            return Err(String::from("a WebSocket is asked for with a GET, without a body"));
+        }
+        Ok(Request { method, secure, host, port, path, headers, cookie, body, upgrade: upgrade.map(|_| "websocket"), gzip })
     }
 
     /// Whether sending it twice does no more than sending it once, so it
@@ -171,7 +196,10 @@ impl<'a> Request<'a> {
         if self.port != default_port {
             out.push_str(&format!(":{}", self.port));
         }
-        out.push_str("\r\nUser-Agent: GenesisOS/0.3\r\nAccept-Encoding: identity\r\nConnection: keep-alive\r\n");
+        match self.upgrade {
+            Some(protocol) => out.push_str(&format!("\r\nUser-Agent: GenesisOS/0.3\r\nConnection: Upgrade\r\nUpgrade: {protocol}\r\n")),
+            None => out.push_str(&format!("\r\nUser-Agent: GenesisOS/0.3\r\nAccept-Encoding: {}\r\nConnection: keep-alive\r\n", if self.gzip { "gzip" } else { "identity" })),
+        }
         if !given("accept") {
             out.push_str("Accept: */*\r\n");
         }
@@ -274,6 +302,9 @@ enum State {
     Chunked(Chunk),
     /// A body that ends when the connection does.
     UntilClose,
+    /// Switched to another protocol (a WebSocket): everything from here
+    /// on is its bytes, until the connection ends.
+    Upgraded,
     Done,
 }
 
@@ -284,6 +315,8 @@ pub struct Reader {
     head: Option<Head>,
     /// The request was HEAD, so no body follows.
     head_request: bool,
+    /// The request asked to switch protocols, so a 101 may answer it.
+    upgrade: bool,
     reusable: bool,
     /// Body bytes so far.
     body_bytes: u64,
@@ -293,7 +326,20 @@ impl Reader {
     /// A reader for the answer to a request; `head_request` if it was a
     /// HEAD (which gets no body, whatever the headers say).
     pub fn new(head_request: bool) -> Reader {
-        Reader { state: State::Head(Vec::new()), head: None, head_request, reusable: false, body_bytes: 0 }
+        Reader { state: State::Head(Vec::new()), head: None, head_request, upgrade: false, reusable: false, body_bytes: 0 }
+    }
+
+    /// A reader for the answer to a request to switch protocols: after a
+    /// 101 (`upgraded` then says so), the bytes that follow its head come
+    /// through as body until the connection ends; any other answer is read
+    /// as usual.
+    pub fn upgrading() -> Reader {
+        Reader { upgrade: true, ..Reader::new(false) }
+    }
+
+    /// Whether the server switched protocols.
+    pub fn upgraded(&self) -> bool {
+        matches!(self.state, State::Upgraded)
     }
 
     /// The head, once it's all here.
@@ -356,7 +402,7 @@ impl Reader {
                         self.state = State::Done;
                     }
                 }
-                State::UntilClose => {
+                State::UntilClose | State::Upgraded => {
                     body.extend_from_slice(data);
                     self.body_bytes += data.len() as u64;
                     data = &[];
@@ -425,7 +471,13 @@ impl Reader {
     fn start_body(&mut self, head: Head) -> Result<(), &'static str> {
         let status = head.status;
         if status == 101 {
-            return Err("the server switched to another protocol");
+            if !self.upgrade {
+                return Err("the server switched to another protocol");
+            }
+            self.reusable = false;
+            self.state = State::Upgraded;
+            self.head = Some(head);
+            return Ok(());
         }
         if (100..200).contains(&status) {
             // An interim answer (Continue, Early Hints): the real one follows.
@@ -464,7 +516,7 @@ impl Reader {
         self.reusable = false;
         match self.state {
             State::Done => Ok(()),
-            State::UntilClose => {
+            State::UntilClose | State::Upgraded => {
                 self.state = State::Done;
                 Ok(())
             }
@@ -622,6 +674,45 @@ mod tests {
         let bytes = String::from_utf8(request.to_bytes()).unwrap();
         assert!(bytes.starts_with("POST / HTTP/1.1\r\nHost: 10.0.2.2:8000\r\n"));
         assert!(bytes.ends_with("Content-Type: text/plain;charset=UTF-8\r\nContent-Length: 5\r\n\r\nhello"));
+    }
+
+    #[test]
+    fn upgrading_to_a_websocket() {
+        let request = Request::parse("https://echo.example/chat\nUpgrade: websocket\nHeader: Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\nHeader: Sec-WebSocket-Version: 13\nHeader: Origin: https://page.example").unwrap();
+        assert_eq!(request.upgrade, Some("websocket"));
+        let bytes = String::from_utf8(request.to_bytes()).unwrap();
+        assert_eq!(
+            bytes,
+            "GET /chat HTTP/1.1\r\nHost: echo.example\r\nUser-Agent: GenesisOS/0.3\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nAccept: */*\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: https://page.example\r\n\r\n"
+        );
+        // Only to WebSockets, with a GET; and never by a header of the
+        // program's own.
+        assert!(Request::parse("https://x/\nUpgrade: h2c").is_err());
+        assert!(Request::parse("https://x/\nUpgrade: websocket\nMethod: POST").is_err());
+        assert!(Request::parse("https://x/\nUpgrade: websocket\nBody: 2\nhi").is_err());
+        assert!(Request::parse("https://x/\nHeader: Upgrade: websocket").is_err());
+        assert!(Request::parse("https://x/\nHeader: Connection: Upgrade").is_err());
+        // A body taken compressed, if the program asks.
+        let packed = String::from_utf8(Request::parse("https://x/page\nEncoding: gzip").unwrap().to_bytes()).unwrap();
+        assert!(packed.contains("\r\nAccept-Encoding: gzip\r\n"), "{packed}");
+        assert!(Request::parse("https://x/\nEncoding: br").is_err());
+        assert!(Request::parse("https://x/\nHeader: Accept-Encoding: gzip").is_err());
+
+        // The server agrees: what comes after the head is the WebSocket's.
+        let mut reader = Reader::upgrading();
+        let raw = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n\x81\x02hi";
+        let body = read_in_steps(&mut reader, raw, 5).unwrap();
+        assert!(reader.upgraded() && !reader.done() && !reader.reusable());
+        assert_eq!(reader.head().unwrap().status, 101);
+        assert_eq!(body, b"\x81\x02hi");
+        reader.end_of_input().unwrap();
+        assert!(reader.done() && !reader.reusable());
+        // It doesn't: an ordinary answer.
+        let mut reader = Reader::upgrading();
+        assert_eq!(read_in_steps(&mut reader, b"HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\n\r\nno", 3).unwrap(), b"no");
+        assert!(reader.done() && !reader.upgraded());
+        // A 101 nobody asked for is still an error.
+        assert!(read_in_steps(&mut Reader::new(false), b"HTTP/1.1 101 Switching Protocols\r\n\r\n", 100).is_err());
     }
 
     #[test]

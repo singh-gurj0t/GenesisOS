@@ -348,7 +348,11 @@ impl Aead {
 
     /// Encrypts `plaintext`, followed by its tag.
     pub fn seal(&self, nonce: &[u8; 12], aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
-        let mut out = plaintext.to_vec();
+        // (Room for the tag from the start: appending it to a vector of
+        // exactly the plaintext's size would double it, which for a big
+        // file being sealed is a big allocation.)
+        let mut out = Vec::with_capacity(plaintext.len() + Self::TAG);
+        out.extend_from_slice(plaintext);
         let tag = match self {
             Aead::Aes128Gcm(aes) => {
                 Self::gcm_xor(aes, nonce, &mut out);

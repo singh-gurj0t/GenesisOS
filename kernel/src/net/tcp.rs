@@ -2,9 +2,13 @@
 //! web server: the three-way handshake, sending with retransmission when
 //! acknowledgements don't come, receiving in order, and closing.
 //!
-//! It's deliberately simple: data that arrives out of order is dropped
-//! (the sender sends it again), and lost data is resent from the first
-//! unacknowledged byte on ("go back N").
+//! It's kept simple: what we send that's lost is resent from the first
+//! unacknowledged byte on ("go back N"). What arrives after a gap (a lost
+//! or late segment) is kept, up to `AHEAD_LIMIT`, until the gap is filled,
+//! rather than dropped: with several connections at once, a burst can
+//! overflow the network card's ring, and throwing away everything after
+//! one lost packet would make the sender resend a whole window, slowly. A
+//! segment sent again that overlaps what's in already gives its new part.
 
 use alloc::collections::VecDeque;
 use alloc::format;
@@ -29,6 +33,8 @@ const WINDOW: usize = 65535;
 const RECEIVE_LIMIT: usize = 4 << 20;
 /// Reading frees room: if the window had shrunk below this, say so.
 const WINDOW_UPDATE: usize = 8 * MSS;
+/// The most kept of what arrived after a gap.
+const AHEAD_LIMIT: usize = 256 * 1024;
 const MAX_RETRIES: u32 = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -63,6 +69,9 @@ pub struct Connection {
     retries: u32,
     /// The most of `received` kept until it's read.
     receive_limit: usize,
+    /// Segments that came after a gap: (their first byte's sequence
+    /// number, their bytes), kept until the gap fills.
+    ahead: Vec<(u32, Vec<u8>)>,
 }
 
 impl Connection {
@@ -218,10 +227,7 @@ pub fn handle(net: &mut Net, source: Ip, destination: Ip, segment: &[u8]) {
                 }
             }
             if !payload.is_empty() {
-                if sequence == c.expected && c.received.len() + payload.len() <= c.receive_limit {
-                    c.received.extend(payload);
-                    c.expected = c.expected.wrapping_add(payload.len() as u32);
-                }
+                take_in(c, sequence, payload);
                 answer = true; // in order or not, say where we are
             }
             if flags & FIN != 0 && sequence.wrapping_add(payload.len() as u32) == c.expected {
@@ -241,6 +247,54 @@ pub fn handle(net: &mut Net, source: Ip, destination: Ip, segment: &[u8]) {
         }
         State::Closed => {}
     }
+}
+
+/// How far `sequence` is past `from` (negative: before it), in the
+/// sequence numbers' wrapping arithmetic.
+fn distance(from: u32, sequence: u32) -> i64 {
+    sequence.wrapping_sub(from) as i32 as i64
+}
+
+/// Takes in a segment's payload: what follows on from what's expected goes
+/// into `received` (the part that's new, if it overlaps what's in), with
+/// any kept segments that then follow on; one that comes after a gap is
+/// kept for later, within the window and `AHEAD_LIMIT`.
+fn take_in(c: &mut Connection, sequence: u32, payload: &[u8]) {
+    let offset = distance(c.expected, sequence);
+    if offset > 0 {
+        let fits = offset as usize + payload.len() <= c.window().max(MSS);
+        let kept: usize = c.ahead.iter().map(|(_, data)| data.len()).sum();
+        if fits && kept + payload.len() <= AHEAD_LIMIT && !c.ahead.iter().any(|(seq, data)| *seq == sequence && data.len() >= payload.len()) {
+            c.ahead.retain(|(seq, _)| *seq != sequence);
+            c.ahead.push((sequence, payload.to_vec()));
+        }
+        return;
+    }
+    append(c, -offset as usize, payload);
+    // Kept segments that now follow on (or overlap): in, in order.
+    loop {
+        let expected = c.expected;
+        let next = c.ahead.iter().position(|(seq, _)| distance(expected, *seq) <= 0);
+        let Some(at) = next else { break };
+        let (seq, data) = c.ahead.swap_remove(at);
+        append(c, -distance(expected, seq) as usize, &data);
+    }
+    // (Any wholly behind now are of no use.)
+    let expected = c.expected;
+    c.ahead.retain(|(seq, data)| distance(expected, seq.wrapping_add(data.len() as u32)) > 0);
+}
+
+/// Adds `payload` past its first `skip` bytes (those in already), as far as
+/// there's room.
+fn append(c: &mut Connection, skip: usize, payload: &[u8]) {
+    if skip >= payload.len() {
+        return;
+    }
+    let new = &payload[skip..];
+    let room = c.receive_limit.saturating_sub(c.received.len());
+    let take = new.len().min(room);
+    c.received.extend(&new[..take]);
+    c.expected = c.expected.wrapping_add(take as u32);
 }
 
 /// Resends what hasn't been acknowledged in time.
@@ -299,6 +353,7 @@ pub fn connect(remote: Ip, port: u16) -> Result<u32, &'static str> {
             retransmit_at: Some(interrupts::ticks() + interrupts::TIMER_HZ),
             retries: 0,
             receive_limit: RECEIVE_LIMIT,
+            ahead: Vec::new(),
         });
         let index = net.tcp.len() - 1;
         send_segment(net, index, SYN, start, &[]);
