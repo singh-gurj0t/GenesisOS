@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
 use crate::fat::{self, Entry, Kind, Volume};
-use crate::sync::Mutex;
+use crate::sync::{Mutex, RwLock};
 use crate::{storage, vault};
 
 pub mod cache;
@@ -50,7 +50,7 @@ impl Mount {
     }
 }
 
-static MOUNTS: Mutex<Vec<Arc<Mount>>> = Mutex::new(Vec::new());
+static MOUNTS: RwLock<Vec<Arc<Mount>>> = RwLock::new(Vec::new());
 
 /// Mounts every FAT volume on `disk`; returns where they went.
 pub fn mount_disk(disk: &storage::Disk) -> Vec<String> {
@@ -60,7 +60,7 @@ pub fn mount_disk(disk: &storage::Disk) -> Vec<String> {
 /// Takes away everything mounted from `disk` (it was unplugged).
 pub fn unmount_disk(name: &str) {
     let mut gone = Vec::new();
-    MOUNTS.lock().retain(|m| {
+    MOUNTS.write().retain(|m| {
         let stays = m.source != name && !m.source.strip_prefix(name).is_some_and(|rest| rest.starts_with('p'));
         if !stays {
             gone.push(m.source.clone());
@@ -92,7 +92,7 @@ pub fn mount_all() {
 /// partition another OS boots from, is only read: "/disk1", "/disk2" ...
 pub fn mount(volume: &storage::Volume) -> Result<String> {
     let fat = Arc::new(Volume::mount(volume.device.clone())?);
-    let mut mounts = MOUNTS.lock();
+    let mut mounts = MOUNTS.write();
     if mounts.iter().any(|m| m.source == volume.name) {
         return Err("it's already mounted");
     }
@@ -133,40 +133,46 @@ pub fn flush(path: &str) -> Result<()> {
 }
 
 pub fn mounts() -> Vec<Arc<Mount>> {
-    MOUNTS.lock().clone()
+    MOUNTS.read().clone()
 }
 
 /// Turns `path` into an absolute path, relative to the folder `cwd`, and
 /// works out any "." and "..".
 pub fn absolute(cwd: &str, path: &str) -> String {
-    let mut parts: Vec<&str> = if path.starts_with('/') {
-        Vec::new()
-    } else {
-        cwd.split('/').filter(|part| !part.is_empty()).collect()
+    // (Made in place, in one allocation: nearly every call that names a file
+    // comes through here.)
+    let mut tidy = String::with_capacity(cwd.len() + path.len() + 2);
+    let add = |tidy: &mut String, part: &str| {
+        tidy.push('/');
+        tidy.push_str(part);
     };
+    if !path.starts_with('/') {
+        cwd.split('/').filter(|part| !part.is_empty()).for_each(|part| add(&mut tidy, part));
+    }
     for part in path.split('/') {
         match part {
             "" | "." => {}
-            ".." => {
-                parts.pop();
-            }
-            _ => parts.push(part),
+            ".." => tidy.truncate(tidy.rfind('/').unwrap_or(0)),
+            _ => add(&mut tidy, part),
         }
     }
-    format!("/{}", parts.join("/"))
+    if tidy.is_empty() {
+        tidy.push('/');
+    }
+    tidy
 }
 
 /// The mount `path` is on, and the path inside it.
-fn resolve(path: &str) -> Result<(Arc<Mount>, String)> {
+fn resolve(path: &str) -> Result<(Arc<Mount>, &str)> {
     let path = path.trim_start_matches('/');
     let (top, rest) = path.split_once('/').unwrap_or((path, ""));
     let mount = MOUNTS
-        .lock()
+        .read()
         .iter()
         .find(|m| m.name.eq_ignore_ascii_case(top))
         .cloned()
         .ok_or("no such file or folder")?;
-    Ok((mount, String::from(rest)))
+    Ok((mount, rest))
 }
 
 /// Like `resolve`, for changes: refuses read-only drives and the top-level
@@ -185,7 +191,7 @@ fn resolve_for_change(path: &str) -> Result<(Arc<Mount>, String)> {
     if inner.trim_matches('/').is_empty() {
         return Err("a drive's top folder can't be changed");
     }
-    Ok((mount, inner))
+    Ok((mount, String::from(inner)))
 }
 
 /// The size and free space of the drive `path` is on: bytes a block (a
@@ -198,7 +204,7 @@ pub fn free_space(path: &str) -> Result<(u64, u64, u64, bool)> {
 
 /// Whether `name` is a drive's, as the top folder of a path ("data").
 pub fn is_drive(name: &str) -> bool {
-    MOUNTS.lock().iter().any(|m| m.name.eq_ignore_ascii_case(name))
+    MOUNTS.read().iter().any(|m| m.name.eq_ignore_ascii_case(name))
 }
 
 fn is_root(path: &str) -> bool {
@@ -228,9 +234,9 @@ pub struct Listed {
     pub holds: Option<Vec<u8>>,
 }
 
-impl From<&Entry> for Listed {
-    fn from(entry: &Entry) -> Listed {
-        Listed { name: entry.name.clone(), is_dir: entry.is_dir, size: entry.size as u64, modified: entry.modified, marked: entry.system, holds: None }
+impl From<Entry> for Listed {
+    fn from(entry: Entry) -> Listed {
+        Listed { name: entry.name, is_dir: entry.is_dir, size: entry.size as u64, modified: entry.modified, marked: entry.system, holds: None }
     }
 }
 
@@ -241,11 +247,11 @@ pub fn stat(path: &str) -> Result<Listed> {
     }
     let (mount, inner) = resolve(path)?;
     let (entry, raw) = mount.volume.open(&inner)?;
-    let mut listed = Listed::from(&entry);
+    let mut listed = Listed::from(entry);
     if let Some(raw) = raw {
         // (What a link holds is read as it was found, with nobody's leave
         // to ask, or not here: it may be replaced meanwhile.)
-        let at_hand = entry.system && raw.is_at_hand();
+        let at_hand = listed.marked && raw.is_at_hand();
         // A sealed file's size is what it holds, opened.
         if (at_hand || vault::applies(&mount.name, &inner)) && let Ok(mut reader) = opened(raw) {
             listed.size = reader.size();
@@ -385,6 +391,13 @@ static GOING: Mutex<Vec<(String, Arc<Mount>, String)>> = Mutex::new(Vec::new());
 
 fn use_key(mount: &Mount, inner: &str) -> String {
     format!("{}/{}", mount.source, inner.trim_matches('/').to_ascii_lowercase())
+}
+
+/// Whether `key` is `use_key(mount, inner)`, without making that.
+fn is_key(key: &str, mount: &Mount, inner: &str) -> bool {
+    key.strip_prefix(mount.source.as_str())
+        .and_then(|rest| rest.strip_prefix('/'))
+        .is_some_and(|rest| rest.eq_ignore_ascii_case(inner.trim_matches('/')))
 }
 
 /// What's past `top` in `key`, if it's that or something in it (a folder):
@@ -548,24 +561,26 @@ pub fn writer_beside(id: u64) -> Option<u64> {
 pub fn number(path: &str) -> u64 {
     match resolve(path) {
         Ok((mount, inner)) => number_in(&IN_USE.lock(), &mount, &inner),
-        Err(_) => path_number(path),
+        Err(_) => path_number(&[path]),
     }
 }
 
 fn number_in(in_use: &[InUse], mount: &Mount, inner: &str) -> u64 {
-    let key = use_key(mount, inner);
-    if let Some(user) = in_use.iter().find(|u| u.key == key) {
+    // (Asked for every name in a folder a program lists, with everyone who
+    // opens a file waiting: nothing is allocated.)
+    if let Some(user) = in_use.iter().find(|u| is_key(&u.key, mount, inner)) {
         return user.number;
     }
-    let mut number = path_number(&format!("/{}/{}", mount.name, inner.trim_matches('/')));
+    let mut number = path_number(&["/", &mount.name, "/", inner.trim_matches('/')]);
     while in_use.iter().any(|u| u.number == number) {
         number = number.wrapping_add(0x9E37_79B9_7F4A_7C15).max(2);
     }
     number
 }
 
-fn path_number(path: &str) -> u64 {
-    path.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, b| (hash ^ b.to_ascii_lowercase() as u64).wrapping_mul(0x100_0000_01b3)).max(2)
+/// A number made of a path, given in parts.
+fn path_number(path: &[&str]) -> u64 {
+    path.iter().flat_map(|part| part.bytes()).fold(0xcbf2_9ce4_8422_2325u64, |hash, b| (hash ^ b.to_ascii_lowercase() as u64).wrapping_mul(0x100_0000_01b3)).max(2)
 }
 
 /// Does `change`, which gives the file at `inner` on `mount` new contents
@@ -1676,6 +1691,11 @@ pub fn is_private(path: &str) -> bool {
     let inner = inner.trim_matches('/');
     // (By bytes: a name's 8th may be in the middle of a character.)
     !mount.read_only && (inner.eq_ignore_ascii_case("genesis") || inner.len() > 8 && inner.as_bytes()[..8].eq_ignore_ascii_case(b"genesis/"))
+}
+
+/// The same, of `name` in the folder `folder`, which isn't private itself.
+pub fn is_private_in(folder: &str, name: &str) -> bool {
+    name.eq_ignore_ascii_case("genesis") && is_private(&absolute(folder, name))
 }
 
 /// What a symbolic link's file starts with. FAT has no links, so one is

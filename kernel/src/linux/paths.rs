@@ -33,13 +33,19 @@ fn forbidden(c: char) -> bool {
 const STAND_IN: u32 = 0xF000;
 
 /// `path` with the characters FAT can't keep as their stand-ins.
-fn escape(path: &str) -> String {
+fn escape(path: String) -> String {
+    if !path.contains(forbidden) {
+        return path;
+    }
     path.chars().map(|c| if forbidden(c) { char::from_u32(STAND_IN + c as u32).unwrap_or(c) } else { c }).collect()
 }
 
 /// A name (or path) from Genesis's drives as the Linux program named it:
 /// the stand-ins back as what they stand for.
 pub fn unescape(name: &str) -> String {
+    if name.is_ascii() {
+        return String::from(name);
+    }
     name.chars()
         .map(|c| match (c as u32).checked_sub(STAND_IN).and_then(char::from_u32) {
             Some(original) if forbidden(original) => original,
@@ -53,9 +59,9 @@ pub fn unescape(name: &str) -> String {
 pub fn place(path: &str) -> String {
     let top = path.trim_start_matches('/').split('/').next().unwrap_or("");
     if top.is_empty() || is_special(path) || fs::is_drive(top) {
-        escape(path)
+        escape(String::from(path))
     } else {
-        escape(&format!("{LINUX_FOLDER}{path}"))
+        escape([LINUX_FOLDER, path].concat())
     }
 }
 
@@ -80,10 +86,16 @@ pub fn seen(place: &str) -> String {
 /// last part isn't there, where it would go. `follow_last`: whether a link
 /// at the end is followed too (not for `lstat`, `readlink`, `unlink` ...).
 pub fn resolve(path: &str, follow_last: bool) -> Result<String, Errno> {
+    look(path, follow_last).map(|(place, _)| place)
+}
+
+/// The same, and what's there, if there's something (for what's on no
+/// drive, nothing is said).
+pub fn look(path: &str, follow_last: bool) -> Result<(String, Option<fs::Listed>), Errno> {
     let mut path = String::from(path);
     for _ in 0..=MAX_LINKS {
         if is_special(&path) {
-            return Ok(path);
+            return Ok((path, None));
         }
         let place = place(&path);
         if let Ok(entry) = fs::stat(&place) {
@@ -91,13 +103,13 @@ pub fn resolve(path: &str, follow_last: bool) -> Result<String, Errno> {
             // found: a link is a file.)
             match follow_last.then(|| fs::link_target(&place, &entry)).flatten() {
                 Some(target) => path = fs::absolute(&parent(&path), &target),
-                None => return Ok(place),
+                None => return Ok((place, Some(entry))),
             }
             continue;
         }
         match link_on_the_way(&path)? {
             Some(through) => path = through,
-            None => return Ok(place),
+            None => return Ok((place, None)),
         }
     }
     Err(ELOOP)

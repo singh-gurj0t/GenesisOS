@@ -1612,13 +1612,18 @@ fn asked_at(process: &Process, folder: i64, address: u64) -> Result<String, Errn
 
 /// Where the file a program asks for is on Genesis's drives now.
 fn find(asked: &str, follow: bool) -> Result<String, Errno> {
-    let place = paths::resolve(asked, follow)?;
+    look(asked, follow).map(|(place, _)| place)
+}
+
+/// The same, and what's there (see `paths::look`).
+fn look(asked: &str, follow: bool) -> Result<(String, Option<fs::Listed>), Errno> {
+    let (place, there) = paths::look(asked, follow)?;
     // As for Genesis's programs: Genesis's own folder on a data drive (the
     // account, the keys) is out of reach.
     if fs::is_private(&place) {
         return Err(EACCES);
     }
-    Ok(place)
+    Ok((place, there))
 }
 
 /// Files Genesis makes up (/dev's, /proc's and /sys's: see `procfs`),
@@ -2698,7 +2703,7 @@ fn open_now(process: &Process, asked: &str, flags: u64) -> Result<Option<u64>, E
             // (Genesis's own folder on a data drive is out of reach, so it
             // isn't listed either.)
             // (Names as the program gave them: see `paths::unescape`.)
-            entries.extend(fs::list(&path).map_err(errno)?.iter().filter(|e| !fs::is_private(&fs::absolute(&path, &e.name))).map(fs::Listed::from).map(|mut listed| {
+            entries.extend(fs::list(&path).map_err(errno)?.into_iter().filter(|e| !fs::is_private_in(&path, &e.name)).map(fs::Listed::from).map(|mut listed| {
                 listed.name = paths::unescape(&listed.name);
                 listed
             }));
@@ -2706,7 +2711,7 @@ fn open_now(process: &Process, asked: &str, flags: u64) -> Result<Option<u64>, E
             if path == "/"
                 && let Ok(linux) = fs::list(paths::LINUX_FOLDER)
             {
-                entries.extend(linux.iter().filter(|e| !fs::is_drive(&e.name)).map(fs::Listed::from));
+                entries.extend(linux.into_iter().filter(|e| !fs::is_drive(&e.name)).map(fs::Listed::from));
             }
             OpenFile::Folder { path, follows, entries, next: 0 }
         }
@@ -3112,7 +3117,7 @@ fn mode_for(path: &str, is_dir: bool) -> u32 {
 }
 
 fn stat_path(process: &Process, folder: i64, address: u64, buffer: u64, follow: bool) -> Result<u64, Errno> {
-    let path = path_at_with(process, folder, address, follow)?;
+    let (path, there) = look(&asked_at(process, folder, address)?, follow)?;
     let record = match path.as_str() {
         "/dev/null" => stat_record(0o020666, 0, 0, 3, 0x103),
         "/dev/zero" => stat_record(0o020666, 0, 0, 8, 0x105),
@@ -3142,7 +3147,8 @@ fn stat_path(process: &Process, folder: i64, address: u64, buffer: u64, follow: 
         sound::PLAYBACK => stat_record(0o020666, 0, 0, inode(&path), sound::PLAYBACK_DEVICE),
         _ if path.starts_with("/dev/shm/") => stat_record(0o100600, memfd::named_size(shm_name(&path).ok_or(ENOENT)?).ok_or(ENOENT)?, 0, inode(&path), 0),
         _ => {
-            let entry = fs::stat(&path).map_err(errno)?;
+            // (If nothing is there, why.)
+            let entry = there.map_or_else(|| fs::stat(&path).map_err(errno), Ok)?;
             match (!follow).then(|| fs::link_target(&path, &entry)).flatten() {
                 Some(target) => stat_record(0o120777, target.len() as u64, fat_seconds(entry.modified), inode(&path), 0),
                 // A socket's file (see linux/unix.rs).

@@ -10,6 +10,9 @@ use crate::scheduler;
 
 pub type Mutex<T> = spin::mutex::Mutex<T, LetOthersRun>;
 pub type MutexGuard<'a, T> = spin::mutex::MutexGuard<'a, T, LetOthersRun>;
+/// For what's nearly always only looked at: those who do don't wait for each
+/// other.
+pub type RwLock<T> = spin::rwlock::RwLock<T, LetOthersRun>;
 
 /// What `Mutex` does each time it finds its lock taken.
 pub struct LetOthersRun;

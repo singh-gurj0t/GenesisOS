@@ -138,6 +138,24 @@ impl Kept {
         }
         find_numbered(bytes, &self.names, name)
     }
+
+    /// Whether what's called `name` in it is a folder, and its first
+    /// cluster (its entry isn't made: a path has many folders on the way).
+    fn folder(&mut self, name: &str) -> Option<(bool, u32)> {
+        let what = |slot: &[u8]| (slot[11] & DIRECTORY != 0, entry_cluster(slot));
+        if !valid_name(name) {
+            return None;
+        }
+        let mut found = None;
+        if self.looks <= LOOKS {
+            return self.find(name).map(|entry| (entry.is_dir, entry.first_cluster));
+        }
+        each_numbered(&self.data.bytes, &self.names, name, |_, slot, _| {
+            found = Some(what(slot));
+            true
+        });
+        found
+    }
 }
 
 pub struct Volume {
@@ -684,7 +702,17 @@ impl Volume {
 
     /// The directory at `path` (relative to the volume's root).
     fn find_dir(&self, state: &mut State, path: &str) -> Result<Dir> {
-        Ok(*self.dirs_on_path(state, path)?.last().unwrap())
+        path.split('/').filter(|part| !part.is_empty()).try_fold(self.root(), |dir, name| self.folder_in(state, dir, name))
+    }
+
+    /// The folder called `name` in `dir`.
+    fn folder_in(&self, state: &mut State, dir: Dir, name: &str) -> Result<Dir> {
+        match self.kept_dir(state, dir)?.folder(name) {
+            None => Err("no such folder"),
+            Some((false, _)) => Err("not a folder"),
+            Some((true, 0)) => Ok(self.root()),
+            Some((true, first)) => Ok(Dir::Chain(first)),
+        }
     }
 
     /// The directories from the root down to the one at `path`, both
@@ -692,11 +720,7 @@ impl Volume {
     fn dirs_on_path(&self, state: &mut State, path: &str) -> Result<Vec<Dir>> {
         let mut dirs = vec![self.root()];
         for name in path.split('/').filter(|part| !part.is_empty()) {
-            let entry = self.kept_dir(state, *dirs.last().unwrap())?.find(name).ok_or("no such folder")?;
-            if !entry.is_dir {
-                return Err("not a folder");
-            }
-            dirs.push(if entry.first_cluster == 0 { self.root() } else { Dir::Chain(entry.first_cluster) });
+            dirs.push(self.folder_in(state, *dirs.last().unwrap(), name)?);
         }
         Ok(dirs)
     }
@@ -1221,6 +1245,10 @@ fn set_entry_cluster(slot: &mut [u8], cluster: u32) {
     put_u16(slot, 26, cluster as u16);
 }
 
+fn entry_cluster(slot: &[u8]) -> u32 {
+    (u16_at(slot, 20) as u32) << 16 | u16_at(slot, 26) as u32
+}
+
 /// An entry's name as the directory keeps it: a long name's UTF-16 (to
 /// its end), or the short entry ("README  TXT").
 enum RawName<'a> {
@@ -1362,7 +1390,7 @@ fn make_entry(name: String, slot: &[u8], slots: Range<usize>) -> Option<Entry> {
         size: u32_at(slot, 28),
         modified: (u16_at(slot, 24), u16_at(slot, 22)),
         system: attributes & (SYSTEM | DIRECTORY) == SYSTEM,
-        first_cluster: (u16_at(slot, 20) as u32) << 16 | u16_at(slot, 26) as u32,
+        first_cluster: entry_cluster(slot),
         slots,
     })
 }
@@ -1445,20 +1473,30 @@ pub(crate) fn numbered(bytes: &[u8]) -> Vec<(u32, u32)> {
 
 /// What `find_in` says, with what `numbered` says of the same slots.
 pub(crate) fn find_numbered(bytes: &[u8], names: &[(u32, u32)], name: &str) -> Option<Entry> {
+    let mut found = None;
+    each_numbered(bytes, names, name, |raw, slot, slots| {
+        found = make_entry(raw.to_string(), slot, slots);
+        found.is_some()
+    });
+    found
+}
+
+/// Gives `visit` each entry called `name` as `each_entry` does, till it says
+/// true.
+fn each_numbered(bytes: &[u8], names: &[(u32, u32)], name: &str, mut visit: impl FnMut(RawName<'_>, &[u8], Range<usize>) -> bool) {
     let number = name_number(name.chars());
     let first = names.partition_point(|&(other, _)| other < number);
-    names[first..].iter().take_while(|&&(other, _)| other == number).find_map(|&(_, start)| {
-        let start = start as usize;
-        let mut found = None;
+    for start in names[first..].iter().take_while(|&&(other, _)| other == number).map(|&(_, start)| start as usize) {
+        let mut done = false;
         // (Its own slots alone: the next entry's aren't looked at.)
         each_entry(&bytes[start..], |raw, slot, slots| {
-            if raw.is(name) {
-                found = make_entry(raw.to_string(), slot, start + slots.start..start + slots.end);
-            }
+            done = raw.is(name) && visit(raw, slot, start + slots.start..start + slots.end);
             true
         });
-        found
-    })
+        if done {
+            return;
+        }
+    }
 }
 
 /// "README  TXT" becomes "README.TXT" (or "readme.txt" if flagged lowercase).
