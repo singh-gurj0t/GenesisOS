@@ -314,8 +314,8 @@ extern "C" fn start(stack: *const u64) -> ! {
     // `linuxtest saves &`, copies made in the shell, then `linuxtest copies
     // N`; `linuxtest races N`; `linuxtest killed N`; `linuxtest crowd N`; and
     // `linuxtest full` (see sharing.rs). `linuxtest merge SECONDS` (see
-    // merging.rs).
-    if argc >= 2 && ["saves", "copies", "races", "killed", "crowd", "full", "merge"].contains(&args[1]) {
+    // merging.rs); `linuxtest shared` (`shared_memory`).
+    if argc >= 2 && ["saves", "copies", "races", "killed", "crowd", "full", "merge", "shared"].contains(&args[1]) {
         let times = args.get(2).and_then(|n| n.parse().ok()).unwrap_or(1);
         match args[1] {
             "saves" => sharing::saves(),
@@ -323,6 +323,7 @@ extern "C" fn start(stack: *const u64) -> ! {
             "races" => sharing::at_once(times),
             "killed" => sharing::killed_waiting(times),
             "crowd" => (0..times).for_each(|_| sharing::crowd()),
+            "shared" => shared_memory(),
             "merge" => {
                 merging::equal_pages();
                 merging::under_threads(times as u64);
@@ -1857,6 +1858,84 @@ fn shared_memory() {
     unsafe { core::ptr::copy_nonoverlapping(b"again".as_ptr(), one, 5) };
     let kept = unsafe { *one } == b'a' && unsafe { *private } == b'P' && unsafe { core::slice::from_raw_parts(private.add(4096), 5) } == b"later";
     check(from_child && follows && kept, format_args!("a child's writes to shared memory are its parent's to see; mapped private, it shows others' writes until it writes, then its own"));
+
+    // Memory with no descriptor, mapped shared, is one with a copy's too
+    // (and the copy's copy's): pages touched before `fork`, and after, by
+    // either. Mapped private, it isn't.
+    const PAGES: u64 = 512;
+    let ours = sys(MMAP, &[0, PAGES * 4096, 3, 0x21, u64::MAX, 0]) as u64;
+    let own = sys(MMAP, &[0, 4096, 3, 0x22, u64::MAX, 0]) as u64;
+    let word = |at: u64| unsafe { &*(at as *const core::sync::atomic::AtomicU32) };
+    let place = |page: u64| word(ours + page * 4096 + page % 1000 * 4);
+    use core::sync::atomic::Ordering::SeqCst;
+    for page in 0..PAGES / 2 {
+        place(page).store(1, SeqCst);
+    }
+    word(own).store(1, SeqCst);
+    let pid = fork_with(|| {
+        let inner = fork_with(|| {
+            (0..PAGES).for_each(|page| _ = place(page).fetch_add(10, SeqCst));
+            0
+        });
+        wait(inner);
+        (0..PAGES).for_each(|page| _ = place(page).fetch_add(100, SeqCst));
+        word(own).store(2, SeqCst);
+        0
+    });
+    wait(pid);
+    let together = (0..PAGES).filter(|&page| place(page).load(SeqCst) == 110 + (page < PAGES / 2) as u32).count() as u64;
+    let alone = word(own).load(SeqCst) == 1;
+
+    // A futex in it wakes a thread of the other program (as a lock between
+    // processes does), in a page this one touches only then.
+    let last = word(ours + (PAGES - 1) * 4096 + 2048);
+    let pid = fork_with(|| {
+        while last.load(SeqCst) == 0 {
+            if sys(FUTEX, &[last as *const _ as u64, 0, 0, [5u64, 0].as_ptr() as u64]) == -ETIMEDOUT {
+                return 1;
+            }
+        }
+        0
+    });
+    nap(50);
+    last.store(1, SeqCst);
+    let woken = sys(FUTEX, &[last as *const _ as u64, 1, 1]);
+    let status = wait(pid).1;
+    sys(MUNMAP, &[ours, PAGES * 4096]);
+    sys(MUNMAP, &[own, 4096]);
+    check(together == PAGES && alone, format_args!("MAP_SHARED and MAP_ANONYMOUS: {together} of {PAGES} pages one with a copy's and its copy's, touched before fork or after; private ones aren't ({alone})"));
+    check(woken == 1 && status == 0, format_args!("a futex in shared memory wakes another program's thread ({woken} woken, {status:#x})"));
+
+    // Given back, whoever has it last: 64 times, so that even a little that
+    // weren't would be missed.
+    merging::looked_once();
+    let before = free_ram();
+    for time in 0..64 {
+        let at = sys(MMAP, &[0, PAGES * 4096, 3, 0x21, u64::MAX, 0]) as u64;
+        let touch = |from: u64| (from..PAGES).step_by(2).for_each(|page| _ = word(at + page * 4096).fetch_add(1, SeqCst));
+        touch(0);
+        let pid = fork_with(|| {
+            touch(1);
+            0
+        });
+        // (The parent lets go first, half the times.)
+        if time % 2 == 0 {
+            sys(MUNMAP, &[at, PAGES * 4096]);
+            wait(pid);
+        } else {
+            wait(pid);
+            sys(MUNMAP, &[at, PAGES * 4096]);
+        }
+    }
+    // (The last child's goes a moment after its parent hears that it ended.)
+    let lost = || before.saturating_sub(free_ram()) / 1024;
+    let (at_once, mut waited) = (lost(), 0);
+    while lost() >= 256 && waited < 5000 {
+        nap(10);
+        waited += 10;
+    }
+    let left = lost();
+    check(left < 256, format_args!("it's given back, whoever lets go of it last: 64 times {} KiB, {at_once} KiB fewer free at once, {left} after {waited} ms", PAGES * 4));
 
     // Sealed against growing and shrinking.
     let sealed = sys(FCNTL, &[fd as u64, 1033, 2 | 4]);

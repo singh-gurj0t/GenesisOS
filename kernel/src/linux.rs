@@ -930,7 +930,12 @@ mod nr {
 }
 
 /// Calls programs try and do without if they're missing: not worth a word.
-const QUIET: [u64; 3] = [nr::STATX, nr::RSEQ, 435 /* clone3, tried before clone */];
+const QUIET: [u64; 4] = [
+    nr::STATX,
+    nr::RSEQ,
+    435, // clone3, tried before clone
+    323, // userfaultfd, by every Wine process (it does without, as on a Linux that doesn't let it)
+];
 
 fn answer(process: &Arc<Process>, state: &State, number: u64, [a1, a2, a3, a4, a5, a6]: [u64; 6], registers: &Registers) -> Result<u64, Errno> {
     match number {
@@ -3374,6 +3379,11 @@ fn membarrier(command: u64) -> Result<u64, Errno> {
 /// `pthread_join` are made of.
 #[allow(clippy::too_many_arguments)]
 fn futex(state: &State, address: u64, operation: u64, value: u64, timeout: u64, other: u64, third: u64) -> Result<u64, Errno> {
+    // (Shared memory another program touched first: its page has to be
+    // there to tell whose word it is.)
+    if process::read_word(cpu::read_cr3(), address).is_none() {
+        let _ = get::<u32>(address);
+    }
     match operation & 0x7F {
         // FUTEX_WAIT, FUTEX_WAIT_BITSET
         0 | 9 => {

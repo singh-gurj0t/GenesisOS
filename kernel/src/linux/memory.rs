@@ -296,7 +296,8 @@ fn in_room(start: u64, end: u64) -> bool {
 /// A block of memory: zero-filled, or holding a part of a file (`offset`
 /// on, in the file open as `descriptor`). Where the program asks
 /// (`MAP_FIXED`, replacing what's there), or anywhere (where it hints, if
-/// that's free).
+/// that's free). Zero-filled and MAP_SHARED, it's the program's and the
+/// copies' that `fork` makes of it, together.
 #[allow(clippy::too_many_arguments)]
 pub fn mmap(process: &Process, areas: &Mutex<Areas>, hint: u64, len: u64, prot: u64, flags: u64, descriptor: i64, offset: u64) -> Result<u64, Errno> {
     if len == 0 || !offset.is_multiple_of(PAGE_SIZE) || prot & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0 || !(1..=3).contains(&(flags & MAP_TYPE)) {
@@ -311,6 +312,10 @@ pub fn mmap(process: &Process, areas: &Mutex<Areas>, hint: u64, len: u64, prot: 
     // program writes to a page, and Wine counts on that: its programs read
     // what wineserver writes in the session's memory so.
     let mut private = false;
+    let offset = if flags & MAP_ANONYMOUS != 0 { 0 } else { offset };
+    if flags & MAP_ANONYMOUS != 0 && flags & MAP_TYPE != MAP_PRIVATE {
+        shared = Some(SharedMemory::unnamed(size) as Arc<dyn Pages>);
+    }
     let file = if flags & MAP_ANONYMOUS == 0 {
         let file = super::file(process, u64::try_from(descriptor).map_err(|_| EBADF)?)?;
         // (Mapped, it can be read, so it has to be open to read.)

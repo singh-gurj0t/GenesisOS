@@ -4,6 +4,8 @@
 //! itself mapped twice, with another program it passes the descriptor to,
 //! or with the kernel. A Wayland program draws its windows into such
 //! memory and passes it to the desktop, which reads the pixels from there.
+//! With neither (mapped with MAP_SHARED and MAP_ANONYMOUS), it's shared with
+//! the copies of the program `fork` makes.
 //!
 //! It's pages, kept here as long as a descriptor for it is open (or it's
 //! mapped: each program mapping a page has a share of it, see
@@ -63,6 +65,12 @@ pub enum Refused {
 impl SharedMemory {
     pub fn new(sealable: bool) -> Arc<SharedMemory> {
         Arc::new(SharedMemory { inner: Mutex::new(Pages { frames: BTreeMap::new(), size: 0, seals: 0, sealable }) })
+    }
+
+    /// Memory with no descriptor or name, of `size` bytes for good, however
+    /// big (as any of a program's own, only what's touched is there).
+    pub fn unnamed(size: u64) -> Arc<SharedMemory> {
+        Arc::new(SharedMemory { inner: Mutex::new(Pages { frames: BTreeMap::new(), size, seals: 0, sealable: false }) })
     }
 
     pub fn size(&self) -> u64 {

@@ -43,7 +43,7 @@ fn saved() -> u64 {
 
 /// Waits till the kernel has looked for them once: it has its notes for that
 /// then, which take a little memory (for as long as Linux programs run).
-fn looked_once() {
+pub fn looked_once() {
     let page = private(1);
     let had = rounds();
     wait_till(page, 1, || rounds() > had);

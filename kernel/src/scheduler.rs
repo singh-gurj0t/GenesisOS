@@ -96,7 +96,7 @@ pub struct Thread {
     vectors: Option<VectorState>,
     /// A thread a program started for itself, besides its first.
     worker: bool,
-    /// The word it waits on in `futex_wait`: its address space and address.
+    /// The word it waits on in `futex_wait` (see `futex_key`).
     /// Cleared by `futex_wake`, which is how the thread knows it was woken.
     /// (Only changed with `Scheduler::set_futex`.)
     futex: Option<(u64, u64)>,
@@ -1316,7 +1316,7 @@ pub fn futex_wait(address: u64, expected: u32, until: Option<u64>) -> Result<Fut
             if core::mem::take(&mut thread.wake_pending) || ending || until.is_some_and(|until| until <= interrupts::ticks()) {
                 return Ok(Some(FutexWait::TimedOut));
             }
-            scheduler.set_futex(current, Some((space, address)));
+            scheduler.set_futex(current, Some(futex_key(space, address)));
             scheduler.change(current, |thread| {
                 thread.state = match until {
                     Some(until) => State::Sleeping { until },
@@ -1342,13 +1342,22 @@ pub fn futex_wait(address: u64, expected: u32, until: Option<u64>) -> Result<Fut
     Ok(if waiting { FutexWait::TimedOut } else { FutexWait::Woken })
 }
 
-/// Wakes up to `count` threads of the current program waiting on the word
-/// at `address` (`futex_wait`), and returns how many it woke.
+/// What the futex word at `address` is known by: the address space whose
+/// page tables are at `space` and its address; or, in memory programs share,
+/// where it is in physical memory (and no address space), so they wake each
+/// other.
+fn futex_key(space: u64, address: u64) -> (u64, u64) {
+    crate::process::shared_word(space, address).map_or((space, address), |place| (0, place))
+}
+
+/// Wakes up to `count` threads of the current program (or of any, if it's
+/// in memory they share) waiting on the word at `address` (`futex_wait`),
+/// and returns how many it woke.
 pub fn futex_wake(address: u64, count: u64) -> u64 {
     cpu::without_interrupts(|| {
         let mut scheduler = SCHEDULER.lock();
         let cpu = smp::current();
-        let key = (scheduler.thread(cpu.current.load(Relaxed)).address_space, address);
+        let key = futex_key(scheduler.thread(cpu.current.load(Relaxed)).address_space, address);
         let mut woken = 0;
         for id in scheduler.futexes[futex_set(key)].iter() {
             if woken == count {

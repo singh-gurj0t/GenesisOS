@@ -1498,14 +1498,24 @@ fn enter_user_mode(launch: usize) {
 /// can't fault even if another of the program's threads unmaps it at the
 /// same moment (it may then read what was there). Needs no locks.
 pub fn read_word(tables: u64, address: u64) -> Option<u32> {
-    if !address.is_multiple_of(4) || address >= USER_END {
-        return None;
-    }
-    let (phys, flags) = paging::lookup(&KernelFrames, tables, address)?;
-    if flags & USER == 0 {
-        return None;
-    }
+    let (phys, _) = find_word(tables, address)?;
     // (Aligned, so it doesn't cross into another page.)
     let word = memory::phys_to_virt(phys) as *const AtomicU32;
     Some(unsafe { (*word).load(SeqCst) })
+}
+
+/// The same word's place in physical memory, if it's in memory programs
+/// share on purpose: the same for all of them, wherever each has it mapped,
+/// and as long as any does.
+pub fn shared_word(tables: u64, address: u64) -> Option<u64> {
+    find_word(tables, address).filter(|(_, flags)| flags & SHARED != 0).map(|(phys, _)| phys)
+}
+
+/// Where the word at `address` is in physical memory, and its page's flags,
+/// if it's a word, there, and the program's to read.
+fn find_word(tables: u64, address: u64) -> Option<(u64, u64)> {
+    if !address.is_multiple_of(4) || address >= USER_END {
+        return None;
+    }
+    paging::lookup(&KernelFrames, tables, address).filter(|(_, flags)| flags & USER != 0)
 }
