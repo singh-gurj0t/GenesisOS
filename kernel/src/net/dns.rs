@@ -1,12 +1,44 @@
 //! DNS: looking up a name's address by asking the name server DHCP gave
-//! us, over UDP.
+//! us, over UDP. Answers are kept for as long as they say they're good
+//! (between half a minute and five minutes), so a browser opening six
+//! connections to a site asks once.
 
+use alloc::string::String;
 use alloc::vec::Vec;
 
+use spin::Mutex;
+
 use super::{Ip, wait_for, wait_for_address, with};
+use crate::interrupts;
+
+/// Names looked up lately: (name in lowercase, address, until when, in
+/// ticks).
+static KEPT: Mutex<Vec<(String, Ip, u64)>> = Mutex::new(Vec::new());
+const MAX_KEPT: usize = 128;
+const MIN_TTL: u64 = 30;
+const MAX_TTL: u64 = 300;
 
 /// The address of `name`.
 pub fn lookup(name: &str) -> Result<Ip, &'static str> {
+    let key = name.trim_end_matches('.').to_ascii_lowercase();
+    let now = interrupts::ticks();
+    if let Some((_, ip, _)) = KEPT.lock().iter().find(|(n, _, until)| *n == key && *until > now) {
+        return Ok(*ip);
+    }
+    let (ip, ttl) = ask(name)?;
+    let until = interrupts::ticks() + ttl.clamp(MIN_TTL, MAX_TTL) * interrupts::TIMER_HZ;
+    let mut kept = KEPT.lock();
+    kept.retain(|(n, _, until)| *n != key && *until > now);
+    if kept.len() >= MAX_KEPT {
+        kept.remove(0);
+    }
+    kept.push((key, ip, until));
+    Ok(ip)
+}
+
+/// Asks the name server for `name`'s address; returns it and how many
+/// seconds it's good for.
+fn ask(name: &str) -> Result<(Ip, u64), &'static str> {
     let config = wait_for_address(4000).ok_or("there's no network connection (no address from DHCP)")?;
     let id = crate::random::secure_u64() as u16;
     let query = question(id, name)?;
@@ -63,7 +95,7 @@ fn skip_name(data: &[u8], mut at: usize) -> Option<usize> {
 
 /// The address in `reply`, or why there isn't one; `None` if it isn't an
 /// answer to our question `id` at all.
-fn answer(reply: &[u8], id: u16) -> Option<Result<Ip, &'static str>> {
+fn answer(reply: &[u8], id: u16) -> Option<Result<(Ip, u64), &'static str>> {
     // Ours: our identifier, and marked as an answer.
     if reply.len() < 12 || reply[..2] != id.to_be_bytes() || reply[2] & 0x80 == 0 {
         return None;
@@ -71,7 +103,7 @@ fn answer(reply: &[u8], id: u16) -> Option<Result<Ip, &'static str>> {
     Some(read_answer(reply))
 }
 
-fn read_answer(reply: &[u8]) -> Result<Ip, &'static str> {
+fn read_answer(reply: &[u8]) -> Result<(Ip, u64), &'static str> {
     if reply[3] & 0xF == 3 {
         return Err("there's no such name");
     }
@@ -87,7 +119,9 @@ fn read_answer(reply: &[u8]) -> Result<Ip, &'static str> {
         let (kind, length) = (u16::from_be_bytes([record[0], record[1]]), u16::from_be_bytes([record[8], record[9]]) as usize);
         at += 10;
         if kind == 1 && length == 4 {
-            return reply.get(at..at + 4).and_then(|ip| ip.try_into().ok()).ok_or("the name server's answer was cut short");
+            let ttl = u32::from_be_bytes([record[4], record[5], record[6], record[7]]) as u64;
+            let ip: Ip = reply.get(at..at + 4).and_then(|ip| ip.try_into().ok()).ok_or("the name server's answer was cut short")?;
+            return Ok((ip, ttl));
         }
         at += length; // something else, such as an alias (CNAME): look on
     }

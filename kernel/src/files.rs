@@ -128,6 +128,16 @@ impl FileTable {
                     return Err("files over 64 MiB aren't supported yet");
                 }
                 if file.contents.len() < end {
+                    // Grown a step at a time (at most 8 MiB more than
+                    // asked, not doubled), and refused rather than
+                    // panicking if memory runs out: a big download mustn't
+                    // bring the kernel down.
+                    if file.contents.capacity() < end {
+                        let step = end.max(file.contents.len() + file.contents.len().min(8 << 20)).min(MAX_FILE_SIZE);
+                        if file.contents.try_reserve_exact(step - file.contents.len()).is_err() {
+                            return Err("there isn't enough memory for a file that big");
+                        }
+                    }
                     file.contents.resize(end, 0);
                 }
                 file.contents[file.position..end].copy_from_slice(data);

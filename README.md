@@ -300,7 +300,22 @@ Genesis mark is a disc cut by a horizon: something rising.
     the arrow keys or the mouse). Bookmarks and history are kept in
     `/data/Browser` on the GENESIS drive (encrypted with your other files,
     if that's on). Files that aren't pages (a PDF, say) are **downloaded**
-    to `/data/Downloads`, and a link to a picture shows the picture.
+    to `/data/Downloads` as they arrive, while you go on browsing; the
+    **downloads list** (Ctrl+Shift+Y, or `genesis://downloads`; Ctrl+J is
+    the script console) shows each one's progress, speed and time left,
+    with a link to stop it. A link to a picture shows the picture.
+    **Loading never makes you wait**: pages, style sheets, scripts and
+    pictures come over threads of their own, up to six connections at a
+    time to each site (as in Chrome), kept open and used again, so the
+    window and every other tab go on working; each tab loads on its own,
+    with a spinner in its tab and a bar under the toolbar, and **Esc** (or
+    **Stop**, where Reload was) stops it. A page **shows as it arrives**:
+    once its first part is in (and the style sheets found so far), then
+    more as the rest comes. Browser keeps the files pages use (an **HTTP
+    cache**, in memory and in `/data/Browser/cache`, up to 64 MB) for as
+    long as their sites say, and asks a site whether a file that may have
+    changed has (`ETag`, `Last-Modified`), so pages come faster the next
+    time; `genesis://cache` says how much is kept, and clears it.
     **Cookies** work, so sites keep you signed in and remember your
     settings: each site gets back only its own, and only with its pages
     (never with pictures from other sites, which is how sites track people
@@ -310,8 +325,9 @@ Genesis mark is a disc cut by a horizon: something rising.
     in `/data/Browser`, the rest go when Browser closes.
     A page that marks its main content (Wikipedia's articles, say) shows
     just that, without the site's menus. Pictures (PNG, JPEG and GIF)
-    come in after the page, one at a time, while you read; the status bar
-    counts them. **Style sheets count**: a page with them is drawn in its
+    come in after the page, several at once, while you read; the status
+    bar counts them (Wikipedia's article on cats: its 40-odd pictures in a
+    few seconds). **Style sheets count**: a page with them is drawn in its
     own colours on its own background, as in Chrome (others keep Genesis's
     look). Browser reads the page's `<style>`s and the sheets it links to
     (and `@import`s), with `@media` (the window's width, dark or light),
@@ -338,10 +354,16 @@ Genesis mark is a disc cut by a horizon: something rising.
     buttons and forms go to the page's scripts first
     (`addEventListener`, `onclick`, `preventDefault`), their timers run
     while the page is shown, and what they change shows at once. Scripts
-    the page links to are fetched too (up to 8, of up to 1 MB each).
+    the page links to are fetched too, all at once (up to 32, of up to 1
+    MB each), and so are those its scripts add (`<script src>`).
     Scripts **load data** the way they do in Chrome: `fetch` (with
-    `Response`, `Headers`, JSON), `XMLHttpRequest`, `URL`,
-    `URLSearchParams` and `FormData`, under the same rules: another
+    `Request`, `Response`, `Headers`, `Blob`, `AbortController`),
+    `XMLHttpRequest` (its `progress`, `abort` and `timeout` too), `URL`,
+    `URLSearchParams` and `FormData`, answered later, through the page's
+    event loop, while the page goes on; bodies read as text, JSON or a
+    `Blob` (an `ArrayBuffer` too, once the engine has typed arrays).
+    **WebSockets** work (`ws://` and `wss://`, through Genesis's own TLS),
+    text and binary. All under the same rules: another
     site's answer only if it allows it (CORS, with preflights), cookies
     only to the page's own site unless the script asks and the site
     allows, nothing from an HTTPS page to HTTP, and nothing from a site on
@@ -682,8 +704,8 @@ tools fail on very long paths.
 | `audio/` | Sound formats, our own: an Opus decoder (RFC 6716 with RFC 8251's updates: SILK, CELT and hybrid, stereo, multistream), in fixed point. Tested on the build machine with `cargo test -p genesis-audio --release` against the official Opus test vectors, with the RFC's own quality measure |
 | `media/` | Video and sound in web pages, without the hardware (not wired into Browser yet; see `docs/media.md`): the HTML media element's model (`<video>`, `<audio>`: ready and network states, playing, pausing, seeking, `buffered`, `seekable` and `played`, and their events in the HTML spec's order), Media Source Extensions (`MediaSource` and `SourceBuffer`: the coded frame processing algorithm, removal, eviction, `timestampOffset`, append windows, segments and sequence modes, `changeType`) and the byte streams they read: WebM, and fragmented MP4 with `vp09`, `av01` and `Opus` tracks. Tested on the build machine with `cargo test -p genesis-media --release`: test clips cut into DASH-style segments (and rewritten as fragmented MP4) are appended in pieces of every size and must give back every frame; decoded through MSE they must match the clips decoded directly; 328 of libvpx's 331 WebM vectors must give libvpx's MD5s through MSE (the other 3 can't start through MSE at all, and must fail in the expected way); and Chromium's own MSE test files (fetched separately) must buffer what Chromium's tests expect and play sound whose Chromium audio hash matches theirs |
 | `calc/` | Arithmetic for Search's answers: numbers, `+ - * / % ^`, brackets. Tested on the build machine with `cargo test -p genesis-calc` |
-| `web/` | The Browser's hardware-free half: addresses, HTTP responses, cookies (keeping them, and which to send where), reading HTML into a tree (a DOM, built the way browsers build it, with CSS selectors), style sheets and each element's style (the cascade, `@media`, `var()`), laying the page out as boxes (`boxes`: block and inline layout, flexbox, grid, tables), the tree into a reader view's document (forms included), running the page's scripts (`document`, elements, events, `window`, timers) and their requests (`fetch`, `XMLHttpRequest`, under CORS), laying it out in lines, what a form sends and where, a JSON reader (without recursion, so deep nesting can't overflow a stack), and reading YouTube's pages from their data. Tested on the build machine with `cargo test -p genesis-web` |
-| `http/` | HTTP/1.1 for streaming downloads, hardware-free: a program's request checked (nothing in it can add headers) and written out, and an answer read as it arrives (its head, then its body framed by a length, by chunks or by the connection closing), and whether the connection may carry another request. Tested on the build machine with `cargo test -p genesis-http` |
+| `web/` | The Browser's hardware-free half: addresses, HTTP responses, cookies (keeping them, and which to send where), reading HTML into a tree (a DOM, built the way browsers build it, with CSS selectors), style sheets and each element's style (the cascade, `@media`, `var()`), laying the page out as boxes (`boxes`: block and inline layout, flexbox, grid, tables), the tree into a reader view's document (forms included), running the page's scripts (`document`, elements, events, `window`, timers) and their requests (`fetch`, `XMLHttpRequest`, `WebSocket`, under CORS; `network`: kept in flight and answered later, through the event loop), the HTTP cache's rules (`cache`: freshness, revalidation, `Vary`, size limits), WebSockets' handshake and frames (`websocket`), laying it out in lines, what a form sends and where, a JSON reader (without recursion, so deep nesting can't overflow a stack), and reading YouTube's pages from their data. Tested on the build machine with `cargo test -p genesis-web` |
+| `http/` | HTTP/1.1 for streaming downloads, hardware-free: a program's request checked (nothing in it can add headers) and written out, and an answer read as it arrives (its head, then its body framed by a length, by chunks or by the connection closing), and whether the connection may carry another request; and upgrading a connection to a WebSocket (101 Switching Protocols), after which its bytes pass both ways. Tested on the build machine with `cargo test -p genesis-http` |
 | `tls/` | TLS 1.3 and 1.2 and their cryptography, all our own: SHA-2, HMAC, HKDF and the TLS 1.2 PRF, PBKDF2 (for Genesis's passwords, with the processor's SHA instructions where it has them), AES-GCM, ChaCha20-Poly1305, key exchange on X25519, P-256 and P-384, RSA and ECDSA (P-256, P-384) signature checks, X.509 certificates and chains, and the trusted roots (`tls/roots`, exported by `tools/export-roots.ps1`). Tested on the build machine with `cargo test -p genesis-tls` against published test vectors, signatures made by Windows, and values from OpenSSL (`tls/src/testdata/tls12.py`); `cargo run -p genesis-tls --example get -- xkcd.com` tries the client against a real server |
 | `user/` | `genesis`, the library every app uses: system calls, `println!`, files, memory, the clipboard, windows, the app toolkit, threads (`thread`), locks (`sync`: futexes, `Mutex`, `Condvar`), what the processor can do (`cpu`), entry point |
 | `js/` | Genesis's JavaScript engine: scripts and modules are read into a syntax tree (with the language's early errors), their names resolved, compiled to bytecode and run by a register machine, with objects kept by shape and inline caches, and the built-in objects. JavaScript calls don't use the program's stack, so recursion can go 10,000 deep; reference counting plus a cycle collector frees memory. About 90 times faster than the tree-walking interpreter it replaced (`js/bench/RESULTS.md`), and it passes 91% of test262's language and built-in tests that it runs (`cargo run -p genesis-js --release --example test262`, driven by `js/tools/test262.py`). Tested on the build machine with `cargo test -p genesis-js`; lodash, Preact and React give the same output as Node (`js/tests/libs`) |
@@ -742,7 +764,7 @@ Inside `kernel/src/`:
 | `e1000.rs` | Intel e1000 network card driver |
 | `rtl8168.rs` | Realtek RTL8111/8168 network card driver (the wired network in many laptops) |
 | `report.rs` | The hardware report saved to the GENESIS drive |
-| `net/` | TCP/IP: Ethernet, ARP, IPv4, ICMP, UDP (`mod.rs`, which also switches between a cable and a phone), DHCP, DNS and TCP with HTTP (GET and POST, and unpacking gzip); apps' streaming downloads and the connections kept open for them (`stream.rs`) |
+| `net/` | TCP/IP: Ethernet, ARP, IPv4, ICMP, UDP (`mod.rs`, which also switches between a cable and a phone), DHCP, DNS (answers kept for their lifetime, up to 5 minutes) and TCP with HTTP (GET and POST, and unpacking gzip); apps' streaming downloads and the connections kept open for them, up to 6 per server (`stream.rs`), which can also switch to a WebSocket and then carry bytes both ways |
 | `gui/lock.rs` | The lock screen (checking the password on a thread of its own), and making the account the first time |
 | `files.rs` | Each app's open files: keyboard, screen and files on disk |
 | `memory.rs` | Physical memory manager, kernel page tables, kernel stacks |
@@ -1019,9 +1041,10 @@ Known limits to fix next:
   joining hasn't been tried on the laptop yet. Associations are the plain
   (non-HT) kind for now, so Wi-Fi is slower than it could be; WPA3-only
   networks will need SAE.
-  TCP is a simple client: data that
-  arrives out of order is dropped and sent again, and the DHCP lease isn't
-  renewed (QEMU's lasts a day).
+  TCP is a simple client: what arrives after a lost packet is kept until
+  the gap is filled, but what we send that's lost is resent from the
+  first byte not acknowledged, its window stops at 64 KB (no window
+  scaling or SACK), and the DHCP lease isn't renewed (QEMU's lasts a day).
 - **TLS is the modern kind only**: 1.3, and 1.2 with ECDHE key exchange
   and AES-128-GCM or ChaCha20-Poly1305. Servers that only offer older
   ciphers (CBC, RC4, 3DES, the RSA or DHE key exchanges), only AES-256, or
@@ -1051,11 +1074,14 @@ Known limits to fix next:
   a copy and a delete for now.
 - **Browser runs small scripts, not big sites' apps.** Pages' scripts
   run, but scripts can't measure the layout (sizes and positions read as
-  0), there are no modules or WebSockets, and the engine is a
+  0), there are no modules, and the engine is a
   simple interpreter: sites built as big JavaScript apps (most big ones)
-  still don't work. Scripts read responses as text or JSON only, and
+  still don't work. Its `await` waits in place, so a script awaiting an
+  answer from the network holds up that page's other scripts (not the
+  window) until it comes. Requests' bodies can only be text, and
   `FormData` is sent as a plain form (not multipart, so no file uploads).
-  Requests are made while the script waits. The box layout has no floats
+  Downloads can be up to 64 MiB, as Genesis's files can, and pages come
+  over the network uncompressed. The box layout has no floats
   (they're blocks), positioned boxes stay where they'd be in the flow, and
   text comes in Genesis's few sizes; SVG pictures aren't drawn. A site whose script hides its
   plain controls to build its own (Wikipedia's search box, say) loses them
@@ -1066,19 +1092,13 @@ Known limits to fix next:
   there: YouTube's own player needs far more of the web than Browser
   has; see docs/video.md). Pictures are PNG, JPEG
   and GIF (the first frame) only: WebP and SVG ones show their
-  descriptions. Each picture comes over a connection of its own, so a page
-  with many fills in slowly (Wikipedia's article on cats: about 40 in 40
-  seconds). The fonts have Latin letters only, so other scripts show as
-  "?". A page loads all at once, and the window waits for it (other tabs
-  too). Forms' tick boxes and lists send what the page set, and can't be
+  descriptions. The fonts have Latin letters only, so other scripts show as
+  "?". Forms' tick boxes and lists send what the page set, and can't be
   changed yet; boxes for a password show dots, but go over the connection
   like any other answer (fine over HTTPS). Sites that sign you in with
   JavaScript (most big ones) still can't, cookies or not. Which domains
   are public ones (like `.co.uk`) is guessed from their shape, as there's
-  no list of them yet. A tab opened with Ctrl+click
-  loads when you go to it, not straight away. Find only finds words on
-  one line, and downloads are limited to 8 MB (a bigger one says so,
-  rather than saving part of it).
+  no list of them yet. Find only finds words on one line.
 - **Photos doesn't read EXIF**, so a phone photo taken sideways shows
   sideways.
 - **An app can have at most 16 windows open at once.** A closed window's
