@@ -5,6 +5,11 @@
 (function ($) {
     'use strict';
     var define = $.define, toLength = $.toLength, toInteger = $.toInteger, typeError = $.typeError;
+    // Native loops for the common methods: they call back from native code,
+    // so deep down (calls nested too deep) they decline, returning
+    // undefined, and the loops here do the work.
+    var forEachLoop = $.forEachLoop, mapLoop = $.mapLoop, filterLoop = $.filterLoop, someLoop = $.someLoop;
+    var findIndexLoop = $.findIndexLoop, reduceLoop = $.reduceLoop, nativeSort = $.mergeSort;
     var ArrayProto = Array.prototype;
 
     function callable(f) {
@@ -14,6 +19,7 @@
     function forEach(callbackfn, thisArg) {
         var O = Object(this), len = toLength(O.length);
         callable(callbackfn);
+        if (forEachLoop(O, len, callbackfn, thisArg)) return;
         var direct = thisArg === undefined;
         for (var k = 0; k < len; k++) {
             if (k in O) (direct ? callbackfn(O[k], k, O) : callbackfn.call(thisArg, O[k], k, O));
@@ -26,6 +32,7 @@
         callable(callbackfn);
         var direct = thisArg === undefined;
         var A = $.arraySpeciesCreate(O, len);
+        if (mapLoop(O, len, callbackfn, thisArg, A) !== undefined) return A;
         for (var k = 0; k < len; k++) {
             if (k in O) A[k] = (direct ? callbackfn(O[k], k, O) : callbackfn.call(thisArg, O[k], k, O));
         }
@@ -37,6 +44,7 @@
         callable(callbackfn);
         var direct = thisArg === undefined;
         var A = $.arraySpeciesCreate(O, 0), to = 0;
+        if (filterLoop(O, len, callbackfn, thisArg, A) !== undefined) return A;
         for (var k = 0; k < len; k++) {
             if (k in O) {
                 var v = O[k];
@@ -49,6 +57,8 @@
     define(ArrayProto, 'some', function some(callbackfn, thisArg) {
         var O = Object(this), len = toLength(O.length);
         callable(callbackfn);
+        var r = someLoop(O, len, callbackfn, thisArg, false);
+        if (r !== undefined) return r;
         var direct = thisArg === undefined;
         for (var k = 0; k < len; k++) {
             if (k in O && (direct ? callbackfn(O[k], k, O) : callbackfn.call(thisArg, O[k], k, O))) return true;
@@ -59,6 +69,8 @@
     define(ArrayProto, 'every', function every(callbackfn, thisArg) {
         var O = Object(this), len = toLength(O.length);
         callable(callbackfn);
+        var r = someLoop(O, len, callbackfn, thisArg, true);
+        if (r !== undefined) return !r;
         var direct = thisArg === undefined;
         for (var k = 0; k < len; k++) {
             if (k in O && !(direct ? callbackfn(O[k], k, O) : callbackfn.call(thisArg, O[k], k, O))) return false;
@@ -80,6 +92,8 @@
     define(ArrayProto, 'findIndex', function findIndex(predicate, thisArg) {
         var O = Object(this), len = toLength(O.length);
         callable(predicate);
+        var r = findIndexLoop(O, len, predicate, thisArg);
+        if (r !== undefined) return r;
         var direct = thisArg === undefined;
         for (var k = 0; k < len; k++) {
             if ((direct ? predicate(O[k], k, O) : predicate.call(thisArg, O[k], k, O))) return k;
@@ -119,6 +133,8 @@
             if (k >= len) typeError('Reduce of empty array with no initial value');
             acc = O[k++];
         }
+        var r = reduceLoop(O, len, callbackfn, k, acc);
+        if (r !== undefined) return r[0];
         for (; k < len; k++) {
             if (k in O) acc = callbackfn(acc, O[k], k, O);
         }
@@ -196,7 +212,7 @@
         }
         // mergeSort only asks whether the result is below 0, which NaN
         // isn't: the comparison can be called directly.
-        values = mergeSort(values, comparefn);
+        values = nativeSort(values, comparefn) || mergeSort(values, comparefn);
         for (var u = 0; u < undefs; u++) values.push(undefined);
         return { values: values, holes: holes };
     }

@@ -153,6 +153,10 @@ pub enum Op {
     JumpIfNotCompare { a: Reg, b: Reg, cmp: Cmp, to: u32 },
     /// Jumps unless `a cmp value` for a small whole number.
     JumpIfNotCompareInt { a: Reg, value: i32, cmp: Cmp, to: u32 },
+    /// Jumps if `a cmp b` (the test at the bottom of a loop).
+    JumpIfCompare { a: Reg, b: Reg, cmp: Cmp, to: u32 },
+    /// Jumps if `a cmp value` for a small whole number.
+    JumpIfCompareInt { a: Reg, value: i32, cmp: Cmp, to: u32 },
     /// Jumps if register `src` holds the number `value` (finally's ways
     /// out).
     JumpIfInt { src: Reg, value: i32, to: u32 },
