@@ -1,5 +1,6 @@
-//! Secrets Genesis keeps for you: so far, the passwords of the Wi-Fi
-//! networks you've joined, so they're joined again by themselves.
+//! Secrets Genesis keeps for you: the passwords of the Wi-Fi networks
+//! you've joined, and the keys of the Bluetooth devices you've paired, so
+//! both come back by themselves.
 //!
 //! They're kept on the data drive (`genesis/keychain.txt`), sealed with
 //! ChaCha20-Poly1305 under a key made from your password the way the files'

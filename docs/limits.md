@@ -58,9 +58,12 @@ picture.
 
 ## Networking and TLS
 
-- **Bluetooth only finds devices so far**, and hasn't met a real
-  controller: it starts Intel's USB ones (TyP to Magnetor: the AX211's is
-  a Solar) and lists what's around, but can't pair or connect.
+- **Bluetooth finds and pairs devices, but doesn't use them yet**, and
+  hasn't met a real controller or device: it starts Intel's USB ones (TyP
+  to Magnetor: the AX211's is a Solar) and has run against a simulated
+  one. Paired devices come back only once you've signed in (their keys are
+  sealed with your password). Low Energy devices that only know the pairing
+  from before Secure Connections are refused.
 - **Networking is basic.** Intel e1000 cards, Realtek RTL8111/8168 ones
   (whose driver hasn't met a real chip yet: QEMU has no such card; `net`
   shows what it says), and phones' USB tethering (tested with QEMU's RNDIS

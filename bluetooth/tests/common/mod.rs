@@ -1,6 +1,7 @@
 //! A host and a simulated controller, run together.
 #![allow(dead_code)]
 
+use genesis_bluetooth::bond::Bond;
 use genesis_bluetooth::host::{Host, Output, State};
 use genesis_bluetooth::sim::{Packet, Sim};
 
@@ -25,6 +26,8 @@ pub struct World {
     pub sim: Sim,
     pub now: u64,
     pub log: Vec<String>,
+    /// The bonds the host gave to be kept.
+    pub kept: Vec<Bond>,
 }
 
 impl World {
@@ -39,7 +42,7 @@ impl World {
 
     pub fn unstarted(sim: Sim) -> World {
         let mut numbers = Numbers(0x2545_F491_4F6C_DD1D);
-        World { host: Host::new(Box::new(move |bytes| numbers.fill(bytes))), sim, now: 1000, log: Vec::new() }
+        World { host: Host::new(Box::new(move |bytes| numbers.fill(bytes))), sim, now: 1000, log: Vec::new(), kept: Vec::new() }
     }
 
     /// Lets `ms` pass, in steps of 5.
@@ -74,6 +77,7 @@ impl World {
                 match output {
                     Output::Command(packet) => self.sim.command(&packet),
                     Output::Data(packet) => self.sim.data(&packet),
+                    Output::Keep(bond) => self.kept.push(bond),
                     Output::Log(line) => self.log.push(line),
                 }
             }

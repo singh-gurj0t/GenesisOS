@@ -145,7 +145,7 @@ Inside `kernel/src/`:
 | `laptop.rs` | A laptop's own hardware, through its firmware's AML: loads the tables, turns ACPI mode on, tells the firmware the embedded controller is ready (`_REG`) and runs its start-up as Windows would; then, every 50 ms, runs the `_Qxx` method the embedded controller asks for and acts on what it tells devices (brightness keys, the battery, the charger, the lid), watches the power button, and reads the battery every 15 s; it finds the lid and the low-power S0 idle device, and does the sleeping |
 | `sleep.rs` | Sleeping (suspend-to-idle): what the desktop, the touchpad and `standby` need to know (asleep, asked to sleep, asked to lock), and the LPIT's counters of time spent in the low-power idle states |
 | `ec.rs` | The embedded controller: reading and writing its 256 bytes, and asking what happened, through its two I/O ports |
-| `keychain.rs` | Secrets kept for you (Wi-Fi passwords), sealed on the drive with ChaCha20-Poly1305 under a key from your password's PBKDF2, opened at sign-in, sealed again when the password changes |
+| `keychain.rs` | Secrets kept for you (Wi-Fi passwords, paired Bluetooth devices), sealed on the drive with ChaCha20-Poly1305 under a key from your password's PBKDF2, opened at sign-in, sealed again when the password changes |
 | `rtc.rs` | The real-time clock: the date and time |
 | `gui/surface.rs` | Off-screen pictures: smooth rounded shapes, lines, shadows, text, copying, frosted glass; whole rows go through `gfx/` with SSE (interrupts off while it runs) |
 | `gui/theme.rs` | "Glass": the colours (dark or light, one accent of four) and the tints of frosted glass, looked up as the desktop draws |

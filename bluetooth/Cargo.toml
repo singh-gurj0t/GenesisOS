@@ -9,3 +9,5 @@ edition.workspace = true
 #   cargo test -p genesis-bluetooth
 
 [dependencies]
+# AES and P-256, for pairing's keys.
+genesis-tls = { path = "../tls" }

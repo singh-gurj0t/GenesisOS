@@ -10,6 +10,9 @@
 //! `bluetooth simulate` runs the same on a simulated controller with
 //! simulated devices around it, for trying it where there's none (QEMU).
 //!
+//! Paired devices, with their keys, are kept in the keychain (the
+//! simulated ones aren't), so they come back once you've signed in.
+//!
 //! The firmware files (`ibt-*.sfi` and `.ddc`) are Intel's, from
 //! linux-firmware, read from the boot drive's genesis\firmware folder (as
 //! the Wi-Fi card's are). The controller checks Intel's signature on the
@@ -22,14 +25,16 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
-use genesis_bluetooth::devices::{Found, Transport};
+use genesis_bluetooth::Address;
+use genesis_bluetooth::bond::Bond;
+use genesis_bluetooth::devices::{Found, Kind, Transport};
 use genesis_bluetooth::hci::{self, Assembler, Event};
-use genesis_bluetooth::host::{self, Host, Output};
+use genesis_bluetooth::host::{self, Host, Output, Pairing, Step};
 use genesis_bluetooth::intel::{self, VendorEvent};
 use genesis_bluetooth::sim::{Packet, Sim};
 
 use crate::sync::Mutex;
-use crate::{fs, interrupts, random, scheduler, usb};
+use crate::{fs, interrupts, keychain, random, scheduler, usb};
 
 /// Where firmware files go on the boot drive.
 const FOLDER: &str = "/boot/genesis/firmware";
@@ -62,7 +67,27 @@ pub enum State {
 pub enum Request {
     /// Look for devices around.
     Find,
+    /// Pair with one of them.
+    Pair(Address, Transport),
+    /// The user's answer while pairing: yes, the numbers are the same (or
+    /// it's all right without).
+    Confirm(bool),
+    /// End the pairing, or put away how it went.
+    StopPairing,
+    Forget(Address, Transport),
+    /// Type on the simulated keyboard.
+    Type(String),
     Off,
+}
+
+/// A paired device.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Paired {
+    pub address: Address,
+    pub transport: Transport,
+    pub name: String,
+    pub kind: Kind,
+    pub connected: bool,
 }
 
 /// What Bluetooth is doing, for whoever shows it.
@@ -71,12 +96,22 @@ pub struct View {
     pub state: State,
     /// Looking for devices.
     pub finding: bool,
+    /// The devices around that aren't paired.
     pub around: Vec<Found>,
+    pub paired: Vec<Paired>,
+    /// The device being paired, or how it went.
+    pub pairing: Option<Pairing>,
     /// It's the simulated controller.
     pub simulated: bool,
 }
 
-static VIEW: Mutex<View> = Mutex::new(View { state: State::Off, finding: false, around: Vec::new(), simulated: false });
+impl View {
+    const fn new(state: State, simulated: bool) -> View {
+        View { state, finding: false, around: Vec::new(), paired: Vec::new(), pairing: None, simulated }
+    }
+}
+
+static VIEW: Mutex<View> = Mutex::new(View::new(State::Off, false));
 static REQUESTS: Mutex<VecDeque<Request>> = Mutex::new(VecDeque::new());
 /// The thread is running.
 static RUNNING: AtomicBool = AtomicBool::new(false);
@@ -156,7 +191,7 @@ fn start_thread(simulated: bool) -> bool {
     }
     REQUESTS.lock().clear();
     LOG.lock().clear();
-    *VIEW.lock() = View { state: State::Starting, finding: false, around: Vec::new(), simulated };
+    *VIEW.lock() = View::new(State::Starting, simulated);
     match scheduler::spawn("Bluetooth", run, simulated as usize) {
         Some(id) => {
             scheduler::detach(id);
@@ -191,7 +226,7 @@ fn run(simulated: usize) {
     };
     {
         let mut view = VIEW.lock();
-        *view = View { state: end, finding: false, around: Vec::new(), simulated: view.simulated && matches!(view.state, State::Failed(_)) };
+        *view = View::new(end, false);
     }
     RECEIVED.lock().clear();
     RUNNING.store(false, SeqCst);
@@ -221,6 +256,20 @@ fn run_steps(sim: &mut Option<Sim>) -> Result<(), String> {
         while let Some(request) = REQUESTS.lock().pop_front() {
             match request {
                 Request::Find => host.discover(),
+                Request::Pair(address, transport) => drop(host.pair(address, transport)),
+                Request::Confirm(yes) => host.confirm(yes),
+                Request::StopPairing => host.stop_pairing(),
+                Request::Forget(address, transport) => {
+                    host.forget(address, transport);
+                    if sim.is_none() {
+                        let _ = keychain::remove(&kept_as(address, transport));
+                    }
+                }
+                Request::Type(text) => {
+                    if let Some(sim) = sim {
+                        type_on(sim, &text);
+                    }
+                }
                 Request::Off => {
                     log(String::from("Turned off."));
                     // (A reset ends whatever it was doing.)
@@ -253,19 +302,50 @@ fn run_steps(sim: &mut Option<Sim>) -> Result<(), String> {
             return Err(why.clone());
         }
         {
+            let mut around = host.around();
+            around.retain(|found| !host.is_paired(found.address, found.random, found.transport));
+            let paired = host.bonds().into_iter().map(|(bond, connected)| Paired {
+                address: bond.address,
+                transport: bond.transport,
+                name: bond.title(),
+                kind: bond.kind,
+                connected,
+            });
             let mut view = VIEW.lock();
             let started = view.state == State::Starting && *host.state() == host::State::Ready;
+            view.finding = host.discovering();
+            view.around = around;
+            view.paired = paired.collect();
+            view.pairing = host.pairing().cloned();
             if started {
                 view.state = State::On;
-            }
-            view.finding = host.discovering();
-            view.around = host.around();
-            if started {
                 drop(view);
+                if sim.is_none() {
+                    host.set_bonds(kept());
+                }
                 save_report();
             }
         }
         scheduler::sleep(4);
+    }
+}
+
+/// The name a paired device is kept in the keychain as.
+fn kept_as(address: Address, transport: Transport) -> String {
+    format!("{KEPT}{}:{address}", if transport == Transport::Classic { "classic" } else { "low-energy" })
+}
+
+const KEPT: &str = "bluetooth:";
+
+/// The paired devices the keychain has.
+fn kept() -> Vec<Bond> {
+    keychain::names(KEPT).iter().filter_map(|name| Bond::load(&keychain::get(name)?)).collect()
+}
+
+/// Types on whichever simulated device takes typing now.
+fn type_on(sim: &mut Sim, text: &str) {
+    for address in sim.devices.iter().map(|d| d.address).collect::<Vec<_>>() {
+        sim.press(address, text);
     }
 }
 
@@ -281,6 +361,13 @@ fn carry(host: &mut Host, sim: &mut Option<Sim>) -> Result<(), String> {
                 Some(sim) => sim.data(&packet),
                 None => usb::bluetooth_bulk(&packet).map_err(|why| format!("sending data: {why}"))?,
             },
+            Output::Keep(bond) => {
+                if sim.is_none()
+                    && let Err(why) = keychain::set(&kept_as(bond.address, bond.transport), &bond.save())
+                {
+                    log(format!("The paired device couldn't be kept: {why}."));
+                }
+            }
             Output::Log(line) => log(line),
         }
     }
@@ -354,6 +441,11 @@ pub fn status() -> Vec<String> {
         State::Failed(why) => format!("stopped: {why}"),
     };
     lines.push(format!("It's {state}.{}", if view.simulated { " The controller is a simulated one." } else { "" }));
+    if view.state == State::On {
+        // (How many, and no names: see above.)
+        let connected = view.paired.iter().filter(|paired| paired.connected).count();
+        lines.push(format!("{} paired, {connected} of them connected.", view.paired.len()));
+    }
     let log = LOG.lock();
     if !log.is_empty() {
         lines.push(String::from("Since it was last turned on:"));
@@ -402,6 +494,62 @@ pub fn find() -> Vec<String> {
             format!("{} - {}, {transport}, {signal}", found.title(), found.kind.name())
         })
         .collect()
+}
+
+/// `bluetooth pair NAME`: pairs with a device around, and says what's to
+/// be done to.
+pub fn pair(name: &str) -> Vec<String> {
+    let name = name.trim().to_lowercase();
+    let view = view();
+    let Some(found) = view.around.iter().find(|found| !name.is_empty() && found.title().to_lowercase().contains(&name)) else {
+        return alloc::vec![String::from("There's no such device around that isn't paired already. 'bluetooth find' lists them.")];
+    };
+    if !found.kind.is_input() {
+        return alloc::vec![String::from("Genesis can only use keyboards, mice and the like so far.")];
+    }
+    request(Request::StopPairing);
+    request(Request::Pair(found.address, found.transport));
+    scheduler::sleep(200);
+    wait_for_step()
+}
+
+/// `bluetooth yes` and `no`.
+pub fn answer(yes: bool) -> Vec<String> {
+    request(Request::Confirm(yes));
+    scheduler::sleep(200);
+    if yes { wait_for_step() } else { alloc::vec![String::from("Not paired.")] }
+}
+
+/// Waits until pairing needs the user, or is over.
+fn wait_for_step() -> Vec<String> {
+    let until = now_ms() + 45_000;
+    while now_ms() < until && view().pairing.is_some_and(|p| matches!(p.step, Step::Connecting | Step::Finishing)) {
+        scheduler::sleep(50);
+    }
+    alloc::vec![view().pairing.map_or_else(|| String::from("Nothing's being paired."), |p| pairing_line(&p))]
+}
+
+fn pairing_line(pairing: &Pairing) -> String {
+    match &pairing.step {
+        Step::Connecting => String::from("Connecting to it."),
+        Step::Type { number, .. } => format!("Type {number:06} on the device, then press its Enter key."),
+        Step::Compare { number } => format!("Does the device show {number:06}? 'bluetooth yes' if so (say yes on it too), 'bluetooth no' if not."),
+        Step::Unchecked => String::from("It can't show or take a number, so there's no telling whether it's the one you mean. 'bluetooth yes' pairs with it anyway."),
+        Step::Finishing => String::from("Finishing."),
+        Step::Done => String::from("Paired."),
+        Step::Failed(why) => format!("Couldn't pair: {why}."),
+    }
+}
+
+/// `bluetooth forget NAME`.
+pub fn forget(name: &str) -> Vec<String> {
+    let name = name.trim().to_lowercase();
+    let view = view();
+    let Some(paired) = view.paired.iter().find(|paired| !name.is_empty() && paired.name.to_lowercase().contains(&name)) else {
+        return alloc::vec![String::from("No paired device is called that.")];
+    };
+    request(Request::Forget(paired.address, paired.transport));
+    alloc::vec![format!("Forgot {}.", paired.name)]
 }
 
 /// Starts Intel's controller, saying each step in the log.

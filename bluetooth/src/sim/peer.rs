@@ -7,6 +7,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use super::Device;
+use super::security::Responder;
+use crate::bytes::Address;
 use crate::devices::Transport;
 
 /// A channel opened on a classic connection, by either side.
@@ -29,6 +31,8 @@ impl Channel {
 
 pub struct Peer {
     pub device: Device,
+    /// The PC's address.
+    pub(super) controller: Address,
     now: u64,
     began: u64,
     pub(super) violations: Vec<String>,
@@ -43,6 +47,12 @@ pub struct Peer {
     /// It ends the connection, for this reason.
     pub(super) over: Option<u8>,
     asked_timing: bool,
+    pub(super) numbers: u64,
+    pub(super) pairing: Responder,
+    /// Why the PC ended a pairing.
+    pub(super) failed: Option<u8>,
+    pub(super) encrypted: bool,
+    noticed: bool,
 }
 
 fn word(p: &[u8], at: usize) -> u16 {
@@ -54,9 +64,10 @@ fn words(words: &[u16]) -> Vec<u8> {
 }
 
 impl Peer {
-    pub(super) fn new(device: Device, now: u64) -> Peer {
+    pub(super) fn new(device: Device, controller: Address, now: u64) -> Peer {
         Peer {
             device,
+            controller,
             now,
             began: now,
             violations: Vec::new(),
@@ -68,6 +79,11 @@ impl Peer {
             timing: None,
             over: None,
             asked_timing: false,
+            numbers: 0xD1B5_4A32_D192_ED03 ^ now << 7,
+            pairing: Responder::default(),
+            failed: None,
+            encrypted: false,
+            noticed: false,
         }
     }
 
@@ -80,6 +96,9 @@ impl Peer {
     pub(super) fn tick(&mut self, now: u64) {
         self.now = now;
         let since = now - self.began;
+        if self.encrypted && !core::mem::replace(&mut self.noticed, true) && self.device.transport == Transport::LowEnergy {
+            self.smp_encrypted();
+        }
         // Low Energy devices ask for the timing they'd like after a while.
         if self.device.transport == Transport::LowEnergy && !self.asked_timing && since > 300 {
             self.asked_timing = true;
@@ -109,6 +128,7 @@ impl Peer {
                 }
                 self.signalled(payload[0], payload[1], &payload[4..]);
             }
+            (0x0006, Transport::LowEnergy) => self.smp_received(payload),
             (0x0040.., Transport::Classic) => {
                 let Some(channel) = self.channels.iter().find(|c| c.ours == cid) else {
                     return self.violation(format!("data on channel {cid:#x}, which isn't open"));

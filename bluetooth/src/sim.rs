@@ -11,6 +11,7 @@
 
 mod links;
 mod peer;
+mod security;
 
 use alloc::collections::VecDeque;
 use alloc::format;
@@ -28,6 +29,31 @@ pub use peer::Peer;
 pub enum Packet {
     Event(Vec<u8>),
     Data(Vec<u8>),
+}
+
+/// How a device misbehaves.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Trouble {
+    #[default]
+    None,
+    /// It only knows the pairings from before Secure Simple Pairing (a
+    /// PIN), or Secure Connections.
+    OldPairing,
+    /// It wants a key of so many bytes (or someone in between made it so).
+    ShortKey(u8),
+    /// Its public key isn't on the curve; is the PC's own, sent back; is
+    /// the one whose private half everyone knows.
+    OffCurveKey,
+    ReflectedKey,
+    DebugKey,
+    /// Its random number isn't the one it promised; its last check is
+    /// wrong.
+    WrongConfirm,
+    WrongCheck,
+    /// It never answers when asked to pair.
+    Silent,
+    /// Paired with P-256, it says it only knows the older encryption.
+    WeakerEncryption,
 }
 
 /// A simulated device.
@@ -51,6 +77,16 @@ pub struct Device {
     pub services: Vec<u16>,
     pub mtu: usize,
     pub piece: usize,
+    /// What it can do to be checked: 0 show a number, 1 that and take a yes
+    /// or no, 2 take a number, 3 nothing.
+    pub io: u8,
+    /// It has P-256 and AES-CCM (classic).
+    pub strong: bool,
+    /// The key it has for this PC, and which kind (classic).
+    pub key: Option<([u8; 16], u8)>,
+    /// It changes its address: its identity key and own address.
+    pub identity: Option<([u8; 16], Address)>,
+    pub trouble: Trouble,
 }
 
 impl Device {
@@ -68,6 +104,11 @@ impl Device {
             services: alloc::vec![0x0001, 0x0011, 0x0013],
             mtu: 185,
             piece: 27,
+            io: if class >> 6 & 3 == 1 { 2 } else { 3 },
+            strong: false,
+            key: None,
+            identity: None,
+            trouble: Trouble::None,
         }
     }
 
@@ -79,6 +120,14 @@ impl Device {
     /// A Low Energy mouse.
     pub fn mouse() -> Device {
         Device::new("c2:22:33:44:55:02", Transport::LowEnergy, "Travel Mouse", 0x03C2, -55)
+    }
+
+    /// A Low Energy keyboard that changes its address.
+    pub fn private_keyboard() -> Device {
+        let key = [0xEC, 0x02, 0x34, 0xA3, 0x57, 0xC8, 0xAD, 0x05, 0x34, 0x10, 0x10, 0xA6, 0x0A, 0x39, 0x7D, 0x9B];
+        // (An address made with that key: the specification's sample.)
+        let device = Device::new("70:81:94:0d:fb:aa", Transport::LowEnergy, "Slim Keyboard", 0x03C1, -60);
+        Device { io: 2, identity: Some((key, Address::parse("c2:22:33:44:55:03").unwrap_or_default())), ..device }
     }
 
     /// Something Genesis can't use, which must be asked its name.
@@ -159,6 +208,7 @@ pub struct Sim {
     knocking: Vec<Address>,
     /// How many connections there have been: their handles.
     handles: u16,
+    numbers: u64,
 }
 
 impl Sim {
@@ -188,6 +238,7 @@ impl Sim {
             paging: None,
             knocking: Vec::new(),
             handles: 0,
+            numbers: 0x9E37_79B9_7F4A_7C15,
         }
     }
 
@@ -433,6 +484,7 @@ impl Sim {
                 self.next_advertisement = self.now + 20;
                 self.complete(opcode, &[0]);
             }
+            0x040B | 0x040C | 0x040E | 0x0411 | 0x0413 | 0x042B..=0x0434 | 0x1408 | 0x2019 | 0x201B => self.security_command(opcode, p),
             _ => self.link_command(opcode, p),
         }
     }
@@ -525,14 +577,17 @@ fn parameter_length(opcode: u16) -> Option<usize> {
     Some(match opcode {
         0x0C03 | 0x1001 | 0x1003 | 0x1005 | 0x1009 | 0x2002 | 0x0402 | 0x200E => 0,
         0x1004 | 0x0C1A | 0x0C45 | 0x0C56 | 0x0C7A => 1,
-        0x080F | 0x0C6D | 0x200C => 2,
-        0x0406 | 0x0C24 => 3,
+        0x080F | 0x0C6D | 0x200C | 0x0411 | 0x1408 | 0x201B => 2,
+        0x0406 | 0x0C24 | 0x0413 => 3,
         0x0401 => 5,
-        0x0408 | 0x041A | 0x2005 => 6,
-        0x0409 | 0x040A | 0x200B => 7,
+        0x0408 | 0x041A | 0x2005 | 0x040C | 0x040E | 0x042C | 0x042D | 0x042F | 0x0433 => 6,
+        0x0409 | 0x040A | 0x200B | 0x0434 => 7,
         0x0C01 | 0x2001 => 8,
         0x0419 => 10,
+        0x042B => 9,
         0x0405 => 13,
+        0x040B => 22,
+        0x2019 => 28,
         0x2013 => 14,
         0x200D => 25,
         0x0C13 => 248,

@@ -107,6 +107,9 @@ dependencies = [
 [[package]]
 name = "genesis-bluetooth"
 version = "0.3.0"
+dependencies = [
+ "genesis-tls",
+]
 
 [[package]]
 name = "genesis-boot"

@@ -6,6 +6,7 @@ use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::vec::Vec;
 
+use super::pairing::Guard;
 use super::{Host, Output, State};
 use crate::bytes::{Address, Reader};
 use crate::devices::Transport;
@@ -46,7 +47,9 @@ pub(super) struct Link {
     pub handle: u16,
     pub transport: Transport,
     pub address: Address,
+    pub random: bool,
     pub mux: Mux,
+    pub guard: Guard,
     /// Data packets waiting for room in the controller, and how many it
     /// has now.
     waiting: VecDeque<Vec<u8>>,
@@ -59,12 +62,14 @@ pub(super) struct Link {
 pub(super) struct Connecting {
     pub address: Address,
     pub transport: Transport,
+    pub random: bool,
     since: u64,
     cancelled: bool,
 }
 
 impl Host {
-    /// Connects to a device around.
+    /// Connects to a device around, without pairing: nothing it sends is
+    /// taken but what keeps the connection going.
     pub fn connect(&mut self, address: Address, transport: Transport) -> bool {
         let found = self.around.find(address, transport);
         let (random, repetition, clock) = found.map_or((false, 1, 0), |f| (f.random, f.repetition, f.clock_offset));
@@ -77,7 +82,7 @@ impl Host {
             return false;
         }
         self.stop_discovering();
-        self.connecting = Some(Connecting { address, transport, since: self.now, cancelled: false });
+        self.connecting = Some(Connecting { address, transport, random, since: self.now, cancelled: false });
         self.update_scan();
         let mut parameters = Vec::new();
         if transport == Transport::Classic {
@@ -106,6 +111,24 @@ impl Host {
         true
     }
 
+    pub(super) fn has_room(&self) -> bool {
+        self.links.len() < MOST_LINKS
+    }
+
+    /// Gives up connecting to a device.
+    pub(super) fn stop_connecting(&mut self, address: Address, transport: Transport) {
+        if let Some(connecting) = &mut self.connecting
+            && (connecting.address, connecting.transport) == (address, transport)
+            && !connecting.cancelled
+        {
+            connecting.cancelled = true;
+            match transport {
+                Transport::Classic => self.command(hci::CREATE_CONNECTION_CANCEL, &address.0),
+                Transport::LowEnergy => self.command(hci::LE_CREATE_CONNECTION_CANCEL, &[]),
+            }
+        }
+    }
+
     /// Who's connected.
     pub fn connected(&self) -> Vec<(Address, Transport)> {
         self.links.iter().filter(|l| l.ending.is_none()).map(|l| (l.address, l.transport)).collect()
@@ -132,18 +155,17 @@ impl Host {
 
     pub(super) fn links_tick(&mut self) {
         let now = self.now;
-        if let Some(connecting) = &mut self.connecting {
+        if let Some(connecting) = &self.connecting {
             let (address, transport, waited) = (connecting.address, connecting.transport, now - connecting.since);
             let most = if transport == Transport::Classic { CLASSIC_CONNECT_MS } else { LE_CONNECT_MS };
-            if waited > most && !connecting.cancelled {
-                connecting.cancelled = true;
-                match transport {
-                    Transport::Classic => self.command(hci::CREATE_CONNECTION_CANCEL, &address.0),
-                    Transport::LowEnergy => self.command(hci::LE_CREATE_CONNECTION_CANCEL, &[]),
-                }
-            } else if waited > most + END_MS {
-                self.connect_failed(0x08);
+            if waited > most + END_MS {
+                self.connect_failed(0x04);
+            } else if waited > most {
+                self.stop_connecting(address, transport);
             }
+        }
+        if self.accepting.is_some_and(|(_, since)| now - since > CLASSIC_CONNECT_MS) {
+            self.accepting = None;
         }
         for link in &mut self.links {
             link.mux.tick(now);
@@ -161,7 +183,10 @@ impl Host {
     pub(super) fn connect_failed(&mut self, status: u8) {
         if let Some(connecting) = self.connecting.take() {
             let kind = if connecting.transport == Transport::Classic { "classic" } else { "Low Energy" };
+            // (One cancelled from here hadn't answered.)
+            let status = if connecting.cancelled { 0x04 } else { status };
             self.log(format!("Connecting to a {kind} device didn't work: {} ({status:#04x}).", hci::error_name(status)));
+            self.not_connected(connecting.address, connecting.random, connecting.transport, hci::error_name(status));
         }
         self.update_scan();
     }
@@ -172,8 +197,12 @@ impl Host {
         // (A Low Energy one that failed doesn't say whose it was.)
         let anyone = status != 0 && transport == Transport::LowEnergy;
         let expected = self.connecting.as_ref().is_some_and(|c| c.transport == transport && (c.address == address || anyone));
+        let accepted = transport == Transport::Classic && self.accepting.is_some_and(|(a, _)| a == address);
+        if accepted {
+            self.accepting = None;
+        }
         if status != 0 {
-            if expected {
+            if expected && !accepted {
                 self.connect_failed(status);
             }
             return;
@@ -182,13 +211,17 @@ impl Host {
         if self.links.iter().any(|l| l.handle == handle) {
             self.disconnected(handle, 0x08);
         }
-        if !expected || !central || self.links.len() >= MOST_LINKS {
+        if !(expected || accepted) || !central || self.links.len() >= MOST_LINKS {
             let [low, high] = handle.to_le_bytes();
             return self.command(hci::DISCONNECT, &[low, high, 0x13]);
         }
-        self.connecting = None;
+        let random = match self.connecting.take_if(|_| expected) {
+            Some(connecting) => connecting.random,
+            None => false,
+        };
         let mux = Mux::new(transport == Transport::LowEnergy, super::SERVICES, self.now);
-        self.links.push(Link { handle, transport, address, mux, waiting: VecDeque::new(), in_flight: 0, ending: None });
+        self.links.push(Link { handle, transport, address, random, mux, guard: Guard::default(), waiting: VecDeque::new(), in_flight: 0, ending: None });
+        self.guard(handle);
         self.update_scan();
         let now = self.now;
         for (since, packet) in core::mem::take(&mut self.early) {
@@ -206,6 +239,7 @@ impl Host {
         self.pool(link.transport).give_back(link.in_flight);
         if link.ending.is_none() {
             self.log(format!("A connection ended: {} ({reason:#04x}).", hci::error_name(reason)));
+            self.guard_ended(&link.guard, link.transport, hci::error_name(reason));
         }
         self.update_scan();
         self.send_data();
@@ -258,6 +292,11 @@ impl Host {
         while let Some(happened) = self.link(handle).and_then(|link| link.mux.happened()) {
             self.happened(handle, happened);
         }
+        self.link_out(handle);
+    }
+
+    /// Sends what a connection has to.
+    pub(super) fn link_out(&mut self, handle: u16) {
         let Some(link) = self.links.iter_mut().find(|l| l.handle == handle && l.ending.is_none()) else { return };
         let low_energy = link.transport == Transport::LowEnergy;
         let size = if low_energy && self.le_pool.total != 0 { self.le_pool.size } else { self.classic_pool.size };
@@ -308,6 +347,7 @@ impl Host {
                 }
                 self.command(hci::LE_CONNECTION_UPDATE, &parameters);
             }
+            Happened::Data { cid: l2cap::SECURITY, payload } => self.smp_received(handle, &payload),
             _ => {}
         }
     }

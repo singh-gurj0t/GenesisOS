@@ -139,6 +139,14 @@ inquiry and a Low Energy scan at once, then the names of classic devices
 that didn't say theirs. Each has a name (cleaned: it's whatever the device
 says), a kind (from its class or appearance) and a signal. The scan asks
 from an address made up for it, so it doesn't give the PC's own away.
+
+`bluetooth pair NAME` pairs with one of them: it says the number to type on
+the device, or to compare with the one it shows (`bluetooth yes` or `no`).
+The key's kept in the keychain, and from then on the device comes back by
+itself: Genesis listens for paired Low Energy devices, and lets paired
+classic ones call. `bluetooth forget NAME` forgets one.
+[Security](security.md#bluetooth) says what's refused, and why.
+
 `bluetooth simulate` runs all of this on a simulated controller with
 simulated devices, for QEMU, which has no Bluetooth.
 
@@ -153,9 +161,9 @@ Each stage needs the laptop to try it on, so each is a part of its own.
    advertisements, listing what's around (name, kind, signal).
 3. **Connections and L2CAP** (written): ACL links, and L2CAP's channels
    over them (its signalling, and putting packets back together).
-4. **Pairing**: classic Secure Simple Pairing and LE Secure Connections
-   (both ECDH on P-256, which `tls/` has), with the keys kept in the
-   keychain, so paired devices come back by themselves.
+4. **Pairing** (written): classic Secure Simple Pairing and LE Secure
+   Connections (both ECDH on P-256, which `tls/` has), with the keys kept
+   in the keychain, so paired devices come back by themselves.
 5. **Keyboards and mice**: HID over L2CAP (classic) and HID over GATT
    (LE: ATT and GATT first), into the same paths USB keyboards and mice
    use.
@@ -167,7 +175,7 @@ Each stage needs the laptop to try it on, so each is a part of its own.
 Wi-Fi and Bluetooth share the AX211's antennas; their firmwares arrange
 that between them (Wi-Fi's is told Bluetooth is there, `BT_CONFIG`).
 
-### How it's built
+### How Bluetooth is built
 
 - **`bluetooth/`** is Bluetooth's hardware-free half: HCI commands and
   events, and putting them back together from USB's pieces (`hci`); how
@@ -189,6 +197,13 @@ that between them (Wi-Fi's is told Bluetooth is there, `BT_CONFIG`).
   A device can have up to eight channels, up to 1024 bytes a packet
   (600 on Low Energy), and only so many answers waiting; asking to open
   one before it's paired gets "security block".
+- **Pairing** (`host/pairing.rs`): on classic the controllers do the
+  exchange and the host answers their questions; on Low Energy the host
+  does it (`smp.rs`), with the key functions in `crypto.rs` (AES-CMAC and
+  what's made of it, checked against the specification's sample data).
+  What's kept of a paired device is a `Bond` (`bond.rs`): its address, its
+  key, whether a number was checked, and for one that changes its address
+  the key those are made with.
 - **The kernel's `usb.rs`** finds Bluetooth controllers (class E0/01/01)
   and carries their commands (class requests on endpoint 0), events (the
   interrupt endpoint) and data (the bulk ones, which in Intel's

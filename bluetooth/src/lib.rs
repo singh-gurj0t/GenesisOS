@@ -16,7 +16,9 @@
 //! - [`l2cap`]: channels over a connection.
 //! - [`host`]: everything above the controller, as one state machine:
 //!   setting the controller up, finding devices, connections and the data
-//!   on them.
+//!   on them, pairing, and paired devices coming back.
+//! - [`smp`]: pairing with Low Energy devices, and [`crypto`], the key
+//!   functions it uses; [`bond`], what's kept of a paired device.
 //! - [`sim`]: a simulated controller with simulated devices, for the tests
 //!   and for trying Bluetooth where there's none (QEMU).
 //!
@@ -27,13 +29,16 @@
 
 extern crate alloc;
 
+pub mod bond;
 pub mod bytes;
+pub mod crypto;
 pub mod devices;
 pub mod hci;
 pub mod host;
 pub mod intel;
 pub mod l2cap;
 pub mod sim;
+pub mod smp;
 
 pub use bytes::Address;
 pub use host::Host;

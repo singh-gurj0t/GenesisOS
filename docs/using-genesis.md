@@ -550,8 +550,9 @@ commands:
   says what the engine has.
 - `net`, `ping`, `dns`, `fetch` and `wifi` use the network: see
   [Networking](networking.md). `bluetooth` says what Bluetooth is
-  doing, `bluetooth start` and `off` turn it on and off, and `bluetooth
-  find` lists the devices around ([Bluetooth](networking.md#bluetooth)).
+  doing, `bluetooth start` and `off` turn it on and off, `bluetooth
+  find` lists the devices around, and `bluetooth pair NAME` pairs with one
+  ([Bluetooth](networking.md#bluetooth)).
 - `firewall` shows what's open and what's been turned away: see
   [Security](security.md#the-firewall).
 - `gpu` says what Intel graphics the PC has, reading the chip's registers

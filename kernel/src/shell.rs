@@ -58,7 +58,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("usb", "List what's plugged into the USB ports"),
     ("touchpad", "Say how the touchpad was found (or why not)"),
     ("wifi", "Say which Wi-Fi card this PC has; 'wifi start' tries starting its firmware (AX211)"),
-    ("bluetooth", "Say what Bluetooth is doing; 'start' turns it on (Intel's controllers, on USB), 'find' lists the devices around, 'off' turns it off; 'simulate' tries it with a simulated controller"),
+    ("bluetooth", "Say what Bluetooth is doing; 'start' turns it on (Intel's controllers, on USB), 'find' lists the devices around, 'pair NAME' pairs with one, 'forget NAME' forgets it, 'off' turns it off; 'simulate' tries it with a simulated controller (and 'type TEXT' types on its keyboard)"),
     ("gpu", "Say what Intel graphics this PC has, reading its registers; 'gpu blit' tries its blitter (an engine) on a test picture, 'gpu render' its render engine too, 'gpu flip' shows pictures by it for a moment, 'gpu screen on' the desktop, for 15 seconds unless 'gpu screen keep' follows; 'gpu node on' shows Linux programs a simulated one, 'gpu calls' what they asked it"),
     ("battery", "Show the battery and charger, and what the firmware's AML did (Fn keys, the power button, the lid, sleeping)"),
     ("standby", "Say how this PC sleeps; 'standby 10' sleeps now for 10 seconds, 'standby now' until the lid opens or the power button's pressed"),
@@ -457,7 +457,8 @@ fn execute(line: &str, cwd: &mut String) {
             },
         },
         "bluetooth" => {
-            let lines = match rest.trim() {
+            let (word, more) = rest.trim().split_once(' ').unwrap_or((rest.trim(), ""));
+            let lines = match word {
                 "start" | "on" => {
                     println!("Starting the Bluetooth controller (its firmware takes up to half a minute)...");
                     crate::bluetooth::start(false)
@@ -466,6 +467,14 @@ fn execute(line: &str, cwd: &mut String) {
                 "find" => {
                     println!("Looking for devices (about ten seconds)...");
                     crate::bluetooth::find()
+                }
+                "pair" => crate::bluetooth::pair(more),
+                "yes" | "no" => crate::bluetooth::answer(word == "yes"),
+                "forget" => crate::bluetooth::forget(more),
+                // (With Enter at the end.)
+                "type" => {
+                    crate::bluetooth::request(crate::bluetooth::Request::Type(format!("{more}\n")));
+                    Vec::new()
                 }
                 "off" => {
                     crate::bluetooth::request(crate::bluetooth::Request::Off);

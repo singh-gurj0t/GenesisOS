@@ -12,6 +12,7 @@
 
 mod discovery;
 mod links;
+mod pairing;
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -19,6 +20,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::bond::Bond;
 use crate::bytes::{Address, Reader};
 use crate::devices::{Around, Found, Transport};
 use crate::hci::{self, Event};
@@ -26,6 +28,9 @@ use crate::l2cap;
 
 use discovery::{Discovery, Scan};
 use links::{Connecting, Link, Pool};
+use pairing::Known;
+
+pub use pairing::{MOST_BONDS, Pairing, Step};
 
 /// How long the controller has to answer a command.
 const ANSWER_MS: u64 = 4000;
@@ -58,6 +63,8 @@ pub enum Output {
     Command(Vec<u8>),
     /// A data packet for the controller.
     Data(Vec<u8>),
+    /// A device was paired: to be kept ([`Host::set_bonds`]).
+    Keep(Bond),
     /// A line for the log (no names or addresses in it: people share it).
     Log(String),
 }
@@ -80,7 +87,7 @@ pub struct Local {
 
 /// How far setting up is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Step {
+enum SetUp {
     Asking,
     AskingMore,
     Telling,
@@ -92,7 +99,7 @@ pub struct Host {
     random: Box<dyn FnMut(&mut [u8]) + Send>,
     output: VecDeque<Output>,
     state: State,
-    step: Step,
+    step: SetUp,
     local: Local,
     /// Commands waiting, and the one being answered (and since when).
     commands: VecDeque<Vec<u8>>,
@@ -109,6 +116,14 @@ pub struct Host {
     /// Data for connections the controller hasn't said are made yet: its
     /// events and data come separate ways, and data may be first.
     early: Vec<(u64, Vec<u8>)>,
+    /// A paired device that asked to connect, and may (since when).
+    accepting: Option<(Address, u64)>,
+    /// This PC listens for classic devices calling it.
+    page_scan: bool,
+    known: Vec<Known>,
+    pairing: Option<Pairing>,
+    /// The user said a device that can't be checked is all right.
+    accepted_unchecked: bool,
     /// The controller's room for data; Low Energy may have its own.
     classic_pool: Pool,
     le_pool: Pool,
@@ -123,7 +138,7 @@ impl Host {
             random,
             output: VecDeque::new(),
             state: State::SettingUp,
-            step: Step::Asking,
+            step: SetUp::Asking,
             local: Local::default(),
             commands: VecDeque::new(),
             asked: None,
@@ -135,6 +150,11 @@ impl Host {
             connecting: None,
             links: Vec::new(),
             early: Vec::new(),
+            accepting: None,
+            page_scan: false,
+            known: Vec::new(),
+            pairing: None,
+            accepted_unchecked: false,
             classic_pool: Pool::default(),
             le_pool: Pool::default(),
         }
@@ -145,7 +165,7 @@ impl Host {
     pub fn start(&mut self, now: u64) {
         self.now = now;
         self.state = State::SettingUp;
-        self.step = Step::Asking;
+        self.step = SetUp::Asking;
         self.commands.clear();
         self.asked = None;
         self.allowed = true;
@@ -186,6 +206,7 @@ impl Host {
         if self.state == State::Ready {
             self.discovery_tick();
             self.links_tick();
+            self.pairing_tick();
         }
     }
 
@@ -204,6 +225,9 @@ impl Host {
         self.connecting = None;
         self.links.clear();
         self.early.clear();
+        self.accepting = None;
+        self.page_scan = false;
+        self.pairing = None;
     }
 
     fn log(&mut self, line: String) {
@@ -232,7 +256,7 @@ impl Host {
 
     /// The controller answered a command: with what it returned (its
     /// status first), or only a status.
-    fn answered(&mut self, allowed: u8, opcode: u16, returned: &[u8], complete: bool) {
+    fn answered(&mut self, allowed: u8, opcode: u16, returned: &[u8]) {
         self.allowed = allowed != 0;
         let asked = match self.asked.take() {
             Some((packet, _)) if opcode_of(&packet) == opcode => Some(packet),
@@ -248,7 +272,7 @@ impl Host {
             if self.state == State::SettingUp {
                 self.set_up(opcode, status, returned);
             } else {
-                self.answer(opcode, parameters, status, returned, complete);
+                self.answer(opcode, parameters, status, returned);
             }
         }
         self.send_next();
@@ -259,12 +283,19 @@ impl Host {
 
     /// An answer once it's set up: `parameters` are what the command was
     /// sent with.
-    fn answer(&mut self, opcode: u16, _parameters: &[u8], status: u8, _returned: &[u8], _complete: bool) {
+    fn answer(&mut self, opcode: u16, parameters: &[u8], status: u8, returned: &[u8]) {
+        let handle = Reader::new(parameters).u16().unwrap_or(0);
         match opcode {
             hci::INQUIRY if status != 0 => self.inquiry_over(status),
             hci::REMOTE_NAME_REQUEST if status != 0 => self.name_over(None),
             hci::LE_SET_SCAN_ENABLE if status != 0 => self.scan_refused(status),
             hci::CREATE_CONNECTION | hci::LE_CREATE_CONNECTION if status != 0 => self.connect_failed(status),
+            hci::ACCEPT_CONNECTION if status != 0 => self.accepting = None,
+            hci::DISCONNECT if status != 0 => self.disconnected(handle, status),
+            hci::AUTHENTICATION_REQUESTED | hci::SET_CONNECTION_ENCRYPTION | hci::LE_ENABLE_ENCRYPTION if status != 0 => {
+                self.link_failed(handle, hci::error_name(status));
+            }
+            hci::READ_ENCRYPTION_KEY_SIZE => self.key_size(status, returned),
             _ => {}
         }
     }
@@ -275,7 +306,7 @@ impl Host {
         let mut r = Reader::new(returned.get(1..).unwrap_or(&[]));
         if status != 0 {
             // What it can't do without; the rest is only noted.
-            if self.step == Step::Asking || opcode == hci::SET_EVENT_MASK {
+            if self.step == SetUp::Asking || opcode == hci::SET_EVENT_MASK {
                 return self.fail(format!("the controller refused command {opcode:#06x} ({status:#04x})"));
             }
             self.log(format!("The controller refused command {opcode:#06x} ({status:#04x})."));
@@ -315,20 +346,20 @@ impl Host {
 
     fn next_step(&mut self) {
         self.step = match self.step {
-            Step::Asking => {
+            SetUp::Asking => {
                 if self.local.extended_features {
                     self.command(hci::READ_LOCAL_EXTENDED_FEATURES, &[2]);
                 }
                 if self.local.low_energy {
                     self.command(hci::LE_READ_BUFFER_SIZE, &[]);
                 }
-                Step::AskingMore
+                SetUp::AskingMore
             }
-            Step::AskingMore => {
+            SetUp::AskingMore => {
                 self.tell();
-                Step::Telling
+                SetUp::Telling
             }
-            Step::Telling | Step::Done => {
+            SetUp::Telling | SetUp::Done => {
                 self.state = State::Ready;
                 let local = &self.local;
                 let line = format!(
@@ -339,7 +370,7 @@ impl Host {
                     if local.low_energy { "yes" } else { "no" },
                 );
                 self.log(line);
-                Step::Done
+                SetUp::Done
             }
         };
         // (Nothing to ask or tell in that step: the next one.)
@@ -386,8 +417,8 @@ impl Host {
         }
         let Some(event) = hci::event(packet) else { return };
         match event {
-            Event::Complete { allowed, opcode, returned } => return self.answered(allowed, opcode, &returned, true),
-            Event::Status { allowed, opcode, status } => return self.answered(allowed, opcode, &[status], false),
+            Event::Complete { allowed, opcode, returned } => return self.answered(allowed, opcode, &returned),
+            Event::Status { allowed, opcode, status } => return self.answered(allowed, opcode, &[status]),
             Event::HardwareError(code) => return self.fail(format!("the controller had a hardware error ({code:#04x})")),
             _ => {}
         }
@@ -402,15 +433,10 @@ impl Host {
             // (Kind 1 is a data link; the others, for calls, aren't used.)
             Event::Connected { status, handle, address, kind: 1 } => self.connection_made(status, handle, address, Transport::Classic, true),
             Event::LeConnected { status, handle, role, address, .. } => self.connection_made(status, handle, address, Transport::LowEnergy, role == 0),
-            // Nothing may connect by itself: "unacceptable address".
-            Event::ConnectionRequest { address, .. } => {
-                let mut parameters = address.0.to_vec();
-                parameters.push(0x0F);
-                self.command(hci::REJECT_CONNECTION, &parameters);
-            }
+            Event::ConnectionRequest { address, kind, .. } => self.connection_asked(address, kind),
             Event::Disconnected { status: 0, handle, reason } => self.disconnected(handle, reason),
             Event::Sent(counts) => self.sent(&counts),
-            _ => {}
+            other => self.security_event(&other),
         }
     }
 }

@@ -30,6 +30,8 @@ pub(super) struct Discovery {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Scan {
     Off,
+    /// Listening for paired devices, giving nothing away.
+    Passive,
     /// Asking devices for more about themselves, from an address made up
     /// for this scan.
     Active,
@@ -137,6 +139,7 @@ impl Host {
     }
 
     pub(super) fn advertised(&mut self, reports: &[Advertisement]) {
+        self.listened(reports);
         if self.scan == Scan::Active {
             for report in reports {
                 self.around.advertised(report, self.now);
@@ -157,12 +160,14 @@ impl Host {
         }
         match &self.discovery {
             Some(discovery) if self.now - discovery.started < LOOK_MS => Scan::Active,
+            None if self.awaits(Transport::LowEnergy) => Scan::Passive,
             _ => Scan::Off,
         }
     }
 
     /// Starts, stops or changes the Low Energy scan to what it should be.
     pub(super) fn update_scan(&mut self) {
+        self.update_page_scan();
         let wanted = self.wanted_scan();
         if wanted == self.scan || self.state != State::Ready {
             return;
@@ -171,8 +176,16 @@ impl Host {
             self.command(hci::LE_SET_SCAN_ENABLE, &[0, 0]);
         }
         self.scan = wanted;
-        if wanted == Scan::Off {
-            return;
+        match wanted {
+            Scan::Off => return,
+            // Listening 30 ms in every 60, with every advertisement passed
+            // on.
+            Scan::Passive => {
+                self.command(hci::LE_SET_SCAN_PARAMETERS, &[0, 0x60, 0, 0x30, 0, 0, 0]);
+                self.command(hci::LE_SET_SCAN_ENABLE, &[1, 0]);
+                return;
+            }
+            Scan::Active => {}
         }
         // Asking devices for more gives our address away: a made-up one,
         // new for each scan (non-resolvable: its top bits are 00).

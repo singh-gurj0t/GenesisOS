@@ -7,6 +7,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use super::peer::Peer;
+use super::security::Security;
 use super::{Device, Packet, Sim, address_at};
 use crate::bytes::Address;
 use crate::devices::Transport;
@@ -27,6 +28,10 @@ pub(super) struct Connection {
     next_sent: u64,
     /// The L2CAP packet being put together.
     partial: Vec<u8>,
+    pub security: Security,
+    /// The number the device shows, and what's been typed of one.
+    pub shows: Option<u32>,
+    pub typed: String,
     pub peer: Peer,
 }
 
@@ -207,7 +212,10 @@ impl Sim {
             buffered: VecDeque::new(),
             next_sent: 0,
             partial: Vec::new(),
-            peer: Peer::new(device, self.now),
+            security: Security::default(),
+            shows: None,
+            typed: String::new(),
+            peer: Peer::new(device, self.address, self.now),
         });
         match transport {
             Transport::Classic => self.classic_connected(0, handle, address),
@@ -217,6 +225,7 @@ impl Sim {
 
     /// Ends a connection: `reason` is what the host hears.
     pub(super) fn end(&mut self, handle: u16, reason: u8) {
+        self.keep_keys();
         if let Some(at) = self.connections.iter().position(|c| c.handle == handle) {
             let connection = self.connections.remove(at);
             self.violations.extend(connection.peer.violations);
@@ -280,7 +289,7 @@ impl Sim {
         let connection = &mut self.connections[at];
         if !first && flags != 0b01 {
             wrong = Some(format!("a data packet with the flags {flags:#b}"));
-        } else if first == connection.unfinished() && wrong.is_none() {
+        } else if first == connection.partway() && wrong.is_none() {
             wrong = Some("a data packet that isn't the next piece".into());
         }
         if let Some(wrong) = wrong {
@@ -311,6 +320,7 @@ impl Sim {
         for at in 0..self.connections.len() {
             self.link_tick(at);
         }
+        self.keep_keys();
         let over: Vec<(u16, u8)> = self.connections.iter().filter_map(|c| c.peer.over.map(|reason| (c.handle, reason))).collect();
         for (handle, reason) in over {
             self.end(handle, reason);
@@ -326,7 +336,7 @@ impl Sim {
         {
             connection.next_sent = now + SEND_MS;
             connection.partial.extend_from_slice(&packet[4..]);
-            if !connection.unfinished() {
+            if !unfinished(&connection.partial) {
                 let whole = core::mem::take(&mut connection.partial);
                 connection.peer.received(word(&whole, 2), &whole[4..]);
             }
@@ -363,19 +373,24 @@ impl Sim {
 impl Connection {
     /// The host is partway through an L2CAP packet (counting what isn't
     /// sent yet).
-    fn unfinished(&self) -> bool {
+    fn partway(&self) -> bool {
         let mut bytes = self.partial.clone();
         for packet in &self.buffered {
             bytes.extend_from_slice(&packet[4..]);
         }
-        let mut rest = bytes.as_slice();
-        while rest.len() >= 4 {
-            let whole = 4 + word(rest, 0) as usize;
-            if rest.len() < whole {
-                return true;
-            }
-            rest = &rest[whole..];
-        }
-        !rest.is_empty()
+        unfinished(&bytes)
     }
+}
+
+/// Whether the last L2CAP packet in `bytes` isn't whole.
+fn unfinished(bytes: &[u8]) -> bool {
+    let mut rest = bytes;
+    while rest.len() >= 4 {
+        let whole = 4 + word(rest, 0) as usize;
+        if rest.len() < whole {
+            return true;
+        }
+        rest = &rest[whole..];
+    }
+    !rest.is_empty()
 }
