@@ -80,6 +80,7 @@ const FILE_SEEK: u64 = 55;
 const MEMORY_MAP: u64 = 56;
 const MEMORY_UNMAP: u64 = 57;
 const MEMORY_RESIZE: u64 = 58;
+const WINDOW_TRACK_KEYS: u64 = 59;
 
 /// Returned for calls that fail; LAST_ERROR then says why.
 const ERROR: u64 = u64::MAX;
@@ -421,6 +422,12 @@ fn process_call(process: &Arc<Process>, number: u64, [a1, a2, a3, a4, a5]: [u64;
         // a Drop event for each)
         WINDOW_TAKE_FILES => {
             process.window(a1)?.take_files();
+            Ok(0)
+        }
+        // (window): the program follows keys held (it hears of keys coming
+        // up, and of those that type nothing going down)
+        WINDOW_TRACK_KEYS => {
+            process.window(a1)?.track_keys();
             Ok(0)
         }
         // (window, buffer, capacity): how long the first dropped file's

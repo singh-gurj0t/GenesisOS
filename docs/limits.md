@@ -187,6 +187,12 @@ picture.
   down the pipe, there's no `<` to read a file as input, and with no
   quoting, `|` and `>` always mean a pipe or a file.
 - **Only one app at a time can wait for the keyboard.**
+- **Keys held, with gaps.** A window that follows keys held
+  (`track_keys`, as a game would) hears each key go down and come up,
+  but not of keys already down when it came to the front. Genesis
+  repeats a USB keyboard's key 30 times a second after half a second; a
+  PS/2 keyboard (QEMU's, most laptops') repeats at whatever rate it was
+  left at, while Wayland programs repeat at Genesis's.
 - **Debug builds of apps are large (about 775 KiB)** because they carry debug
   info. Release builds are much smaller.
 
@@ -241,8 +247,7 @@ picture.
 - **Linux programs' windows, with gaps.** A Wayland program's window is
   on the desktop: the user can resize and close it, type in it, use the
   mouse there, and copy and paste text with Genesis's clipboard; but
-  each key is pressed and let go at once (a key held repeats as Genesis
-  repeats it, but a game can't tell it's held), the keymap is the US one
+  the keymap is the US one, without the keypad's keys but Enter and *
   (typing in Hindi or Punjabi doesn't reach it), the clipboard holds
   text only (no pictures, no files), and nothing is dragged between
   windows. A program can maximize its window but not make it fill the

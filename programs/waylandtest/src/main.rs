@@ -22,7 +22,9 @@
 //!
 //! `waylandtest keys TEXT` checks the keyboard and the mouse instead: the
 //! keymap it's given, that typing TEXT (and Enter) in its window gives
-//! TEXT, and that the mouse moving onto it, clicking and turning the wheel
+//! TEXT, each key going down and then coming up, that it's told to repeat
+//! keys held itself (repeat_info), that the mouse moving onto it, clicking
+//! and turning the wheel
 //! is heard; that Genesis draws its title bar (xdg-decoration); and that a
 //! menu opened at the mouse takes the keyboard, and a click outside it
 //! closes it.
@@ -252,6 +254,12 @@ struct Client {
     typed: [u8; 64],
     typed_len: usize,
     enter_pressed: bool,
+    /// The keys down, by Linux key code; whether one went down when it
+    /// was down already, or came up when it wasn't; and repeat_info's rate
+    /// and delay.
+    keys_down: [u64; 4],
+    keys_muddled: bool,
+    repeat: (i32, i32),
     pointer_in: Option<(i32, i32)>,
     pointer_moves: u32,
     /// Where the mouse is now (on the surface it's on).
@@ -422,11 +430,20 @@ impl Client {
                 self.keyboard_in = true;
                 self.keyboard_on = args[1];
             }
-            (KEYBOARD, 2) => self.keyboard_in = false,
-            (KEYBOARD, 3) if args[3] == 1 => {
-                let code = args[2] as usize;
+            // (Leaving, every key counts as up.)
+            (KEYBOARD, 2) => {
+                self.keyboard_in = false;
+                self.keys_down = [0; 4];
+            }
+            (KEYBOARD, 3) => {
+                let code = args[2] as usize % 256;
+                let (word, bit) = (code / 64, 1u64 << (code % 64));
+                let pressed = args[3] == 1;
+                self.keys_muddled |= (self.keys_down[word] & bit != 0) == pressed;
+                self.keys_down[word] ^= bit;
                 let table = if self.shift { SHIFTED } else { NORMAL };
                 match table.get(code) {
+                    _ if !pressed => {}
                     Some(b'\n') => self.enter_pressed = true,
                     Some(&c) if c >= b' ' && self.typed_len < self.typed.len() => {
                         self.typed[self.typed_len] = c;
@@ -435,6 +452,7 @@ impl Client {
                     _ => {}
                 }
             }
+            (KEYBOARD, 5) => self.repeat = (args[0] as i32, args[1] as i32),
             (KEYBOARD, 4) => self.shift = args[1] & 1 != 0,
             (POINTER, 0) => {
                 self.pointer_in = Some((args[2] as i32 / 256, args[3] as i32 / 256));
@@ -596,6 +614,9 @@ extern "C" fn start(stack: *const u64) -> ! {
         typed: [0; 64],
         typed_len: 0,
         enter_pressed: false,
+        keys_down: [0; 4],
+        keys_muddled: false,
+        repeat: (-1, -1),
         pointer_in: None,
         pointer_moves: 0,
         pointer_at: (0, 0),
@@ -752,6 +773,10 @@ extern "C" fn start(stack: *const u64) -> ! {
         client.until(120_000, |c| c.enter_pressed);
         let typed = core::str::from_utf8(&client.typed[..client.typed_len]).unwrap_or("?");
         check(client.enter_pressed && typed == expected, format_args!("typed in its window, with Shift for capitals: \"{typed}\", then Enter"));
+        let all_up = client.until(5000, |c| c.keys_down == [0; 4]);
+        check(all_up && !client.keys_muddled, format_args!("each key went down, then came up"));
+        let (rate, delay) = client.repeat;
+        check(rate > 0 && delay > 0, format_args!("it repeats keys held itself: {rate} a second, after {delay} ms (repeat_info)"));
         let clicked = client.until(120_000, |c| c.buttons[0] && c.buttons[1]);
         let at = client.pointer_in.unwrap_or((-1, -1));
         check(clicked, format_args!("the mouse came onto it at ({}, {}) and the left button went down and up", at.0, at.1));

@@ -90,6 +90,7 @@ mod call {
     pub const MEMORY_MAP: u64 = 56;
     pub const MEMORY_UNMAP: u64 = 57;
     pub const MEMORY_RESIZE: u64 = 58;
+    pub const WINDOW_TRACK_KEYS: u64 = 59;
 }
 
 pub mod cpu;

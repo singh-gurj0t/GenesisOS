@@ -16,9 +16,11 @@
 //! is let go of.
 //!
 //! The keyboard and the mouse (wl_seat) go to the window in front: a key
-//! as its Linux key code pressed and let go, with the modifiers held, read
-//! with the keymap the program is given (keymap.rs, in shared memory); the
-//! mouse as it moves over the window, its left button and its wheel.
+//! as its Linux key code going down and coming up, and the modifier keys
+//! held whenever they change, read with the keymap the program is given
+//! (keymap.rs, in shared memory); the program repeats a key held itself,
+//! as repeat_info says (Genesis's own rate). The mouse as it moves over the
+//! window, its left button and its wheel.
 //!
 //! What's there so far: wl_display, wl_registry, wl_callback,
 //! wl_compositor, wl_surface, wl_region, wl_shm (ARGB8888 and XRGB8888;
@@ -60,7 +62,7 @@ use super::icons::Icon;
 use crate::files::{OpenFile, Shared};
 use crate::linux::unix::{self, UnixSocket};
 use crate::linux::{Arrived, KernelPipe, SharedMemory};
-use crate::{clipboard, console, interrupts, scheduler};
+use crate::{clipboard, console, interrupts, keyboard, scheduler};
 
 /// Where the socket's file is, on Genesis's drives and as Linux programs
 /// see it.
@@ -543,6 +545,9 @@ struct Client {
     focused: Option<u32>,
     keyboard_on: Option<u32>,
     pointer_on: Option<u32>,
+    /// The modifier keys its keyboards were last told are held (Genesis's
+    /// bits: `keyboard::MOD_SHIFT`...).
+    modifiers_told: u32,
     /// The next number for an object the server makes.
     next_id: u32,
     /// The clipboard's change it was last offered.
@@ -617,6 +622,7 @@ impl Client {
             focused: None,
             keyboard_on: None,
             pointer_on: None,
+            modifiers_told: 0,
             next_id: SERVER_IDS,
             offered: None,
             fetching: None,
@@ -875,9 +881,9 @@ impl Client {
                 self.out_files.push(crate::files::shared_with(OpenFile::Memory { memory, position: 0 }, 0));
                 // XKB_V1, its descriptor (beside the message), its size.
                 self.send(Event::new(keyboard, 0).uint(1).uint(size));
-                // Keys are pressed and let go at once: no repeating of its own.
+                // It repeats keys held itself, as Genesis does.
                 if version >= 4 {
-                    self.send(Event::new(keyboard, 5).int(0).int(600));
+                    self.send(Event::new(keyboard, 5).int(keyboard::REPEAT_RATE as i32).int(keyboard::REPEAT_DELAY_MS as i32));
                 }
                 if let Some(surface) = self.focused {
                     self.keyboard_on = None;
@@ -1931,19 +1937,38 @@ impl Client {
             .collect()
     }
 
-    /// Its keyboards are on `surface` from now on (and no longer on another).
+    /// Its keyboards are on `surface` from now on (and no longer on
+    /// another), with no keys held (as far as it knows: the desktop tells
+    /// it only of keys that go down while it has the keyboard).
     fn keyboard_enter(&mut self, surface: u32) {
         if self.keyboard_on == Some(surface) {
             return;
         }
         self.keyboard_leave();
+        let modifiers = if keyboard::caps_lock() { keyboard::MOD_CAPS } else { 0 };
         for keyboard in self.keyboards() {
             let serial = self.next_serial();
             self.send(Event::new(keyboard, 1).uint(serial).uint(surface).array(&[]));
-            let serial = self.next_serial();
-            self.send(Event::new(keyboard, 4).uint(serial).uint(0).uint(0).uint(0).uint(0));
         }
         self.keyboard_on = Some(surface);
+        self.modifiers_told = u32::MAX;
+        self.tell_modifiers(modifiers);
+    }
+
+    /// Tells its keyboards the modifier keys held (Genesis's bits), if
+    /// that's changed: as the keymap has them, Caps Lock locked.
+    fn tell_modifiers(&mut self, modifiers: u32) {
+        if modifiers == self.modifiers_told {
+            return;
+        }
+        self.modifiers_told = modifiers;
+        let bit = |genesis: u32, xkb: u32| if modifiers & genesis != 0 { xkb } else { 0 };
+        let held = bit(keyboard::MOD_SHIFT, keymap::SHIFT) | bit(keyboard::MOD_CTRL, keymap::CONTROL) | bit(keyboard::MOD_ALT, keymap::ALT);
+        let locked = bit(keyboard::MOD_CAPS, keymap::LOCK);
+        for keyboard in self.keyboards() {
+            let serial = self.next_serial();
+            self.send(Event::new(keyboard, 4).uint(serial).uint(held).uint(0).uint(locked).uint(0));
+        }
     }
 
     fn keyboard_leave(&mut self) {
@@ -1954,20 +1979,24 @@ impl Client {
         }
     }
 
-    /// Key `code` pressed and let go on `surface`, with `modifiers` held.
-    fn key(&mut self, surface: u32, code: u32, modifiers: u32) {
+    /// Key `code` went down (or came up) on `surface` at `time`, with
+    /// `modifiers` (Genesis's bits) held after. The modifier keys come
+    /// after a modifier key or a key coming up, before any other key.
+    fn key(&mut self, surface: u32, code: u32, pressed: bool, modifiers: u32, time: u32) {
         self.keyboard_enter(surface);
-        let time = now_ms();
+        if crate::linux::tracing("keys") {
+            let change = if pressed { "down" } else { "up" };
+            crate::serial::write_fmt(format_args!("keys: wayland {}: key {code} {change} at {time} ms, modifiers {modifiers:#x}\n", self.pid));
+        }
+        let modifier_key = matches!(code, 29 | 42 | 54 | 56 | 58 | 97 | 100);
+        if pressed && !modifier_key {
+            self.tell_modifiers(modifiers);
+        }
         for keyboard in self.keyboards() {
             let serial = self.next_serial();
-            self.send(Event::new(keyboard, 4).uint(serial).uint(modifiers).uint(0).uint(0).uint(0));
-            for pressed in [1, 0] {
-                let serial = self.next_serial();
-                self.send(Event::new(keyboard, 3).uint(serial).uint(time).uint(code).uint(pressed));
-            }
-            let serial = self.next_serial();
-            self.send(Event::new(keyboard, 4).uint(serial).uint(0).uint(0).uint(0).uint(0));
+            self.send(Event::new(keyboard, 3).uint(serial).uint(time).uint(code).uint(pressed as u32));
         }
+        self.tell_modifiers(modifiers);
     }
 
     /// Where a point in a window's picture is on its surface (fixed-point):
@@ -2077,9 +2106,14 @@ impl Client {
                         }
                     }
                     // (To a popup that holds the keyboard, if there is one.)
-                    Happened::Key(code, modifiers) => {
+                    Happened::Key(code, pressed, modifiers, time) => {
                         let to = self.grabbing(surface).unwrap_or(surface);
-                        self.key(to, code, modifiers);
+                        self.key(to, code, pressed, modifiers, time);
+                    }
+                    Happened::Modifiers(modifiers) => {
+                        if self.keyboard_on.is_some_and(|on| self.root_of(on) == surface) {
+                            self.tell_modifiers(modifiers);
+                        }
                     }
                     Happened::Motion(x, y) => {
                         let (to, sx, sy) = self.surface_at(surface, x, y);

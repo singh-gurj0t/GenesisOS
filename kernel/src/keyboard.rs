@@ -5,6 +5,11 @@
 //! a "scancode" byte. We turn scancodes into characters and queue them
 //! until the shell reads them. Bytes from the mouse arrive through the same
 //! data port, marked as such in the status register, with IRQ 12.
+//!
+//! For the desktop, each key also comes as a `Stroke`: it went down, came
+//! up, or (held) the keyboard sent its press again, which is Genesis's own
+//! repeating. Games follow keys held from those; Wayland programs repeat
+//! keys themselves.
 
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 
@@ -168,7 +173,7 @@ fn typed_text(key: u8) -> Option<&'static str> {
 
 /// In the desktop's queue, a character typed (in its low bits) rather than
 /// a key.
-const TEXT_ENTRY: u32 = 1 << 31;
+const TEXT_ENTRY: u64 = 1 << 31;
 
 // Scancode set 1.
 const EXTENDED_PREFIX: u8 = 0xE0;
@@ -230,28 +235,74 @@ pub fn inject_scancodes(codes: &[u8]) {
     cpu::without_interrupts(|| {
         let _input = INPUT.lock();
         for &code in codes {
-            if let Some(key) = decode(code) {
-                deliver(key);
+            if let Some(stroke) = decode(code) {
+                deliver(stroke);
             }
         }
     });
 }
 
-/// Keys waiting to be read (each with the modifier keys held as it was
-/// pressed, in its top byte). Only the interrupt handler writes and only
-/// one thread reads, so two indexes are enough to keep them apart.
+/// How Genesis repeats a key held (USB keyboards': PS/2 keyboards repeat
+/// by themselves), which Wayland programs are told to do too: after this
+/// long, this many times a second.
+pub const REPEAT_DELAY_MS: u32 = 500;
+pub const REPEAT_RATE: u32 = 30;
+
+/// What happened to a key.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Change {
+    /// It went down.
+    Press,
+    /// It's held, and the keyboard sent its press again: Genesis's own
+    /// repeating.
+    Repeat,
+    /// It came up.
+    Release,
+}
+
+/// A key going down, repeating or coming up, as the desktop gets it.
+#[derive(Clone, Copy, Debug)]
+pub struct Stroke {
+    /// Which key: its Linux key code (see `linux_code`); 0 for keys that
+    /// are the desktop's alone (the Windows keys, Print Screen, volume),
+    /// which programs never hear of.
+    pub code: u16,
+    pub change: Change,
+    /// What it types or does (a character, `UP`, `START`...), if anything.
+    /// For a key coming up, the desktop puts back what it did going down.
+    pub key: Option<u8>,
+    /// The modifier keys held just after it, and Caps Lock (`MOD_CAPS`).
+    pub modifiers: u32,
+    /// When, in milliseconds since Genesis started.
+    pub time: u32,
+}
+
+/// Which keys are down, by Linux key code: a press of one already down is
+/// the keyboard repeating it.
+static KEYS_DOWN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Notes key `code` down (or up); returns whether it was down before.
+fn set_down(code: u16, down: bool) -> bool {
+    let (word, bit) = (&KEYS_DOWN[code as usize / 64 % 4], 1u64 << (code % 64));
+    let before = if down { word.fetch_or(bit, Relaxed) } else { word.fetch_and(!bit, Relaxed) };
+    before & bit != 0
+}
+
+/// Keys waiting to be read (for the desktop, as `encode` packs them).
+/// Only the interrupt handler writes and only one thread reads, so two
+/// indexes are enough to keep them apart.
 struct KeyQueue {
-    keys: [AtomicU32; 64],
+    keys: [AtomicU64; 256],
     head: AtomicUsize, // next slot to write
     tail: AtomicUsize, // next slot to read
 }
 
 impl KeyQueue {
     const fn new() -> KeyQueue {
-        KeyQueue { keys: [const { AtomicU32::new(0) }; 64], head: AtomicUsize::new(0), tail: AtomicUsize::new(0) }
+        KeyQueue { keys: [const { AtomicU64::new(0) }; 256], head: AtomicUsize::new(0), tail: AtomicUsize::new(0) }
     }
 
-    fn push(&self, key: u32) {
+    fn push(&self, key: u64) {
         let head = self.head.load(Relaxed);
         let next = (head + 1) % self.keys.len();
         if next == self.tail.load(Acquire) {
@@ -261,7 +312,7 @@ impl KeyQueue {
         self.head.store(next, Release);
     }
 
-    fn pop(&self) -> Option<u32> {
+    fn pop(&self) -> Option<u64> {
         let tail = self.tail.load(Relaxed);
         if tail == self.head.load(Acquire) {
             return None;
@@ -279,6 +330,8 @@ static DESKTOP_KEYS: KeyQueue = KeyQueue::new();
 /// Whether typing goes to the desktop rather than the terminal: true when
 /// another window is in front.
 static TO_DESKTOP: AtomicBool = AtomicBool::new(false);
+/// Whether the desktop is there to read its keys at all.
+static DESKTOP_RUNNING: AtomicBool = AtomicBool::new(false);
 
 /// The thread waiting in `read_key`, plus one (0 means none).
 static WAITER: AtomicUsize = AtomicUsize::new(0);
@@ -350,8 +403,8 @@ pub fn handle_interrupt() {
             mouse::handle_byte(byte);
         } else if !lights_answer(byte) {
             let _input = INPUT.lock();
-            if let Some(key) = decode(byte) {
-                deliver(key);
+            if let Some(stroke) = decode(byte) {
+                deliver(stroke);
             }
         }
     }
@@ -417,40 +470,76 @@ fn shares_a_code(letter: u8) -> bool {
     matches!(letter.to_ascii_uppercase(), b'H' | b'I' | b'J' | b'M')
 }
 
-fn deliver(key: u8) {
-    if TO_DESKTOP.load(Relaxed) || for_desktop_anyway(key) {
-        // In Hindi or Punjabi, a letter key types that script's letters
-        // (one key can type several: क्ष).
-        if TO_DESKTOP.load(Relaxed)
-            && let Some(text) = typed_text(key)
-        {
-            for c in text.chars() {
-                DESKTOP_KEYS.push(TEXT_ENTRY | c as u32);
+/// A stroke as the desktop's queue holds it: what it types, the modifiers
+/// (with the time, as noted now: by the time a window gets the key, a
+/// quick Ctrl+L may already have let go of Ctrl), the key and the change.
+fn encode(stroke: &Stroke) -> u64 {
+    stroke.key.unwrap_or(0) as u64
+        | (stroke.modifiers as u64 & 0xFF) << 8
+        | (stroke.code as u64 & 0xFF) << 16
+        | (stroke.change as u64) << 24
+        | (stroke.time as u64) << 32
+}
+
+fn decode_entry(entry: u64) -> Stroke {
+    let change = match entry >> 24 & 3 {
+        0 => Change::Press,
+        1 => Change::Repeat,
+        _ => Change::Release,
+    };
+    let key = Some(entry as u8).filter(|&key| key != 0);
+    Stroke { code: (entry >> 16 & 0xFF) as u16, change, key, modifiers: (entry >> 8 & 0xFF) as u32, time: (entry >> 32) as u32 }
+}
+
+fn deliver(stroke: Stroke) {
+    let to_desktop = TO_DESKTOP.load(Relaxed);
+    if !to_desktop && !stroke.key.is_some_and(for_desktop_anyway) {
+        // The terminal only takes what keys type. But a key coming up goes
+        // to the desktop anyway: the window that saw it go down may be
+        // waiting for it.
+        if stroke.change == Change::Release {
+            if DESKTOP_RUNNING.load(Relaxed) && stroke.code != 0 {
+                DESKTOP_KEYS.push(encode(&Stroke { key: None, ..stroke }));
             }
             return;
         }
-        // With the modifiers held now: by the time a window gets the key,
-        // a quick Ctrl+L may already have let go of Ctrl.
-        DESKTOP_KEYS.push(key as u32 | modifiers() << 8);
+        let Some(key) = stroke.key else { return };
+        // The terminal knows no Ctrl flag: Ctrl+H is Backspace there, as ever.
+        let key = if CTRL_HELD.load(Relaxed) && key.is_ascii_alphabetic() && shares_a_code(key) { key.to_ascii_uppercase() - b'@' } else { key };
+        // Ctrl+C to a Linux program that has the terminal is a signal, at once,
+        // whether or not it's reading (see linux/terminal.rs).
+        if crate::linux::terminal_signal_key(key) {
+            return;
+        }
+        TERMINAL_KEYS.push(key as u64);
+        if let Some(waiter) = WAITER.swap(0, Relaxed).checked_sub(1) {
+            scheduler::wake(waiter);
+        }
         return;
     }
-    // The terminal knows no Ctrl flag: Ctrl+H is Backspace there, as ever.
-    let key = if CTRL_HELD.load(Relaxed) && key.is_ascii_alphabetic() && shares_a_code(key) { key.to_ascii_uppercase() - b'@' } else { key };
-    // Ctrl+C to a Linux program that has the terminal is a signal, at once,
-    // whether or not it's reading (see linux/terminal.rs).
-    if crate::linux::terminal_signal_key(key) {
+    // In Hindi or Punjabi, a letter key types that script's letters (one
+    // key can type several: क्ष). The key still went down, typing nothing
+    // more, for programs that follow keys.
+    if to_desktop
+        && stroke.change != Change::Release
+        && let Some(text) = stroke.key.and_then(typed_text)
+    {
+        for c in text.chars() {
+            DESKTOP_KEYS.push(TEXT_ENTRY | c as u64);
+        }
+        if stroke.code != 0 {
+            DESKTOP_KEYS.push(encode(&Stroke { key: None, ..stroke }));
+        }
         return;
     }
-    TERMINAL_KEYS.push(key as u32);
-    if let Some(waiter) = WAITER.swap(0, Relaxed).checked_sub(1) {
-        scheduler::wake(waiter);
-    }
+    DESKTOP_KEYS.push(encode(&stroke));
 }
 
 /// Sends typing to the desktop (another window is in front) or to the
 /// terminal.
 pub fn send_to_desktop(on: bool) {
     TO_DESKTOP.store(on, Relaxed);
+    DESKTOP_RUNNING.store(true, Relaxed);
 }
 
 /// Drops the keys waiting for the shell: when the lock screen comes up,
@@ -461,7 +550,8 @@ pub fn discard_terminal_keys() {
 
 /// Something typed, for the desktop.
 pub enum Input {
-    Key(u8),
+    /// A key went down, repeated or came up.
+    Key(Stroke),
     /// A character in the layout's script (see `Layout`).
     Text(char),
 }
@@ -470,23 +560,30 @@ pub enum Input {
 pub fn next_desktop_input() -> Option<Input> {
     let entry = DESKTOP_KEYS.pop()?;
     if entry & TEXT_ENTRY != 0 {
-        return Some(Input::Text(char::from_u32(entry & !TEXT_ENTRY).unwrap_or('\u{FFFD}')));
+        return Some(Input::Text(char::from_u32((entry & !TEXT_ENTRY) as u32).unwrap_or('\u{FFFD}')));
     }
-    TAKEN_MODIFIERS.store(entry >> 8 & 0xFF, Relaxed);
-    Some(Input::Key(entry as u8))
+    TAKEN.store(entry, Relaxed);
+    Some(Input::Key(decode_entry(entry)))
 }
 
-/// The modifier keys that were held when the key `next_desktop_key` last
-/// gave out was pressed.
-static TAKEN_MODIFIERS: AtomicU32 = AtomicU32::new(0);
+/// The stroke `next_desktop_input` last gave out (as `encode` packs it).
+static TAKEN: AtomicU64 = AtomicU64::new(0);
 
+pub fn taken() -> Stroke {
+    decode_entry(TAKEN.load(Relaxed))
+}
+
+/// The modifier keys that were held when the key `next_desktop_input`
+/// last gave out was pressed.
 pub fn key_modifiers() -> u32 {
-    TAKEN_MODIFIERS.load(Relaxed)
+    taken().modifiers & (MOD_SHIFT | MOD_CTRL | MOD_ALT)
 }
 
 pub const MOD_SHIFT: u32 = 1 << 0;
 pub const MOD_CTRL: u32 = 1 << 1;
 pub const MOD_ALT: u32 = 1 << 2;
+/// Caps Lock is on (in a `Stroke`'s modifiers only).
+pub const MOD_CAPS: u32 = 1 << 3;
 
 /// The modifier keys held down right now, as `MOD_SHIFT`, `MOD_CTRL` and `MOD_ALT` bits.
 pub fn modifiers() -> u32 {
@@ -494,15 +591,83 @@ pub fn modifiers() -> u32 {
     held(&SHIFT_HELD, MOD_SHIFT) | held(&CTRL_HELD, MOD_CTRL) | held(&ALT_HELD, MOD_ALT)
 }
 
-fn decode(scancode: u8) -> Option<u8> {
+pub fn caps_lock() -> bool {
+    CAPS_LOCK_ON.load(Relaxed)
+}
+
+/// The Linux key code (as Wayland and Linux number keys) for scancode
+/// `code` (set 1), 0 if none: the same number for the main keys; these for
+/// the extended (0xE0) ones.
+fn linux_code(code: u8, extended: bool) -> u16 {
+    match (code, extended) {
+        (0x54, false) => 99, // SysRq: Print Screen, with Alt
+        (0x01..=0x58, false) => code as u16,
+        (0x1C, true) => 96, // the keypad's Enter
+        (0x1D, true) => 97, // right Ctrl
+        (0x35, true) => 98, // the keypad's /
+        (0x37, true) => 99, // Print Screen
+        (0x38, true) => 100, // right Alt
+        (0x47, true) => 102,
+        (0x48, true) => 103,
+        (0x49, true) => 104,
+        (0x4B, true) => 105,
+        (0x4D, true) => 106,
+        (0x4F, true) => 107,
+        (0x50, true) => 108,
+        (0x51, true) => 109,
+        (0x52, true) => 110,
+        (0x53, true) => 111,
+        (0x20, true) => 113, // mute
+        (0x2E, true) => 114, // volume down
+        (0x30, true) => 115, // volume up
+        (0x5B, true) => 125, // the Windows keys
+        (0x5C, true) => 126,
+        (0x5D, true) => 127, // the menu key
+        _ => 0,
+    }
+}
+
+/// Whether the key with Linux code `code` is the desktop's alone: Print
+/// Screen, the volume keys and the Windows keys.
+fn desktop_only(code: u16) -> bool {
+    matches!(code, 99 | 113..=115 | 125 | 126)
+}
+
+/// Turns a scancode into a key going down, repeating or coming up, if it
+/// ends one (and it's a key there's anything to tell of).
+fn decode(scancode: u8) -> Option<Stroke> {
     if scancode == EXTENDED_PREFIX {
         AFTER_PREFIX.store(true, Relaxed);
         return None;
     }
     let extended = AFTER_PREFIX.swap(false, Relaxed);
     let pressed = scancode & RELEASED == 0;
-    let code = scancode & !RELEASED;
+    let code = linux_code(scancode & !RELEASED, extended);
+    // A press of a key already down is the keyboard repeating it.
+    let change = match pressed {
+        true if code != 0 && set_down(code, true) => Change::Repeat,
+        true => Change::Press,
+        false => {
+            if code != 0 {
+                set_down(code, false);
+            }
+            Change::Release
+        }
+    };
+    let key = cook(scancode & !RELEASED, extended, pressed);
+    // A key pressed with the Windows key held is the desktop's too.
+    let desktops = desktop_only(code) || (pressed && WINDOWS_HELD.load(Relaxed));
+    let code = if desktops { 0 } else { code };
+    if key.is_none() && code == 0 {
+        return None;
+    }
+    let caps = if CAPS_LOCK_ON.load(Relaxed) { MOD_CAPS } else { 0 };
+    Some(Stroke { code, change, key, modifiers: modifiers() | caps, time: now_ms() })
+}
 
+/// What the key with scancode `code` (set 1) going down (or up) types or
+/// does, if anything; it also keeps track of the modifier keys.
+fn cook(code: u8, extended: bool, pressed: bool) -> Option<u8> {
     match (code, extended) {
         // Some keys send an extended "fake shift" alongside; ignore it.
         (LEFT_SHIFT | RIGHT_SHIFT, false) => SHIFT_HELD.store(pressed, Relaxed),
@@ -567,45 +732,6 @@ fn decode(scancode: u8) -> Option<u8> {
     None
 }
 
-/// The key a Linux program knows `key` by (Linux's key code: for the main
-/// keys, the same as scancode set 1's), and whether Shift is what makes it.
-pub fn linux_key(key: u8) -> Option<(u32, bool)> {
-    let extended = match key {
-        UP => 103,
-        DOWN => 108,
-        LEFT => 105,
-        RIGHT => 106,
-        PAGE_UP => 104,
-        PAGE_DOWN => 109,
-        HOME => 102,
-        END => 107,
-        DELETE => 111,
-        _ => 0,
-    };
-    if extended != 0 {
-        return Some((extended, false));
-    }
-    if key == 0 {
-        return None;
-    }
-    // Ctrl and a letter come as its control code (Ctrl+V is 0x16; see
-    // `character`): the letter's key (Ctrl is among the modifiers held).
-    if (1..=26).contains(&key) && !matches!(key, 8 | 9 | 10 | 13) {
-        let letter = key + b'`';
-        return NORMAL.iter().position(|&k| k == letter).map(|code| (code as u32, false));
-    }
-    // The main keyboard's key first, where both have it (* is Shift+8
-    // and the keypad's): the keypad's codes start at its *.
-    const KEYPAD: usize = 55;
-    let find = |table: &[u8], keys: core::ops::Range<usize>, shift: bool| {
-        table.get(keys.clone())?.iter().position(|&k| k == key).map(|at| ((keys.start + at) as u32, shift))
-    };
-    find(NORMAL, 0..KEYPAD, false)
-        .or_else(|| find(SHIFTED, 0..KEYPAD, true))
-        .or_else(|| find(NORMAL, KEYPAD..NORMAL.len(), false))
-        .or_else(|| find(SHIFTED, KEYPAD..SHIFTED.len(), true))
-}
-
 /// The last few extended keys that meant nothing to Genesis (their codes
 /// after 0xE0, and when, in timer ticks), for the hardware report: what a
 /// laptop's special keys send.
@@ -638,8 +764,13 @@ pub fn lights_counts() -> (u32, u32) {
 pub fn press(key: u8) {
     cpu::without_interrupts(|| {
         let _input = INPUT.lock();
-        deliver(key);
+        deliver(Stroke { code: 0, change: Change::Press, key: Some(key), modifiers: modifiers(), time: now_ms() });
     });
+}
+
+/// Milliseconds since Genesis started.
+fn now_ms() -> u32 {
+    (interrupts::ticks() * 1000 / interrupts::TIMER_HZ) as u32
 }
 
 fn character(code: u8) -> Option<u8> {

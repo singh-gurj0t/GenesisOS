@@ -129,6 +129,14 @@ animates. `set_title` changes the window's title, and `guard_close(true)`
 makes the close button only send `Close`, so the app can ask before
 closing.
 
+A key comes as `Event::Key`: what it types (`code`), the modifier keys,
+which key it is (`scancode`, Linux's number for it, as in
+`genesis::gui::scancodes`), and whether it's held and repeating
+(`repeat`). A game that needs to know which keys are held calls
+`track_keys()`: then `Event::KeyUp` says when each comes up, and keys
+that type nothing (Shift, Ctrl, F5) come as `Event::Key` with `code` 0
+too. Bounce blows its balls about while an arrow key is held.
+
 `set_resizable(min_width, min_height)` lets the user resize, snap and
 maximize the window. When they do, the app gets `Event::Resize`: by then
 the window's pixels already have the new size (`width()` and `height()`

@@ -50,6 +50,13 @@ const RESIZE: u32 = 8;
 const DROP: u32 = 9;
 /// A character typed in a layout like Hindi's: `key` holds it.
 const TEXT: u32 = 10;
+/// A key came up (for a program that follows keys: `track_keys`): `key`
+/// holds what it typed going down (0 if nothing), `x` the modifier keys
+/// held, `y` which key it is (its Linux key code).
+const KEY_UP: u32 = 11;
+/// In a KEY event's `y`, beside the key's Linux code: it's held, and this
+/// is Genesis repeating it.
+const REPEATED: i32 = 1 << 16;
 /// Dropped files' paths waiting for a program that isn't reading them.
 const MAX_DROPPED: usize = 16;
 
@@ -62,7 +69,8 @@ pub struct Event {
     pub key: u32,
     /// Where the mouse is, in the window's pixels; for SCROLL, `y` holds
     /// the rows to scroll (positive is down). For KEY, `x` holds the
-    /// modifier keys held (see `keyboard::modifiers`).
+    /// modifier keys held (see `keyboard::modifiers`) and `y` which key it
+    /// is (its Linux key code), and `REPEATED` if it's held.
     pub x: i32,
     pub y: i32,
 }
@@ -139,6 +147,9 @@ struct State {
     takes_files: bool,
     /// The paths of files dropped on it that it hasn't read yet.
     dropped: VecDeque<String>,
+    /// The program follows keys held (a game): it hears of keys coming up,
+    /// and of those that type nothing going down.
+    tracks_keys: bool,
 }
 
 /// Windows programs created that the desktop hasn't put on screen yet.
@@ -246,6 +257,11 @@ impl AppWindow {
     /// The program opens files dropped on the window.
     pub fn take_files(&self) {
         self.state.lock().takes_files = true;
+    }
+
+    /// The program follows keys held: see `State::tracks_keys`.
+    pub fn track_keys(&self) {
+        self.state.lock().tracks_keys = true;
     }
 
     /// Runs `f` on the path of the file dropped on the window first, of
@@ -410,8 +426,24 @@ impl App for ProcessWindow {
     }
 
     fn key(&mut self, key: u8) -> Action {
-        self.window.push(Event::new(KEY, key as u32, keyboard::key_modifiers() as i32, 0));
+        let stroke = keyboard::taken();
+        let repeated = if stroke.change == keyboard::Change::Repeat { REPEATED } else { 0 };
+        self.window.push(Event::new(KEY, key as u32, keyboard::key_modifiers() as i32, stroke.code as i32 | repeated));
         Action::Nothing
+    }
+
+    /// For a program that follows keys: a key coming up, or one that types
+    /// nothing going down (as a KEY event with key 0).
+    fn stroke(&mut self, stroke: keyboard::Stroke) {
+        if !self.window.state.lock().tracks_keys {
+            return;
+        }
+        let modifiers = (stroke.modifiers & (keyboard::MOD_SHIFT | keyboard::MOD_CTRL | keyboard::MOD_ALT)) as i32;
+        match (stroke.change, stroke.key) {
+            (keyboard::Change::Release, key) => self.window.push(Event::new(KEY_UP, key.unwrap_or(0) as u32, modifiers, stroke.code as i32)),
+            (keyboard::Change::Press, None) => self.window.push(Event::new(KEY, 0, modifiers, stroke.code as i32)),
+            _ => {}
+        }
     }
 
     fn scroll(&mut self, rows: i32) -> Action {

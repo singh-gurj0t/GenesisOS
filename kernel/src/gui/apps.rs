@@ -59,6 +59,17 @@ pub trait App: Send {
         Action::Nothing
     }
 
+    /// A key went down, repeated (held) or came up while the window was in
+    /// front: every key but the desktop's own, even those that type
+    /// nothing, like Shift. A key coming up is told to the window that saw
+    /// it go down, and a window that loses the keyboard is told its keys
+    /// came up. For a key that types something, `key` follows.
+    fn stroke(&mut self, _stroke: keyboard::Stroke) {}
+
+    /// The modifier keys held (`keyboard::MOD_SHIFT` and the rest) changed
+    /// by a key the window wasn't told of.
+    fn modifiers(&mut self, _modifiers: u32) {}
+
     /// A character was typed in a layout like Hindi's (only to programs'
     /// windows: see `keyboard::wants_text`).
     fn text(&mut self, _c: char) -> Action {

@@ -306,7 +306,7 @@ impl Ui {
             Event::Text(c) => self.typed = Some(c),
             Event::Scroll(rows) => self.scroll = rows,
             Event::SettingsChanged => self.palette = theme::system(),
-            Event::Close | Event::Resize { .. } | Event::Drop { .. } => {}
+            Event::Close | Event::Resize { .. } | Event::Drop { .. } | Event::KeyUp(_) => {}
         }
     }
 

@@ -1610,7 +1610,7 @@ impl Controller {
                 && now >= at
             {
                 keyboard::inject_scancodes(scancode(usage).0);
-                device.held = Some((usage, now + interrupts::TIMER_HZ * 33 / 1000));
+                device.held = Some((usage, now + interrupts::TIMER_HZ / keyboard::REPEAT_RATE as u64));
             }
         }
     }
@@ -1712,7 +1712,7 @@ fn keyboard_report(device: &mut Device, report: [u8; 8]) {
     }
     for &usage in new[2..].iter().filter(|&&u| u > 3 && !old[2..].contains(&u)) {
         keyboard::inject_scancodes(scancode(usage).0);
-        device.held = Some((usage, interrupts::ticks() + interrupts::TIMER_HZ / 2));
+        device.held = Some((usage, interrupts::ticks() + interrupts::TIMER_HZ * keyboard::REPEAT_DELAY_MS as u64 / 1000));
     }
     device.last = report;
 }

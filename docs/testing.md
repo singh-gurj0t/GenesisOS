@@ -217,6 +217,21 @@ against test vectors at every boot.
   Genesis's title bars. On a busy host Wine can give up waiting for its
   explorer ("The explorer process failed to start"): `wineserver -p`
   and a `wine cmd /c echo` first let it start.
+- Keys held: `@hold name ms` holds a key down (later key steps wait
+  behind it, mouse steps don't, so `@monitor sendkey right 9000` then a
+  click moves focus with the key still down). `waylandtest keys Hello`
+  also checks each key goes down, then comes up, and `repeat_info`. In
+  `sh`, under `trace keys` (each key a Wayland program hears, with its
+  time): `wev`, with `@hold a 10000` (down, then up), `@hold shift-b 800`
+  (Shift's modifiers around B), and Alt held while a click moves focus
+  to Task Manager (wev hears Alt come up, then leave; back, no keys
+  held); `foot`, with `cat > /tmp/held5` and `@hold a 25000` (it repeats
+  the key: 301 of them for the 10.7 s between its down and up, where
+  `repeat_info` makes it 306); Bounce shows "blowing →" while an arrow
+  is held, and stops when a click moves focus away; Notes types as
+  before. The guest's clock runs slow in headless runs, and unevenly
+  (slowest when idle), so check counts against `trace keys`' times, not
+  real seconds.
 - What a Linux program asks Genesis for: `trace NAME` in Genesis's shell
   sends its system calls (with how long each took) to the serial port as
   it makes them, `trace NAME 20` those taking 20 ms or more; `trace off`
@@ -240,6 +255,7 @@ as `target\name.png`.
 - mouse: `@move dx dy`, `@click`, `@doubleclick`, `@down`, `@up`,
   `@wheel n`
 - keys: `@key name`, using QEMU's key names such as `pgup` or `alt-tab`
+  (each held a tenth of a second), and `@hold name ms`, held that long
 - screenshots: `@shot name`
 - pauses: `@wait seconds`
 - QEMU monitor commands: `@monitor command` (the replies go to

@@ -13,7 +13,6 @@ use spin::Mutex;
 use super::super::apps::{Action, App, Button, Placed, Request, edge};
 use super::super::surface::{self, Surface};
 use super::super::theme::palette;
-use super::keymap;
 use crate::{interrupts, keyboard};
 
 /// xdg_toplevel's states, as bits (1 shifted by the state's number).
@@ -38,9 +37,12 @@ pub enum Happened {
     Shown,
     /// It came to the front (and gets the keyboard), or stopped being there.
     Focus(bool),
-    /// A key was pressed (and let go): its Linux key code, and the
-    /// modifiers held (the keymap's bits).
-    Key(u32, u32),
+    /// A key went down (true) or came up: its Linux key code, the
+    /// modifier keys held after (Genesis's bits: `keyboard::MOD_SHIFT`...),
+    /// and when (in milliseconds).
+    Key(u32, bool, u32, u32),
+    /// The modifier keys held changed, by a key the window wasn't told of.
+    Modifiers(u32),
     /// The mouse, at a point in the window's picture.
     Motion(i32, i32),
     /// A button (Linux's number for it) went down (true) or up there.
@@ -319,21 +321,20 @@ impl App for WaylandWindow {
         self.window.tell(Happened::Focus(focused));
     }
 
-    /// A key, as the key a Linux program knows it by, pressed with the
-    /// modifiers held then (and Shift, if that's what made it).
-    fn key(&mut self, key: u8) -> Action {
-        if let Some((code, shifted)) = keyboard::linux_key(key) {
-            let held = keyboard::key_modifiers();
-            let mut modifiers = if shifted || held & keyboard::MOD_SHIFT != 0 { keymap::SHIFT } else { 0 };
-            if held & keyboard::MOD_CTRL != 0 {
-                modifiers |= keymap::CONTROL;
-            }
-            if held & keyboard::MOD_ALT != 0 {
-                modifiers |= keymap::ALT;
-            }
-            self.window.tell(Happened::Key(code, modifiers));
-        }
-        Action::Nothing
+    /// Keys going down and coming up, by the key a Linux program knows
+    /// each by. (Genesis's repeating isn't passed on: the program repeats
+    /// keys itself, as wl_keyboard's repeat_info says.)
+    fn stroke(&mut self, stroke: keyboard::Stroke) {
+        let pressed = match stroke.change {
+            keyboard::Change::Press => true,
+            keyboard::Change::Release => false,
+            keyboard::Change::Repeat => return,
+        };
+        self.window.tell(Happened::Key(stroke.code as u32, pressed, stroke.modifiers, stroke.time));
+    }
+
+    fn modifiers(&mut self, modifiers: u32) {
+        self.window.tell(Happened::Modifiers(modifiers));
     }
 
     fn click(&mut self, x: i32, y: i32) -> Action {

@@ -131,7 +131,7 @@ Inside `kernel/src/`:
 | `interrupts.rs` | Interrupt table, crash screen, stopping crashed apps |
 | `acpi.rs` | Reads the firmware's ACPI tables to find CPU cores and interrupt controllers, how to turn the PC off, and where its events are (the AML in them runs in `laptop.rs`) |
 | `apic.rs` | The APIC interrupt controllers and their timer |
-| `keyboard.rs` | PS/2 keyboard driver, and the controller it shares with the mouse |
+| `keyboard.rs` | PS/2 keyboard driver, and the controller it shares with the mouse; which keys are down, and each key going down, repeating and coming up |
 | `mouse.rs` | PS/2 mouse driver |
 | `i2c.rs` | I2C through the DesignWare controllers in Intel chipsets (waking them, and giving them a register address if the firmware left them without) |
 | `touchpad.rs` | Touchpads on I2C (HID over I2C): finding one (three tries, a stuck bus started again at standard speed), switching it to report fingers, and reading it |
@@ -612,6 +612,24 @@ Linux program:
   round, the window takes the size its program draws once the program
   has acknowledged the last size it was given (Wine's restore button
   puts its window back to a size of Wine's).
+- **Keys held** (since part 86; `keyboard.rs`, `gui/desktop.rs`,
+  `gui/client.rs`, `gui/wayland/`). The keyboard driver notes which keys
+  are down (by Linux key code), so each scancode is a `Stroke`: a key
+  going down, coming up, or pressed again while down (the keyboard's own
+  repeating, or the USB driver's), with what it types, the modifiers and
+  the time. The terminal still gets only what keys type; the desktop gets
+  every stroke, and a key coming up even while the terminal is in front.
+  It tells the window in front of each (`App::stroke`) unless the key was
+  its own (Alt+Tab's Tab, Start's typing, the Windows keys), notes which
+  window each key went down in, and sends the key coming up there; a
+  window losing the keyboard hears its keys come up, with no modifiers
+  held. A Wayland program hears keys go down and come up (not Genesis's
+  repeats: `repeat_info` says 30 a second after 500 ms, and the keymap
+  marks every key but the modifiers as repeating), and the modifiers
+  whenever they change (Caps Lock as locked); entering a surface says
+  no keys are held. A Genesis program that asks (`track_keys`) gets
+  `KeyUp` events and `Key` events (code 0) for keys that type nothing;
+  every `Key` says which key it is (`scancode`) and whether it repeats.
 - **Files to change, and files replaced while open** (since part 81;
   `fs.rs`, `files.rs`). A Linux program's file opened to read and write
   (O_RDWR), or to write into as it is, is a `FileEditor`: read whole

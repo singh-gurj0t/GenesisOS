@@ -56,15 +56,45 @@ pub mod keys {
     pub const ENTER: u8 = b'\n';
 }
 
+/// Some keys' `Key::scancode`s (Linux's key codes): which key it is,
+/// whatever it types.
+pub mod scancodes {
+    pub const ESCAPE: u16 = 1;
+    pub const TAB: u16 = 15;
+    pub const W: u16 = 17;
+    pub const ENTER: u16 = 28;
+    pub const LEFT_CTRL: u16 = 29;
+    pub const A: u16 = 30;
+    pub const S: u16 = 31;
+    pub const D: u16 = 32;
+    pub const LEFT_SHIFT: u16 = 42;
+    pub const RIGHT_SHIFT: u16 = 54;
+    pub const LEFT_ALT: u16 = 56;
+    pub const SPACE: u16 = 57;
+    pub const RIGHT_CTRL: u16 = 97;
+    pub const RIGHT_ALT: u16 = 100;
+    pub const UP: u16 = 103;
+    pub const LEFT: u16 = 105;
+    pub const RIGHT: u16 = 106;
+    pub const DOWN: u16 = 108;
+}
+
 /// A key press, with the modifier keys held at the time.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Key {
     /// The character typed, or one of `keys`. With Ctrl held, letters
     /// arrive as control codes (Ctrl+A is 1); `ctrl_letter` undoes that.
+    /// 0 for a key that types nothing (Shift, F5), which only a window
+    /// that follows keys hears of (`Window::track_keys`).
     pub code: u8,
     pub shift: bool,
     pub ctrl: bool,
     pub alt: bool,
+    /// Which key it is, whatever it types: Linux's number for it (see
+    /// `scancodes`), the same going down and coming up.
+    pub scancode: u16,
+    /// The key is held, and this is Genesis repeating it.
+    pub repeat: bool,
 }
 
 impl Key {
@@ -117,8 +147,12 @@ pub enum Event {
     MouseMove { x: i32, y: i32 },
     /// The button came back up after a `MouseDown`.
     MouseUp { x: i32, y: i32 },
-    /// A key was pressed while the window was in front.
+    /// A key was pressed while the window was in front (or, held, it
+    /// repeats).
     Key(Key),
+    /// A key came up: only for a window that follows keys
+    /// (`Window::track_keys`). `code` is what it typed going down.
+    KeyUp(Key),
     /// The mouse wheel turned: positive rows scroll down.
     Scroll(i32),
     /// The user clicked the close button. Unless the program asked to
@@ -159,7 +193,17 @@ impl RawEvent {
             }
             2 => Event::MouseUp { x, y },
             3 => Event::MouseMove { x, y },
-            4 => Event::Key(Key { code: self.key as u8, shift: x & 1 != 0, ctrl: x & 2 != 0, alt: x & 4 != 0 }),
+            4 | 11 => {
+                let key = Key {
+                    code: self.key as u8,
+                    shift: x & 1 != 0,
+                    ctrl: x & 2 != 0,
+                    alt: x & 4 != 0,
+                    scancode: y as u16,
+                    repeat: y & 1 << 16 != 0,
+                };
+                if self.kind == 4 { Event::Key(key) } else { Event::KeyUp(key) }
+            }
             5 => Event::Scroll(y),
             6 => Event::Close,
             7 => Event::SettingsChanged,
@@ -244,6 +288,14 @@ impl Window {
     /// desktop): each comes as `Event::Drop`, and `dropped` says which.
     pub fn take_files(&self) {
         unsafe { syscall(call::WINDOW_TAKE_FILES, self.handle, 0, 0, 0) };
+    }
+
+    /// Follows keys held, as games do: then `Event::KeyUp` says when a key
+    /// comes up, and keys that type nothing (Shift, Ctrl, F5) come as
+    /// `Event::Key` with `code` 0 too. A key held when the window loses the
+    /// keyboard comes up then, for it.
+    pub fn track_keys(&self) {
+        unsafe { syscall(call::WINDOW_TRACK_KEYS, self.handle, 0, 0, 0) };
     }
 
     /// The path of the file dropped on the window, after `Event::Drop`

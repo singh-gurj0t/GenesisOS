@@ -2,7 +2,9 @@
 //! XKB keymap, whole (nothing in it refers to files a program may not
 //! have), for the US layout. A program's library (libxkbcommon) reads it
 //! to turn the keys it's sent (Linux's key codes, plus 8 here) into
-//! characters, with Shift, Caps Lock, Ctrl, Alt and the Windows key.
+//! characters, with Shift, Caps Lock, Ctrl, Alt and the Windows key. Keys
+//! held repeat (the program does that, as wl_keyboard's repeat_info says),
+//! but the modifier keys don't.
 
 pub const KEYMAP: &str = r#"xkb_keymap {
 xkb_keycodes "genesis" {
@@ -23,7 +25,7 @@ xkb_keycodes "genesis" {
 	<RTSH> = 62; <KPMU> = 63; <LALT> = 64; <SPCE> = 65; <CAPS> = 66;
 	<FK01> = 67; <FK02> = 68; <FK03> = 69; <FK04> = 70; <FK05> = 71; <FK06> = 72;
 	<FK07> = 73; <FK08> = 74; <FK09> = 75; <FK10> = 76; <FK11> = 95; <FK12> = 96;
-	<RCTL> = 105; <RALT> = 108;
+	<KPEN> = 104; <RCTL> = 105; <RALT> = 108;
 	<HOME> = 110; <UP> = 111; <PGUP> = 112; <LEFT> = 113; <RGHT> = 114;
 	<END> = 115; <DOWN> = 116; <PGDN> = 117; <INS> = 118; <DELE> = 119;
 	<LWIN> = 133; <RWIN> = 134; <MENU> = 135;
@@ -91,6 +93,7 @@ xkb_compat "genesis" {
 
 xkb_symbols "genesis" {
 	name[Group1] = "English (US)";
+	key.repeat = True;
 	key <ESC> { [ Escape ] };
 	key <AE01> { [ 1, exclam ] };
 	key <AE02> { [ 2, at ] };
@@ -119,7 +122,7 @@ xkb_symbols "genesis" {
 	key <AD11> { [ bracketleft, braceleft ] };
 	key <AD12> { [ bracketright, braceright ] };
 	key <RTRN> { [ Return ] };
-	key <LCTL> { [ Control_L ] };
+	key <LCTL> { repeat = No, [ Control_L ] };
 	key <AC01> { [ a, A ] };
 	key <AC02> { [ s, S ] };
 	key <AC03> { [ d, D ] };
@@ -132,7 +135,7 @@ xkb_symbols "genesis" {
 	key <AC10> { [ semicolon, colon ] };
 	key <AC11> { [ apostrophe, quotedbl ] };
 	key <TLDE> { [ grave, asciitilde ] };
-	key <LFSH> { [ Shift_L ] };
+	key <LFSH> { repeat = No, [ Shift_L ] };
 	key <BKSL> { [ backslash, bar ] };
 	key <AB01> { [ z, Z ] };
 	key <AB02> { [ x, X ] };
@@ -144,11 +147,11 @@ xkb_symbols "genesis" {
 	key <AB08> { [ comma, less ] };
 	key <AB09> { [ period, greater ] };
 	key <AB10> { [ slash, question ] };
-	key <RTSH> { [ Shift_R ] };
+	key <RTSH> { repeat = No, [ Shift_R ] };
 	key <KPMU> { [ KP_Multiply ] };
-	key <LALT> { [ Alt_L ] };
+	key <LALT> { repeat = No, [ Alt_L ] };
 	key <SPCE> { [ space ] };
-	key <CAPS> { [ Caps_Lock ] };
+	key <CAPS> { repeat = No, [ Caps_Lock ] };
 	key <FK01> { [ F1 ] };
 	key <FK02> { [ F2 ] };
 	key <FK03> { [ F3 ] };
@@ -161,8 +164,9 @@ xkb_symbols "genesis" {
 	key <FK10> { [ F10 ] };
 	key <FK11> { [ F11 ] };
 	key <FK12> { [ F12 ] };
-	key <RCTL> { [ Control_R ] };
-	key <RALT> { [ Alt_R ] };
+	key <KPEN> { [ KP_Enter ] };
+	key <RCTL> { repeat = No, [ Control_R ] };
+	key <RALT> { repeat = No, [ Alt_R ] };
 	key <HOME> { [ Home ] };
 	key <UP> { [ Up ] };
 	key <PGUP> { [ Prior ] };
@@ -173,8 +177,8 @@ xkb_symbols "genesis" {
 	key <PGDN> { [ Next ] };
 	key <INS> { [ Insert ] };
 	key <DELE> { [ Delete ] };
-	key <LWIN> { [ Super_L ] };
-	key <RWIN> { [ Super_R ] };
+	key <LWIN> { repeat = No, [ Super_L ] };
+	key <RWIN> { repeat = No, [ Super_R ] };
 	key <MENU> { [ Menu ] };
 	modifier_map Shift { <LFSH>, <RTSH> };
 	modifier_map Lock { <CAPS> };
@@ -188,5 +192,6 @@ xkb_symbols "genesis" {
 /// The modifiers' bits, as the keymap has them (Shift, Lock, Control,
 /// Mod1 for Alt).
 pub const SHIFT: u32 = 1;
+pub const LOCK: u32 = 2;
 pub const CONTROL: u32 = 4;
 pub const ALT: u32 = 8;

@@ -554,6 +554,9 @@ pub struct Desktop {
     /// over (their ids).
     told_focus: Option<usize>,
     pointer_in: Option<usize>,
+    /// Keys down that a window was told of: the key (its Linux code), the
+    /// window's id, and what the key typed, for when it comes up.
+    held: Vec<(u16, usize, Option<u8>)>,
     /// Windows that have gone, while they shrink away.
     ghosts: Vec<Ghost>,
     next_id: usize,
@@ -677,6 +680,7 @@ impl Desktop {
             height,
             windows: Vec::new(),
             told_focus: None,
+            held: Vec::new(),
             pointer_in: None,
             ghosts: Vec::new(),
             next_id: 0,
@@ -1269,13 +1273,58 @@ impl Desktop {
         self.notify(Notice::new(island::Badge::App(Icon::Logo), text, String::new()), 2600);
     }
 
+    /// Tells window `index` (in front) of key `stroke`, noting it, so the
+    /// key coming up goes there too.
+    fn stroke_to(&mut self, index: usize, stroke: keyboard::Stroke) {
+        let id = self.windows[index].id;
+        match stroke.change {
+            keyboard::Change::Press => {
+                self.held.retain(|&(code, ..)| code != stroke.code);
+                self.held.push((stroke.code, id, stroke.key));
+            }
+            // (Not for a key that went down elsewhere.)
+            keyboard::Change::Repeat if !self.held.iter().any(|&(code, window, _)| code == stroke.code && window == id) => return,
+            keyboard::Change::Repeat => {}
+            keyboard::Change::Release => return,
+        }
+        self.windows[index].app.stroke(stroke);
+    }
+
+    /// Key `stroke` came up: the window told it went down hears (or, if
+    /// none was, the window in front hears the modifier keys changed).
+    fn key_released(&mut self, stroke: keyboard::Stroke) {
+        let Some(at) = self.held.iter().position(|&(code, ..)| code == stroke.code) else {
+            if let Some(index) = self.focused() {
+                self.windows[index].app.modifiers(stroke.modifiers);
+            }
+            return;
+        };
+        let (_, id, key) = self.held.remove(at);
+        if let Some(index) = self.windows.iter().position(|w| w.id == id) {
+            self.windows[index].app.stroke(keyboard::Stroke { key, ..stroke });
+        }
+    }
+
+    /// Window `index` is losing the keyboard: the keys it was told went
+    /// down come up, for it (with no modifier keys held, as it sees it).
+    fn release_held(&mut self, index: usize) {
+        let id = self.windows[index].id;
+        let time = (interrupts::ticks() * 1000 / interrupts::TIMER_HZ) as u32;
+        let modifiers = if keyboard::caps_lock() { keyboard::MOD_CAPS } else { 0 };
+        while let Some(at) = self.held.iter().position(|&(_, window, _)| window == id) {
+            let (code, _, key) = self.held.remove(at);
+            let stroke = keyboard::Stroke { code, change: keyboard::Change::Release, key, modifiers, time };
+            self.windows[index].app.stroke(stroke);
+        }
+    }
+
     fn handle_keys(&mut self) {
         while let Some(input) = keyboard::next_desktop_input() {
             // (A key that opened Start, say, changes where the next ones go.)
             self.route_keyboard();
             self.input_seen();
-            let key = match input {
-                keyboard::Input::Key(key) => key,
+            let stroke = match input {
+                keyboard::Input::Key(stroke) => stroke,
                 keyboard::Input::Text(c) => {
                     // (Start's search and the menus take English letters only.)
                     let ours = self.lock.is_some() || self.start.open || self.popup_open() || self.overview_open();
@@ -1287,6 +1336,22 @@ impl Desktop {
                     }
                     continue;
                 }
+            };
+            if stroke.change == keyboard::Change::Release && stroke.code != 0 {
+                self.key_released(stroke);
+            }
+            let Some(key) = stroke.key else {
+                // A key that types nothing (Shift, F5): only for programs
+                // that follow keys, if the window in front has the keyboard.
+                let ours = self.lock.is_some() || self.start.open || self.popup_open() || self.overview_open() || self.carried.is_some();
+                if stroke.change == keyboard::Change::Press
+                    && stroke.code != 0
+                    && !ours
+                    && let Some(index) = self.focused()
+                {
+                    self.stroke_to(index, stroke);
+                }
+                continue;
             };
             // The volume, brightness and power keys work whatever's in front,
             // even locked.
@@ -1398,6 +1463,9 @@ impl Desktop {
                 continue;
             }
             if let Some(index) = self.focused() {
+                if stroke.code != 0 {
+                    self.stroke_to(index, stroke);
+                }
                 let action = self.windows[index].app.key(key);
                 self.apply(index, action);
             }
@@ -1619,6 +1687,7 @@ impl Desktop {
             return;
         }
         if let Some(index) = self.told_focus.and_then(|id| self.windows.iter().position(|w| w.id == id)) {
+            self.release_held(index);
             self.windows[index].app.focus_changed(false);
         }
         if let Some(index) = self.focused() {

@@ -316,8 +316,8 @@ try {
         try {
         foreach ($command in $Type) {
             # Special steps: @move dx dy, @wheel n, @click, @rightclick, @down, @up,
-            # @key name (as QEMU names keys, e.g. pgup, alt-tab), @shot name,
-            # @wait seconds
+            # @key name (as QEMU names keys, e.g. pgup, alt-tab), @hold name ms
+            # (the key held down that long), @shot name, @wait seconds
             if ($command.StartsWith('@')) {
                 switch -Regex ($command) {
                     '^@move (-?\d+) (-?\d+)$' {
@@ -336,6 +336,7 @@ try {
                     }
                     '^@wheel (.+)$' { $writer.WriteLine("mouse_move 0 0 $($Matches[1])") }
                     '^@key (.+)$' { $writer.WriteLine("sendkey $($Matches[1])") }
+                    '^@hold (\S+) (\d+)$' { $writer.WriteLine("sendkey $($Matches[1]) $($Matches[2])"); Start-Sleep -Milliseconds ([int]$Matches[2]) }
                     '^@click$' { $writer.WriteLine('mouse_button 1'); Start-Sleep -Milliseconds 200; $writer.WriteLine('mouse_button 0') }
                     '^@rightclick$' { $writer.WriteLine('mouse_button 2'); Start-Sleep -Milliseconds 200; $writer.WriteLine('mouse_button 0') }
                     '^@doubleclick$' {

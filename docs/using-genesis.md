@@ -472,7 +472,8 @@ pick a brush.
 ### Bounce
 
 Balls bouncing about 50 times a second. Click or press **Space** to add a
-ball, and **C** to start over.
+ball, and **C** to start over. Hold an arrow key to blow the balls that
+way.
 
 ## Files
 
