@@ -627,6 +627,16 @@ them, take each key as it's pressed, and draw anywhere on the screen.
 Ctrl+C interrupts the program that has the terminal (at the shell's
 prompt, it clears the line). `exit` goes back to Genesis's shell.
 
+**The network.** Linux programs reach the network as Genesis's own apps
+do: `apk update`, then `apk add nano`, installs Alpine's packages (from
+its servers, checked with their keys), `wget` downloads, `nslookup` looks
+up a name, `df -h` tells the drives' free space. They ask for names themselves, of the name server the network
+gave Genesis (which Genesis writes in `/etc/resolv.conf` for them).
+Programs on this computer can talk to each other over 127.0.0.1; one that
+waits for connections (a server) is reached only from this computer,
+unless you open its port to others: `firewall open 8080`, until Genesis
+restarts or `firewall close 8080`.
+
 `frames` and `gfxbench` measure the desktop's drawing: see
 [Smooth drawing](architecture.md#smooth-drawing). `diskbench /data 32` times
 writing and reading a drive: see [Testing](testing.md#measuring-the-drives-speed).

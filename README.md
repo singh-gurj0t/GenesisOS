@@ -52,7 +52,8 @@ underneath. We wrote all of it ourselves:
   Debian's with glibc), its files unpacked in `/data/linux`. They start
   other programs and pipe between them, so a Linux shell works in
   Genesis's terminal, with its line editing, Ctrl+C and full-screen
-  programs (`vi`, `less`, `top`). Their system calls are answered by
+  programs (`vi`, `less`, `top`), and they reach the network, so `apk add`
+  installs Alpine's packages. Their system calls are answered by
   Genesis's own kernel (no Linux code in it).
   ([Linux programs](docs/using-genesis.md#linux-programs))
 - **Real hardware**: it has run on one real PC so far, an HP Victus 15,

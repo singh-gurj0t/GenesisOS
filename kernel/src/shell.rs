@@ -62,7 +62,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("report", "Save the hardware report to the GENESIS drive"),
     ("net", "Show the network connection"),
     ("ping", "Check a computer answers, e.g. 'ping 10.0.2.2'"),
-    ("firewall", "Show which ports are open and what's been blocked; 'firewall pings on' answers pings"),
+    ("firewall", "Show which ports are open and what's been blocked; 'firewall pings on' answers pings; 'firewall open 8080' lets other computers reach a Linux server"),
     ("dns", "Look up a name's address, e.g. 'dns example.com'"),
     ("fetch", "Download a page, or save a file: 'fetch https://example.com/cat.jpg cat.jpg'"),
     ("ps", "List running threads"),
@@ -891,11 +891,33 @@ fn network() {
 /// The firewall: what's open, what it has turned away, and whether pings
 /// from other computers are answered.
 fn firewall(arguments: &str) {
+    // A port opened or closed for a Linux program's server.
+    let words: Vec<&str> = arguments.split_whitespace().collect();
+    if let [verb @ ("open" | "close"), port] = words.as_slice() {
+        let Ok(port) = port.parse::<u16>() else {
+            return error(format_args!("Say which port, e.g. 'firewall open 8080'."));
+        };
+        let open = *verb == "open";
+        let done = crate::net::with(|net| {
+            net.firewall.open.retain(|&p| p != port);
+            if open {
+                net.firewall.open.push(port);
+            }
+        });
+        if done.is_none() {
+            return error(format_args!("There's no network card."));
+        }
+        return if open {
+            println!("Port {port} is open: other computers can reach a Linux program waiting there (until 'firewall close {port}' or a restart).");
+        } else {
+            println!("Port {port} is closed to other computers again (programs on this computer still reach it).");
+        };
+    }
     let answer = match arguments.trim() {
         "" => None,
         "pings on" => Some(true),
         "pings off" => Some(false),
-        _ => return error(format_args!("Try 'firewall', 'firewall pings on' or 'firewall pings off'.")),
+        _ => return error(format_args!("Try 'firewall', 'firewall pings on' or 'off', or 'firewall open 8080' or 'close 8080'.")),
     };
     if let Some(answer) = answer {
         crate::net::with(|net| net.firewall.answer_pings = answer);
@@ -908,6 +930,8 @@ fn firewall(arguments: &str) {
     println!("Firewall: on. Genesis runs no servers, so nothing on the network can start a");
     println!("connection to it. Only replies to what Genesis asked for get in; anything else");
     println!("is dropped without an answer, so to a port scan this computer isn't there.");
+    println!("A Linux program waiting for connections is reached from this computer only,");
+    println!("unless you open its port ('firewall open 8080').");
     println!();
     if ports.is_empty() {
         println!("  Open ports   none");

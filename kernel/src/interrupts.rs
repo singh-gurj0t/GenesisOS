@@ -202,6 +202,9 @@ extern "sysv64" fn dispatch(frame: &mut InterruptFrame) {
             }
             let now = TICKS.load(Ordering::Relaxed);
             apic::end_of_interrupt();
+            if smp::current().index == 0 {
+                crate::linux::ring_alarms(now);
+            }
             scheduler::tick(now);
             scheduler::on_interrupt_exit();
             stop_if_ended(frame);

@@ -182,26 +182,27 @@ impl Pipe {
 
     /// Readable now: something's there, or it has ended. And whether the
     /// writing end is gone.
-    fn readable(&self) -> (bool, bool) {
+    pub(super) fn readable(&self) -> (bool, bool) {
         let inner = self.inner.lock();
         (!inner.data.is_empty() || !inner.writing, !inner.writing)
     }
 
     /// Writable now: there's room, or nobody reads (a write fails at once).
     /// And whether the reading end is gone.
-    fn writable(&self) -> (bool, bool) {
+    pub(super) fn writable(&self) -> (bool, bool) {
         let inner = self.inner.lock();
         (inner.data.len() < SIZE || !inner.reading, !inner.reading)
     }
 }
 
 /// What an open file is ready for now: reading, writing, and whether its
-/// other end has gone (a pipe's).
+/// other end has gone (a pipe's, a socket's).
 fn readiness(file: &Shared) -> (bool, bool, bool) {
     let pipe = match &*file.lock() {
         OpenFile::PipeIn(reader) => Some((reader.0.clone(), true)),
         OpenFile::PipeOut(writer) => Some((writer.0.clone(), false)),
         OpenFile::Keyboard | OpenFile::Screen => None,
+        OpenFile::Socket(socket) => return super::sockets::readiness(socket),
         _ => return (true, true, false),
     };
     match pipe {
@@ -226,6 +227,10 @@ fn watch(file: &Shared) -> bool {
         OpenFile::Keyboard | OpenFile::Screen => {
             terminal::watch();
             return true;
+        }
+        OpenFile::Socket(socket) => {
+            super::sockets::watch(socket);
+            None
         }
         _ => None,
     };

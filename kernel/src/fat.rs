@@ -131,6 +131,9 @@ struct State {
     dirty: bool,
     /// Where to start looking for a free cluster.
     next_free: u32,
+    /// How many clusters are free: counted the first time it's asked
+    /// (`free_space`), kept up to date after.
+    free: Option<u32>,
 }
 
 fn u16_at(bytes: &[u8], offset: usize) -> u16 {
@@ -225,7 +228,7 @@ impl Volume {
             root_cluster: if kind == Kind::Fat32 { u32_at(&boot, 44) } else { 0 },
             data_start,
             clusters: clusters as u32,
-            state: Mutex::new(State { cached_sector: None, cache: [0; SECTOR_SIZE], dirty: false, next_free: FIRST_CLUSTER }),
+            state: Mutex::new(State { cached_sector: None, cache: [0; SECTOR_SIZE], dirty: false, next_free: FIRST_CLUSTER, free: None }),
             label: String::new(),
         };
         volume.label = volume.read_label(&boot);
@@ -390,6 +393,9 @@ impl Volume {
             }
             if self.next_cluster(state, candidate)? == FREE {
                 self.set_next_cluster(state, candidate, self.end_of_chain())?;
+                if let Some(free) = &mut state.free {
+                    *free = free.saturating_sub(1);
+                }
                 if let Some(&previous) = chain.last() {
                     self.set_next_cluster(state, previous, candidate)?;
                 }
@@ -406,11 +412,44 @@ impl Volume {
     fn free_clusters(&self, state: &mut State, clusters: &[u32]) -> Result<()> {
         for &cluster in clusters {
             self.set_next_cluster(state, cluster, FREE)?;
+            if let Some(free) = &mut state.free {
+                *free += 1;
+            }
         }
         if let Some(&first) = clusters.iter().min() {
             state.next_free = state.next_free.min(first);
         }
         self.flush_fat(state)
+    }
+
+    /// The volume's size and free space: bytes a cluster, clusters in all,
+    /// and free ones. The first time, the FAT is read through to count
+    /// them (64 KiB at a time); after, the count is kept as clusters are
+    /// taken and given back.
+    pub fn free_space(&self) -> Result<(u64, u64, u64)> {
+        let mut state = self.state.lock();
+        if state.free.is_none() {
+            self.flush_fat(&mut state)?;
+            let entry = if self.kind == Kind::Fat16 { 2 } else { 4 };
+            let end = (self.clusters as u64 + FIRST_CLUSTER as u64) * entry;
+            let mut chunk = alloc::vec![0u8; 64 * 1024];
+            let (mut free, mut at) = (0u32, 0u64);
+            while at < end {
+                let bytes = (end - at).min(chunk.len() as u64).next_multiple_of(SECTOR_SIZE as u64) as usize;
+                self.device.read(self.fat_start + at / SECTOR_SIZE as u64, &mut chunk[..bytes])?;
+                for (i, value) in chunk[..bytes].chunks_exact(entry as usize).enumerate() {
+                    let cluster = at / entry + i as u64;
+                    if cluster < FIRST_CLUSTER as u64 || cluster >= end / entry {
+                        continue;
+                    }
+                    let next = if entry == 2 { u16_at(value, 0) as u32 } else { u32_at(value, 0) & 0x0FFF_FFFF };
+                    free += (next == FREE) as u32;
+                }
+                at += bytes as u64;
+            }
+            state.free = Some(free);
+        }
+        Ok((self.cluster_bytes() as u64, self.clusters as u64, state.free.unwrap_or(0) as u64))
     }
 
     // Reading and writing clusters.

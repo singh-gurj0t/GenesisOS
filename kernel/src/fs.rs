@@ -159,6 +159,14 @@ fn resolve_for_change(path: &str) -> Result<(Arc<Mount>, String)> {
     Ok((mount, inner))
 }
 
+/// The size and free space of the drive `path` is on: bytes a block (a
+/// cluster), blocks in all, and free ones; and whether it's read-only.
+pub fn free_space(path: &str) -> Result<(u64, u64, u64, bool)> {
+    let (mount, _) = resolve(path)?;
+    let (block, total, free) = mount.volume.free_space()?;
+    Ok((block, total, free, mount.read_only))
+}
+
 /// Whether `name` is a drive's, as the top folder of a path ("data").
 pub fn is_drive(name: &str) -> bool {
     MOUNTS.lock().iter().any(|m| m.name.eq_ignore_ascii_case(name))

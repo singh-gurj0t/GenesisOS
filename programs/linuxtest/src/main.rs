@@ -10,8 +10,10 @@
 //! random numbers, the terminal (ioctl), futexes, and processes: fork
 //! (its copy's memory its own), wait4, pipes between them, execve, signals
 //! (handlers, blocking, ending a process, SIGCHLD, a wait cut short),
-//! process groups, vfork and poll. It ends with `linuxtest: PASS` or
-//! `linuxtest: FAIL`.
+//! process groups, vfork and poll; and sockets: TCP between two processes
+//! over the loopback, a refused connection, UDP both ways, a socket pair,
+//! a connection made without waiting, and /etc/resolv.conf. It ends with
+//! `linuxtest: PASS` or `linuxtest: FAIL`.
 //!
 //! `linuxtest [words...]` prints its arguments too; `linuxtest child N`
 //! (what its exec check runs) just ends with code N.
@@ -54,6 +56,19 @@ const SETPGID: u64 = 109;
 const GETPPID: u64 = 110;
 const GETPGRP: u64 = 111;
 const RT_SIGPENDING: u64 = 127;
+const SETITIMER: u64 = 38;
+const FLOCK: u64 = 73;
+const STATFS: u64 = 137;
+const SOCKET: u64 = 41;
+const CONNECT: u64 = 42;
+const ACCEPT: u64 = 43;
+const SENDTO: u64 = 44;
+const RECVFROM: u64 = 45;
+const BIND: u64 = 49;
+const LISTEN: u64 = 50;
+const GETSOCKNAME: u64 = 51;
+const SOCKETPAIR: u64 = 53;
+const GETSOCKOPT: u64 = 55;
 const PREAD64: u64 = 17;
 const SCHED_YIELD: u64 = 24;
 const MREMAP: u64 = 25;
@@ -80,6 +95,8 @@ const GETRANDOM: u64 = 318;
 const ENOENT: i64 = 2;
 const EINTR: i64 = 4;
 const ECHILD: i64 = 10;
+const ECONNREFUSED: i64 = 111;
+const EINPROGRESS: i64 = 115;
 const EAGAIN: i64 = 11;
 const ENOMEM: i64 = 12;
 const EEXIST: i64 = 17;
@@ -199,6 +216,7 @@ extern "C" fn start(stack: *const u64) -> ! {
     the_rest();
     processes();
     signals();
+    sockets();
 
     let failed = unsafe { FAILED };
     say!("linuxtest: {}", if failed { "FAIL" } else { "PASS" });
@@ -476,6 +494,16 @@ fn the_rest() {
     let mut bytes = [0u8; 32];
     check(sys(GETRANDOM, &[bytes.as_mut_ptr() as u64, 32, 0]) == 32 && bytes != [0; 32], format_args!("getrandom"));
 
+    // The data drive's size and free space, and a lock on a file.
+    let mut drive = [0u64; 15];
+    let stated = sys(STATFS, &[c"/data".as_ptr() as u64, drive.as_mut_ptr() as u64]);
+    let (block, total, free) = (drive[1], drive[2], drive[3]);
+    let fd = sys(OPEN, &[c"/data".as_ptr() as u64, 0o200000]);
+    let locked = sys(FLOCK, &[fd as u64, 2]);
+    sys(CLOSE, &[fd as u64]);
+    let mib = |blocks: u64| (blocks * block) >> 20;
+    check(stated == 0 && drive[0] == 0x4D44 && block > 0 && total > 0 && free <= total && locked == 0, format_args!("statfs /data: FAT, {} MiB free of {} MiB; flock", mib(free), mib(total)));
+
     let mut termios = [0u8; 36];
     let mut size = [0u16; 4];
     let tty = sys(IOCTL, &[1, 0x5401, termios.as_mut_ptr() as u64]);
@@ -495,6 +523,7 @@ const SIGUSR1: u64 = 10;
 const SIGUSR2: u64 = 12;
 const SIGTERM: u64 = 15;
 const SIGCHLD: u64 = 17;
+const SIGALRM: u64 = 14;
 const WNOHANG: u64 = 1;
 
 /// Forks: the copy runs `child` and ends with the code it gives.
@@ -664,6 +693,140 @@ fn signals() {
     sys(CLOSE, &[ends[0] as u64]);
     wait(pid);
     check(read == -EINTR && caught(SIGUSR1), format_args!("a signal cuts a wait short: read of a pipe says EINTR ({read})"));
+
+    // A timer: SIGALRM in 50 ms ends a pause.
+    catch(SIGALRM);
+    let timer = [0u64, 0, 0, 50_000];
+    let set = sys(SETITIMER, &[0, timer.as_ptr() as u64, 0]);
+    let paused = sys(PAUSE, &[]);
+    check(set == 0 && paused == -EINTR && caught(SIGALRM), format_args!("setitimer: SIGALRM ends a pause ({paused})"));
+}
+
+const AF_UNIX: u64 = 1;
+const AF_INET: u64 = 2;
+const SOCK_STREAM: u64 = 1;
+const SOCK_DGRAM: u64 = 2;
+const SOCK_NONBLOCK: u64 = 0o4000;
+
+/// An IPv4 address and port as Linux takes them (`sockaddr_in`).
+fn address(ip: [u8; 4], port: u16) -> [u8; 16] {
+    let mut record = [0u8; 16];
+    record[0..2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
+    record[2..4].copy_from_slice(&port.to_be_bytes());
+    record[4..8].copy_from_slice(&ip);
+    record
+}
+
+/// The port a socket is bound to (`getsockname`).
+fn port_of(fd: i64) -> u16 {
+    let mut record = [0u8; 16];
+    let mut len = 16u32;
+    sys(GETSOCKNAME, &[fd as u64, record.as_mut_ptr() as u64, &raw mut len as u64]);
+    u16::from_be_bytes([record[2], record[3]])
+}
+
+const LOOPBACK: [u8; 4] = [127, 0, 0, 1];
+
+fn sockets() {
+    // A server, and a child that connects to it over the loopback.
+    let server = sys(SOCKET, &[AF_INET, SOCK_STREAM, 0]);
+    let here = address(LOOPBACK, 0);
+    let bound = sys(BIND, &[server as u64, here.as_ptr() as u64, 16]);
+    let listening = sys(LISTEN, &[server as u64, 4]);
+    let port = port_of(server);
+    let pid = fork_with(|| {
+        let client = sys(SOCKET, &[AF_INET, SOCK_STREAM, 0]);
+        let there = address(LOOPBACK, port);
+        if sys(CONNECT, &[client as u64, there.as_ptr() as u64, 16]) != 0 {
+            return 1;
+        }
+        let message = b"hello over TCP";
+        sys(WRITE, &[client as u64, message.as_ptr() as u64, message.len() as u64]);
+        let mut answer = [0u8; 16];
+        let got = sys(READ, &[client as u64, answer.as_mut_ptr() as u64, 16]);
+        let end = sys(READ, &[client as u64, answer.as_mut_ptr() as u64, 16]);
+        (got == 3 && &answer[..3] == b"ack" && end == 0) as u64 * 9
+    });
+    let mut from = [0u8; 16];
+    let mut from_len = 16u32;
+    let accepted = sys(ACCEPT, &[server as u64, from.as_mut_ptr() as u64, &raw mut from_len as u64]);
+    let mut buffer = [0u8; 32];
+    let mut got = 0;
+    while got < 14 {
+        let read = sys(READ, &[accepted as u64, buffer[got..].as_mut_ptr() as u64, (32 - got) as u64]);
+        if read <= 0 {
+            break;
+        }
+        got += read as usize;
+    }
+    sys(WRITE, &[accepted as u64, b"ack".as_ptr() as u64, 3]);
+    sys(CLOSE, &[accepted as u64]);
+    let (_, status) = wait(pid);
+    let ok = server >= 0 && bound == 0 && listening == 0 && port != 0 && accepted >= 0 && &buffer[..got] == b"hello over TCP" && from[4..8] == LOOPBACK && status == 9 << 8;
+    check(ok, format_args!("TCP over the loopback: a server on port {port} takes a child's connection, both ways, then the end"));
+
+    // Nothing waits on port 1: refused at once.
+    let client = sys(SOCKET, &[AF_INET, SOCK_STREAM, 0]);
+    let nowhere = address(LOOPBACK, 1);
+    let refused = sys(CONNECT, &[client as u64, nowhere.as_ptr() as u64, 16]);
+    sys(CLOSE, &[client as u64]);
+    check(refused == -ECONNREFUSED, format_args!("connect to a port nothing waits on: ECONNREFUSED ({refused})"));
+
+    // A connection made without waiting: EINPROGRESS, then poll says it's
+    // writable, and SO_ERROR says it worked.
+    let client = sys(SOCKET, &[AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0]);
+    let there = address(LOOPBACK, port);
+    let started = sys(CONNECT, &[client as u64, there.as_ptr() as u64, 16]);
+    let mut asked = [client as u32 as u64 | 4 << 32];
+    let ready = sys(POLL, &[asked.as_mut_ptr() as u64, 1, 2000]);
+    let mut error = 1u32;
+    let mut error_len = 4u32;
+    sys(GETSOCKOPT, &[client as u64, 1, 4, &raw mut error as u64, &raw mut error_len as u64]);
+    let mut listener = [server as u32 as u64 | 1 << 32];
+    let waiting = sys(POLL, &[listener.as_mut_ptr() as u64, 1, 2000]);
+    let taken = sys(ACCEPT, &[server as u64, 0, 0]);
+    sys(CLOSE, &[taken as u64]);
+    sys(CLOSE, &[client as u64]);
+    sys(CLOSE, &[server as u64]);
+    let ok = (started == -EINPROGRESS || started == 0) && ready == 1 && asked[0] >> 48 & 4 != 0 && error == 0 && waiting == 1 && taken >= 0;
+    check(ok, format_args!("connect without waiting ({started}), then poll and SO_ERROR; poll sees the server's connection"));
+
+    // UDP both ways over the loopback.
+    let one = sys(SOCKET, &[AF_INET, SOCK_DGRAM, 0]);
+    let two = sys(SOCKET, &[AF_INET, SOCK_DGRAM, 0]);
+    sys(BIND, &[one as u64, here.as_ptr() as u64, 16]);
+    let port = port_of(one);
+    let to_one = address(LOOPBACK, port);
+    let sent = sys(SENDTO, &[two as u64, b"ping".as_ptr() as u64, 4, 0, to_one.as_ptr() as u64, 16]);
+    let (mut buffer, mut sender, mut sender_len) = ([0u8; 16], [0u8; 16], 16u32);
+    let got = sys(RECVFROM, &[one as u64, buffer.as_mut_ptr() as u64, 16, 0, sender.as_mut_ptr() as u64, &raw mut sender_len as u64]);
+    let ping = got == 4 && &buffer[..4] == b"ping";
+    sys(SENDTO, &[one as u64, b"pong".as_ptr() as u64, 4, 0, sender.as_ptr() as u64, 16]);
+    let back = sys(RECVFROM, &[two as u64, buffer.as_mut_ptr() as u64, 16, 0, 0, 0]);
+    sys(CLOSE, &[one as u64]);
+    sys(CLOSE, &[two as u64]);
+    check(sent == 4 && ping && back == 4 && &buffer[..4] == b"pong", format_args!("UDP over the loopback: a datagram to port {port}, and the answer back"));
+
+    // A connected pair: each one's writes are the other's reads.
+    let mut pair = [0i32; 2];
+    let made = sys(SOCKETPAIR, &[AF_UNIX, SOCK_STREAM, 0, pair.as_mut_ptr() as u64]);
+    sys(WRITE, &[pair[0] as u64, b"there".as_ptr() as u64, 5]);
+    sys(WRITE, &[pair[1] as u64, b"back".as_ptr() as u64, 4]);
+    let (mut a, mut b) = ([0u8; 8], [0u8; 8]);
+    let got_a = sys(READ, &[pair[1] as u64, a.as_mut_ptr() as u64, 8]);
+    let got_b = sys(READ, &[pair[0] as u64, b.as_mut_ptr() as u64, 8]);
+    sys(CLOSE, &[pair[0] as u64]);
+    sys(CLOSE, &[pair[1] as u64]);
+    check(made == 0 && got_a == 5 && &a[..5] == b"there" && got_b == 4 && &b[..4] == b"back", format_args!("socketpair: both ways"));
+
+    // Where to ask for names: the network's name server.
+    let fd = sys(OPEN, &[c"/etc/resolv.conf".as_ptr() as u64, 0]);
+    let mut text = [0u8; 256];
+    let read = if fd >= 0 { sys(READ, &[fd as u64, text.as_mut_ptr() as u64, 256]) } else { fd };
+    sys(CLOSE, &[fd as u64]);
+    let text = core::str::from_utf8(&text[..read.max(0) as usize]).unwrap_or("");
+    let server = text.lines().find_map(|line| line.strip_prefix("nameserver ")).unwrap_or("none");
+    check(server != "none", format_args!("/etc/resolv.conf names the name server: {server}"));
 }
 
 #[panic_handler]

@@ -171,7 +171,7 @@ Inside `kernel/src/`:
 | `e1000.rs` | Intel e1000 network card driver |
 | `rtl8168.rs` | Realtek RTL8111/8168 network card driver (the wired network in many laptops) |
 | `report.rs` | The hardware report saved to the GENESIS drive |
-| `net/` | TCP/IP: Ethernet, ARP, IPv4, ICMP, UDP (`mod.rs`, which also switches between a cable and a phone), DHCP, DNS (answers kept for their lifetime, up to 5 minutes) and TCP with HTTP (GET and POST, and unpacking gzip); apps' streaming downloads and the connections kept open for them, up to 6 per server (`stream.rs`), which can also switch to a WebSocket and then carry bytes both ways |
+| `net/` | TCP/IP: Ethernet, ARP, IPv4, ICMP, UDP (`mod.rs`, which also switches between a cable and a phone, and sends packets for this computer itself round again: the loopback), DHCP, DNS (answers kept for their lifetime, up to 5 minutes) and TCP with HTTP (GET and POST, and unpacking gzip), and waiting for connections for Linux programs' servers (`tcp.rs`); apps' streaming downloads and the connections kept open for them, up to 6 per server (`stream.rs`), which can also switch to a WebSocket and then carry bytes both ways |
 | `gui/lock.rs` | The lock screen (checking the password on a thread of its own), and making the account the first time |
 | `files.rs` | Each app's open files: keyboard, screen and files on disk, each with a lock of its own so a slow disk doesn't hold up the app's other files |
 | `memory.rs` | Physical memory manager, kernel page tables, kernel stacks |
@@ -186,6 +186,7 @@ Inside `kernel/src/`:
 | `linux/processes.rs` | Linux processes: their numbers, parents, groups and sessions, how each ended (for `wait4`), and the signals sent to each, in a table that a signal can be sent from anywhere into (Ctrl+C from the keyboard's interrupt) |
 | `linux/signals.rs` | What a Linux program does with each signal, which it blocks, and running its handler (a frame on its stack, which `rt_sigreturn` puts back) |
 | `linux/pipes.rs` | Pipes between Linux programs, and waiting for any of several files (`poll`, `select`) |
+| `linux/sockets.rs` | Network sockets for Linux programs over Genesis's own stack: TCP (made, or waited for: a server), UDP, connected pairs; `/etc/resolv.conf` as the network says |
 | `linux/terminal.rs` | The terminal as Linux programs see it: lines or single keys, shown or not, the keys' codes, Ctrl+C as a signal, its process group |
 | `linux/procfs.rs` | `/proc`, made up as it's read: a folder for each process, how busy the processors are |
 | `shell.rs` | The `genesis>` command line |
@@ -385,9 +386,21 @@ Linux program:
   its cursor is. Rows that scroll off the top go into the terminal's
   history; when the program ends, what's on the screen does, and the
   shell's lines go on below.
+- **The network** (since part 73; `linux/sockets.rs`). A Linux program's
+  sockets are Genesis's own TCP and UDP: a connection is made without the
+  program waiting on the network's lock (it notes itself on the
+  connection, and the network's thread wakes it when something comes),
+  and the C library asks the name server itself, the one the network gave
+  Genesis, which `/etc/resolv.conf` names. A server waits for connections
+  (`listen`, `accept`): from this computer itself, through the loopback
+  (packets to 127.0.0.1 or to its own address go round without reaching
+  a card, handled at once), and from others only on a port the user
+  opened (`firewall open`). `alarm` and `setitimer` send SIGALRM from the
+  first core's timer. `statfs` tells a drive's free space: FAT's free
+  clusters, counted once (a pass over the FAT) and kept up to date after.
 
 Tried in QEMU: `programs/linuxtest` (a Linux program of Genesis's own, made
-with no library and Linux's calls only) passes 53 checks, and BusyBox
+with no library and Linux's calls only) passes 61 checks, and BusyBox
 1.35's static build runs `ls`, `cat`, `cp`, `mv`, `rm`, `find`, `du`, `wc`,
 `sort`, `head`, `tail`, `grep`, `sed`, `awk`, `tr`, `seq`, `expr`,
 `md5sum`, `sha256sum` (the same as on the build machine), `gzip` and
@@ -402,7 +415,9 @@ its libraries. Since part 72, Alpine's shell runs in Genesis's terminal
 with its line editing: pipes (`ls /bin | wc -l`), loops, `#!` scripts,
 background jobs, `tar czf` and `tar xzf` (through a pipe to another
 process), Ctrl+C interrupting `sleep`, `ps`, and `vi` (editing and saving
-a file), `less` and `top` on their own screens.
+a file), `less` and `top` on their own screens. Since part 73, Linux
+programs reach the network: `wget` downloads, `nslookup` looks names up,
+and `apk update` and `apk add nano` install Alpine's packages over HTTPS.
 
 ## Floating point in apps
 

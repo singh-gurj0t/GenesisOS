@@ -11,8 +11,9 @@
 //! files are in /data/linux), memory (see `memory`), processes that copy
 //! themselves and run other programs, and wait for them (`fork`, `execve`,
 //! `wait4`: see `processes`), signals (`signals`), pipes between them
-//! (`pipes`), the terminal (`terminal`), time, futexes and thread-local
-//! storage. Not yet: sockets, threads (clone that shares memory). A call
+//! (`pipes`), network sockets (`sockets`), the terminal (`terminal`), time,
+//! futexes and thread-local storage. Not yet: threads (clone that shares
+//! memory). A call
 //! Genesis doesn't have answers ENOSYS, and the terminal says so once per
 //! call.
 
@@ -22,11 +23,13 @@ mod pipes;
 mod processes;
 mod procfs;
 mod signals;
+mod sockets;
 mod terminal;
 
 pub use memory::{PROT_READ, PROT_WRITE, prot_of_segment};
 pub use paths::{find_program, program_at, seen};
 pub use pipes::{PipeReader, PipeWriter};
+pub use sockets::Socket;
 
 use alloc::string::String;
 use alloc::vec;
@@ -230,7 +233,6 @@ const ENOSYS: Errno = 38;
 const ENOTEMPTY: Errno = 39;
 const ENODEV: Errno = 19;
 const ELOOP: Errno = 40;
-const EAFNOSUPPORT: Errno = 97;
 const ETIMEDOUT: Errno = 110;
 /// Not Linux's to see: a call that was waiting when a signal came. It
 /// starts again after the handler (if the handler asked), else says EINTR
@@ -402,9 +404,27 @@ mod nr {
     pub const DUP: u64 = 32;
     pub const DUP2: u64 = 33;
     pub const PAUSE: u64 = 34;
+    pub const GETITIMER: u64 = 36;
+    pub const ALARM: u64 = 37;
+    pub const SETITIMER: u64 = 38;
     pub const SENDFILE: u64 = 40;
     pub const NANOSLEEP: u64 = 35;
     pub const GETPID: u64 = 39;
+    pub const SOCKET: u64 = 41;
+    pub const CONNECT: u64 = 42;
+    pub const ACCEPT: u64 = 43;
+    pub const SENDTO: u64 = 44;
+    pub const RECVFROM: u64 = 45;
+    pub const SENDMSG: u64 = 46;
+    pub const RECVMSG: u64 = 47;
+    pub const SHUTDOWN: u64 = 48;
+    pub const BIND: u64 = 49;
+    pub const LISTEN: u64 = 50;
+    pub const GETSOCKNAME: u64 = 51;
+    pub const GETPEERNAME: u64 = 52;
+    pub const SOCKETPAIR: u64 = 53;
+    pub const SETSOCKOPT: u64 = 54;
+    pub const GETSOCKOPT: u64 = 55;
     pub const CLONE: u64 = 56;
     pub const FORK: u64 = 57;
     pub const VFORK: u64 = 58;
@@ -414,6 +434,7 @@ mod nr {
     pub const KILL: u64 = 62;
     pub const UNAME: u64 = 63;
     pub const FCNTL: u64 = 72;
+    pub const FLOCK: u64 = 73;
     pub const FSYNC: u64 = 74;
     pub const FDATASYNC: u64 = 75;
     pub const FTRUNCATE: u64 = 77;
@@ -452,10 +473,14 @@ mod nr {
     pub const SETSID: u64 = 112;
     pub const GETGROUPS: u64 = 115;
     pub const GETPGID: u64 = 121;
+    pub const SETFSUID: u64 = 122;
+    pub const SETFSGID: u64 = 123;
     pub const GETSID: u64 = 124;
     pub const RT_SIGPENDING: u64 = 127;
     pub const RT_SIGSUSPEND: u64 = 130;
     pub const SIGALTSTACK: u64 = 131;
+    pub const STATFS: u64 = 137;
+    pub const FSTATFS: u64 = 138;
     pub const PRCTL: u64 = 157;
     pub const ARCH_PRCTL: u64 = 158;
     pub const GETTID: u64 = 186;
@@ -486,6 +511,7 @@ mod nr {
     pub const UNSHARE: u64 = 272;
     pub const SET_ROBUST_LIST: u64 = 273;
     pub const UTIMENSAT: u64 = 280;
+    pub const ACCEPT4: u64 = 288;
     pub const DUP3: u64 = 292;
     pub const PIPE2: u64 = 293;
     pub const PRLIMIT64: u64 = 302;
@@ -496,9 +522,6 @@ mod nr {
     pub const RSEQ: u64 = 334;
     pub const FACCESSAT2: u64 = 439;
 }
-
-/// Linux's `socket`.
-const SOCKET: u64 = 41;
 
 /// Calls programs try and do without if they're missing: not worth a word.
 const QUIET: [u64; 3] = [nr::STATX, nr::RSEQ, 435 /* clone3, tried before clone */];
@@ -622,6 +645,18 @@ fn answer(process: &Arc<Process>, state: &State, number: u64, [a1, a2, a3, a4, a
         nr::UTIMENSAT => exists(process, &path_at_with(process, a1 as i64, a2, a4 & AT_SYMLINK_NOFOLLOW == 0)?),
         nr::UMASK => Ok(0o022),
         nr::FSYNC | nr::FDATASYNC | nr::FADVISE64 => Ok(0),
+        // A lock on a file (one program at a time, as a package manager
+        // keeps its database): taken (Genesis's files aren't shared by
+        // programs that would fight over them).
+        nr::FLOCK => file(process, a1).map(|_| 0),
+        nr::STATFS => statfs(&path_at(process, AT_FDCWD, a1)?, a2),
+        nr::FSTATFS => {
+            let place = match &*file(process, a1)?.lock() {
+                OpenFile::Reading { path, .. } | OpenFile::Folder { path, .. } => path.clone(),
+                _ => process.cwd(),
+            };
+            statfs(&place, a2)
+        }
         nr::FTRUNCATE => Err(EINVAL),
         nr::SYMLINK => symlink(process, a1, AT_FDCWD, a2),
         nr::SYMLINKAT => symlink(process, a1, a2 as i64, a3),
@@ -674,6 +709,9 @@ fn answer(process: &Arc<Process>, state: &State, number: u64, [a1, a2, a3, a4, a
         nr::SETSID => processes::new_session(state.slot).map(|pid| pid as u64),
         nr::GETUID | nr::GETEUID | nr::GETGID | nr::GETEGID => Ok(USER_ID),
         nr::SETUID | nr::SETGID => Ok(0),
+        // The user files are checked as (it's the only one): the one there
+        // was is told back.
+        nr::SETFSUID | nr::SETFSGID => Ok(USER_ID),
         nr::GETGROUPS => Ok(0),
         nr::SET_ROBUST_LIST => Ok(0),
         nr::FORK => fork(process, state, registers, 0, 0, 0),
@@ -692,6 +730,14 @@ fn answer(process: &Arc<Process>, state: &State, number: u64, [a1, a2, a3, a4, a
             wait_for_signal(state)
         }
         nr::PAUSE => wait_for_signal(state),
+        nr::ALARM => {
+            let ticks = a1.saturating_mul(interrupts::TIMER_HZ);
+            let at = if ticks == 0 { 0 } else { interrupts::ticks() + ticks };
+            let (old, _) = processes::set_alarm(state.slot, at, 0);
+            Ok(old.saturating_sub(interrupts::ticks()).div_ceil(interrupts::TIMER_HZ))
+        }
+        nr::GETITIMER => timer(state, a1, 0, a2),
+        nr::SETITIMER => timer(state, a1, a2, a3),
         nr::KILL => {
             let target = match a1 as i32 {
                 pid if pid > 0 => processes::Target::Pid(pid as u32),
@@ -791,9 +837,22 @@ fn answer(process: &Arc<Process>, state: &State, number: u64, [a1, a2, a3, a4, a
             let ms = if a5 == 0 { None } else { get::<[u64; 2]>(a5).map(|[s, n]| Some(s.saturating_mul(1000).saturating_add(n.div_ceil(1_000_000))))? };
             pipes::select(process, state.slot, a1, a2, a3, a4, ms)
         }
-        // A socket of a program's own machine's kind (AF_UNIX): a C library
-        // asking a name service (nscd) about users, which does without.
-        SOCKET if a1 == 1 => Err(EAFNOSUPPORT),
+        nr::SOCKET => sockets::socket(process, a1, a2, a3),
+        nr::SOCKETPAIR => sockets::socketpair(process, a1, a2, a4),
+        nr::BIND => sockets::bind(process, a1, a2, a3),
+        nr::LISTEN => sockets::listen(process, a1, a2),
+        nr::ACCEPT => sockets::accept(process, state.slot, a1, a2, a3, 0),
+        nr::ACCEPT4 => sockets::accept(process, state.slot, a1, a2, a3, a4),
+        nr::CONNECT => sockets::connect(process, state.slot, a1, a2, a3),
+        nr::SENDTO => sockets::sendto(process, state.slot, a1, a2, a3, a4, a5, a6),
+        nr::RECVFROM => sockets::recvfrom(process, state.slot, a1, a2, a3, a4, a5, a6),
+        nr::SENDMSG => sockets::sendmsg(process, state.slot, a1, a2, a3),
+        nr::RECVMSG => sockets::recvmsg(process, state.slot, a1, a2, a3),
+        nr::SHUTDOWN => sockets::shutdown(process, a1, a2),
+        nr::GETSOCKNAME => sockets::name(process, a1, a2, a3, false),
+        nr::GETPEERNAME => sockets::name(process, a1, a2, a3, true),
+        nr::SETSOCKOPT => sockets::setsockopt(process, a1, a2, a3),
+        nr::GETSOCKOPT => sockets::getsockopt(process, a1, a2, a3, a4, a5),
         _ => {
             tell(state, number);
             Err(ENOSYS)
@@ -804,9 +863,7 @@ fn answer(process: &Arc<Process>, state: &State, number: u64, [a1, a2, a3, a4, a
 /// What a call Genesis doesn't have yet is, for saying so.
 fn name_of(number: u64) -> &'static str {
     match number {
-        41..=55 => "network sockets",
         56 | 435 => "threads (clone sharing memory)",
-        137 | 138 => "a drive's free space (statfs)",
         _ => "a system call",
     }
 }
@@ -943,6 +1000,7 @@ fn change_folder(process: &Process, path: String) -> Result<u64, Errno> {
 enum Kind {
     Terminal,
     Pipe(Arc<pipes::Pipe>),
+    Socket(Arc<Socket>),
     Other,
 }
 
@@ -951,6 +1009,7 @@ fn kind(file: &Shared) -> Kind {
         OpenFile::Keyboard | OpenFile::Screen => Kind::Terminal,
         OpenFile::PipeIn(reader) => Kind::Pipe(reader.0.clone()),
         OpenFile::PipeOut(writer) => Kind::Pipe(writer.0.clone()),
+        OpenFile::Socket(socket) => Kind::Socket(socket.clone()),
         _ => Kind::Other,
     }
 }
@@ -962,6 +1021,7 @@ fn read(process: &Process, state: &State, descriptor: u64, address: u64, len: u6
     match kind(&file) {
         Kind::Terminal => terminal::read(buffer, nonblocking, state.slot).map(|n| n as u64),
         Kind::Pipe(pipe) if matches!(*file.lock(), OpenFile::PipeIn(_)) => pipe.read(buffer, nonblocking, state.slot).map(|n| n as u64),
+        Kind::Socket(socket) => sockets::read(&socket, state.slot, buffer, nonblocking),
         _ => file.lock().read(buffer).map(|n| n as u64).map_err(errno),
     }
 }
@@ -976,6 +1036,7 @@ fn write(process: &Process, state: &State, descriptor: u64, address: u64, len: u
             Ok(data.len() as u64)
         }
         Kind::Pipe(pipe) if matches!(*file.lock(), OpenFile::PipeOut(_)) => pipe.write(data, nonblocking, state.slot).map(|n| n as u64),
+        Kind::Socket(socket) => sockets::write(&socket, state.slot, data, nonblocking),
         _ => file.lock().write(data).map(|n| n as u64).map_err(errno),
     }
 }
@@ -1037,6 +1098,40 @@ fn wait_for_signal(state: &State) -> Result<u64, Errno> {
         scheduler::block_for(None);
     }
     Err(EINTR)
+}
+
+/// `setitimer` and `getitimer` (with no new setting): the real-time timer
+/// (ITIMER_REAL), which sends SIGALRM when it runs out, and again every
+/// interval; the others, which count processor time, aren't kept.
+fn timer(state: &State, which: u64, new: u64, old: u64) -> Result<u64, Errno> {
+    if which > 2 {
+        return Err(EINVAL);
+    }
+    // An itimerval: the interval, then the time left, each seconds and
+    // microseconds.
+    let to_ticks = |s: u64, us: u64| s.saturating_mul(interrupts::TIMER_HZ).saturating_add(us.saturating_mul(interrupts::TIMER_HZ).div_ceil(1_000_000));
+    let from_ticks = |ticks: u64| {
+        let us = ticks.saturating_mul(1_000_000) / interrupts::TIMER_HZ;
+        [us / 1_000_000, us % 1_000_000]
+    };
+    let now = interrupts::ticks();
+    let (at, every) = if which == 0 { processes::alarm(state.slot) } else { (0, 0) };
+    if which == 0 && new != 0 {
+        let [interval_s, interval_us, value_s, value_us]: [u64; 4] = get(new)?;
+        let value = to_ticks(value_s, value_us);
+        processes::set_alarm(state.slot, if value == 0 { 0 } else { now + value }, to_ticks(interval_s, interval_us));
+    }
+    if old != 0 {
+        let [a, b] = from_ticks(every);
+        let [c, d] = from_ticks(if at == 0 { 0 } else { at.saturating_sub(now).max(1) });
+        put(old, &[a, b, c, d])?;
+    }
+    Ok(0)
+}
+
+/// The first core's timer: alarms that are due ring (SIGALRM).
+pub fn ring_alarms(now: u64) {
+    processes::ring_alarms(now);
 }
 
 /// Sends a signal (`kill`): EINVAL for one that isn't.
@@ -1311,7 +1406,10 @@ fn open(process: &Process, folder: i64, address: u64, flags: u64) -> Result<u64,
         return Err(if exclusive { EEXIST } else { ELOOP });
     }
     let writing = flags & (O_WRONLY | O_RDWR) != 0;
+    // Where to ask for names, as the network said (as Windows' Linux has it).
+    let resolv = (!writing && paths::seen(&path) == "/etc/resolv.conf").then(sockets::resolv_conf).flatten();
     let opened = match path.as_str() {
+        _ if let Some(text) = resolv => OpenFile::Piped { data: text.into_bytes(), position: 0 },
         "/dev/null" => OpenFile::Nothing,
         _ if is_special(&path) && path.starts_with("/proc") => {
             if writing {
@@ -1645,8 +1743,21 @@ fn fstat(process: &Process, descriptor: u64, buffer: u64) -> Result<u64, Errno> 
         OpenFile::Folder { path, .. } => stat_record(0o040755, 0, 0, inode(path), 0),
         OpenFile::PipeIn(end) => stat_record(0o010600, end.0.available() as u64, 0, Arc::as_ptr(&end.0) as u64, 0),
         OpenFile::PipeOut(end) => stat_record(0o010600, 0, 0, Arc::as_ptr(&end.0) as u64, 0),
+        OpenFile::Socket(socket) => stat_record(0o140777, 0, 0, Arc::as_ptr(socket) as u64, 0),
         OpenFile::Closed => return Err(EBADF),
     };
+    put(buffer, &record).map(|()| 0)
+}
+
+/// `statfs`: the drive a place is on: FAT's kind, its size and free space
+/// in clusters, names' longest.
+fn statfs(place: &str, buffer: u64) -> Result<u64, Errno> {
+    const MSDOS_SUPER_MAGIC: u64 = 0x4D44;
+    const ST_RDONLY: u64 = 1;
+    // /proc and /dev: a drive of nothing.
+    let (block, total, free, read_only) = fs::free_space(place).unwrap_or((4096, 0, 0, true));
+    let fsid = inode(place.split('/').nth(1).unwrap_or("")) & 0xFFFF_FFFF;
+    let record: [u64; 15] = [MSDOS_SUPER_MAGIC, block, total, free, free, 0, 0, fsid, 255, block, if read_only { ST_RDONLY } else { 0 }, 0, 0, 0, 0];
     put(buffer, &record).map(|()| 0)
 }
 
@@ -1676,6 +1787,7 @@ fn ioctl(process: &Process, state: &State, descriptor: u64, request: u64, argume
     match kind(&file) {
         Kind::Terminal => terminal::ioctl(state.slot, request, argument),
         Kind::Pipe(pipe) if request == FIONREAD => put(argument, &(pipe.available() as u32)).map(|()| 0),
+        Kind::Socket(socket) if request == FIONREAD => put(argument, &(sockets::available(&socket) as u32)).map(|()| 0),
         _ => Err(ENOTTY),
     }
 }
@@ -1701,7 +1813,7 @@ fn fcntl(process: &Process, descriptor: u64, command: u64, argument: u64) -> Res
         3 => {
             let access = match &*file.lock() {
                 OpenFile::Writing(_) | OpenFile::Screen | OpenFile::Caught(_) | OpenFile::PipeOut(_) => O_WRONLY,
-                OpenFile::Nothing => O_RDWR,
+                OpenFile::Nothing | OpenFile::Socket(_) => O_RDWR,
                 _ => 0,
             };
             Ok(access | file.status() as u64)

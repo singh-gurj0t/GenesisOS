@@ -22,9 +22,9 @@ pub enum Node {
 }
 
 /// The files at the top of /proc.
-const FILES: [&str; 6] = ["meminfo", "uptime", "version", "loadavg", "cpuinfo", "stat"];
+const FILES: [&str; 7] = ["meminfo", "uptime", "version", "loadavg", "cpuinfo", "stat", "mounts"];
 /// The files in each process's folder.
-const PROCESS_FILES: [&str; 4] = ["stat", "status", "cmdline", "comm"];
+const PROCESS_FILES: [&str; 5] = ["stat", "status", "cmdline", "comm", "mounts"];
 
 fn listed(name: &str, is_dir: bool, marked: bool) -> fs::Listed {
     fs::Listed { name: String::from(name), is_dir, size: 0, modified: (0, 0), marked }
@@ -88,6 +88,7 @@ pub fn lookup(state: &State, path: &str, follow: bool) -> Option<Node> {
         ),
         "cmdline" => seen.command,
         "comm" => format!("{}\n", seen.name),
+        "mounts" => mounts(),
         "exe" => return Some(Node::Link(seen.exe)),
         _ => return None,
     }))
@@ -140,6 +141,20 @@ fn see(entry: &processes::Entry) -> Seen {
     seen
 }
 
+/// Where drives are (`mounts`, which `df` reads): Genesis's drives at
+/// their folders, and the Linux folder (on the data drive) at the top.
+fn mounts() -> String {
+    let mut lines = String::new();
+    for mount in fs::mounts() {
+        let options = if mount.read_only { "ro" } else { "rw" };
+        if mount.name.eq_ignore_ascii_case("data") {
+            lines.push_str(&format!("{} / vfat {options} 0 0\n", mount.source));
+        }
+        lines.push_str(&format!("{} /{} vfat {options} 0 0\n", mount.source, mount.name));
+    }
+    lines
+}
+
 /// A file at the top of /proc.
 fn file(name: &str) -> Option<String> {
     let stats = ram::stats();
@@ -161,6 +176,7 @@ fn file(name: &str) -> Option<String> {
             let cores = scheduler::cores().iter().flatten().count();
             (0..cores).map(|i| format!("processor\t: {i}\nvendor_id\t: GenuineIntel\nmodel name\t: x86-64\n\n")).collect()
         }
+        "mounts" => mounts(),
         // How long each processor has been busy and idle, in hundredths of
         // a second.
         "stat" => {

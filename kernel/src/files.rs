@@ -50,6 +50,8 @@ pub enum OpenFile {
     /// The ends of a Linux program's pipe (see linux/pipes.rs).
     PipeIn(crate::linux::PipeReader),
     PipeOut(crate::linux::PipeWriter),
+    /// A Linux program's network socket (see linux/sockets.rs).
+    Socket(Arc<crate::linux::Socket>),
 }
 
 /// An open file, shared with whichever of its program's threads is using
@@ -88,7 +90,7 @@ impl OpenFile {
             OpenFile::Screen | OpenFile::Caught(_) => Err("the screen can't be read"),
             OpenFile::Keyboard => Err("the keyboard is read with is_keyboard and read_key"),
             OpenFile::Closed => Err("that file isn't open"),
-            OpenFile::PipeIn(_) | OpenFile::PipeOut(_) => Err("a pipe is read and written by Linux's calls"),
+            OpenFile::PipeIn(_) | OpenFile::PipeOut(_) | OpenFile::Socket(_) => Err("a pipe is read and written by Linux's calls"),
         }
     }
 
@@ -115,7 +117,7 @@ impl OpenFile {
             }
             OpenFile::Keyboard | OpenFile::Piped { .. } => Err("the keyboard can't be written to"),
             OpenFile::Closed => Err("that file isn't open"),
-            OpenFile::PipeIn(_) | OpenFile::PipeOut(_) => Err("a pipe is read and written by Linux's calls"),
+            OpenFile::PipeIn(_) | OpenFile::PipeOut(_) | OpenFile::Socket(_) => Err("a pipe is read and written by Linux's calls"),
         }
     }
 

@@ -88,7 +88,11 @@ against test vectors at every boot.
   terminal, futexes, and processes (`fork` with its memory its own, `wait4`,
   a pipe between two, `execve` of itself, signal handlers and blocking, a
   child ended by a signal, SIGCHLD, a wait cut short by a signal, process
-  groups, `vfork`, `poll`), and ends with `linuxtest: PASS`. For a real one,
+  groups, `vfork`, `poll`, a timer's SIGALRM), `statfs` and `flock`,
+  sockets (TCP between two
+  processes over the loopback, a refused connection, a connection made
+  without waiting, UDP both ways, `socketpair`, `/etc/resolv.conf`), and
+  ends with `linuxtest: PASS`. For a real one,
   BusyBox's static x86-64 build (from busybox.net; kept outside the
   repository, in `%LOCALAPPDATA%\genesis-os\linux`) can be served to
   QEMU and fetched onto the test disk (`fetch http://10.0.2.2:8077/busybox
@@ -107,6 +111,10 @@ against test vectors at every boot.
   a loop, a `#!` script, `sleep 4 &` and `wait`, `tar czf` then `tar xzf`,
   `yes | head -3` (SIGPIPE), `ps`, `sleep 30` stopped by Ctrl+C, and
   screenshots of `vi` (typing a line, `:wq`), `less` and `top`.
+- The network, from Alpine's `sh`: `nslookup` (QEMU's name server), `wget`
+  of the static BusyBox from the build machine's server on 8077 (its hash
+  checked), and `apk update` then `apk add nano` from Alpine's servers
+  (the downloads OK'd beforehand), then `nano` (typing, Ctrl+O, Ctrl+X).
 
 ## Headless runs
 

@@ -225,8 +225,13 @@ picture.
 - **Processes, but no threads.** Linux programs start others (`fork`,
   `vfork`, `execve`), wait for them, pipe between them and send them
   signals; but a program can't start a thread of its own (`clone` sharing
-  its memory), so programs that need threads don't run yet, and there are
-  no network sockets yet.
+  its memory), so programs that need threads don't run yet.
+- **The network is IPv4, TCP and UDP.** IPv6 isn't there (programs fall
+  back to IPv4), nor sockets named by files (AF_UNIX: only a connected
+  pair, `socketpair`), raw sockets (so a Linux program's `ping` doesn't
+  work; Genesis's own `ping` does), or Linux's own (netlink: `ip` and
+  `ifconfig` don't work). A port opened in the firewall for a server stays
+  open until Genesis restarts.
 - **Signals come at system calls.** A program's handler for a signal runs
   when it next makes a system call (most do, all the time); a signal that
   ends it (Ctrl+C) ends a busy one at once. A program can't be stopped
@@ -249,12 +254,10 @@ picture.
   loaders do with libraries) is read in whole when it's mapped, not a page
   at a time, and programs don't share it; changes to it stay in memory
   (a shared, writable mapping is refused).
-- **No drive space**: `statfs` isn't there, so `df` doesn't work and `apk`
-  doesn't check for room.
 - **Only some of /proc**: a folder for each process (`stat`, `status`,
-  `cmdline`, `comm`, `exe`), `self`, `stat`, `meminfo`, `uptime`,
-  `version`, `loadavg` and `cpuinfo`: enough for `ps`, `top`, `free` and
-  `uptime`.
+  `cmdline`, `comm`, `exe`), `self`, `stat`, `mounts`, `meminfo`,
+  `uptime`, `version`, `loadavg` and `cpuinfo`: enough for `ps`, `top`,
+  `df`, `free` and `uptime`.
 
 ## Security
 

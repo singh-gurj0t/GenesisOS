@@ -11,7 +11,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
 
 use spin::Mutex;
 
-use super::signals::{self, SIGCHLD, SIGKILL};
+use super::signals::{self, SIGALRM, SIGCHLD, SIGKILL};
 use super::{EACCES, ECHILD, EPERM, ESRCH, Errno};
 use crate::cpu;
 use crate::scheduler::{self, ThreadId};
@@ -63,6 +63,70 @@ pub static SIGNALS: [Signals; MAX_PROCESSES] = [const {
     Signals { pending: AtomicU64::new(0), blocked: AtomicU64::new(0), caught: AtomicU64::new(0), ignored: AtomicU64::new(0) }
 }; MAX_PROCESSES];
 
+/// Each process's alarm (`alarm`, `setitimer`): the tick SIGALRM is due at
+/// (0: none), and how many ticks after that the next is (0: just once).
+/// The earliest due, so the timer needn't look while none is.
+static ALARMS: [AtomicU64; MAX_PROCESSES] = [const { AtomicU64::new(0) }; MAX_PROCESSES];
+static INTERVALS: [AtomicU64; MAX_PROCESSES] = [const { AtomicU64::new(0) }; MAX_PROCESSES];
+static NEXT_ALARM: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Sets the alarm of the process at `slot`: SIGALRM at tick `at` (0: none),
+/// then every `every` ticks (0: once). Returns the old one's.
+pub fn set_alarm(slot: usize, at: u64, every: u64) -> (u64, u64) {
+    let old = (ALARMS[slot].swap(at, SeqCst), INTERVALS[slot].swap(every, SeqCst));
+    if at != 0 {
+        NEXT_ALARM.fetch_min(at, SeqCst);
+    }
+    old
+}
+
+/// The alarm of the process at `slot`: when it's due (0: none), and how
+/// often after.
+pub fn alarm(slot: usize) -> (u64, u64) {
+    (ALARMS[slot].load(SeqCst), INTERVALS[slot].load(SeqCst))
+}
+
+/// Sends SIGALRM to each process whose alarm is due at tick `now` (the
+/// first core's timer calls this, with interrupts off).
+pub fn ring_alarms(now: u64) {
+    if now < NEXT_ALARM.load(SeqCst) {
+        return;
+    }
+    let mut woken = [0usize; MAX_PROCESSES];
+    let count = with(|table| {
+        let (mut count, mut next) = (0, u64::MAX);
+        for (slot, entry) in table.iter().enumerate() {
+            let at = ALARMS[slot].load(SeqCst);
+            if at == 0 {
+                continue;
+            }
+            if entry.pid == 0 || entry.ended.is_some() {
+                ALARMS[slot].store(0, SeqCst);
+                continue;
+            }
+            if at <= now {
+                let every = INTERVALS[slot].load(SeqCst);
+                let again = if every == 0 { 0 } else { now + every };
+                ALARMS[slot].store(again, SeqCst);
+                if post(slot, SIGALRM) {
+                    woken[count] = entry.thread;
+                    count += 1;
+                }
+                if again != 0 {
+                    next = next.min(again);
+                }
+            } else {
+                next = next.min(at);
+            }
+        }
+        NEXT_ALARM.store(next, SeqCst);
+        count
+    });
+    for &thread in &woken[..count] {
+        scheduler::wake(thread);
+    }
+}
+
 fn with<R>(f: impl FnOnce(&mut [Entry; MAX_PROCESSES]) -> R) -> R {
     cpu::without_interrupts(|| f(&mut TABLE.lock()))
 }
@@ -92,6 +156,8 @@ pub fn add(parent: Option<usize>) -> Option<(usize, u32)> {
         Some((slot, pid))
     })?;
     let (slot, _) = added;
+    ALARMS[slot].store(0, SeqCst);
+    INTERVALS[slot].store(0, SeqCst);
     let new = &SIGNALS[slot];
     new.pending.store(0, SeqCst);
     match parent {
