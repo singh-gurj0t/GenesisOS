@@ -12,6 +12,11 @@
 //! the file being moved must be at one of its two names, whole, and so must
 //! the one it replaces if it's to be kept. And if moving it said it failed,
 //! and the drive works again, everything is as it was.
+//!
+//! All that again with files that have companions (their attributes, see
+//! fat.rs's `companion`): the same must hold, and once it's done, each
+//! companion is with its file. The power going, or the drive failing, may
+//! lose them, but never leaves one in two places, or only part of one.
 
 extern crate alloc;
 
@@ -175,8 +180,17 @@ fn text(word: &str, times: usize) -> Vec<u8> {
     word.repeat(times).into_bytes()
 }
 
-/// A drive with the files `case` needs, among others.
-fn prepare(case: &Case) -> Arc<Sectors> {
+/// The path of the companion of the file at `path`.
+fn beside(path: &str) -> String {
+    match path.rsplit_once('/') {
+        Some((folder, name)) => format!("{folder}/{}", fat::companion(name).unwrap()),
+        None => fat::companion(path).unwrap(),
+    }
+}
+
+/// A drive with the files `case` needs, among others: with companions, if
+/// they're to have them.
+fn prepare(case: &Case, companions: bool) -> Arc<Sectors> {
     let drive = Drive::new(SECTORS, Arc::new(Sectors::new()), Fault::None);
     fat::format(&(drive.clone() as Arc<dyn BlockDevice>), "TEST").expect("the drive can be formatted");
     let volume = mount(&drive);
@@ -192,8 +206,40 @@ fn prepare(case: &Case) -> Arc<Sectors> {
     if case.replaces {
         volume.write(case.to, &text("old", 900)).unwrap();
     }
+    if companions {
+        volume.write(&beside(case.from), &text("its", 300)).unwrap();
+        // (One a file left that's gone, deleted by another system say, isn't
+        // the new one's.)
+        volume.write(&beside(case.to), &text("was", 200)).unwrap();
+    }
     volume.write("docs/after.txt", b"after").unwrap();
     Arc::new(drive.contents())
+}
+
+/// What's wrong with the companions, once all's done as it should be.
+fn astray(case: &Case, volume: &Arc<Volume>) -> Option<String> {
+    let (its, was) = (Some(text("its", 300)), Some(text("was", 200)));
+    let aside = case.aside.and_then(|path| read(volume, &beside(path)));
+    let right = read(volume, &beside(case.from)).is_none() && read(volume, &beside(case.to)) == its && (case.aside.is_none() || aside == was);
+    (!right).then(|| String::from("a companion isn't with its file"))
+}
+
+/// Whether the companion moved is in two places, or one's there in part.
+fn doubled(case: &Case, volume: &Arc<Volume>) -> Option<String> {
+    let (its, was) = (text("its", 300), text("was", 200));
+    let mut moved = 0;
+    for path in [Some(case.from), Some(case.to), case.aside].into_iter().flatten().filter(|path| fits(path)) {
+        let path = beside(path);
+        if volume.stat(&path).is_err() {
+            continue;
+        }
+        match read(volume, &path) {
+            Some(data) if data == its => moved += 1,
+            Some(data) if data == was => {}
+            _ => return Some(format!("what's at {path} isn't whole")),
+        }
+    }
+    (moved > 1).then(|| String::from("a companion is in two places"))
 }
 
 fn run(case: &Case, volume: &Arc<Volume>) -> fat::Result<()> {
@@ -208,6 +254,9 @@ fn wrong(case: &Case, sectors: Sectors, done: Option<bool>) -> Option<String> {
 }
 
 fn problem(case: &Case, volume: &Arc<Volume>, done: Option<bool>) -> Option<String> {
+    if let Some(problem) = doubled(case, volume) {
+        return Some(problem);
+    }
     let (new, old) = (text("new", 700), text("old", 900));
     let (from, to) = (read(volume, case.from), read(volume, case.to));
     let aside = case.aside.and_then(|path| read(volume, path));
@@ -242,10 +291,15 @@ fn problem(case: &Case, volume: &Arc<Volume>, done: Option<bool>) -> Option<Stri
     }
 }
 
+/// Whether the name in `path` leaves room for a companion's.
+fn fits(path: &str) -> bool {
+    fat::companion(path.rsplit('/').next().unwrap()).is_some()
+}
+
 fn main() {
     let mut failed = 0;
-    for case in &CASES {
-        let start = prepare(case);
+    for (case, companions) in CASES.iter().map(|case| (case, false)).chain(CASES.iter().map(|case| (case, true)).filter(|(case, _)| fits(case.from) && fits(case.to))) {
+        let start = prepare(case, companions);
         // Without a fault: how many writes there are.
         let drive = Drive::new(SECTORS, start.clone(), Fault::None);
         let volume = mount(&drive);
@@ -254,6 +308,10 @@ fn main() {
         problems.extend(done.err().map(String::from));
         problems.extend(problem(case, &volume, Some(true)));
         problems.extend(wrong(case, drive.contents(), Some(true)));
+        if companions {
+            problems.extend(astray(case, &volume));
+            problems.extend(astray(case, &mount(&Drive::new(SECTORS, Arc::new(drive.contents()), Fault::None))));
+        }
         let (writes, flushes, asked) = {
             let state = drive.state.lock().unwrap();
             (state.writes.clone(), state.flushes.clone(), state.asked)
@@ -291,7 +349,8 @@ fn main() {
             }
         }
         failed += problems.len();
-        println!("{} {}: {} writes, the power gone in {cuts} ways, the drive failing in {}", if problems.is_empty() { "ok  " } else { "FAIL" }, case.what, writes.len(), asked * 2);
+        let with = if companions { ", with attributes" } else { "" };
+        println!("{} {}{with}: {} writes, the power gone in {cuts} ways, the drive failing in {}", if problems.is_empty() { "ok  " } else { "FAIL" }, case.what, writes.len(), asked * 2);
         for problem in problems.iter().take(5) {
             println!("       {problem}");
         }

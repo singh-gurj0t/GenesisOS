@@ -671,8 +671,9 @@ them, take each key as it's pressed, and draw anywhere on the screen.
   `wine cmd` gives Windows' command line in the terminal. The first time,
   Wine makes its Windows folder, `/data/.wine` (its C: drive is
   `drive_c`), which takes a few minutes, and offers to download Wine Mono
-  for .NET programs (Cancel is fine; `export
-  WINEDLLOVERRIDES="mscoree,mshtml="` first and it doesn't ask). Their
+  for .NET programs (see below; Cancel is fine if you have none, and with
+  `export WINEDLLOVERRIDES="mscoree,mshtml="` first it doesn't ask, but
+  then no .NET program runs). Their
   windows have Windows' own title bar, and no title bar of Genesis's:
   drag it to move the window, and use its buttons. Their sound plays,
   through Wine's ALSA driver. Real programs run too, 64-bit and 32-bit
@@ -700,6 +701,18 @@ them, take each key as it's pressed, and draw anywhere on the screen.
     it), and `-sessionlog file` keeps what came back; for now what's
     typed goes out as two bytes a letter, so it isn't much use for
     logging in to anything yet (SSH hasn't been tried);
+  - programs written for .NET Framework (4.8 and before), with Wine Mono:
+    fetch `wine-mono-11.3.0-x86.msi` (83 MB, from dl.winehq.org), then
+    `wine msiexec /i wine-mono-11.3.0-x86.msi /qn` (Wine's own offer to
+    download it does the same, but hasn't been tried); it takes about three
+    minutes and 320 MB (its installer kept among them). Then `wine
+    program.exe`, in the terminal or with windows (Windows Forms).
+    64-bit ones and those made for any processor run; ones made only for
+    32-bit haven't been tried;
+  - programs for the newer .NET (5 and later) that bring their own runtime
+    ("self-contained"), which don't need Wine Mono: `wine program.exe`
+    in their folder, windows too, but some that calculate hard on several
+    threads stop for good (see [the limits](limits.md));
 - full-screen programs: `vi file.txt` (`i` to type, Esc, then `:wq` to save
   and leave), `less file.txt` (Space for the next page, `q` to leave),
   `top` (`q` to leave).

@@ -259,6 +259,9 @@ enum Use {
     /// it gets new contents (its `Gate` only keeps it from being mapped just
     /// as that happens).
     Mapped,
+    /// A folder a program has open: it keeps nothing from being done, and
+    /// only says where the folder is, wherever it's moved.
+    Folder,
 }
 
 impl Use {
@@ -270,6 +273,7 @@ impl Use {
     /// Whether it may not be done while `other` is.
     fn clashes(self, other: Use) -> bool {
         match (self, other) {
+            (Use::Folder, _) | (_, Use::Folder) => false,
             // (To be edited while it's read: one that asks to read it while
             // it's edited is given what the editor holds: see files.rs.)
             (Use::Editing, Use::Reading | Use::Copying | Use::Mapped) | (Use::Copying, Use::Editing) => false,
@@ -345,7 +349,7 @@ impl Drop for Claim {
         if let Some((_, mount, inner)) = going
             && let Ok(_changing) = claim(&mount, &inner, Use::Changing)
         {
-            let _ = mount.volume.remove(&inner);
+            let _ = remove_at(&mount, &inner);
             cache::forget(&mount, &inner);
         }
     }
@@ -359,10 +363,15 @@ fn use_key(mount: &Mount, inner: &str) -> String {
     format!("{}/{}", mount.source, inner.trim_matches('/').to_ascii_lowercase())
 }
 
+/// What's past `top` in `key`, if it's that or something in it (a folder):
+/// nothing, or "/" and the way there.
+fn past<'a>(key: &'a str, top: &str) -> Option<&'a str> {
+    key.strip_prefix(top).filter(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 /// Whether `a` is `b`, or one is in the other (a folder).
 fn overlaps(a: &str, b: &str) -> bool {
-    let within = |inner: &str, outer: &str| inner.len() > outer.len() && inner.starts_with(outer) && inner.as_bytes()[outer.len()] == b'/';
-    a == b || within(a, b) || within(b, a)
+    past(a, b).is_some() || past(b, a).is_some()
 }
 
 /// Why something can't be used: what else it's in use for.
@@ -376,6 +385,9 @@ const SAVING: &str = "that file is being saved just now";
 /// Marks the file or folder at `inner` on `mount` as in use `how`, if
 /// nothing else in use clashes with that.
 fn claim(mount: &Mount, inner: &str, how: Use) -> Result<Claim> {
+    if is_companion(mount, inner) {
+        return Err("that name isn't valid: it's where a file's attributes are kept");
+    }
     let key = use_key(mount, inner);
     let mut in_use = IN_USE.lock();
     if let Some(other) = in_use.iter().find(|u| overlaps(&u.key, &key) && how.clashes(u.how)) {
@@ -405,7 +417,11 @@ fn of_use<T>(id: u64, f: impl FnOnce(&InUse) -> T) -> Option<T> {
 
 /// Where the file (or folder) claimed with the number `id` is now.
 pub fn claimed_path(id: u64) -> Option<String> {
-    of_use(id, |u| format!("/{}/{}", u.drive, u.inner.trim_matches('/')))
+    of_use(id, |u| match u.inner.trim_matches('/') {
+        // (A drive's top folder.)
+        "" => format!("/{}", u.drive),
+        inner => format!("/{}/{inner}", u.drive),
+    })
 }
 
 /// Its number (see `number`): the same for everyone who has it open, and
@@ -443,6 +459,11 @@ fn claim_beside(claim: &Claim, how: Use) -> Result<Claim> {
 }
 
 impl Claim {
+    /// Its number (see `claimed_path`).
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
     /// The path of what it's of now, on its volume (it may have been moved
     /// since).
     fn inner(&self) -> Option<String> {
@@ -460,6 +481,31 @@ pub fn writer_of(path: &str) -> Option<u64> {
     let (mount, inner) = resolve(path).ok()?;
     let key = use_key(&mount, &inner);
     IN_USE.lock().iter().find(|u| u.key == key && u.how.alone()).map(|u| u.id)
+}
+
+/// Everyone who has the file at `path`, or one in the folder there, open to
+/// write, or is changing it (the numbers of their claims).
+pub fn writers_in(path: &str) -> Vec<u64> {
+    let Ok((mount, inner)) = resolve(path) else { return Vec::new() };
+    let key = use_key(&mount, &inner);
+    IN_USE.lock().iter().filter(|u| u.how.alone() && past(&u.key, &key).is_some()).map(|u| u.id).collect()
+}
+
+/// Follows the folder at `path`, which a program opens, wherever it's moved
+/// (nothing, for one that isn't on a drive).
+pub fn follow_folder(path: &str) -> Option<Claim> {
+    let (mount, inner) = resolve(path).ok()?;
+    claim(&mount, &inner, Use::Folder).ok()
+}
+
+/// The folder at `inner` on `mount` has been deleted: what's made there
+/// next isn't what programs that have it (or one that was in it) open have.
+fn folders_gone(mount: &Mount, inner: &str) {
+    let gone = use_key(mount, inner);
+    for user in IN_USE.lock().iter_mut().filter(|u| u.how == Use::Folder && past(&u.key, &gone).is_some()) {
+        // (No path's key.)
+        user.key = format!("\0{}", user.id);
+    }
 }
 
 /// The same for the file claimed with the number `id`, by whoever else has
@@ -1139,7 +1185,7 @@ pub fn patiently<T>(paths: &[&str], f: impl Fn() -> Result<T>) -> Result<T> {
         };
         // (No one is: they've finished since. Or it's something else that's
         // in the way, a file open in a folder say, and stays there.)
-        free = if paths.iter().any(|path| writer_of(path).is_some()) { 0 } else { free + 1 };
+        free = if paths.iter().any(|path| !writers_in(path).is_empty()) { 0 } else { free + 1 };
         if free > 5 || crate::interrupts::ticks() >= until || crate::scheduler::should_stop() {
             return Err(problem);
         }
@@ -1148,42 +1194,62 @@ pub fn patiently<T>(paths: &[&str], f: impl Fn() -> Result<T>) -> Result<T> {
 }
 
 /// For moving or deleting the file (or folder) at `inner` on `mount`: a
-/// claim on it, or None if programs have it open and it can go on being
-/// theirs meanwhile. One who writes to it must be `held` off by the caller
-/// (the number of their claim): else it's in use.
-fn claim_or_shared(mount: &Mount, inner: &str, held: Option<u64>) -> Result<Option<Claim>> {
+/// claim on it, or None if programs have it (or something in it) open and
+/// it can go on being theirs meanwhile. Those who write to it must be
+/// `held` off by the caller (the numbers of their claims): else it's in
+/// use.
+fn claim_or_shared(mount: &Mount, inner: &str, held: &[u64]) -> Result<Option<Claim>> {
     let problem = match claim(mount, inner, Use::Changing) {
         Ok(claim) => return Ok(Some(claim)),
         Err(problem) => problem,
     };
-    match may_move(&IN_USE.lock(), &use_key(mount, inner), held) {
+    match may_move(&IN_USE.lock(), mount, inner, held) {
         true => Ok(None),
         false => Err(problem),
     }
 }
 
-/// Whether what has the key `key` may be moved or deleted though it's in
-/// use: not while someone who isn't `held` off writes to it, nor (a folder)
-/// with something open in it, nor in a folder that's being changed or
-/// copied. Asked again with `IN_USE` held for the move itself: someone may
-/// have opened it to write since.
-fn may_move(in_use: &[InUse], key: &str, held: Option<u64>) -> bool {
-    !in_use.iter().any(|u| overlaps(&u.key, key) && (u.key != key || u.how.alone() && Some(u.id) != held))
+/// Whether what's at `inner` on `mount` may be moved or deleted though it's
+/// in use: not while someone who isn't `held` off writes to it, or (a
+/// folder) to something in it; nor a folder that's being copied, or that
+/// something in it is, which is gone through by the names in it; nor in a
+/// folder that's being changed or copied. Asked again with `IN_USE` held
+/// for the move itself: someone may have opened it to write since.
+fn may_move(in_use: &[InUse], mount: &Mount, inner: &str, held: &[u64]) -> bool {
+    let key = use_key(mount, inner);
+    let folder = mount.volume.stat(inner).is_ok_and(|entry| entry.is_dir);
+    !in_use.iter().filter(|u| u.how != Use::Folder).any(|u| match past(&u.key, &key) {
+        Some(_) => u.how.alone() && !held.contains(&u.id) || folder && u.how == Use::Copying,
+        None => overlaps(&u.key, &key),
+    })
 }
 
-/// Whoever uses the file with the key `from` uses it at `inner` on `mount`
-/// from now on: it's been moved there. (It keeps its number.)
+/// Whoever uses what has the key `from`, or (a folder) something in it,
+/// uses it at `inner` on `mount` from now on: it's been moved there. (Each
+/// keeps its number.) Called with `IN_USE` held since before the move, so
+/// no one finds anything at one place that's at the other.
 fn follow(in_use: &mut [InUse], from: &str, mount: &Arc<Mount>, inner: &str) {
     let to = use_key(mount, inner);
     cache::follow(from, &to);
-    for user in in_use.iter_mut().filter(|u| u.key == from) {
-        user.key.clone_from(&to);
-        user.inner = String::from(inner);
+    // (A key is its path in small letters, as long as that: what's past the
+    // folder in one is in the other.)
+    let moved = |key: &mut String, at: &mut String| {
+        let Some(rest) = past(key, from).map(str::len) else { return };
+        *at = match rest {
+            0 => String::from(inner),
+            _ => {
+                let old = at.trim_matches('/');
+                format!("{}{}", inner.trim_matches('/'), &old[old.len() - rest..])
+            }
+        };
+        *key = format!("{to}{}", &key[key.len() - rest..]);
+    };
+    for user in in_use.iter_mut() {
+        moved(&mut user.key, &mut user.inner);
     }
     // (If it was to be deleted once they're done, it still is.)
-    for (key, _, at) in GOING.lock().iter_mut().filter(|(key, _, _)| *key == from) {
-        key.clone_from(&to);
-        *at = String::from(inner);
+    for (key, _, at) in GOING.lock().iter_mut() {
+        moved(key, at);
     }
 }
 
@@ -1223,17 +1289,18 @@ pub fn move_aside(path: &str, held: Option<u64>) -> Result<()> {
     }
     let key = use_key(&mount, &inner);
     loop {
-        if let Some(_claim) = claim_or_shared(&mount, &inner, held)? {
-            let removed = mount.volume.remove(&inner);
+        if let Some(_claim) = claim_or_shared(&mount, &inner, held.as_slice())? {
+            let removed = remove_at(&mount, &inner);
             cache::forget(&mount, &inner);
             return removed;
         }
+        let _still = COMPANIONS.lock();
         // (No one opens or closes it meanwhile.)
         let mut in_use = IN_USE.lock();
         if !in_use.iter().any(|u| u.key == key) {
             continue;
         }
-        if !may_move(&in_use, &key, held) {
+        if !may_move(&in_use, &mount, &inner, held.as_slice()) {
             return Err(BOTH_CHANGING);
         }
         let aside = aside(&mount, &inner);
@@ -1259,19 +1326,16 @@ pub const THERE: &str = "something with that name is already there";
 const ELSEWHERE: &str = "that's on another drive, or kept another way there, so it would have to be copied";
 
 /// Moves `from` to `to`, where there's nothing yet, as Linux's `rename`
-/// does, even if programs have it open: they go on using it where it is
-/// then. (Not a folder with something open in it, which is in use; nor to
-/// another drive, or into or out of the part that's encrypted.) `held`: see
-/// `claim_or_shared`.
-pub fn move_open(from: &str, to: &str, held: Option<u64>) -> Result<()> {
-    let (from_mount, from_inner) = resolve_for_change(from)?;
-    let (to_mount, to_inner) = resolve_for_change(to)?;
-    refuse_moving_account(&from_inner)?;
-    if !kept_alike((&from_mount, &from_inner), (&to_mount, &to_inner)) {
-        return Err(ELSEWHERE);
+/// does, even if programs have it open, or (a folder) what's in it: they go
+/// on using it where it is then. (Not to another drive, or into or out of
+/// the part that's encrypted.) `held`: see `claim_or_shared`.
+pub fn move_open(from: &str, to: &str, held: &[u64]) -> Result<()> {
+    let ((from_mount, from_inner), (to_mount, to_inner)) = resolve_move(from, to)?;
+    let (from_key, to_key) = (use_key(&from_mount, &from_inner), use_key(&to_mount, &to_inner));
+    if from_key != to_key && past(&to_key, &from_key).is_some() {
+        return Err("a folder can't be moved into itself");
     }
     let ours = claim_or_shared(&from_mount, &from_inner, held)?;
-    let (from_key, to_key) = (use_key(&from_mount, &from_inner), use_key(&to_mount, &to_inner));
     // (Its own name in other letters, large or small, isn't in the way.)
     let _there = if from_key == to_key {
         None
@@ -1282,8 +1346,9 @@ pub fn move_open(from: &str, to: &str, held: Option<u64>) -> Result<()> {
         }
         Some(there)
     };
+    let _still = COMPANIONS.lock();
     let mut in_use = IN_USE.lock();
-    if ours.is_none() && !may_move(&in_use, &from_key, held) {
+    if ours.is_none() && !may_move(&in_use, &from_mount, &from_inner, held) {
         return Err(BOTH_CHANGING);
     }
     from_mount.volume.move_entry(&from_inner, &to_inner)?;
@@ -1298,20 +1363,16 @@ pub fn move_open(from: &str, to: &str, held: Option<u64>) -> Result<()> {
 /// `fat::Volume::replace`). `held`: whose writing to each is held off (see
 /// `claim_or_shared`).
 pub fn replace(from: &str, to: &str, held: [Option<u64>; 2]) -> Result<()> {
-    let (from_mount, from_inner) = resolve_for_change(from)?;
-    let (to_mount, to_inner) = resolve_for_change(to)?;
-    refuse_moving_account(&from_inner)?;
-    if !kept_alike((&from_mount, &from_inner), (&to_mount, &to_inner)) {
-        return Err(ELSEWHERE);
-    }
-    let ours = claim_or_shared(&from_mount, &from_inner, held[0])?;
-    let theirs = claim_or_shared(&to_mount, &to_inner, held[1])?;
+    let ((from_mount, from_inner), (to_mount, to_inner)) = resolve_move(from, to)?;
+    let ours = claim_or_shared(&from_mount, &from_inner, held[0].as_slice())?;
+    let theirs = claim_or_shared(&to_mount, &to_inner, held[1].as_slice())?;
     if from_mount.volume.stat(&from_inner)?.is_dir || to_mount.volume.stat(&to_inner)?.is_dir {
         return Err("that's a folder");
     }
     let (from_key, to_key) = (use_key(&from_mount, &from_inner), use_key(&to_mount, &to_inner));
+    let _still = COMPANIONS.lock();
     let mut in_use = IN_USE.lock();
-    if ours.is_none() && !may_move(&in_use, &from_key, held[0]) || theirs.is_none() && !may_move(&in_use, &to_key, held[1]) {
+    if ours.is_none() && !may_move(&in_use, &from_mount, &from_inner, held[0].as_slice()) || theirs.is_none() && !may_move(&in_use, &to_mount, &to_inner, held[1].as_slice()) {
         return Err(BOTH_CHANGING);
     }
     // (Closed since, or not: then it's to be kept for them.)
@@ -1323,6 +1384,21 @@ pub fn replace(from: &str, to: &str, held: [Option<u64>; 2]) -> Result<()> {
     }
     follow(&mut in_use, &from_key, &to_mount, &to_inner);
     Ok(())
+}
+
+/// Where a move goes from and to, if it may.
+fn resolve_move(from: &str, to: &str) -> Result<((Arc<Mount>, String), (Arc<Mount>, String))> {
+    // (Between drives that comes first, as on Linux, even if one is
+    // read-only: a program that hears it copies the file instead.)
+    if resolve(from)?.0.name != resolve(to)?.0.name {
+        return Err(ELSEWHERE);
+    }
+    let (from, to) = (resolve_for_change(from)?, resolve_for_change(to)?);
+    refuse_moving_account(&from.1)?;
+    if !kept_alike((&from.0, &from.1), (&to.0, &to.1)) {
+        return Err(ELSEWHERE);
+    }
+    Ok((from, to))
 }
 
 /// Whether files at these two places are kept on one drive in one way
@@ -1452,7 +1528,7 @@ fn write_marked(path: &str, contents: &[u8]) -> Result<()> {
     let _changing = claim(&mount, &inner, Use::Changing)?;
     write_on(&mount, &inner, contents)?;
     mount.volume.mark_system(&inner).inspect_err(|_| {
-        let _ = mount.volume.remove(&inner);
+        let _ = remove_at(&mount, &inner);
     })
 }
 
@@ -1514,6 +1590,111 @@ pub fn claimed_link(id: u64) -> bool {
     contents.is_ok_and(|contents| target_in(&contents).is_some())
 }
 
+/// Held while what's kept with a file is read or changed (see `Kept`), and
+/// while a file or folder is moved or deleted, which takes that along. Taken
+/// before `IN_USE`, and never held as a `Claim` is dropped.
+static COMPANIONS: Mutex<()> = Mutex::new(());
+
+/// The most that's kept with one file.
+const MAX_KEPT: u64 = 1 << 20;
+
+/// What's kept with a file or folder that FAT can't keep with it, in its
+/// companion, a hidden file beside it (see `fat::companion`), which goes
+/// where it goes. Nothing's moved or deleted while someone has this.
+pub struct Kept {
+    mount: Arc<Mount>,
+    /// The companion's path on the drive.
+    inner: String,
+    _still: spin::MutexGuard<'static, ()>,
+}
+
+/// What's kept with the file or folder that's where `place` says, asked
+/// once nothing is being moved. None if nothing can be: it's a drive's top
+/// folder, or its name is too long for a companion's to be one.
+pub fn kept_with(place: impl FnOnce() -> Option<String>) -> Result<Option<Kept>> {
+    let still = COMPANIONS.lock();
+    let path = place().ok_or("no such file or folder")?;
+    if is_root(&path) {
+        return Ok(None);
+    }
+    let (mount, inner) = resolve(&path)?;
+    mount.volume.stat(&inner)?;
+    let inner = inner.trim_matches('/');
+    let (folder, name) = inner.rsplit_once('/').unwrap_or(("", inner));
+    if name.is_empty() || fat::companion_of(name).is_some() {
+        return Ok(None);
+    }
+    let Some(its_name) = fat::companion(name) else { return Ok(None) };
+    let inner = if folder.is_empty() { its_name } else { format!("{folder}/{its_name}") };
+    Ok(Some(Kept { mount, inner, _still: still }))
+}
+
+impl Kept {
+    /// All of it, if there's anything.
+    pub fn read(&self) -> Result<Option<Vec<u8>>> {
+        match self.mount.volume.stat(&self.inner) {
+            Ok(entry) if !entry.is_dir => reader_on(&self.mount, &self.inner)?.read_start(MAX_KEPT).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    /// Keeps `contents` in its place: sealed, if the file is.
+    pub fn write(&self, contents: &[u8]) -> Result<()> {
+        self.may_change()?;
+        write_on(&self.mount, &self.inner, contents)
+    }
+
+    /// Keeps nothing with it any more.
+    pub fn remove(&self) -> Result<()> {
+        self.may_change()?;
+        self.mount.volume.remove(&self.inner)
+    }
+
+    fn may_change(&self) -> Result<()> {
+        resolve_for_change(&format!("/{}/{}", self.mount.name, self.inner)).map(|_| ())
+    }
+}
+
+/// Whether `inner` on `mount` is the companion of a file that's there: it's
+/// the file's, and no one opens, moves or deletes it by its own name.
+fn is_companion(mount: &Mount, inner: &str) -> bool {
+    let inner = inner.trim_matches('/');
+    let (folder, name) = inner.rsplit_once('/').unwrap_or(("", inner));
+    fat::companion_of(name).is_some_and(|owner| mount.volume.stat(&format!("{folder}/{owner}")).is_ok())
+}
+
+/// Keeps with the file (or folder) at `to` what's kept with the one at
+/// `from`, which it's a copy of.
+fn copy_kept(from: &str, to: &str) -> Result<()> {
+    let kept = kept_with(|| Some(String::from(from)))?.map(|kept| kept.read()).transpose()?.flatten();
+    if let Some(contents) = kept
+        && let Some(copy) = kept_with(|| Some(String::from(to)))?
+    {
+        copy.write(&contents)?;
+    }
+    Ok(())
+}
+
+/// Seals what's kept with the file or folder at `path`, if it isn't sealed
+/// already: for turning encryption on (see `seal_in_place`).
+pub fn seal_kept(path: &str) -> Result<()> {
+    let Some(kept) = kept_with(|| Some(String::from(path)))? else { return Ok(()) };
+    if kept.mount.volume.stat(&kept.inner).is_err() || !matches!(reader_on(&kept.mount, &kept.inner)?.kind, ReadKind::Plain(_)) {
+        return Ok(());
+    }
+    match kept.read()? {
+        Some(contents) => kept.write(&contents),
+        None => Ok(()),
+    }
+}
+
+/// Deletes the file, or empty folder, at `inner` on `mount`, which the
+/// caller has claimed, and what's kept with it.
+fn remove_at(mount: &Mount, inner: &str) -> Result<()> {
+    let _still = COMPANIONS.lock();
+    mount.volume.remove(inner)
+}
+
 pub fn make_dir(path: &str) -> Result<()> {
     let (mount, inner) = resolve_for_change(path)?;
     mount.volume.make_dir(&inner)
@@ -1522,8 +1703,11 @@ pub fn make_dir(path: &str) -> Result<()> {
 pub fn remove(path: &str) -> Result<()> {
     let (mount, inner) = resolve_for_change(path)?;
     let _changing = claim(&mount, &inner, Use::Changing)?;
-    let removed = mount.volume.remove(&inner);
+    let removed = remove_at(&mount, &inner);
     cache::forget(&mount, &inner);
+    if removed.is_ok() {
+        folders_gone(&mount, &inner);
+    }
     removed
 }
 
@@ -1531,13 +1715,18 @@ pub fn remove(path: &str) -> Result<()> {
 pub fn rename(path: &str, new_name: &str) -> Result<()> {
     let (mount, inner) = resolve_for_change(path)?;
     refuse_moving_account(&inner)?;
+    let (folder, _) = inner.trim_matches('/').rsplit_once('/').unwrap_or(("", ""));
+    let new_inner = if folder.is_empty() { String::from(new_name) } else { format!("{folder}/{new_name}") };
+    let (key, new_key) = (use_key(&mount, &inner), use_key(&mount, &new_inner));
     let _changing = claim(&mount, &inner, Use::Changing)?;
-    let renamed = mount.volume.rename(&inner, new_name);
-    // (Nothing cached is either name's after: see cache.rs.)
-    cache::forget(&mount, &inner);
-    let (folder, _) = inner.rsplit_once('/').unwrap_or(("", ""));
-    cache::forget(&mount, &if folder.is_empty() { String::from(new_name) } else { format!("{folder}/{new_name}") });
-    renamed
+    // (No one makes a file by that name meanwhile.)
+    let _there = (key != new_key).then(|| claim(&mount, &new_inner, Use::Changing)).transpose()?;
+    let _still = COMPANIONS.lock();
+    let mut in_use = IN_USE.lock();
+    mount.volume.rename(&inner, new_name)?;
+    // (Nothing in it is open, but folders may be.)
+    follow(&mut in_use, &key, &mount, &new_inner);
+    Ok(())
 }
 
 /// Moves a file or folder to `to`, which mustn't exist yet. On one drive
@@ -1557,18 +1746,21 @@ pub fn move_to(from: &str, to: &str) -> Result<()> {
     if is_dir(from) && to.len() > from.len() && to.as_bytes()[..from.len()].eq_ignore_ascii_case(from.as_bytes()) && to.as_bytes()[from.len()] == b'/' {
         return Err("a folder can't be moved into itself");
     }
-    // (Nothing cached is either path's after: see cache.rs.)
-    let forget = || {
-        cache::forget(&from_mount, &from_inner);
-        cache::forget(&to_mount, &to_inner);
-    };
     if kept_alike((&from_mount, &from_inner), (&to_mount, &to_inner)) {
-        let moved = from_mount.volume.move_entry(&from_inner, &to_inner);
-        forget();
-        return moved;
+        let _still = COMPANIONS.lock();
+        let mut in_use = IN_USE.lock();
+        from_mount.volume.move_entry(&from_inner, &to_inner)?;
+        // (Nothing in it is open, but folders may be.)
+        follow(&mut in_use, &use_key(&from_mount, &from_inner), &to_mount, &to_inner);
+        return Ok(());
     }
     let moved = copy_within(from, to, 0, true).and_then(|()| remove_all_within(from, 0));
-    forget();
+    // (Nothing cached is either path's after: see cache.rs.)
+    cache::forget(&from_mount, &from_inner);
+    cache::forget(&to_mount, &to_inner);
+    if moved.is_ok() {
+        folders_gone(&from_mount, &from_inner);
+    }
     moved
 }
 
@@ -1602,6 +1794,9 @@ pub fn remove_all(path: &str) -> Result<()> {
     let _changing = claim(&mount, &inner, Use::Changing)?;
     let removed = remove_all_within(path, 0);
     cache::forget(&mount, &inner);
+    if removed.is_ok() {
+        folders_gone(&mount, &inner);
+    }
     removed
 }
 
@@ -1615,7 +1810,7 @@ fn remove_all_within(path: &str, depth: usize) -> Result<()> {
         }
     }
     let (mount, inner) = resolve_for_change(path)?;
-    mount.volume.remove(&inner)
+    remove_at(&mount, &inner)
 }
 
 /// Copies a file, or a folder and everything in it, to `to` (which
@@ -1643,10 +1838,11 @@ fn copy_within(from: &str, to: &str, depth: usize, ours: bool) -> Result<()> {
         let copied = copy_into(&mut reader, &mut writer).and_then(|()| writer.finish());
         // (A copy that didn't finish, the disk full say, leaves nothing.)
         if copied.is_err() && !existed {
-            let _ = to_mount.volume.remove(&to_inner);
+            let _ = remove_at(&to_mount, &to_inner);
         }
         cache::forget(&to_mount, &to_inner);
-        return copied;
+        copied?;
+        return copy_kept(from, to);
     }
     if to.starts_with(from) && to[from.len()..].starts_with('/') {
         return Err("a folder can't be copied into itself");
@@ -1656,7 +1852,7 @@ fn copy_within(from: &str, to: &str, depth: usize, ours: bool) -> Result<()> {
     for entry in list(from)? {
         copy_within(&child(from, &entry.name)?, &child(to, &entry.name)?, depth + 1, ours)?;
     }
-    Ok(())
+    copy_kept(from, to)
 }
 
 /// Whether things can be made, changed and deleted in the folder `path`.

@@ -291,7 +291,13 @@ fn name_bytes(name: &str) -> [u8; NAME_LEN] {
 
 /// Adds a thread to the list. Fails if every slot is taken.
 fn add(thread: Box<Thread>) -> Option<ThreadId> {
-    let result = cpu::without_interrupts(|| SCHEDULER.lock().insert(thread));
+    add_noted(thread, |_| {})
+}
+
+/// Like `add`, and `note` is told its number before any core can run it
+/// (with the scheduler locked: it only stores things).
+fn add_noted(thread: Box<Thread>, note: impl FnOnce(ThreadId)) -> Option<ThreadId> {
+    let result = cpu::without_interrupts(|| SCHEDULER.lock().insert(thread).inspect(|&id| note(id)));
     // A rejected thread is dropped here, outside the lock.
     result.ok()
 }
@@ -457,6 +463,15 @@ pub fn spawn_worker(process: Arc<Process>, address_space: u64, entry: fn(usize),
     add(thread)
 }
 
+/// Starts a Linux thread, for `process`: another of its threads if it's a
+/// `worker`, else its first. `note` is told its number before it runs.
+pub fn spawn_linux(process: Arc<Process>, address_space: u64, worker: bool, entry: fn(usize), arg: usize, note: impl FnOnce(ThreadId)) -> Option<ThreadId> {
+    let name = process.name.clone();
+    let mut thread = new_thread(&name, entry, arg, address_space, Some(process))?;
+    thread.worker = worker;
+    add_noted(thread, note)
+}
+
 /// Lets thread `id` be freed by the cleanup thread when it exits, as
 /// nobody will `wait` for it.
 pub fn detach(id: ThreadId) {
@@ -465,6 +480,11 @@ pub fn detach(id: ThreadId) {
             thread.detached = true;
         }
     });
+}
+
+/// The number of the core the current thread is on.
+pub fn core() -> usize {
+    cpu::without_interrupts(|| smp::current().index)
 }
 
 pub fn current() -> ThreadId {
@@ -741,9 +761,12 @@ pub fn block_for(until: Option<u64>) {
 }
 
 /// Like `wake`, but also ends a futex wait with a time limit (a signal, or
-/// its program ending, cuts any wait short).
+/// its program ending, cuts any wait short), and interrupts another core
+/// that's running the thread, so it notices at once (see
+/// `interrupts::NUDGE_VECTOR`).
 pub fn nudge(id: ThreadId) {
     cpu::without_interrupts(|| {
+        let mut running_on = None;
         if let Some(thread) = SCHEDULER.lock().threads[id].as_deref_mut() {
             let sleeping = matches!(thread.state, State::Sleeping { .. }) && (thread.interruptible || thread.futex.is_some());
             if thread.state == State::Blocked || sleeping {
@@ -751,7 +774,15 @@ pub fn nudge(id: ThreadId) {
                 smp::current().reschedule.store(true, Relaxed);
             } else {
                 thread.wake_pending = true;
+                running_on = (thread.state == State::Running).then_some(thread.cpu);
             }
+        }
+        // (The lock's free again: the core may be waiting for it.)
+        if let Some(index) = running_on
+            && index != smp::current().index
+            && let Some(core) = smp::cpus().find(|core| core.index == index)
+        {
+            crate::apic::interrupt_core(core.apic_id.load(Relaxed), interrupts::NUDGE_VECTOR);
         }
     });
 }

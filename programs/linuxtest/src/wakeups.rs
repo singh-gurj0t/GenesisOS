@@ -310,6 +310,8 @@ pub fn run(rounds: u32, copies: u32) {
         *child = fork_with(|| {
             PING_LOST.store(0, SeqCst);
             PING_STUCK.store(0, SeqCst);
+            // (What failed before isn't theirs.)
+            unsafe { FAILED = false };
             futex_ping_pong(rounds);
             eventfd_rounds(rounds, false);
             eventfd_rounds(rounds, true);

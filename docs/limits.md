@@ -307,8 +307,27 @@ picture.
     (Genesis draws its own pointer, not the program's);
   - PuTTY sends what's typed as UTF-16 (each letter, then a zero byte),
     for a reason not found yet (Notepad++ gets the same keys right);
-  - there's no GPU, so no Direct3D or Vulkan; Wine Mono (for .NET
-    programs) and Gecko (its HTML engine) aren't installed;
+  - there's no GPU, so no Direct3D or Vulkan; Wine's Gecko (its HTML
+    engine) hasn't been tried;
+  - programs for .NET Framework run with Wine Mono installed, in the
+    terminal and with Windows Forms. 64-bit ones and those made for any
+    processor have been tried, not ones made only for 32-bit (for those, a
+    Mono installed before 32-bit programs ran has to be installed again:
+    two helpers of its installer are 32-bit). Only programs written to test
+    this have been tried, not WPF or a real application;
+  - programs for the newer .NET (5 and later) run if they bring their
+    own runtime, but one whose threads calculate without a pause can
+    stop for good when it collects garbage, using the processor all the
+    while: .NET stops a busy thread with a "special user APC", which
+    Wine 11.21 takes but doesn't interrupt the thread for. That's Wine's
+    own (its server's code says so, and a small program shows it; it
+    hasn't been compared with Wine on Linux), not something Genesis can
+    put right, and .NET has no setting to do without;
+  - with `WINEDLLOVERRIDES="mscoree,mshtml="`, which keeps Wine from
+    offering Mono, no .NET program runs, the newer kind neither: use
+    `"mshtml="`;
+  - Wine's debugger can't attach to a program (there's no `ptrace`), so
+    a crash gives no list of calls;
   - Wine says RpcSs, Windows' COM service, didn't start, so programs
     that use COM between processes may fail; and its list of network
     adapters is empty (there's no netlink), so programs that look for one
@@ -337,10 +356,10 @@ picture.
   Ctrl+Z stops nothing (no process can be stopped yet).
 - **No hard links.** FAT has none, so `link` says EPERM (fontconfig's
   cache isn't written, and fonts are looked at afresh each time).
-- **Signals come at system calls.** A program's handler for a signal runs
-  when it next makes a system call (most do, all the time); a signal that
-  ends it (Ctrl+C) ends a busy one at once. A program can't be stopped
-  and carried on later (Ctrl+Z, `kill -STOP`): those signals do nothing,
+- **Signals, mostly as Linux's.** A program's handler for a signal runs as
+  its system call returns, or at once if it's busy. A program can't be
+  stopped and carried on later (Ctrl+Z, `kill -STOP`): those signals do
+  nothing,
   so a shell's `fg` and `bg` have nothing to move. A signal sent to a program
   as a whole goes to whichever of its threads notices first, where Linux
   prefers the first thread: with a handler that doesn't ask for calls to
@@ -374,11 +393,19 @@ picture.
   to Genesis's own apps they're files), and hard links (`ln` without `-s`)
   fail. A file deleted while it's open, or replaced, is kept under a hidden
   name (`.genesis-replaced-N`) until it's closed; if the computer stops
-  first, it stays there. A folder with a file open in it can't be renamed,
-  and one can't be renamed onto another, even an empty one. If the power
+  first, it stays there. A folder can be renamed while Linux programs have
+  files in it open, but not while something in it is being copied, or
+  written by one of Genesis's own programs (EBUSY), and Files and the
+  terminal's own commands refuse as long as anything in it is open; a
+  program whose current folder is in it keeps the old name; and a folder
+  can't be renamed onto another, even an empty one. If the power
   goes in the middle of a rename, a file may be left with both names: delete
   neither before one's been copied (FAT has no journal to finish the job
-  by). Times are the PC's clock, taken as UTC.
+  by). Extended attributes (programs' own, `user.`) are kept in a hidden
+  file beside theirs, `.genesis-attributes.NAME`, which another system sees
+  as a file: moving `NAME` there leaves it behind. A name over about 235
+  bytes has no room for one, so it can't be given attributes. Times are the
+  PC's clock, taken as UTC.
 - **Files mapped into memory share their pages, but simply.** A file a
   Linux program maps is read a page at a time as it's touched, and kept
   once for every program (the page cache), but:

@@ -137,6 +137,13 @@ pub fn description() -> alloc::string::String {
     alloc::format!("{parts} ({how}, {} bytes a thread)", support.size)
 }
 
+/// The parts of the state XSAVE keeps here (XCR0), and the bytes an area
+/// of it takes; `None` on processors without XSAVE.
+pub fn xsave_parts() -> Option<(u64, usize)> {
+    let support = support();
+    support.xsave.then_some((support.parts, support.size))
+}
+
 /// One program thread's vector registers, kept while it isn't running.
 pub struct VectorState {
     area: NonNull<u8>,
@@ -167,6 +174,11 @@ impl VectorState {
 
     pub fn as_ptr(&self) -> *mut u8 {
         self.area.as_ptr()
+    }
+
+    /// The area's bytes, as FXSAVE or XSAVE lays them out.
+    pub fn bytes(&mut self) -> &mut [u8] {
+        unsafe { core::slice::from_raw_parts_mut(self.area.as_ptr(), support().size) }
     }
 }
 

@@ -45,7 +45,9 @@ file, onto one that's open) on a drive in memory whose power goes after
 each write in turn, with any of the writes since the last `flush` on the
 disk and any not, and one where each write in turn fails, alone or with all
 after it. Both files' contents must be there every time, with a whole file
-at the new name, and all as it was if the rename said it failed:
+at the new name, and all as it was if the rename said it failed. The same
+again for files with extended attributes, which may be lost then, but not
+left with two files at once, or in part:
 
 ```powershell
 cargo run --release --manifest-path tests/fat-rename/Cargo.toml
@@ -146,7 +148,11 @@ against test vectors at every boot.
   what Linux programs find on their stack at the start, that system calls
   keep their registers, thread-local storage, memory (`MAP_FIXED`,
   `mprotect`, holes, a 1 GiB reservation, pages given as they're touched,
-  `madvise`), files, folders, symbolic links, the Linux folder, time, the
+  `madvise`), files, folders, both renamed while open (to read, to change,
+  being written, mapped shared, with a file in it open) and what `rename`
+  refuses, extended attributes (set on an open new file, listed, moved and
+  gone with their file, a folder's, a link's), symbolic links, the Linux
+  folder, time, the
   terminal, futexes, and processes (`fork` with its memory its own, `wait4`,
   a pipe between two, `execve` of itself, signal handlers and blocking, a
   child ended by a signal, SIGCHLD, a wait cut short by a signal, process
@@ -165,7 +171,10 @@ against test vectors at every boot.
   threads (two sharing memory, joined as `pthread_join` does, a futex
   between them, `tgkill` to one, `exit_group` from one, a process going on
   after its first thread ends, `fork` from a thread, `execve` with another
-  running), memory taken away from a thread's system call by another
+  running), signals to a thread as soon as `clone` returns (100 times), and
+  to a busy one (500 to one that only calculates,
+  every register it uses as it was, and one its handler blocked coming as
+  that returns), memory taken away from a thread's system call by another
   thread (a write waiting for room in a full pipe and in a half-full one,
   its buffer unmapped; a read waiting for a pipe, its buffer unmapped,
   made `PROT_NONE` or made read-only; 1 MiB read from `/dev/zero` and
@@ -418,6 +427,30 @@ against test vectors at every boot.
   kernel heap's allocations and lock waits, in the cycle counter's host
   time), so prefixes were made off, on, on, off in one boot, the
   counters read in the same typed line as the `wine` command.
+- .NET programs, the same way (`-Memory 2G`, but with
+  `WINEDLLOVERRIDES="mshtml="`, or none runs): Wine Mono first
+  (`wine msiexec /i wine-mono-11.3.0-x86.msi /qn`, its download OK'd
+  beforehand and its SHA-256 the one in Wine's `addons.c`), then
+  `tests/dotnet`'s two programs, built on the build machine with the C#
+  compiler Windows has (how is at the top of each). `console.cs` checks
+  files, exceptions (the processor's own too), threads, and the garbage
+  collector while other threads calculate, and ends with PASS or FAIL.
+  `window.cs` is a Windows Forms window: a name typed, Enter or a click
+  on Greet, Tab and Space to tick Loudly, Alt+G, and Alt+F4 to close;
+  it writes what happened, and when, to `window.log`. The same two built
+  for .NET 10 (`dotnet build`, self-contained for `win-x64`, without
+  `InvariantGlobalization`, which Windows Forms can't do with) need no
+  Mono: the window works, the console stops for good at the garbage
+  collector's busy threads ([the limits](limits.md) say why). Time them
+  by the build machine's clock (have the script fetch an address from a
+  server there at each step, and log when): the guest's runs slow when
+  it's idle. With Mono, five runs of each, the build machine about half
+  busy: the console 9.3 seconds in all (9.1 to 10.1), its first line
+  after 4.1 (3.0 to 4.5), and 73 MiB; the window shown after 4.8 seconds
+  (4.7 to 5.9) with Wine's desktop up already, 8.8 (8.0 to 13) without,
+  and 86 MiB; `wine cmd /c rem`, for comparison, 2.7 seconds (15 for the
+  first Windows program since Genesis started). With three VMs running
+  and the build machine short of memory, that has taken 60.
 - What a Linux program asks Genesis for: `trace NAME` in Genesis's shell
   sends its system calls (with how long each took) to the serial port as
   it makes them, `trace NAME 20` those taking 20 ms or more; `trace off`

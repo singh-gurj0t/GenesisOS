@@ -1,13 +1,15 @@
 //! Linux's signals: what each program does with each one (`sigaction`),
 //! which it blocks for now (`sigprocmask`), and handing them over as Linux
-//! does, when a system call returns, and at once for a fault of its own
+//! does: when a system call returns, when an interrupt finds the program
+//! busy (`deliver_to_busy`: the timer's, or the one `scheduler::nudge`
+//! sends the core it runs on), and at once for a fault of its own
 //! (SIGSEGV, SIGILL, SIGFPE, SIGTRAP, SIGBUS: Wine makes Windows'
 //! exceptions of them). A handler runs on the program's stack, or its
 //! alternate one (`sigaltstack`, SA_ONSTACK), with what the program was
 //! doing saved in a frame below it (Linux's `rt_sigframe`: every
-//! register, the fault, and the FPU and SSE state); returning from the
-//! handler goes through `rt_sigreturn`, which puts it all back, every
-//! register (by `iretq`). A signal the program does nothing about does
+//! register, the fault, and the vector registers, AVX's too: it may have
+//! been anywhere); returning from the handler goes through `rt_sigreturn`,
+//! which puts it all back, every register (by `iretq`). A signal the program does nothing about does
 //! what Linux does: ends it, or nothing.
 //!
 //! Sent signals are kept in the process table (see `processes`), and
@@ -24,6 +26,7 @@ use super::{EFAULT, EINVAL, ERESTART, Errno, State, get, put};
 use crate::process::USER_FLAGS_KEPT;
 use crate::syscall::Registers;
 use crate::usercopy;
+use crate::vectors::{self, VectorState};
 
 pub const SIGINT: u32 = 2;
 pub const SIGQUIT: u32 = 3;
@@ -246,18 +249,22 @@ const SIGINFO: usize = UCONTEXT + 304;
 /// moving it (the "red zone"): a frame goes below them.
 const RED_ZONE: u64 = 128;
 
-/// Hands over the first signal waiting for the program, as its system call
-/// (`number`, returning `result`) returns: runs its handler, ends the
-/// program, or nothing. A call that was waiting when the signal came
-/// (ERESTART) starts again afterwards if the handler asked (SA_RESTART), or
-/// at once if no handler runs; else it says EINTR.
-pub fn deliver(state: &State, registers: &mut Registers, number: u64, result: u64) -> Outcome {
+/// What's to be done about a signal that was waiting.
+enum Next {
+    /// The program's handler runs.
+    Handler(u32, Action),
+    /// The program ends, by this signal.
+    Die(u32),
+}
+
+/// Takes the first signal waiting for the calling thread that something is
+/// to be done about, if any.
+fn take_next(state: &State) -> Option<Next> {
     let (these, me) = (&SIGNALS[state.slot], threads::current());
-    let restart = result == (ERESTART as i64).wrapping_neg() as u64;
     loop {
         let waiting = waiting(state.slot);
         if waiting == 0 {
-            break;
+            return None;
         }
         let signal = waiting.trailing_zeros() + 1;
         // The thread's own first; one sent to the process may be another
@@ -268,32 +275,88 @@ pub fn deliver(state: &State, registers: &mut Registers, number: u64, result: u6
         }
         let action = state.signals.lock().actions[signal as usize - 1];
         match action.handler {
-            _ if signal == SIGKILL => return Outcome::Die(signal),
+            _ if signal == SIGKILL => return Some(Next::Die(signal)),
             SIG_IGN => continue,
             SIG_DFL if DEFAULT_IGNORED & bit(signal) != 0 => continue,
-            SIG_DFL => return Outcome::Die(signal),
-            _ => {
-                let (rax, rip) = match restart {
-                    true if action.flags & SA_RESTART != 0 => (number, registers.rcx.wrapping_sub(2)),
-                    true => ((super::EINTR as i64).wrapping_neg() as u64, registers.rcx),
-                    false => (result, registers.rcx),
-                };
-                return run_handler(state, registers, signal, action, rax, rip);
-            }
+            SIG_DFL => return Some(Next::Die(signal)),
+            _ => return Some(Next::Handler(signal, action)),
         }
     }
-    if restart {
-        registers.rcx = registers.rcx.wrapping_sub(2);
-        return Outcome::Return(number);
+}
+
+/// Hands over the first signal waiting for the program, as its system call
+/// (`number`, returning `result`) returns: runs its handler, ends the
+/// program, or nothing. A call that was waiting when the signal came
+/// (ERESTART) starts again afterwards if the handler asked (SA_RESTART), or
+/// at once if no handler runs; else it says EINTR.
+pub fn deliver(state: &State, registers: &mut Registers, number: u64, result: u64) -> Outcome {
+    let restart = result == (ERESTART as i64).wrapping_neg() as u64;
+    match take_next(state) {
+        Some(Next::Handler(signal, action)) => {
+            let (rax, rip) = match restart {
+                true if action.flags & SA_RESTART != 0 => (number, registers.rcx.wrapping_sub(2)),
+                true => ((super::EINTR as i64).wrapping_neg() as u64, registers.rcx),
+                false => (result, registers.rcx),
+            };
+            run_handler(state, registers, signal, action, rax, rip)
+        }
+        Some(Next::Die(signal)) => Outcome::Die(signal),
+        None if restart => {
+            registers.rcx = registers.rcx.wrapping_sub(2);
+            Outcome::Return(number)
+        }
+        None => Outcome::Return(result),
     }
-    Outcome::Return(result)
+}
+
+/// Whether a signal waits for the calling thread (of the process at
+/// `slot`) that `deliver_to_busy` would see to.
+pub fn is_waiting(slot: usize) -> bool {
+    waiting(slot) != 0
+}
+
+/// What `deliver_to_busy` did.
+pub enum Busy {
+    /// Nothing: the program goes on as it was.
+    Nothing,
+    /// The registers are a handler's now.
+    Handler,
+    /// The program ends, by this signal.
+    Die(u32),
+}
+
+/// Hands over the first signal waiting for a program that was running its
+/// own code, wherever it was (`registers`, which become the handler's if
+/// one runs): an interrupt found it busy, or it has just come back from
+/// another handler.
+pub fn deliver_to_busy(state: &State, registers: &mut UserRegisters) -> Busy {
+    match take_next(state) {
+        Some(Next::Handler(signal, action)) if push_frame(state, registers, signal, action, None) => Busy::Handler,
+        // (No room on its stack for the frame: as on Linux, it ends.)
+        Some(Next::Handler(..)) => Busy::Die(SIGSEGV),
+        Some(Next::Die(signal)) => Busy::Die(signal),
+        None => Busy::Nothing,
+    }
+}
+
+/// As `deliver_to_busy`, for a thread that `rt_sigreturn` is sending back
+/// to where it was: a signal its handler blocked comes before it gets
+/// there.
+pub fn deliver_after_return(state: &State) -> Busy {
+    let me = threads::current();
+    let Some(full) = me.full_return.lock().take() else { return Busy::Nothing };
+    let mut registers = UserRegisters::from_full(&full);
+    let done = deliver_to_busy(state, &mut registers);
+    *me.full_return.lock() = Some(registers.to_full());
+    done
 }
 
 /// What a handler's frame keeps of the program, as Linux's `sigcontext`
 /// orders it: R8 to R15, RDI, RSI, RBP, RBX, RDX, RAX, RCX, RSP, RIP and
-/// RFLAGS. The handler's own are put in it too.
-#[derive(Clone, Copy, Default)]
-pub struct UserRegisters(pub [u64; 18]);
+/// RFLAGS; and its code segment, 64-bit code's or 32-bit code's. The
+/// handler's own are put in it too.
+#[derive(Clone, Copy)]
+pub struct UserRegisters(pub [u64; 18], pub u16);
 
 impl UserRegisters {
     pub const RDI: usize = 8;
@@ -303,6 +366,21 @@ impl UserRegisters {
     pub const RSP: usize = 15;
     pub const RIP: usize = 16;
     pub const RFLAGS: usize = 17;
+
+    /// From, and to, every register as `crate::process::drop_to_user`
+    /// takes them.
+    pub fn from_full(f: &[u64; 20]) -> UserRegisters {
+        UserRegisters([f[9], f[8], f[7], f[6], f[3], f[2], f[1], f[0], f[14], f[13], f[4], f[5], f[12], f[10], f[11], f[18], f[15], f[17]], f[16] as u16)
+    }
+
+    pub fn to_full(self) -> [u64; 20] {
+        let r = self.0;
+        let flags = (r[Self::RFLAGS] & USER_FLAGS_KEPT) | 0x202;
+        [
+            r[7], r[6], r[5], r[4], r[10], r[11], r[3], r[2], r[1], r[0], r[13], r[14], r[12], r[9], r[8],
+            r[16], self.1 as u64, flags, r[15], crate::gdt::USER_DATA as u64,
+        ]
+    }
 }
 
 /// What a fault is, besides the signal: Linux's `si_code`, the address
@@ -314,15 +392,70 @@ pub struct Fault {
     pub trap: u64,
     pub error: u64,
     pub cr2: u64,
-    /// The code segment it came in: 32-bit code's, or 0 for 64-bit code.
-    pub cs: u16,
 }
 
-/// The FPU and SSE state's size, as `fxsave` keeps it.
-const FX_SIZE: u64 = 512;
+/// The FPU and SSE state's size, as `fxsave` keeps it. XSAVE's starts the
+/// same, and goes on with a header (64 bytes: which parts it holds, then
+/// zeros) and AVX's.
+const FX_SIZE: usize = 512;
+/// How Linux marks a frame's vector state as XSAVE's, which Wine looks for
+/// to find AVX's: in the 48 bytes of FXSAVE's area that are software's to
+/// use, a magic number, the state's size with the second magic number that
+/// follows it, its parts and its size. (And in `uc_flags`, UC_FP_XSTATE.)
+const SW_BYTES: usize = 464;
+const FP_XSTATE_MAGIC1: u32 = 0x4650_5853;
+const FP_XSTATE_MAGIC2: u32 = 0x4650_5845;
+const UC_FP_XSTATE: u64 = 1;
+/// MXCSR's bits a program may set: `fxrstor` and `xrstor` fault on others.
+const MXCSR_BITS: u32 = 0xFFFF;
 
-#[repr(C, align(64))]
-struct FxArea([u8; FX_SIZE as usize]);
+/// The running program thread's vector registers as a signal's frame holds
+/// them; `None` without memory.
+fn vector_frame() -> Option<VectorState> {
+    // (Still in the registers: the kernel uses none.)
+    let mut area = VectorState::new()?;
+    unsafe { vectors::save(area.as_ptr()) };
+    if let Some((parts, size)) = vectors::xsave_parts() {
+        let software = &mut area.bytes()[SW_BYTES..FX_SIZE];
+        software.fill(0);
+        software[0..4].copy_from_slice(&FP_XSTATE_MAGIC1.to_le_bytes());
+        software[4..8].copy_from_slice(&(size as u32 + 4).to_le_bytes());
+        software[8..16].copy_from_slice(&parts.to_le_bytes());
+        software[16..20].copy_from_slice(&(size as u32).to_le_bytes());
+    }
+    Some(area)
+}
+
+/// Puts the vector registers back from a signal's frame at `at` (which the
+/// program may have changed, as Wine does to change a thread's): all of
+/// XSAVE's state if it's marked as that, else FXSAVE's part, the rest
+/// starting afresh. False if it can't be read.
+fn restore_vector_frame(at: u64) -> bool {
+    let Some(mut area) = VectorState::new() else { return false };
+    if usercopy::read(at, &mut area.bytes()[..FX_SIZE]).is_err() {
+        return false;
+    }
+    if let Some((parts, size)) = vectors::xsave_parts() {
+        let word = |bytes: &[u8], offset: usize| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap_or_default());
+        let bytes = area.bytes();
+        let mut magic2 = [0; 4];
+        let whole = word(bytes, SW_BYTES) == FP_XSTATE_MAGIC1
+            && word(bytes, SW_BYTES + 16) as usize == size
+            && usercopy::read(at + size as u64, &mut magic2).is_ok()
+            && u32::from_le_bytes(magic2) == FP_XSTATE_MAGIC2
+            && usercopy::read(at + FX_SIZE as u64, &mut bytes[FX_SIZE..]).is_ok();
+        // The header: only parts this processor keeps, and nothing where
+        // XRSTOR wants zeros (it faults).
+        let held = if whole { u64::from_le_bytes(bytes[FX_SIZE..FX_SIZE + 8].try_into().unwrap_or_default()) & parts } else { 0b11 };
+        bytes[FX_SIZE..FX_SIZE + 64].fill(0);
+        bytes[FX_SIZE..FX_SIZE + 8].copy_from_slice(&held.to_le_bytes());
+    }
+    let bytes = area.bytes();
+    let mxcsr = u32::from_le_bytes(bytes[24..28].try_into().unwrap_or_default()) & MXCSR_BITS;
+    bytes[24..28].copy_from_slice(&mxcsr.to_le_bytes());
+    unsafe { vectors::restore(area.as_ptr()) };
+    true
+}
 
 /// The running thread's alternate stack, if it has one: where it starts,
 /// and its size.
@@ -334,11 +467,19 @@ fn alt_stack() -> Option<(u64, u64)> {
 
 /// Puts a frame for `signal`'s handler on the program's stack (or its
 /// alternate one, if the handler asks and it's not on it already),
-/// holding `registers`, its FPU and SSE state, the fault if it's one, and
+/// holding `registers`, its vector registers, the fault if it's one, and
 /// its blocked signals; then makes `registers` the handler's: going in at
-/// it with the frame's parts as its arguments. False if there's no room
-/// for the frame (the program ends, as on Linux).
+/// it, 64-bit code whatever was running (32-bit code's segment is in the
+/// frame, for `rt_sigreturn` to go back to), with the frame's parts as its
+/// arguments. False if there's no room
+/// for the frame, or the handler isn't in the program's half of memory
+/// (the program ends, as on Linux).
 fn push_frame(state: &State, registers: &mut UserRegisters, signal: u32, action: Action, fault: Option<Fault>) -> bool {
+    if action.handler >= common::layout::USER_END {
+        return false;
+    }
+    let Some(mut vectors) = vector_frame() else { return false };
+    let xsave = vectors::xsave_parts().is_some();
     let (these, me) = (&SIGNALS[state.slot], threads::current());
     let mask = if me.has_saved_mask.swap(false, SeqCst) { me.saved_mask.load(SeqCst) } else { me.blocked.load(SeqCst) };
     let r = registers.0;
@@ -348,12 +489,15 @@ fn push_frame(state: &State, registers: &mut UserRegisters, signal: u32, action:
         Some((start, size)) if action.flags & SA_ONSTACK != 0 && !on_alt => start + size,
         _ => r[UserRegisters::RSP].saturating_sub(RED_ZONE),
     };
-    let fx_at = top.saturating_sub(FX_SIZE) & !63;
+    // (XSAVE's is followed by the second magic number.)
+    let vectors_size = vectors.bytes().len() as u64 + if xsave { 4 } else { 0 };
+    let fx_at = top.saturating_sub(vectors_size) & !63;
     let sp = (fx_at.saturating_sub(FRAME as u64) & !15).saturating_sub(8);
 
     let mut frame = [0u8; FRAME];
     let mut at = |offset: usize, value: u64| frame[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
     at(0, action.restorer);
+    at(UCONTEXT, if xsave { UC_FP_XSTATE } else { 0 });
     // uc_stack: the alternate stack, and whether it's on it (SS_ONSTACK)
     // or has none (SS_DISABLE).
     let (alt_start, alt_size) = alt.unwrap_or((0, 0));
@@ -363,11 +507,10 @@ fn push_frame(state: &State, registers: &mut UserRegisters, signal: u32, action:
     for (i, value) in r.iter().enumerate() {
         at(MCONTEXT + i * 8, *value);
     }
-    // CS (64-bit code's, or the 32-bit code's that faulted) and SS, then
-    // the fault's error code, exception and address, oldmask, and the FPU
-    // state's place.
+    // CS (64-bit code's, or 32-bit code's) and SS, then the fault's error
+    // code, exception and address, oldmask, and the FPU state's place.
     let fault = fault.unwrap_or_default();
-    let cs = if fault.cs == crate::gdt::USER32_CODE { fault.cs } else { crate::gdt::USER_CODE };
+    let cs = if registers.1 == crate::gdt::USER32_CODE { crate::gdt::USER32_CODE } else { crate::gdt::USER_CODE };
     at(MCONTEXT + 144, cs as u64 | (crate::gdt::USER_DATA as u64) << 48);
     at(MCONTEXT + 152, fault.error);
     at(MCONTEXT + 160, fault.trap);
@@ -381,11 +524,10 @@ fn push_frame(state: &State, registers: &mut UserRegisters, signal: u32, action:
     at(SIGINFO + 8, fault.code as u32 as u64);
     at(SIGINFO + 16, fault.address);
 
-    // The FPU and SSE state, as the program has it now (the kernel uses
-    // neither).
-    let mut fx = FxArea([0; FX_SIZE as usize]);
-    unsafe { core::arch::asm!("fxsave64 [{}]", in(reg) fx.0.as_mut_ptr(), options(nostack)) };
-    let written = usercopy::write(fx_at, &fx.0).and_then(|()| usercopy::write(sp, &frame));
+    let mut written = usercopy::write(fx_at, vectors.bytes()).and_then(|()| usercopy::write(sp, &frame));
+    if xsave {
+        written = written.and_then(|()| usercopy::write(fx_at + vectors_size - 4, &FP_XSTATE_MAGIC2.to_le_bytes()));
+    }
     if written.is_err() {
         return false;
     }
@@ -397,6 +539,7 @@ fn push_frame(state: &State, registers: &mut UserRegisters, signal: u32, action:
         me.blocked.fetch_or(bit(signal), SeqCst);
     }
     me.blocked.fetch_or(action.mask, SeqCst);
+    registers.1 = crate::gdt::USER_CODE;
     registers.0[UserRegisters::RIP] = action.handler;
     registers.0[UserRegisters::RSP] = sp;
     registers.0[UserRegisters::RDI] = signal as u64;
@@ -414,7 +557,9 @@ fn push_frame(state: &State, registers: &mut UserRegisters, signal: u32, action:
 /// handler with the frame's parts as its arguments.
 fn run_handler(state: &State, registers: &mut Registers, signal: u32, action: Action, rax: u64, rip: u64) -> Outcome {
     let r = *registers;
-    let mut user = UserRegisters([r.r8, r.r9, r.r10, r.r11, r.r12, r.r13, r.r14, r.r15, r.rdi, r.rsi, r.rbp, r.rbx, r.rdx, rax, r.rcx, r.rsp, rip, r.r11]);
+    let values = [r.r8, r.r9, r.r10, r.r11, r.r12, r.r13, r.r14, r.r15, r.rdi, r.rsi, r.rbp, r.rbx, r.rdx, rax, r.rcx, r.rsp, rip, r.r11];
+    // (32-bit code has no such calls: see `linux::call_32bit`.)
+    let mut user = UserRegisters(values, crate::gdt::USER_CODE);
     if !push_frame(state, &mut user, signal, action, None) {
         // No room on its stack for the frame: as on Linux, it ends.
         return Outcome::Die(SIGSEGV);
@@ -433,7 +578,7 @@ fn run_handler(state: &State, registers: &mut Registers, signal: u32, action: Ac
 /// with its error code, at `cr2`, its registers as they were): its handler
 /// for the signal runs at once, as on Linux, if it has one and doesn't
 /// block it; `registers` are made the handler's. False if not (it ends).
-pub fn fault(state: &State, vector: u64, error: u64, cr2: u64, cs: u16, registers: &mut UserRegisters) -> bool {
+pub fn fault(state: &State, vector: u64, error: u64, cr2: u64, registers: &mut UserRegisters) -> bool {
     const SI_KERNEL: i32 = 0x80;
     let rip = registers.0[UserRegisters::RIP];
     let (signal, code, address) = match vector {
@@ -459,7 +604,7 @@ pub fn fault(state: &State, vector: u64, error: u64, cr2: u64, cs: u16, register
     if blocked || action.handler == SIG_DFL || action.handler == SIG_IGN {
         return false;
     }
-    let fault = Fault { code, address, trap: vector, error, cr2: if vector == 14 { cr2 } else { 0 }, cs };
+    let fault = Fault { code, address, trap: vector, error, cr2: if vector == 14 { cr2 } else { 0 } };
     push_frame(state, registers, signal, action, Some(fault))
 }
 
@@ -477,22 +622,15 @@ pub fn sigreturn(_state: &State, registers: &mut Registers) -> Outcome {
     if rip >= common::layout::USER_END || rsp >= common::layout::USER_END {
         return Outcome::Die(SIGSEGV);
     }
-    // Its FPU and SSE state, as the frame has it (MXCSR's reserved bits
-    // clear, which `fxrstor` would fault on).
+    // Its vector registers, as the frame has them.
     let fx_at = m(23);
-    if fx_at != 0 {
-        let mut fx = FxArea([0; FX_SIZE as usize]);
-        if usercopy::read(fx_at, &mut fx.0).is_err() {
-            return Outcome::Die(SIGSEGV);
-        }
-        let mxcsr = u32::from_le_bytes(fx.0[24..28].try_into().unwrap_or_default()) & 0xFFFF;
-        fx.0[24..28].copy_from_slice(&mxcsr.to_le_bytes());
-        unsafe { core::arch::asm!("fxrstor64 [{}]", in(reg) fx.0.as_ptr(), options(nostack)) };
+    if fx_at != 0 && !restore_vector_frame(fx_at) {
+        return Outcome::Die(SIGSEGV);
     }
     let rax = m(13);
     let flags = (m(17) & USER_FLAGS_KEPT) | 0x202;
-    // Its code segment: 64-bit code's, or 32-bit code's (a fault there, or
-    // Wine going back to it) at an address below 4 GiB, which `iretq` can
+    // Its code segment: 64-bit code's, or 32-bit code's (a signal or fault
+    // there, or Wine going back to it) at an address below 4 GiB, which `iretq` can
     // take it to (from any other, `iretq` would fault in the kernel). No
     // other segment: anything else is 64-bit code's.
     let cs = match m(18) as u16 {
@@ -502,11 +640,7 @@ pub fn sigreturn(_state: &State, registers: &mut Registers) -> Outcome {
     };
     // Every register as the frame says, RCX and R11 too: `iretq` takes it
     // back (see `crate::process::drop_to_user`).
-    let full = [
-        m(7), m(6), m(5), m(4), m(10), m(11), m(3), m(2), m(1), m(0), rax, m(14), m(12), m(9), m(8),
-        rip, cs as u64, flags, rsp, crate::gdt::USER_DATA as u64,
-    ];
-    *threads::current().full_return.lock() = Some(full);
+    *threads::current().full_return.lock() = Some(UserRegisters(core::array::from_fn(m), cs).to_full());
     *registers = Registers {
         r8: m(0),
         r9: m(1),

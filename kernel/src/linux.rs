@@ -32,6 +32,7 @@ mod terminal;
 mod threads;
 mod tls;
 pub mod unix;
+mod xattr;
 
 pub use events::{Counter, Epoll, Timer};
 pub use pty::{Master as PtyMaster, Slave as PtySlave};
@@ -180,10 +181,11 @@ pub fn terminal_signal_key(key: u8) -> bool {
     terminal::signal_key(key)
 }
 
-/// A Linux thread starts: it notes itself (before running any of the
-/// program's code).
-pub fn thread_starts(thread: NewThread) {
-    threads::register(scheduler::current(), thread.tid, thread.slot, thread.blocked, thread.clear_tid);
+/// A Linux thread is about to start, as the scheduler's thread `id`. It's
+/// noted before it runs, not by itself as it starts: once `clone` has said
+/// its number, signals to it must find it.
+pub fn thread_starts(id: ThreadId, thread: &NewThread) {
+    threads::register(id, thread.tid, thread.slot, thread.blocked, thread.clear_tid);
 }
 
 /// A Linux program's thread is ending (`first`: its process's first
@@ -254,10 +256,10 @@ pub use signals::{UserRegisters, take_full_return};
 /// A fault of the running Linux program's own (CPU exception `vector`):
 /// its handler for the signal runs, if it has one (see `signals::fault`);
 /// `registers` are made the handler's. False if not (it crashes).
-pub fn fault_to_handler(vector: u64, error: u64, cr2: u64, cs: u16, registers: &mut UserRegisters) -> bool {
+pub fn fault_to_handler(vector: u64, error: u64, cr2: u64, registers: &mut UserRegisters) -> bool {
     let Some(process) = scheduler::current_process() else { return false };
     let Some(state) = &process.linux else { return false };
-    signals::fault(state, vector, error, cr2, cs, registers)
+    signals::fault(state, vector, error, cr2, registers)
 }
 
 /// Linux's 32-bit system calls (`int 0x80`), as a 64-bit program may make
@@ -278,6 +280,44 @@ pub fn call_32bit(number: u32, arguments: [u32; 6]) -> u64 {
         _ => Err(ENOSYS),
     };
     result.unwrap_or_else(negated)
+}
+
+/// Whether a signal the running Linux program catches (or would do nothing
+/// about) waits for the running thread.
+pub fn signal_waiting() -> bool {
+    scheduler::current_process().is_some_and(|process| process.linux.as_ref().is_some_and(|state| signals::is_waiting(state.slot)))
+}
+
+/// The signal waiting for the running thread, which an interrupt found
+/// busy with the program's own code: its handler runs (`registers` are made
+/// the handler's; false if there's none to run), or the program ends.
+pub fn signal_to_handler(registers: &mut UserRegisters) -> bool {
+    let done = {
+        let Some(process) = scheduler::current_process() else { return false };
+        let Some(state) = &process.linux else { return false };
+        let done = signals::deliver_to_busy(state, registers);
+        if let signals::Busy::Die(signal) = done {
+            *state.ending.lock() = Some(signal);
+        }
+        done
+    };
+    match done {
+        signals::Busy::Nothing => false,
+        signals::Busy::Handler => true,
+        signals::Busy::Die(signal) => scheduler::exit_program(128 + signal as i64),
+    }
+}
+
+/// The same for a Linux thread about to run the program's code for the
+/// first time, with every register as `frame` says (as
+/// `crate::process::drop_to_user` takes them).
+pub fn signal_at_start(frame: &mut [u64; 20]) {
+    if signal_waiting() {
+        let mut registers = UserRegisters::from_full(frame);
+        if signal_to_handler(&mut registers) {
+            *frame = registers.to_full();
+        }
+    }
 }
 
 /// The running Linux program crashed (CPU exception `vector`): its parent
@@ -358,6 +398,7 @@ const ENAMETOOLONG: Errno = 36;
 const ENOSYS: Errno = 38;
 const ENOTEMPTY: Errno = 39;
 const ENODEV: Errno = 19;
+const ENODATA: Errno = 61;
 const ELOOP: Errno = 40;
 const EOPNOTSUPP: Errno = 95;
 const ETIMEDOUT: Errno = 110;
@@ -399,6 +440,8 @@ fn errno(problem: &str) -> Errno {
         EBUSY
     } else if has("part of Genesis") || has("your account") || has("locked") {
         EACCES
+    } else if has("name is too long") {
+        ENAMETOOLONG
     } else if has("too big") || has("4 GiB") {
         EFBIG
     } else if has("valid") || has("can't be moved into itself") {
@@ -574,10 +617,14 @@ pub fn call(number: u64, args: [u64; 6], registers: &mut Registers) -> u64 {
     };
     note_call(state, number, &args, result, started);
     let exec = state.exec.lock().take();
-    // (After `rt_sigreturn` puts every register back, signals wait for
-    // its next call.)
     let full_return = threads::current().full_return.lock().is_some();
-    if exec.is_none() && state.ending.lock().is_none() && !full_return {
+    if exec.is_none() && state.ending.lock().is_none() && full_return {
+        // `rt_sigreturn` puts every register back: a signal that waited
+        // for the handler to end comes there and then.
+        if let signals::Busy::Die(signal) = signals::deliver_after_return(state) {
+            *state.ending.lock() = Some(signal);
+        }
+    } else if exec.is_none() && state.ending.lock().is_none() {
         match signals::deliver(state, registers, number, result) {
             Outcome::Return(rax) => result = rax,
             Outcome::Die(signal) => *state.ending.lock() = Some(signal),
@@ -804,6 +851,7 @@ mod nr {
     pub const TIME: u64 = 201;
     pub const FUTEX: u64 = 202;
     pub const SCHED_GETAFFINITY: u64 = 204;
+    pub const GETCPU: u64 = 309;
     pub const SCHED_SETAFFINITY: u64 = 203;
     pub const GETPRIORITY: u64 = 140;
     pub const SETPRIORITY: u64 = 141;
@@ -912,11 +960,9 @@ fn answer(process: &Arc<Process>, state: &State, number: u64, [a1, a2, a3, a4, a
             }
             Ok(total)
         }
+        // setxattr, lsetxattr ... fremovexattr
+        188..=199 => xattr::call(process, number, a1, a2, a3, a4, a5),
         // One priority for all (`nice` 0, as Linux says it: 20 - nice).
-        // Extended attributes (setxattr ... fremovexattr): FAT has none,
-        // so not here, as Linux says of such a filesystem (Wine then keeps
-        // a file's DOS attributes without them).
-        188..=199 => Err(EOPNOTSUPP),
         nr::GETPRIORITY => Ok(20),
         nr::SETPRIORITY => Ok(0),
         // Any core will do for any thread.
@@ -1255,6 +1301,18 @@ fn answer(process: &Arc<Process>, state: &State, number: u64, [a1, a2, a3, a4, a
             }
             Ok(interrupts::ticks() / 10)
         }
+        // Which core the thread is on (it may move at once), and its memory's
+        // node: all is one node here.
+        nr::GETCPU => {
+            let core = scheduler::core() as u32;
+            if a1 != 0 {
+                put(a1, &core)?;
+            }
+            if a2 != 0 {
+                put(a2, &0u32)?;
+            }
+            Ok(0)
+        }
         nr::SCHED_GETAFFINITY => {
             let cores = scheduler::cores().iter().flatten().count().min(64);
             let mask: u64 = if cores == 64 { u64::MAX } else { (1 << cores) - 1 };
@@ -1534,8 +1592,10 @@ fn proc_node(process: &Process, path: &str, follow: bool) -> Option<procfs::Node
 
 /// What an open file is, as Linux names it in /proc/self/fd.
 fn described(file: &OpenFile) -> String {
+    if let Some(place) = file.place() {
+        return paths::seen(&place);
+    }
     match file {
-        OpenFile::Reading { .. } | OpenFile::Editing { .. } | OpenFile::Writing(_) | OpenFile::Folder { .. } if let Some(path) = file.place() => paths::seen(&path),
         OpenFile::Nothing => String::from("/dev/null"),
         OpenFile::Zero => String::from("/dev/zero"),
         OpenFile::Random => String::from("/dev/urandom"),
@@ -1555,10 +1615,12 @@ fn described(file: &OpenFile) -> String {
 
 /// The folder the descriptor is open on.
 fn folder_of(process: &Process, descriptor: u64) -> Result<String, Errno> {
-    match &*file(process, descriptor)?.lock() {
-        OpenFile::Folder { path, .. } => Ok(path.clone()),
-        _ => Err(ENOTDIR),
+    let file = file(process, descriptor)?;
+    let file = file.lock();
+    if !matches!(*file, OpenFile::Folder { .. }) {
+        return Err(ENOTDIR);
     }
+    file.place().ok_or(ENOTDIR)
 }
 
 fn change_folder(process: &Process, path: String) -> Result<u64, Errno> {
@@ -2403,7 +2465,7 @@ fn open_now(process: &Process, asked: &str, flags: u64) -> Result<Option<u64>, E
             }
             let mut entries = vec![dot(".", &path), dot("..", &path)];
             entries.extend(memfd::names().into_iter().map(|(name, size)| fs::Listed { name, is_dir: false, size, modified: (0, 0), marked: false }));
-            OpenFile::Folder { path, entries, next: 0 }
+            OpenFile::Folder { path, follows: None, entries, next: 0 }
         }
         _ if made_up(&path) => {
             if writing {
@@ -2414,7 +2476,7 @@ fn open_now(process: &Process, asked: &str, flags: u64) -> Result<Option<u64>, E
                 procfs::Node::Folder(listed) => {
                     let mut entries = vec![dot(".", &path), dot("..", &path)];
                     entries.extend(listed);
-                    OpenFile::Folder { path, entries, next: 0 }
+                    OpenFile::Folder { path, follows: None, entries, next: 0 }
                 }
                 procfs::Node::Link(_) => return Err(ELOOP),
             }
@@ -2432,7 +2494,7 @@ fn open_now(process: &Process, asked: &str, flags: u64) -> Result<Option<u64>, E
             }
             let mut entries = vec![dot(".", &path), dot("..", &path)];
             entries.extend(pty::numbers().into_iter().map(|name| fs::Listed { name, is_dir: false, size: 0, modified: (0, 0), marked: false }));
-            OpenFile::Folder { path, entries, next: 0 }
+            OpenFile::Folder { path, follows: None, entries, next: 0 }
         }
         // The sound card (see linux/sound.rs).
         "/dev/snd" if sound::present() => {
@@ -2441,7 +2503,7 @@ fn open_now(process: &Process, asked: &str, flags: u64) -> Result<Option<u64>, E
             }
             let mut entries = vec![dot(".", &path), dot("..", &path)];
             entries.extend(sound::names().iter().map(|name| fs::Listed { name: String::from(*name), is_dir: false, size: 0, modified: (0, 0), marked: false }));
-            OpenFile::Folder { path, entries, next: 0 }
+            OpenFile::Folder { path, follows: None, entries, next: 0 }
         }
         _ if path.starts_with("/dev/snd") => sound::open(&path)?,
         "/dev/tty" if let Some(terminal) = process.linux.as_ref().and_then(|state| pty::of_session(processes::entry(state.slot).session)) => {
@@ -2453,6 +2515,8 @@ fn open_now(process: &Process, asked: &str, flags: u64) -> Result<Option<u64>, E
             if writing {
                 return Err(EISDIR);
             }
+            // (Before it's listed: if it's moved just then, it isn't found.)
+            let follows = fs::follow_folder(&path);
             let mut entries = vec![dot(".", &path), dot("..", &path)];
             // (Genesis's own folder on a data drive is out of reach, so it
             // isn't listed either.)
@@ -2467,7 +2531,7 @@ fn open_now(process: &Process, asked: &str, flags: u64) -> Result<Option<u64>, E
             {
                 entries.extend(linux.iter().filter(|e| !fs::is_drive(&e.name)).map(fs::Listed::from));
             }
-            OpenFile::Folder { path, entries, next: 0 }
+            OpenFile::Folder { path, follows, entries, next: 0 }
         }
         _ if flags & O_DIRECTORY != 0 => return Err(if fs::exists(&path) { ENOTDIR } else { ENOENT }),
         _ => match open_file(asked, follow, &path, flags)? {
@@ -2757,9 +2821,11 @@ fn getdents(process: &Process, descriptor: u64, address: u64, size: u64) -> Resu
     let mut buffer = vec![0; size as usize];
     let file = file(process, descriptor)?;
     let mut file = file.lock();
-    let OpenFile::Folder { path, entries, next } = &mut *file else {
+    let place = file.place();
+    let OpenFile::Folder { entries, next, .. } = &mut *file else {
         return Err(ENOTDIR);
     };
+    let path = place.as_deref().unwrap_or("/");
     let mut used = 0;
     while let Some(entry) = entries.get(*next) {
         let length = (19 + entry.name.len() + 1).next_multiple_of(8);
@@ -2908,7 +2974,7 @@ fn fstat(process: &Process, descriptor: u64, buffer: u64) -> Result<u64, Errno> 
         // (Being written: now.)
         OpenFile::Writing(file) => stat_record(mode_for(&place, false), file.size(), realtime().0, number, 0),
         OpenFile::Editing { file, .. } => stat_record(mode_for(&place, false), file.size(), modified(&place), number, 0),
-        OpenFile::Folder { path, .. } => stat_record(0o040700, 0, modified(path), inode(path), 0),
+        OpenFile::Folder { .. } => stat_record(0o040700, 0, modified(&place), number, 0),
         OpenFile::PipeIn(end) => stat_record(0o010600, end.0.available() as u64, 0, Arc::as_ptr(&end.0) as u64, 0),
         OpenFile::PipeOut(end) => stat_record(0o010600, 0, 0, Arc::as_ptr(&end.0) as u64, 0),
         OpenFile::Socket(socket) => stat_record(0o140777, 0, 0, Arc::as_ptr(socket) as u64, 0),

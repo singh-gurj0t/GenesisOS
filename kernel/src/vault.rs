@@ -313,6 +313,7 @@ fn seal_everything(_: usize) {
     *PROGRESS.lock() = Some((0, total));
     for (done, path) in files.iter().enumerate() {
         let _ = fs::seal_in_place(path);
+        let _ = fs::seal_kept(path);
         *PROGRESS.lock() = Some((done + 1, total));
     }
     *PROGRESS.lock() = None;
@@ -332,6 +333,7 @@ fn gather(folder: &str, depth: usize, files: &mut Vec<String>) {
             continue;
         }
         if entry.is_dir {
+            let _ = fs::seal_kept(&path);
             gather(&path, depth + 1, files);
         } else {
             files.push(path.to_string());

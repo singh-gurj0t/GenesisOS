@@ -25,6 +25,9 @@ pub const SPURIOUS_VECTOR: u8 = 0xFF;
 pub const FLUSH_VECTOR: u8 = 0xFD;
 /// Wakes a core sleeping in tickless idle: there's work for it.
 pub const WAKE_VECTOR: u8 = 0xFC;
+/// The thread a core runs was sent a signal, or is to end: it sees to it
+/// now, though it may make no system call for a long time.
+pub const NUDGE_VECTOR: u8 = 0xFB;
 
 const NON_MASKABLE: u64 = 2;
 const BREAKPOINT: u64 = 3;
@@ -37,6 +40,7 @@ const KEYBOARD: u64 = KEYBOARD_VECTOR as u64;
 const MOUSE: u64 = MOUSE_VECTOR as u64;
 const FLUSH: u64 = FLUSH_VECTOR as u64;
 const WAKE: u64 = WAKE_VECTOR as u64;
+const NUDGE: u64 = NUDGE_VECTOR as u64;
 
 const EXCEPTION_NAMES: [&str; 22] = [
     "Divide Error",
@@ -254,6 +258,11 @@ extern "sysv64" fn dispatch(frame: &mut InterruptFrame) {
             scheduler::on_interrupt_exit();
             stop_if_ended(frame);
         }
+        NUDGE => {
+            apic::end_of_interrupt();
+            scheduler::on_interrupt_exit();
+            stop_if_ended(frame);
+        }
         // The keyboard and mouse share one controller and one handler.
         KEYBOARD | MOUSE => {
             keyboard::handle_interrupt();
@@ -291,19 +300,24 @@ fn user_copy_fault(frame: &mut InterruptFrame) {
 /// Whether a Linux program's fault goes to its signal handler (made to run
 /// now, from `frame`): see `linux::fault_to_handler`.
 fn linux_fault_handled(frame: &mut InterruptFrame) -> bool {
-    let cr2 = cpu::read_cr2();
+    let (vector, error, cr2) = (frame.vector, frame.error_code, cpu::read_cr2());
+    to_handler(frame, |registers| crate::linux::fault_to_handler(vector, error, cr2, registers))
+}
+
+/// Runs `deliver` with the registers of the Linux program `frame`
+/// interrupted, which makes them a signal handler's (and says so) if one
+/// is to run: the program then goes on there.
+fn to_handler(frame: &mut InterruptFrame, deliver: impl FnOnce(&mut crate::linux::UserRegisters) -> bool) -> bool {
     // From user mode: no kernel locks held (see `linux_page_given`).
     cpu::enable_interrupts();
     let mut registers = crate::linux::UserRegisters([
         frame.r8, frame.r9, frame.r10, frame.r11, frame.r12, frame.r13, frame.r14, frame.r15, frame.rdi, frame.rsi, frame.rbp, frame.rbx, frame.rdx, frame.rax,
         frame.rcx, frame.rsp, frame.rip, frame.rflags,
-    ]);
-    let handled = crate::linux::fault_to_handler(frame.vector, frame.error_code, cr2, frame.cs as u16, &mut registers);
+    ], frame.cs as u16);
+    let handled = deliver(&mut registers);
     cpu::disable_interrupts();
     if handled {
-        // The handler is 64-bit code, whatever faulted (32-bit code's
-        // segment is in the frame, for `rt_sigreturn` to go back to).
-        (frame.cs, frame.ss) = (gdt::USER_CODE as u64, gdt::USER_DATA as u64);
+        (frame.cs, frame.ss) = (registers.1 as u64, gdt::USER_DATA as u64);
         let r = registers.0;
         (frame.r8, frame.r9, frame.r10, frame.r11, frame.r12, frame.r13, frame.r14, frame.r15) = (r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
         (frame.rdi, frame.rsi, frame.rbp, frame.rbx, frame.rdx, frame.rax, frame.rcx) = (r[8], r[9], r[10], r[11], r[12], r[13], r[14]);
@@ -346,8 +360,12 @@ fn linux_page_given_to_kernel(frame: &InterruptFrame) -> bool {
 /// A program that was ended ("End task"), or a Linux program sent a signal
 /// that ends it (Ctrl+C, say, while it's busy and makes no system calls),
 /// stops when an interrupt catches it running in user mode, where it holds
-/// no kernel locks (so it may end with interrupts on).
-fn stop_if_ended(frame: &InterruptFrame) {
+/// no kernel locks (so it may end with interrupts on). One sent a signal it
+/// catches runs its handler, from right where it was: a thread that only
+/// calculates may make no system call for a long time, and others wait for
+/// it to answer (Wine suspends Windows threads so, for .NET's garbage
+/// collector among others).
+fn stop_if_ended(frame: &mut InterruptFrame) {
     if frame.cs & 3 != 3 {
         return;
     }
@@ -362,6 +380,9 @@ fn stop_if_ended(frame: &InterruptFrame) {
     if scheduler::is_linux() && crate::linux::fatal_signal_pending() {
         cpu::enable_interrupts();
         crate::linux::die_of_signal();
+    }
+    if scheduler::is_linux() && crate::linux::signal_waiting() {
+        to_handler(frame, crate::linux::signal_to_handler);
     }
 }
 

@@ -56,8 +56,9 @@ pub enum OpenFile {
     /// Closed by another of the program's threads while this one used it.
     Closed,
     /// A folder, opened to list it (a Linux program's `getdents64`): its
-    /// path, and the entries not handed out yet.
-    Folder { path: String, entries: Vec<fs::Listed>, next: usize },
+    /// path when it was opened, what follows it if it's moved (on a drive),
+    /// and the entries not handed out yet.
+    Folder { path: String, follows: Option<fs::Claim>, entries: Vec<fs::Listed>, next: usize },
     /// Linux's /dev/null: reads nothing, writes go nowhere.
     Nothing,
     /// Linux's /dev/zero (zeros) and /dev/urandom (random bytes, as good
@@ -187,21 +188,23 @@ impl OpenFile {
         Ok(())
     }
 
-    /// Where the file (one on a drive) is now: it may have been moved since
-    /// it was opened.
+    /// Where the file (one on a drive) or folder is now: it may have been
+    /// moved since it was opened.
     pub fn place(&self) -> Option<String> {
-        match self {
-            OpenFile::Folder { path, .. } => Some(path.clone()),
-            _ => self.claim().and_then(fs::claimed_path),
+        match (self, self.claim()) {
+            (_, Some(claim)) => fs::claimed_path(claim),
+            (OpenFile::Folder { path, .. }, None) => Some(path.clone()),
+            _ => None,
         }
     }
 
     /// The number that tells the file (or folder) from others (see
     /// `fs::number`), wherever it's moved. None for what isn't on a drive.
     pub fn number(&self) -> Option<u64> {
-        match self {
-            OpenFile::Folder { path, .. } => Some(fs::number(path)),
-            _ => self.claim().and_then(fs::claimed_number),
+        match (self, self.claim()) {
+            (_, Some(claim)) => fs::claimed_number(claim),
+            (OpenFile::Folder { path, .. }, None) => Some(fs::number(path)),
+            _ => None,
         }
     }
 
@@ -211,10 +214,11 @@ impl OpenFile {
         self.claim().is_some_and(fs::claimed_link)
     }
 
-    /// The number of its claim (see `fs::claimed_path`), if it's a file on
-    /// a drive.
-    fn claim(&self) -> Option<u64> {
+    /// The number of its claim (see `fs::claimed_path`), if it's a file or
+    /// folder on a drive.
+    pub fn claim(&self) -> Option<u64> {
         match self {
+            OpenFile::Folder { follows, .. } => follows.as_ref().map(fs::Claim::id),
             OpenFile::Reading { file, .. } => file.claim(),
             OpenFile::Writing(stream) => Some(stream.0.claim),
             OpenFile::Editing { file, .. } => Some(file.claim),
@@ -498,7 +502,8 @@ pub fn unlink(path: &str) -> Result<()> {
 
 /// Moves the file (or folder) at `from` to `to`, as Linux's `rename` does:
 /// a file there is replaced (or, if not `replacing`, that's `fs::THERE`),
-/// and programs that have either open go on using the one they opened.
+/// and programs that have either open, or a file in the folder, go on using
+/// the one they opened.
 pub fn rename(from: &str, to: &str, replacing: bool) -> Result<()> {
     const UNSAVED: &str = "what's written to that file has to be saved first";
     let mut saved = false;
@@ -507,7 +512,7 @@ pub fn rename(from: &str, to: &str, replacing: bool) -> Result<()> {
             // (Another name for the same one, in other letters, isn't a file
             // in the way.)
             if !fs::exists(to) || from.eq_ignore_ascii_case(to) {
-                return hold(from, |held| fs::move_open(from, to, held));
+                return hold_all(from, |held| fs::move_open(from, to, held));
             }
             match (replacing, saved) {
                 (false, _) => Err(fs::THERE),
@@ -600,6 +605,51 @@ fn hold(path: &str, f: impl FnOnce(Option<u64>) -> Result<()>) -> Result<()> {
             _ => return f(None),
         }
     }
+}
+
+/// `hold`, for moving a folder: while whoever has any file in it open to
+/// write waits. (Or for a file: then it's just that.) None of them is waited
+/// for with others held: if one's busy, it's all let go of, to try again.
+fn hold_all(path: &str, f: impl FnOnce(&[u64]) -> Result<()>) -> Result<()> {
+    enum Open {
+        Edited(Arc<Edited>),
+        Stream(Arc<Streamed>),
+    }
+    // (One that's being opened, or closed, is no one's yet, or any more: it
+    // isn't held, so it's in use till that's done.)
+    let open: Vec<(u64, Open)> = fs::writers_in(path)
+        .into_iter()
+        .filter_map(|claim| {
+            let open = match live(claim)? {
+                Live::Edited(file) => Open::Edited(file.upgrade()?),
+                Live::Stream(stream) => Open::Stream(stream.upgrade()?),
+            };
+            Some((claim, open))
+        })
+        .collect();
+    let (mut held, mut editors, mut streams) = (Vec::new(), Vec::new(), Vec::new());
+    for (claim, open) in &open {
+        match open {
+            Open::Edited(file) => editors.push(file.editor.try_lock().ok_or(HELD)?),
+            Open::Stream(stream) => {
+                let state = stream.state.try_lock().ok_or(HELD)?;
+                match &*state {
+                    StreamState::Going(_) => streams.push(state),
+                    // (Held in memory since: it's found so next time.)
+                    StreamState::Made(..) => return Err(HELD),
+                    StreamState::Failed(_) | StreamState::Gone => continue,
+                }
+            }
+        }
+        held.push(*claim);
+    }
+    let done = f(&held);
+    for state in &mut streams {
+        if let StreamState::Going(going) = &mut **state {
+            going.moved();
+        }
+    }
+    done
 }
 
 /// A file being written from its start or on its end, a piece at a time,

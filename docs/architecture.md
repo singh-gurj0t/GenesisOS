@@ -170,7 +170,7 @@ Inside `kernel/src/`:
 | `block.rs` | Block devices: disks and slices of them (partitions) |
 | `storage.rs` | The disks found, and their partitions (MBR and GPT) |
 | `fat.rs` | The FAT16/FAT32 filesystem: read, write, folders, long names, formatting. Runs of neighbouring clusters are read and written in one go, and the FAT is written a sector at a time (each sector once per change), before what depends on it. The 64 folders used last are kept as they are on the disk (up to 4 MiB), so a path's folders aren't read again for each file. `fat/stream.rs` reads a file a piece at a time (finding its clusters as reading reaches them) and writes one into new clusters that become its contents when it's finished, so the old contents stay until then. Renaming onto a file that's there switches that file's entry over in one sector's write, so there's a whole file at the name, the old one or the new, whatever fails halfway. Since part 95 a name is looked up where it is in its folder (its long name's UTF-16, or its 8.3 entry), and only the entry found is made: making every entry of the folder, names and all, for each lookup came to half a billion heap allocations, under the volume's lock, while Wine made a new prefix. Looking for free room, it passes by the FAT's sectors it has seen to have none (a bit each, until a cluster in one is freed): reading through them all, a sector at a time, came to a thousand reads for every other save of a small file on a drive with a big program on it |
-| `fs.rs` | Mount points: `/boot` (read-only), `/data` (volumes labelled GENESIS), `/disk1`... (anything else, read-only); files read and written a piece at a time (opened or sealed as they go); which files are open or being changed, so none is deleted, replaced or moved under a program reading or writing it (Linux programs may: the file's users follow it) |
+| `fs.rs` | Mount points: `/boot` (read-only), `/data` (volumes labelled GENESIS), `/disk1`... (anything else, read-only); files read and written a piece at a time (opened or sealed as they go); which files are open or being changed, so none is deleted, replaced or moved under a program reading or writing it (Linux programs may, folders too: the file's users follow it); and what's kept beside a file for it (`Kept`: its attributes) |
 | `accounts.rs` | The user's account: name, and a check value made from the password's salted PBKDF2 |
 | `vault.rs` | Encrypted files: the file key (sealed with a key from the password, opened at sign-in), sealing files in pieces of 64 KiB as they're written and opening them a piece at a time as they're read (each piece's nonce says its number and whether it's the last), and sealing the files already there |
 | `crypto.rs` | SHA-256, HMAC and PBKDF2 (from `tls/`, with the processor's SHA instructions if it has them), checked against test vectors at boot |
@@ -206,6 +206,7 @@ Inside `kernel/src/`:
 | `linux/terminal.rs` | The terminal as Linux programs see it: lines or single keys, shown or not, the keys' codes, Ctrl+C as a signal, its process group |
 | `linux/procfs.rs` | `/proc`, made up as it's read: a folder for each process, how busy the processors are; and of `/sys`, which processors there are |
 | `linux/tls.rs` | A Linux program's thread-local segments (`set_thread_area`, `get_thread_area`), which Wine's 32-bit side finds each thread's TEB through: only data segments, as Linux allows |
+| `linux/xattr.rs` | Extended attributes, kept in a file beside each file that has them |
 | `linux/threads.rs` | A Linux program's threads: each one's number, the signals it blocks and those sent to it alone, the word cleared when it ends |
 | `linux/sound.rs` | Sound for Linux programs: ALSA's devices (`/dev/snd/controlC0`, `/dev/snd/pcmC0D0p`), its rules for a stream's parameters, and each stream played as a queue in Genesis's mixer |
 | `shell.rs` | The `genesis>` command line |
@@ -488,7 +489,18 @@ Linux program:
   control characters; Wine names its drives' links `c:` and `z:`) keeps
   each as a stand-in from Unicode's private use area, U+F000 plus the
   character, as Windows' own Linux (WSL 1) does on NTFS, and gives them
-  back in listings and paths. Files are the user's alone (mode 0600, or
+  back in listings and paths. Files and folders have
+  extended attributes (`linux/xattr.rs`; programs' own, `user.`): FAT has
+  no place for them, so each file's are in a companion beside it,
+  `.genesis-attributes.NAME`, which `fat.rs` renames, moves and deletes
+  with it and leaves out of listings. The file itself always goes first,
+  as safely as without one: a power cut may part it from its attributes,
+  but not lose it. A companion is read and changed through `fs::Kept`
+  only, which finds an open file's wherever it's been moved, and holds
+  moves and deletions off meanwhile; no program can open one. Wine keeps a
+  Windows symbolic link so (a file named `NAME?`, its target in an
+  attribute), and which files are hidden, and asks for both of every file
+  it looks at. Files are the user's alone (mode 0600, or
   0700 for programs and folders), as wineserver insists its folder is.
 - **What Linux keeps that Genesis didn't.** A system call leaves the
   program's registers as they were, but for RAX (the result), RCX and R11,
@@ -528,13 +540,24 @@ Linux program:
   registers, blocked signals and `siginfo`), and `rt_sigreturn` puts the
   registers back; a call that was waiting when it came says EINTR, or
   starts again if the handler asked (`SA_RESTART`). One the program does
-  nothing about does what Linux does: nothing, or ends it, at once if
-  it's busy (the timer's interrupt checks). Since part 83, a program's
-  own faults go to its handlers, as Wine needs (it makes Windows'
-  exceptions of them): a page fault is SIGSEGV with the address and
+  nothing about does what Linux does: nothing, or ends it.
+  A program that's busy gets its signals at once too, not at its next
+  system call: every interrupt that came while the program ran looks for
+  one as it returns, and one sent from another core interrupts the core
+  the thread is on (`scheduler::nudge`); the handler's frame then has the
+  program's registers as the interrupt found them, all of them, below the
+  128 bytes under its stack pointer that are its own (the "red zone").
+  .NET's garbage collectors stop every thread so, busy ones too: Wine
+  makes Windows' SuspendThread of a signal. A signal that the handler
+  blocked comes as the handler returns. A new thread is in the table of
+  threads before any core can run it (`scheduler::spawn_linux`), so one
+  sent as soon as `clone` returns finds it, and is handled first thing.
+  Since part 83, a program's own faults go to its handlers, as Wine needs
+  (it makes Windows' exceptions of them): a page fault is SIGSEGV with the address and
   whether the page was there, `int3` SIGTRAP, a bad instruction SIGILL,
   dividing by zero SIGFPE; the frame holds the error and trap numbers and
-  CR2 as Linux's does, and its FPU and SSE state (`fxsave`), put back by
+  CR2 as Linux's does, and its vector registers (as `xsave` lays them
+  out, AVX's too, marked as Linux marks them), put back by
   `rt_sigreturn`, which returns with every register as the frame says
   (`iretq`, not `sysret`, as RCX and R11 are the program's then). An
   alternate stack (`sigaltstack`, SA_ONSTACK) takes the frame when asked.
@@ -743,7 +766,13 @@ Linux program:
   that belongs to an open file goes by its claim's number, or by the file's
   (`st_ino`), which stay what they are: what it holds, its shared memory,
   its locks. (Someone may open it to write just as it's to be moved: that's
-  looked at again once no one can.) Linux programs make, move and delete
+  looked at again once no one can.) A folder goes with all that's open in
+  it the same way: everyone who writes to a file in it is held off, its one
+  entry moves, and every claim on it or in it is told where it is now
+  (`fs::follow`), an open folder's too (`Use::Folder`, which is in nobody's
+  way), and so are the cache's pages. While something in it is being
+  copied, or written by Genesis itself, it waits a while and then says it's
+  busy. Linux programs make, move and delete
   files one at a time (`files::names`), so what one finds at a name is still
   so when it acts on it: one of two programs makes a lock file with O_EXCL,
   and a file just moved to a name isn't emptied by one that was to make it.
@@ -809,8 +838,7 @@ Linux program:
   maps Windows DLLs (Wine's own, built as Windows files) where Windows
   would and runs them. Besides what's above, it needed `getpriority`,
   `setpriority`, `sched_setaffinity` and `preadv`/`pwritev` (and their
-  `2`s) answered, and extended attributes said to be absent
-  (EOPNOTSUPP), as on a filesystem without them. And the kernel's own
+  `2`s) answered. And the kernel's own
   writes into a program's memory (a system call's answer) now take a
   page back as the program would, when it was made copy-on-write
   meanwhile: a thread waiting in `read` while another forked (Wine
@@ -901,7 +929,7 @@ Linux program:
   to (a fault, the program's).
 
 Tried in QEMU: `programs/linuxtest` (a Linux program of Genesis's own, made
-with no library and Linux's calls only) passes 86 checks, and BusyBox
+with no library and Linux's calls only) passes all its checks, and BusyBox
 1.35's static build runs `ls`, `cat`, `cp`, `mv`, `rm`, `find`, `du`, `wc`,
 `sort`, `head`, `tail`, `grep`, `sed`, `awk`, `tr`, `seq`, `expr`,
 `md5sum`, `sha256sum` (the same as on the build machine), `gzip` and

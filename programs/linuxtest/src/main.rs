@@ -5,7 +5,8 @@
 //! storage through the FS register, memory (brk, mmap, mremap, munmap;
 //! MAP_FIXED, mprotect, madvise, memory given as it's touched), files and
 //! folders (open, read, write, lseek, pread, stat, getdents64, mmap of a
-//! file, unlink), symbolic links, the Linux folder (/data/linux, seen at
+//! file, unlink), files and folders renamed while open, extended
+//! attributes, symbolic links, the Linux folder (/data/linux, seen at
 //! the top), the current folder, the clock, sleeping,
 //! random numbers, the terminal (ioctl), futexes, and processes: fork
 //! (its copy's memory its own), wait4, pipes between them, execve, signals
@@ -14,7 +15,8 @@
 //! over the loopback, a refused connection, UDP both ways, a socket pair,
 //! a connection made without waiting, and /etc/resolv.conf; and threads:
 //! two sharing memory, each its own number, joined as a C library joins
-//! them; a futex between them; a signal to one thread; exit_group from a
+//! them; a futex between them; a signal to one thread, to one that only
+//! calculates too; exit_group from a
 //! thread; a process going on after its first thread has ended; fork from
 //! a thread; exec while other threads run; files several programs have
 //! open at once, renaming them, and locks on them (see sharing.rs); and
@@ -91,11 +93,21 @@ const ACCEPT4: u64 = 288;
 const PREAD64: u64 = 17;
 const PWRITE64: u64 = 18;
 const RENAME: u64 = 82;
+const OPENAT: u64 = 257;
+const SETXATTR: u64 = 188;
+const LSETXATTR: u64 = 189;
+const FSETXATTR: u64 = 190;
+const GETXATTR: u64 = 191;
+const LGETXATTR: u64 = 192;
+const FGETXATTR: u64 = 193;
+const LISTXATTR: u64 = 194;
+const REMOVEXATTR: u64 = 197;
 const PRCTL: u64 = 157;
 const CLOSE_RANGE: u64 = 436;
 const DUP: u64 = 32;
 const GETRLIMIT: u64 = 97;
 const SCHED_YIELD: u64 = 24;
+const GETCPU: u64 = 309;
 const MREMAP: u64 = 25;
 const MADVISE: u64 = 28;
 const NANOSLEEP: u64 = 35;
@@ -130,8 +142,16 @@ const TIMERFD_SETTIME: u64 = 286;
 const SETSID: u64 = 112;
 const SIGINT: u64 = 2;
 
+const EPERM: i64 = 1;
 const ENOENT: i64 = 2;
 const EACCES: i64 = 13;
+const EXDEV: i64 = 18;
+const EINVAL: i64 = 22;
+const ENOTDIR: i64 = 20;
+const EISDIR: i64 = 21;
+const ERANGE: i64 = 34;
+const ENODATA: i64 = 61;
+const EOPNOTSUPP: i64 = 95;
 const EINTR: i64 = 4;
 const ECHILD: i64 = 10;
 const ECONNREFUSED: i64 = 111;
@@ -310,6 +330,8 @@ extern "C" fn start(stack: *const u64) -> ! {
     sharing::at_once(1);
     sharing::locks();
     sharing::waiting_for_locks();
+    moved_while_open();
+    attributes();
     descriptors_and_parents();
     folders();
     the_rest();
@@ -323,6 +345,7 @@ extern "C" fn start(stack: *const u64) -> ! {
     page_cache();
     waiting_and_terminals();
     threads();
+    busy_signals();
     memory_taken_away();
     sound::run();
     wakeups::run(300, 2);
@@ -720,6 +743,177 @@ fn editing() {
     sys(UNLINK, &[path.as_ptr() as u64]);
 }
 
+/// Files and folders renamed while programs have them open: each goes on
+/// using what it opened, wherever that is now. (Wine renames every Windows
+/// file so, through a handle it has open on it.)
+fn moved_while_open() {
+    let open = |path: &core::ffi::CStr, flags: u64| sys(OPEN, &[path.as_ptr() as u64, flags, 0o644]);
+    let rename = |from: &core::ffi::CStr, to: &core::ffi::CStr| sys(RENAME, &[from.as_ptr() as u64, to.as_ptr() as u64]);
+    let holds = |path: &core::ffi::CStr, text: &[u8]| {
+        let (data, len) = contents(path);
+        &data[..len] == text
+    };
+    let there = |path: &core::ffi::CStr| {
+        let mut stat = [0u64; 18];
+        sys(STAT, &[path.as_ptr() as u64, stat.as_mut_ptr() as u64]) == 0
+    };
+    let (a, b, c) = (c"/data/linuxtest-a.txt", c"/data/linuxtest-b.txt", c"/data/linuxtest-c.txt");
+    for path in [a, b, c] {
+        sys(UNLINK, &[path.as_ptr() as u64]);
+    }
+
+    // Open to read.
+    write_new_file(a, b"read me");
+    let fd = open(a, 0);
+    let renamed = rename(a, b);
+    let mut back = [0u8; 16];
+    let got = sys(READ, &[fd as u64, back.as_mut_ptr() as u64, 16]);
+    sys(CLOSE, &[fd as u64]);
+    let ok = renamed == 0 && &back[..got.max(0) as usize] == b"read me" && !there(a) && holds(b, b"read me");
+    check(ok, format_args!("a file renamed while open to read ({renamed}): still read, and there by its new name only"));
+
+    // Open to change: written back where it is when it's closed.
+    let fd = open(b, 0o2);
+    sys(WRITE, &[fd as u64, b"RE".as_ptr() as u64, 2]);
+    let renamed = rename(b, a);
+    sys(WRITE, &[fd as u64, b"AD".as_ptr() as u64, 2]);
+    sys(CLOSE, &[fd as u64]);
+    check(renamed == 0 && holds(a, b"READ me") && !there(b), format_args!("a file renamed while open to change ({renamed}): the changes are in it, and none by its old name"));
+
+    // Being written (a new file), then onto one that's there.
+    write_new_file(b, b"old");
+    let fd = open(c, 0o1 | 0o100 | 0o200);
+    sys(WRITE, &[fd as u64, b"one ".as_ptr() as u64, 4]);
+    let renamed = rename(c, b);
+    sys(WRITE, &[fd as u64, b"two".as_ptr() as u64, 3]);
+    sys(CLOSE, &[fd as u64]);
+    check(renamed == 0 && holds(b, b"one two") && !there(c), format_args!("a new file renamed onto another while it's written ({renamed}): all of it's there, by that name only"));
+
+    // Mapped shared: what's written to the memory goes to it where it is.
+    let fd = open(b, 0o2);
+    let mapped = sys(MMAP, &[0, 4096, 3, 0x01, fd as u64, 0]);
+    let renamed = rename(b, c);
+    if mapped > 0 {
+        unsafe { core::ptr::write_volatile(mapped as *mut u8, b'O') };
+    }
+    sys(MUNMAP, &[mapped as u64, 4096]);
+    sys(CLOSE, &[fd as u64]);
+    check(renamed == 0 && mapped > 0 && holds(c, b"One two") && !there(b), format_args!("a file renamed while mapped shared ({renamed}): what's written to the memory is in it, and none by its old name"));
+
+    // Made to be read back, its name gone from the start (a C library's
+    // `tmpfile`): all that's written is there till it's closed.
+    let fd = open(b, 0o2 | 0o100 | 0o200);
+    let unlinked = sys(UNLINK, &[b.as_ptr() as u64]);
+    sys(WRITE, &[fd as u64, b"passing".as_ptr() as u64, 7]);
+    sys(LSEEK, &[fd as u64, 0, 0]);
+    let mut back = [0u8; 16];
+    let got = sys(READ, &[fd as u64, back.as_mut_ptr() as u64, 16]);
+    sys(CLOSE, &[fd as u64]);
+    let ok = unlinked == 0 && &back[..got.max(0) as usize] == b"passing" && !there(b);
+    check(ok, format_args!("a file deleted while it's written: read back from it ({got} bytes), and gone once closed"));
+
+    // A folder, with a file in it open, and itself.
+    let (old, new) = (c"/data/linuxtest-old", c"/data/linuxtest-new");
+    sys(MKDIR, &[old.as_ptr() as u64, 0o755]);
+    let folder = open(old, 0o200000);
+    let fd = sys(OPENAT, &[folder as u64, c"in.txt".as_ptr() as u64, 0o1 | 0o100, 0o644]);
+    let renamed = rename(old, new);
+    sys(WRITE, &[fd as u64, b"inside".as_ptr() as u64, 6]);
+    sys(CLOSE, &[fd as u64]);
+    let through = sys(OPENAT, &[folder as u64, c"in.txt".as_ptr() as u64, 0, 0]);
+    let mut back = [0u8; 16];
+    let got = sys(READ, &[through as u64, back.as_mut_ptr() as u64, 16]);
+    sys(CLOSE, &[through as u64]);
+    sys(CLOSE, &[folder as u64]);
+    let ok = renamed == 0 && holds(c"/data/linuxtest-new/in.txt", b"inside") && !there(old) && &back[..got.max(0) as usize] == b"inside";
+    check(ok, format_args!("a folder renamed while it, and a file being written in it, are open ({renamed}): both go on where it is now"));
+
+    // What rename refuses.
+    let into_itself = rename(new, c"/data/linuxtest-new/deeper");
+    let onto_file = rename(new, c);
+    let onto_folder = rename(c, new);
+    let elsewhere = rename(c, c"/boot/linuxtest-c.txt");
+    let ok = into_itself == -EINVAL && onto_file == -ENOTDIR && onto_folder == -EISDIR && elsewhere == -EXDEV && holds(c, b"One two");
+    check(ok, format_args!("rename refuses a folder into itself ({into_itself}) or onto a file ({onto_file}), a file onto a folder ({onto_folder}), another drive ({elsewhere})"));
+
+    sys(UNLINK, &[c"/data/linuxtest-new/in.txt".as_ptr() as u64]);
+    sys(RMDIR, &[new.as_ptr() as u64]);
+    for path in [a, b, c] {
+        sys(UNLINK, &[path.as_ptr() as u64]);
+    }
+}
+
+/// Extended attributes: kept with a file or a folder, wherever it goes, and
+/// gone with it. (Wine keeps a Windows symbolic link's target so.)
+fn attributes() {
+    let (file, moved, folder, link) = (c"/data/linuxtest-x.txt", c"/data/linuxtest-xdir/y.txt", c"/data/linuxtest-xdir", c"/data/linuxtest-xlink");
+    for path in [file, moved, link] {
+        sys(UNLINK, &[path.as_ptr() as u64]);
+    }
+    sys(MKDIR, &[folder.as_ptr() as u64, 0o755]);
+    let set = |path: &core::ffi::CStr, name: &core::ffi::CStr, value: &[u8], flags: u64| sys(SETXATTR, &[path.as_ptr() as u64, name.as_ptr() as u64, value.as_ptr() as u64, value.len() as u64, flags]);
+    let get = |path: &core::ffi::CStr, name: &core::ffi::CStr, into: &mut [u8]| sys(GETXATTR, &[path.as_ptr() as u64, name.as_ptr() as u64, into.as_mut_ptr() as u64, into.len() as u64]);
+    let mut value = [0u8; 16];
+
+    // On a new file, still open to be written, as Wine makes a link; read
+    // back by path.
+    let fd = sys(OPEN, &[file.as_ptr() as u64, 0o1 | 0o100 | 0o200, 0o644]);
+    let none = sys(FGETXATTR, &[fd as u64, c"user.one".as_ptr() as u64, value.as_mut_ptr() as u64, 16]);
+    let was_set = sys(FSETXATTR, &[fd as u64, c"user.one".as_ptr() as u64, b"first".as_ptr() as u64, 5, 0]);
+    let second = set(file, c"user.two", b"", 0);
+    let got = get(file, c"user.one", &mut value);
+    sys(CLOSE, &[fd as u64]);
+    let ok = none == -ENODATA && was_set == 0 && second == 0 && got == 5 && &value[..5] == b"first" && get(file, c"user.two", &mut value) == 0;
+    check(ok, format_args!("an attribute set on an open new file ({was_set}) is read back by its path ({got} bytes); none before ({none})"));
+
+    // Only its size; too small a buffer; the list; the flags; names that
+    // aren't a program's.
+    let size = get(file, c"user.one", &mut []);
+    let small = get(file, c"user.one", &mut value[..4]);
+    let mut names = [0u8; 64];
+    let listed = sys(LISTXATTR, &[file.as_ptr() as u64, names.as_mut_ptr() as u64, 64]);
+    let again = set(file, c"user.one", b"1st", 1);
+    let missing = set(file, c"user.three", b"3rd", 2);
+    let others = get(file, c"system.posix_acl_access", &mut value);
+    let ok = size == 5 && small == -ERANGE && &names[..listed.max(0) as usize] == b"user.one\0user.two\0" && again == -EEXIST && missing == -ENODATA && others == -EOPNOTSUPP;
+    check(ok, format_args!("getxattr's size ({size}), ERANGE ({small}), listxattr ({listed} bytes), XATTR_CREATE ({again}) and XATTR_REPLACE ({missing}), system's ({others})"));
+
+    // They aren't in the folder's list, and go where the file goes.
+    let hidden = !lists(c"/data", b".genesis-attributes.");
+    let renamed = sys(RENAME, &[file.as_ptr() as u64, moved.as_ptr() as u64]);
+    let there = get(moved, c"user.one", &mut value);
+    write_new_file(file, b"another");
+    let another = get(file, c"user.one", &mut value);
+    let ok = hidden && renamed == 0 && there == 5 && &value[..5] == b"first" && another == -ENODATA;
+    check(ok, format_args!("not listed ({hidden}), moved with the file ({there}), not another's by its old name ({another})"));
+
+    // A folder's; then they go with what they're on: the folder, once its
+    // file is deleted, is empty.
+    let on_folder = set(folder, c"user.folder", b"yes", 0);
+    let of_folder = get(folder, c"user.folder", &mut value);
+    let removed = sys(REMOVEXATTR, &[moved.as_ptr() as u64, c"user.one".as_ptr() as u64]);
+    let after = get(moved, c"user.one", &mut value);
+    sys(UNLINK, &[moved.as_ptr() as u64]);
+    let emptied = sys(RMDIR, &[folder.as_ptr() as u64]);
+    sys(MKDIR, &[folder.as_ptr() as u64, 0o755]);
+    let made_again = get(folder, c"user.folder", &mut value);
+    let ok = on_folder == 0 && of_folder == 3 && removed == 0 && after == -ENODATA && emptied == 0 && made_again == -ENODATA;
+    check(ok, format_args!("a folder's ({of_folder}); one removed ({removed}, then {after}); gone with their file and folder ({emptied}, {made_again})"));
+
+    // A link's are its target's, but for the link itself, which has none.
+    sys(SYMLINK, &[file.as_ptr() as u64, link.as_ptr() as u64]);
+    let through = set(link, c"user.through", b"!", 0);
+    let on_target = get(file, c"user.through", &mut value);
+    let on_link = sys(LSETXATTR, &[link.as_ptr() as u64, c"user.link".as_ptr() as u64, b"!".as_ptr() as u64, 1, 0]);
+    let of_link = sys(LGETXATTR, &[link.as_ptr() as u64, c"user.through".as_ptr() as u64, value.as_mut_ptr() as u64, 16]);
+    let ok = through == 0 && on_target == 1 && on_link == -EPERM && of_link == -ENODATA;
+    check(ok, format_args!("through a link ({through}, {on_target}); a link's own refused ({on_link}, {of_link})"));
+
+    sys(UNLINK, &[link.as_ptr() as u64]);
+    sys(UNLINK, &[file.as_ptr() as u64]);
+    sys(RMDIR, &[folder.as_ptr() as u64]);
+}
+
 fn now_ms() -> u64 {
     let mut time = [0u64; 2];
     sys(CLOCK_GETTIME, &[1, time.as_mut_ptr() as u64]);
@@ -939,8 +1133,10 @@ fn the_rest() {
 
     let mut termios = [0u8; 36];
     let mut size = [0u16; 4];
-    let tty = sys(IOCTL, &[1, 0x5401, termios.as_mut_ptr() as u64]);
-    let winsize = sys(IOCTL, &[1, 0x5413, size.as_mut_ptr() as u64]);
+    // (Its output may go to a file: what it's typed in, then.)
+    let on = if sys(IOCTL, &[1, 0x5401, termios.as_mut_ptr() as u64]) == 0 { 1 } else { 0 };
+    let tty = sys(IOCTL, &[on, 0x5401, termios.as_mut_ptr() as u64]);
+    let winsize = sys(IOCTL, &[on, 0x5413, size.as_mut_ptr() as u64]);
     check(tty == 0 && winsize == 0 && size[1] > 0, format_args!("the terminal: {} columns, {} rows", size[1], size[0]));
 
     let mut word = 5u32;
@@ -2100,6 +2296,258 @@ extern "C" fn forker(_: u64) {
     let pid = fork_with(|| 3);
     let (_, status) = wait(pid);
     SHARED.done.store(status, core::sync::atomic::Ordering::SeqCst);
+}
+
+/// Whether the processor has AVX and the system keeps its registers.
+fn has_avx() -> bool {
+    let (features, enabled): (u32, u32);
+    unsafe {
+        asm!("push rbx", "mov eax, 1", "xor ecx, ecx", "cpuid", "pop rbx", out("eax") _, out("ecx") features, out("edx") _);
+        if features & 1 << 27 == 0 || features & 1 << 28 == 0 {
+            return false;
+        }
+        asm!("xgetbv", in("ecx") 0, out("eax") enabled, out("edx") _);
+    }
+    enabled & 0b110 == 0b110
+}
+
+/// Works out a number with every register at once, and the 128 bytes below
+/// the stack pointer, for a moment, making no system call: the same number
+/// each time, unless something else changed one of them meanwhile. With
+/// `avx`, all of the YMM registers, else the XMM ones.
+fn calculate(avx: bool) -> u64 {
+    let mut vectors: [u64; 64] = core::array::from_fn(|i| (i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let mut number: u64;
+    unsafe {
+        asm!(
+            "mov rax, 3", "mov rdx, 4", "mov rsi, 5", "mov rdi, 6",
+            "mov r8, 7", "mov r9, 8", "mov r10, 9", "mov r11, 10",
+            "mov r12, 11", "mov r13, 12", "mov r14, 13", "mov r15, 14",
+            "mov qword ptr [rsp - 8], 15",
+            "mov qword ptr [rsp - 128], 16",
+            "mov ecx, 20000",
+            "2:",
+            "add rax, r15", "adc rdx, rax", "add rsi, rdx", "xor rdi, rsi",
+            "add r8, rdi", "xor r9, r8", "add r10, r9", "xor r11, r10",
+            "add r12, r11", "xor r13, r12", "add r14, r13", "xor r15, r14",
+            "add [rsp - 8], r15",
+            "xor r8, [rsp - 8]",
+            "add [rsp - 128], rax",
+            "xor r9, [rsp - 128]",
+            "dec rcx",
+            "jnz 2b",
+            "xor rax, rdx", "xor rax, rsi", "xor rax, rdi", "xor rax, r8",
+            "xor rax, r9", "xor rax, r10", "xor rax, r11", "xor rax, r12",
+            "xor rax, r13", "xor rax, r14", "xor rax, r15",
+            out("rax") number, out("rcx") _, out("rdx") _, out("rsi") _, out("rdi") _, out("r8") _, out("r9") _, out("r10") _,
+            out("r11") _, out("r12") _, out("r13") _, out("r14") _, out("r15") _,
+        );
+        if avx {
+            asm!(
+                "vmovups ymm0, [{v} + 0]", "vmovups ymm1, [{v} + 32]", "vmovups ymm2, [{v} + 64]",
+                "vmovups ymm3, [{v} + 96]", "vmovups ymm4, [{v} + 128]", "vmovups ymm5, [{v} + 160]",
+                "vmovups ymm6, [{v} + 192]", "vmovups ymm7, [{v} + 224]", "vmovups ymm8, [{v} + 256]",
+                "vmovups ymm9, [{v} + 288]", "vmovups ymm10, [{v} + 320]", "vmovups ymm11, [{v} + 352]",
+                "vmovups ymm12, [{v} + 384]", "vmovups ymm13, [{v} + 416]", "vmovups ymm14, [{v} + 448]",
+                "vmovups ymm15, [{v} + 480]",
+                "mov ecx, 5000",
+                "2:",
+                "vxorps ymm0, ymm0, ymm15", "vxorps ymm1, ymm1, ymm0", "vxorps ymm2, ymm2, ymm1",
+                "vxorps ymm3, ymm3, ymm2", "vxorps ymm4, ymm4, ymm3", "vxorps ymm5, ymm5, ymm4",
+                "vxorps ymm6, ymm6, ymm5", "vxorps ymm7, ymm7, ymm6", "vxorps ymm8, ymm8, ymm7",
+                "vxorps ymm9, ymm9, ymm8", "vxorps ymm10, ymm10, ymm9", "vxorps ymm11, ymm11, ymm10",
+                "vxorps ymm12, ymm12, ymm11", "vxorps ymm13, ymm13, ymm12", "vxorps ymm14, ymm14, ymm13",
+                "vxorps ymm15, ymm15, ymm14",
+                "dec rcx",
+                "jnz 2b",
+                "vmovups [{v} + 0], ymm0", "vmovups [{v} + 32], ymm1", "vmovups [{v} + 64], ymm2",
+                "vmovups [{v} + 96], ymm3", "vmovups [{v} + 128], ymm4", "vmovups [{v} + 160], ymm5",
+                "vmovups [{v} + 192], ymm6", "vmovups [{v} + 224], ymm7", "vmovups [{v} + 256], ymm8",
+                "vmovups [{v} + 288], ymm9", "vmovups [{v} + 320], ymm10", "vmovups [{v} + 352], ymm11",
+                "vmovups [{v} + 384], ymm12", "vmovups [{v} + 416], ymm13", "vmovups [{v} + 448], ymm14",
+                "vmovups [{v} + 480], ymm15",
+                "vzeroupper",
+                v = in(reg) &raw mut vectors, out("rcx") _,
+                out("xmm0") _, out("xmm1") _, out("xmm2") _, out("xmm3") _, out("xmm4") _, out("xmm5") _,
+                out("xmm6") _, out("xmm7") _, out("xmm8") _, out("xmm9") _, out("xmm10") _, out("xmm11") _,
+                out("xmm12") _, out("xmm13") _, out("xmm14") _, out("xmm15") _,
+            );
+        } else {
+            asm!(
+                "movups xmm0, [{v} + 0]", "movups xmm1, [{v} + 32]", "movups xmm2, [{v} + 64]",
+                "movups xmm3, [{v} + 96]", "movups xmm4, [{v} + 128]", "movups xmm5, [{v} + 160]",
+                "movups xmm6, [{v} + 192]", "movups xmm7, [{v} + 224]", "movups xmm8, [{v} + 256]",
+                "movups xmm9, [{v} + 288]", "movups xmm10, [{v} + 320]", "movups xmm11, [{v} + 352]",
+                "movups xmm12, [{v} + 384]", "movups xmm13, [{v} + 416]", "movups xmm14, [{v} + 448]",
+                "movups xmm15, [{v} + 480]",
+                "mov ecx, 5000",
+                "2:",
+                "paddq xmm0, xmm15", "pxor xmm1, xmm0", "paddq xmm2, xmm1", "pxor xmm3, xmm2",
+                "paddq xmm4, xmm3", "pxor xmm5, xmm4", "paddq xmm6, xmm5", "pxor xmm7, xmm6",
+                "paddq xmm8, xmm7", "pxor xmm9, xmm8", "paddq xmm10, xmm9", "pxor xmm11, xmm10",
+                "paddq xmm12, xmm11", "pxor xmm13, xmm12", "paddq xmm14, xmm13", "pxor xmm15, xmm14",
+                "dec rcx",
+                "jnz 2b",
+                "movups [{v} + 0], xmm0", "movups [{v} + 32], xmm1", "movups [{v} + 64], xmm2",
+                "movups [{v} + 96], xmm3", "movups [{v} + 128], xmm4", "movups [{v} + 160], xmm5",
+                "movups [{v} + 192], xmm6", "movups [{v} + 224], xmm7", "movups [{v} + 256], xmm8",
+                "movups [{v} + 288], xmm9", "movups [{v} + 320], xmm10", "movups [{v} + 352], xmm11",
+                "movups [{v} + 384], xmm12", "movups [{v} + 416], xmm13", "movups [{v} + 448], xmm14",
+                "movups [{v} + 480], xmm15",
+                v = in(reg) &raw mut vectors, out("rcx") _,
+                out("xmm0") _, out("xmm1") _, out("xmm2") _, out("xmm3") _, out("xmm4") _, out("xmm5") _,
+                out("xmm6") _, out("xmm7") _, out("xmm8") _, out("xmm9") _, out("xmm10") _, out("xmm11") _,
+                out("xmm12") _, out("xmm13") _, out("xmm14") _, out("xmm15") _,
+            );
+        }
+    }
+    for v in vectors {
+        number = number.rotate_left(5) ^ v;
+    }
+    number
+}
+
+/// What a thread that only calculates shares with the one that signals it.
+struct Busy {
+    rounds: core::sync::atomic::AtomicU64,
+    wrong: core::sync::atomic::AtomicU64,
+    stop: core::sync::atomic::AtomicBool,
+    /// How often its handler ran, and whether every frame held the vector
+    /// registers marked as XSAVE's.
+    handled: core::sync::atomic::AtomicU64,
+    unmarked: core::sync::atomic::AtomicU64,
+    avx: core::sync::atomic::AtomicBool,
+}
+
+static BUSY: Busy = Busy {
+    rounds: core::sync::atomic::AtomicU64::new(0),
+    wrong: core::sync::atomic::AtomicU64::new(0),
+    stop: core::sync::atomic::AtomicBool::new(false),
+    handled: core::sync::atomic::AtomicU64::new(0),
+    unmarked: core::sync::atomic::AtomicU64::new(0),
+    avx: core::sync::atomic::AtomicBool::new(false),
+};
+
+/// Calculates (`calculate`) until told to stop, and never makes a system
+/// call.
+extern "C" fn calculator(expected: u64) {
+    use core::sync::atomic::Ordering::SeqCst;
+    while !BUSY.stop.load(SeqCst) {
+        if calculate(BUSY.avx.load(SeqCst)) != expected {
+            BUSY.wrong.fetch_add(1, SeqCst);
+        }
+        BUSY.rounds.fetch_add(1, SeqCst);
+    }
+}
+
+/// Makes no system call until `count` signals have been handled (or two
+/// seconds are over).
+extern "C" fn until_handled(count: u64) {
+    let started = now_ms();
+    while BUSY.handled.load(core::sync::atomic::Ordering::SeqCst) < count && now_ms() - started < 2000 {}
+}
+
+/// Counts, looks at the frame's vector registers, and clears the CPU's:
+/// what it interrupted must get them back.
+extern "C" fn counts_and_clears(_: u64, _: *const u8, context: *const u8) {
+    use core::sync::atomic::Ordering::SeqCst;
+    let word = |at: u64| unsafe { core::ptr::read_unaligned(at as *const u32) };
+    let vectors = unsafe { core::ptr::read_unaligned(context.add(40 + 184) as *const u64) };
+    if BUSY.avx.load(SeqCst) {
+        // Linux's: two magic numbers, the second after the state.
+        let size = word(vectors + 464 + 16) as u64;
+        if word(vectors + 464) != 0x4650_5853 || size < 832 || word(vectors + size) != 0x4650_5845 {
+            BUSY.unmarked.fetch_add(1, SeqCst);
+        }
+        unsafe { asm!("vzeroall",
+            out("xmm0") _, out("xmm1") _, out("xmm2") _, out("xmm3") _, out("xmm4") _, out("xmm5") _,
+            out("xmm6") _, out("xmm7") _, out("xmm8") _, out("xmm9") _, out("xmm10") _, out("xmm11") _,
+            out("xmm12") _, out("xmm13") _, out("xmm14") _, out("xmm15") _,
+        ) };
+    } else {
+        unsafe { asm!(
+            "pxor xmm0, xmm0", "pxor xmm1, xmm1", "pxor xmm2, xmm2", "pxor xmm3, xmm3",
+            "pxor xmm4, xmm4", "pxor xmm5, xmm5", "pxor xmm6, xmm6", "pxor xmm7, xmm7",
+            "pxor xmm8, xmm8", "pxor xmm9, xmm9", "pxor xmm10, xmm10", "pxor xmm11, xmm11",
+            "pxor xmm12, xmm12", "pxor xmm13, xmm13", "pxor xmm14, xmm14", "pxor xmm15, xmm15",
+            out("xmm0") _, out("xmm1") _, out("xmm2") _, out("xmm3") _, out("xmm4") _, out("xmm5") _,
+            out("xmm6") _, out("xmm7") _, out("xmm8") _, out("xmm9") _, out("xmm10") _, out("xmm11") _,
+            out("xmm12") _, out("xmm13") _, out("xmm14") _, out("xmm15") _,
+        ) };
+    }
+    BUSY.handled.fetch_add(1, SeqCst);
+}
+
+/// Sends its own thread SIGUSR2, which waits (it's blocked while this
+/// runs) and comes as this returns.
+extern "C" fn sends_another(_: u64, _: *const u8, _: *const u8) {
+    let before = BUSY.handled.load(core::sync::atomic::Ordering::SeqCst);
+    sys(TGKILL, &[sys(GETPID, &[]) as u64, sys(GETTID, &[]) as u64, SIGUSR2]);
+    BUSY.rounds.store((BUSY.handled.load(core::sync::atomic::Ordering::SeqCst) == before) as u64, core::sync::atomic::Ordering::SeqCst);
+}
+
+/// Signals for a thread that makes no system calls: its handler runs all
+/// the same, soon, and it goes on as if nothing happened. So Wine suspends
+/// Windows threads, which .NET's garbage collector does to every thread.
+fn busy_signals() {
+    use core::sync::atomic::Ordering::SeqCst;
+    const SIGNALS: u64 = 500;
+    const SA_SIGINFO: u64 = 4;
+    const SA_RESTORER: u64 = 0x0400_0000;
+    let me = sys(GETPID, &[]) as u64;
+    let avx = has_avx();
+    BUSY.avx.store(avx, SeqCst);
+    let action = [counts_and_clears as *const () as u64, SA_SIGINFO | SA_RESTORER, restorer as *const () as u64, 0];
+    sys(RT_SIGACTION, &[SIGUSR2, action.as_ptr() as u64, 0, 8]);
+
+    // As soon as clone has said a thread's number, it can be signalled,
+    // though it may not have run yet.
+    let (top, mut refused) = (stack(), 0);
+    for n in 1..=100 {
+        let mut tid = 0u32;
+        let target = spawn(until_handled, n, top, &raw mut tid);
+        refused += (sys(TGKILL, &[me, target as u64, SIGUSR2]) != 0) as u32;
+        join(&raw mut tid);
+    }
+    let handled = BUSY.handled.swap(0, SeqCst);
+    check(refused == 0 && handled == 100, format_args!("a signal sent to a thread as soon as it's made, 100 times: {refused} refused, {handled} handled"));
+
+    // Which core a thread is on: one there is, node 0.
+    let (mut core, mut node, mut cores) = (u32::MAX, u32::MAX, 0u64);
+    let asked = sys(GETCPU, &[&raw mut core as u64, &raw mut node as u64, 0]);
+    sys(SCHED_GETAFFINITY, &[0, 8, &raw mut cores as u64]);
+    let (none, bad) = (sys(GETCPU, &[0, 0, 0]), sys(GETCPU, &[1, 0, 0]));
+    check(asked == 0 && core < 64 && cores >> core & 1 == 1 && node == 0 && none == 0 && bad == -EFAULT, format_args!("getcpu: core {core} of those it may run on ({cores:#x}), node {node}"));
+
+    let expected = calculate(avx);
+    let mut tid = 0u32;
+    let target = spawn(calculator, expected, stack(), &raw mut tid);
+    let started = now_ms();
+    for n in 1..=SIGNALS {
+        sys(TGKILL, &[me, target as u64, SIGUSR2]);
+        // (5 seconds for all of them: one that never comes mustn't hang it.)
+        while BUSY.handled.load(SeqCst) < n && now_ms() - started < 5000 {
+            sys(SCHED_YIELD, &[]);
+        }
+    }
+    let (handled, took) = (BUSY.handled.load(SeqCst), now_ms() - started);
+    BUSY.stop.store(true, SeqCst);
+    join(&raw mut tid);
+    let (rounds, wrong, unmarked) = (BUSY.rounds.load(SeqCst), BUSY.wrong.load(SeqCst), BUSY.unmarked.load(SeqCst));
+    check(
+        handled == SIGNALS && wrong == 0 && unmarked == 0 && rounds > 0,
+        format_args!("a thread that only calculates handles {handled} of {SIGNALS} signals ({took} ms), its registers kept, {} too ({wrong} of {rounds} rounds wrong)", if avx { "AVX's" } else { "SSE's" }),
+    );
+
+    let blocked = 1u64 << (SIGUSR2 - 1);
+    let action = [sends_another as *const () as u64, SA_SIGINFO | SA_RESTORER, restorer as *const () as u64, blocked];
+    sys(RT_SIGACTION, &[SIGUSR1, action.as_ptr() as u64, 0, 8]);
+    let before = BUSY.handled.load(SeqCst);
+    sys(TGKILL, &[me, me, SIGUSR1]);
+    // (No system call between that and this.)
+    let after = BUSY.handled.load(SeqCst);
+    let waited = BUSY.rounds.load(SeqCst) == 1;
+    check(waited && after == before + 1, format_args!("a signal its handler blocks comes as the handler returns, before anything else"));
 }
 
 fn threads() {

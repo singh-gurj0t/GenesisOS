@@ -735,7 +735,15 @@ impl Volume {
     pub fn list(&self, path: &str) -> Result<Vec<Entry>> {
         let mut state = self.state.lock();
         let dir = self.find_dir(&mut state, path)?;
-        Ok(entries(&self.load_dir(&mut state, dir)?))
+        let mut found = entries(&self.load_dir(&mut state, dir)?);
+        // (A companion isn't listed: see `companion`. One whose file has
+        // gone, deleted by another system, is.)
+        let owners: Vec<String> = found.iter().filter_map(|e| companion_of(&e.name)).map(str::to_ascii_lowercase).collect();
+        if !owners.is_empty() {
+            let there: alloc::collections::BTreeSet<String> = found.iter().map(|e| e.name.to_ascii_lowercase()).filter(|name| owners.contains(name)).collect();
+            found.retain(|e| companion_of(&e.name).is_none_or(|owner| !there.contains(&owner.to_ascii_lowercase())));
+        }
+        Ok(found)
     }
 
     /// Finds a file or folder.
@@ -852,13 +860,53 @@ impl Volume {
         if entry.is_dir && !entries(&self.load_dir(&mut state, Dir::Chain(entry.first_cluster))?).is_empty() {
             return Err("the folder isn't empty");
         }
+        self.remove_entry(&mut state, &mut data, &entry)?;
+        if let Some(with_it) = find_companion(&data, name) {
+            let _ = self.remove_entry(&mut state, &mut data, &with_it);
+        }
+        self.device.flush()
+    }
+
+    /// Takes `entry` out of its folder, `data`, and frees what it held.
+    fn remove_entry(&self, state: &mut State, data: &mut DirData, entry: &Entry) -> Result<()> {
         for slot in entry.slots.clone().step_by(ENTRY_SIZE) {
             data.bytes[slot] = DELETED;
         }
-        self.save_dir(&mut state, &data, entry.slots.clone())?;
-        let chain = self.chain(&mut state, entry.first_cluster)?;
-        self.free_clusters(&mut state, &chain)?;
-        self.device.flush()
+        self.save_dir(state, data, entry.slots.clone())?;
+        let chain = self.chain(state, entry.first_cluster)?;
+        self.free_clusters(state, &chain)
+    }
+
+    /// Once a file (or folder) has moved from the directory `from` to `to`:
+    /// its companion there, `with_it`, moves too, to the name it's to have
+    /// (see `companion_to_move`), in place of one `left` there by a file
+    /// that isn't any more. The file has moved whatever comes of this, so
+    /// it comes last: the power going just then can part the two, but a
+    /// file is never lost for its companion.
+    ///
+    /// Unlike a file (see `finish_move`), it's out of its old place for good
+    /// before it's in the new one: the power going between the two loses it,
+    /// rather than leaving it in both, where deleting one with its file
+    /// would free what the other holds.
+    fn bring_companion(&self, state: &mut State, (from, with_it): (Dir, Option<(Entry, String)>), (to, left): (Dir, Option<Entry>)) -> Result<()> {
+        if let Some(left) = left {
+            // (Gone for good before what it held can be another's.)
+            self.drop_entry(state, to, &left.slots)?;
+            self.device.flush()?;
+            let chain = self.chain(state, left.first_cluster)?;
+            self.free_clusters(state, &chain)?;
+        }
+        let Some((entry, name)) = with_it else { return Ok(()) };
+        let was = self.load_dir(state, from)?.bytes[entry.slots.clone()].to_vec();
+        let attributes = was[was.len() - ENTRY_SIZE + 11];
+        let moved = self.drop_entry(state, from, &entry.slots).and_then(|()| self.device.flush()).and_then(|()| {
+            let mut target = self.load_dir(state, to)?;
+            self.add_entry(state, &mut target, &name, attributes, entry.first_cluster, entry.size, entry.modified)
+        });
+        if moved.is_err() {
+            let _ = self.put_slots(state, from, entry.slots.start, &was);
+        }
+        moved.map(|_| ())
     }
 }
 
@@ -878,6 +926,11 @@ impl Volume {
         if find_entry(&data, new_name).is_some_and(|other| other.slots != entry.slots) {
             return Err("something with that name already exists");
         }
+        // (Its companion is found whatever the letters' case, so it keeps its
+        // name if only that changes.)
+        let same = name.eq_ignore_ascii_case(new_name);
+        let with_it = companion_to_move(&data, name, new_name)?.filter(|_| !same);
+        let left = if same { None } else { find_companion(&data, new_name) };
         // The new name first, then the old one goes: the entry keeps its
         // attributes, and its clusters (a folder's ".." still points at the
         // same parent).
@@ -888,6 +941,7 @@ impl Volume {
         self.finish_move(&mut state, (dir, &entry.slots, &was), (dir, &new))?;
         // (It's done, whatever comes of this: saying it isn't would send
         // whoever asked looking for it where it was.)
+        let _ = self.bring_companion(&mut state, (dir, with_it), (dir, left));
         let _ = self.device.flush();
         Ok(())
     }
@@ -921,6 +975,8 @@ impl Volume {
         if find_entry(&target, new_name).is_some() {
             return Err("something with that name is already there");
         }
+        let with_it = companion_to_move(&source, name, new_name)?;
+        let left = find_companion(&target, new_name);
         // The new entry first, then the old one goes (as renaming does);
         // moving doesn't change when it was last changed.
         let attributes = source.bytes[entry.slots.end - ENTRY_SIZE + 11];
@@ -929,6 +985,7 @@ impl Volume {
         // (It's moved. What's left can fail, but not undo that: Genesis
         // itself never goes by a folder's "..".)
         let _ = self.point_up(&mut state, &entry, target_dir);
+        let _ = self.bring_companion(&mut state, (source_dir, with_it), (target_dir, left));
         let _ = self.device.flush();
         Ok(())
     }
@@ -961,6 +1018,7 @@ impl Volume {
     /// are, changes by writing one sector, which a drive does all of or none
     /// of. `from`'s entry goes only once that's on the disk, and the old
     /// file's contents only after that. An error means nothing has changed.
+    /// (Each one's companion goes where it goes.)
     pub fn replace(&self, from: &str, to: &str, aside: Option<&str>) -> Result<()> {
         let (from_parent, from_name) = split_parent(from);
         let (to_parent, to_name) = split_parent(to);
@@ -977,6 +1035,9 @@ impl Volume {
         if source_dir == target_dir && source.slots == target.slots {
             return Ok(());
         }
+        let with_it = companion_to_move(&source_data, from_name, to_name)?;
+        let with_old = find_companion(&target_data, to_name);
+        let aside_name = aside.map(|path| split_parent(path).1);
         // The old one gets its other name first.
         let aside = match aside {
             None => None,
@@ -1029,6 +1090,19 @@ impl Volume {
             && let Ok(chain) = self.chain(&mut state, target.first_cluster)
         {
             let _ = self.free_clusters(&mut state, &chain).and_then(|()| self.device.flush());
+        }
+        if with_it.is_some() || with_old.is_some() {
+            if let (Some((dir, _)), Some(its_name)) = (&aside, aside_name.and_then(companion))
+                && let Some(old) = with_old
+            {
+                let _ = self.bring_companion(&mut state, (target_dir, Some((old, its_name))), (*dir, None));
+            }
+            let _ = (|| {
+                // (Still there: it's the new one's place all the same.)
+                let left = find_companion(&self.load_dir(&mut state, target_dir)?, to_name);
+                self.bring_companion(&mut state, (source_dir, with_it), (target_dir, left))?;
+                self.device.flush()
+            })();
         }
         Ok(())
     }
@@ -1186,6 +1260,35 @@ pub(crate) fn entries_in(bytes: &[u8]) -> Vec<Entry> {
         false
     });
     found
+}
+
+/// What the name of a file's companion starts with, the file's own after
+/// it: a file beside it that holds what FAT can't keep with it (a Linux
+/// program's extended attributes: see linux/xattr.rs). It's moved, renamed
+/// and deleted with the file, and not listed.
+const COMPANION: &str = ".genesis-attributes.";
+
+/// The name of the companion of the file `name` (none, if that's too long).
+pub fn companion(name: &str) -> Option<String> {
+    let its_name = alloc::format!("{COMPANION}{name}");
+    valid_name(&its_name).then_some(its_name)
+}
+
+/// Whose companion `name` is, if it's named as one.
+pub fn companion_of(name: &str) -> Option<&str> {
+    let (start, rest) = name.split_at_checked(COMPANION.len())?;
+    (start.eq_ignore_ascii_case(COMPANION) && !rest.is_empty()).then_some(rest)
+}
+
+/// The companion of the file `name` in `data`, if it has one, and what it's
+/// to be called once the file is `new_name`.
+fn companion_to_move(data: &DirData, name: &str, new_name: &str) -> Result<Option<(Entry, String)>> {
+    let Some(found) = find_companion(data, name) else { return Ok(None) };
+    Ok(Some((found, companion(new_name).ok_or("the name is too long for a file with attributes")?)))
+}
+
+fn find_companion(data: &DirData, name: &str) -> Option<Entry> {
+    find_entry(data, &companion(name)?).filter(|e| !e.is_dir)
 }
 
 /// Names are compared without regard to case, as on Windows: where they

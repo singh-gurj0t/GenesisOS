@@ -24,7 +24,6 @@ const ENOTDIR: i64 = 20;
 const RENAMEAT2: u64 = 316;
 const MAP_SHARED: u64 = 1;
 const EBADF: i64 = 9;
-const EBUSY: i64 = 16;
 const EINVAL: i64 = 22;
 const ENOSPC: i64 = 28;
 
@@ -586,8 +585,7 @@ pub fn mapped_files() {
     let anew = made(FILE, b"anew");
     check(through && anew, format_args!("mapped, its descriptor closed: who opens it reads what's in the memory ({through}); written anew, it stays so when the memory goes ({anew})"));
 
-    // The folder it's in renamed: it goes with it, or (Genesis: a folder
-    // with a file open in it stays) nothing's lost.
+    // The folder it's in renamed: it goes with it.
     sys(MKDIR, &[FOLDER.as_ptr() as u64, 0o755]);
     make(INSIDE, b"before");
     let fd = open(INSIDE, O_RDWR);
@@ -600,7 +598,7 @@ pub fn mapped_files() {
     let there = if renamed == 0 { c"/data/linuxtest-folder-2/moved.txt" } else { INSIDE };
     let kept = made(there, b"mapped");
     let into_itself = rename(if renamed == 0 { other } else { FOLDER }, if renamed == 0 { c"/data/linuxtest-folder-2/a" } else { c"/data/linuxtest-folder/a" });
-    check((renamed == 0 || renamed == -EBUSY) && kept && into_itself == -EINVAL, format_args!("mapped, and its folder renamed ({renamed}): what was written is kept ({kept}); a folder into itself: {into_itself} (EINVAL)"));
+    check(renamed == 0 && kept && into_itself == -EINVAL, format_args!("mapped, and its folder renamed ({renamed}): what was written is kept ({kept}); a folder into itself: {into_itself} (EINVAL)"));
     for path in [FILE, MOVED, there] {
         sys(UNLINK, &[path.as_ptr() as u64]);
     }
