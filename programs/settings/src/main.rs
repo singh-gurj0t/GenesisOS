@@ -6,6 +6,7 @@
 //! - Account: your name and password.
 //! - Sound: the volume, and the startup chime.
 //! - Pointer and clock: how fast the pointer moves, and 24- or 12-hour time.
+//! - Power: whether closing a laptop's lid puts it to sleep.
 //! - About this PC: the processor, memory and screen.
 
 #![no_std]
@@ -47,6 +48,7 @@ const ENCRYPT: u32 = 67;
 const VOLUME: u32 = 70;
 const STARTUP_SOUND: u32 = 80;
 const TEST_SOUND: u32 = 81;
+const LID_SLEEP: u32 = 90;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Section {
@@ -54,14 +56,16 @@ enum Section {
     Account,
     Sound,
     PointerAndClock,
+    Power,
     About,
 }
 
-const SECTION_NAMES: [(Section, &str); 5] = [
+const SECTION_NAMES: [(Section, &str); 6] = [
     (Section::Appearance, "Appearance"),
     (Section::Account, "Account"),
     (Section::Sound, "Sound"),
     (Section::PointerAndClock, "Pointer and clock"),
+    (Section::Power, "Power"),
     (Section::About, "About this PC"),
 ];
 
@@ -228,6 +232,7 @@ impl Settings {
             Section::Account => self.draw_account(page, p),
             Section::Sound => self.draw_sound(page, p),
             Section::PointerAndClock => self.draw_pointer_and_clock(page, p),
+            Section::Power => self.draw_power(page, p),
             Section::About => self.draw_about(page, p),
         }
         if let Some(problem) = &self.problem {
@@ -504,6 +509,27 @@ impl Settings {
         if let Some(choice) = self.ui.segmented(CLOCK, Rect::new(page.x, y, 360, 40), &["24-hour (20:30)", "12-hour (8:30 PM)"], twelve) {
             self.set("clock", if choice == 1 { "12" } else { "24" });
         }
+    }
+
+    fn draw_power(&mut self, page: Rect, p: Palette) {
+        self.ui.text(page.x, page.y, "Power", &fonts::TITLE, p.text);
+        let info = genesis::system_info();
+        let mut y = page.y + 64;
+        self.heading(page.x, y, "Sleep", p);
+        let how = format!("This PC sleeps by {}.", value(&info, "sleep"));
+        self.ui.label(page.x, y + 24, &how, p.text_secondary);
+        y += 64;
+        if value(&info, "lid") != "yes" {
+            self.ui.label(page.x, y, "It has no lid the firmware tells Genesis about.", p.text_secondary);
+            return;
+        }
+        let mut sleeps = self.value("lid") == "sleep";
+        if self.ui.checkbox(LID_SLEEP, Rect::new(page.x, y, 460, 28), "Sleep when the lid closes", &mut sleeps) {
+            self.set("lid", if sleeps { "sleep" } else { "nothing" });
+        }
+        y += 40;
+        self.ui.label(page.x, y, "New, and not yet tried on a real laptop. Opening the lid wakes it, to the lock screen.", p.text_tertiary);
+        self.ui.label(page.x, y + 22, "The terminal's 'standby 10' tries it for ten seconds; 'battery' says how it went.", p.text_tertiary);
     }
 
     fn draw_about(&mut self, page: Rect, p: Palette) {

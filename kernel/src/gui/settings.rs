@@ -48,6 +48,9 @@ pub struct Settings {
     /// Wi-Fi turns on at sign-in to join a network it knows (it's off if
     /// it was last turned off).
     pub wifi: bool,
+    /// Closing the lid puts the laptop to sleep (off until it's been tried
+    /// on real laptops: see `sleep`).
+    pub lid_sleep: bool,
 }
 
 impl Settings {
@@ -61,6 +64,7 @@ impl Settings {
         sounds: true,
         answer_pings: false,
         wifi: true,
+        lid_sleep: false,
     };
 
     /// Applies the "name=value" lines in `text`; anything it doesn't
@@ -98,6 +102,8 @@ impl Settings {
                 ("pings", "off") => self.answer_pings = false,
                 ("wifi", "on") => self.wifi = true,
                 ("wifi", "off") => self.wifi = false,
+                ("lid", "sleep") => self.lid_sleep = true,
+                ("lid", "nothing") => self.lid_sleep = false,
                 _ => {}
             }
         }
@@ -131,8 +137,9 @@ impl Settings {
         let sounds = if self.sounds { "on" } else { "off" };
         let pings = if self.answer_pings { "on" } else { "off" };
         let wifi = if self.wifi { "on" } else { "off" };
+        let lid = if self.lid_sleep { "sleep" } else { "nothing" };
         format!(
-            "appearance={appearance}\naccent={accent}\nwallpaper={wallpaper}\npointer={pointer}\nclock={clock}\nvolume={}\nsounds={sounds}\npings={pings}\nwifi={wifi}\n",
+            "appearance={appearance}\naccent={accent}\nwallpaper={wallpaper}\npointer={pointer}\nclock={clock}\nvolume={}\nsounds={sounds}\npings={pings}\nwifi={wifi}\nlid={lid}\n",
             self.volume
         )
     }

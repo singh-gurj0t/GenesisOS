@@ -56,6 +56,7 @@ mod rtl8168;
 mod scheduler;
 mod serial;
 mod shell;
+mod sleep;
 mod smp;
 mod storage;
 mod syscall;

@@ -59,7 +59,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("touchpad", "Say how the touchpad was found (or why not)"),
     ("wifi", "Say which Wi-Fi card this PC has; 'wifi start' tries starting its firmware (AX211)"),
     ("gpu", "Say what Intel graphics this PC has, reading its registers; 'gpu blit' tries its blitter (an engine) on a test picture"),
-    ("battery", "Show the battery and charger, and what the firmware's AML did (Fn keys, the power button)"),
+    ("battery", "Show the battery and charger, and what the firmware's AML did (Fn keys, the power button, the lid, sleeping)"),
+    ("standby", "Say how this PC sleeps; 'standby 10' sleeps now for 10 seconds, 'standby now' until the lid opens or the power button's pressed"),
     ("report", "Save the hardware report to the GENESIS drive"),
     ("net", "Show the network connection"),
     ("ping", "Check a computer answers, e.g. 'ping 10.0.2.2'"),
@@ -438,6 +439,22 @@ fn execute(line: &str, cwd: &mut String) {
             }
             crate::laptop::report().iter().for_each(|line| println!("  {line}"));
         }
+        "standby" => match rest.trim() {
+            "" => {
+                println!("This PC sleeps by {}.", crate::sleep::how());
+                if crate::sleep::has_lid() {
+                    let sleeps = crate::gui::settings::current().lid_sleep;
+                    println!("Closing the lid {} (Settings, Power).", if sleeps { "puts it to sleep" } else { "does nothing" });
+                }
+                println!("'standby 10' sleeps now for 10 seconds; 'standby now' until the lid opens or the power button's pressed.");
+                println!("'battery' then shows how the sleep went.");
+            }
+            "now" => crate::sleep::request(None),
+            seconds => match seconds.parse::<u64>() {
+                Ok(seconds) if seconds > 0 => crate::sleep::request(Some(seconds)),
+                _ => println!("standby takes a number of seconds, or 'now'."),
+            },
+        },
         "wifi" if rest.trim() == "start" => {
             println!("Starting the Wi-Fi card's firmware (a few seconds)...");
             crate::wifi::start().iter().for_each(|line| println!("  {line}"));

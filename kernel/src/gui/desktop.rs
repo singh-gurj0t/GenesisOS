@@ -2923,7 +2923,21 @@ impl Fade {
 pub fn run(desktop: usize) {
     let mut desktop = unsafe { Box::from_raw(desktop as *mut Desktop) };
     crate::audio::startup();
+    let mut asleep = false;
     loop {
+        // Going to sleep: the screen locks (it's what waking shows); asleep,
+        // nothing's drawn.
+        if crate::sleep::take_lock() && desktop.lock.is_none() {
+            desktop.lock_now();
+        }
+        if crate::sleep::asleep() {
+            asleep = true;
+            scheduler::sleep(100);
+            continue;
+        }
+        if core::mem::take(&mut asleep) {
+            desktop.damage_all();
+        }
         if settings::take_changed() {
             desktop.apply_settings();
         }

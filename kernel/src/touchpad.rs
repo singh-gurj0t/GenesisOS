@@ -413,6 +413,11 @@ fn read_forever(mut device: Device, mode: Mode, mouse: Option<Mouse>, numbered: 
     };
     let (mut last_report, mut failures) = (0, 0u32);
     loop {
+        // Asleep: not read (it's read again on waking).
+        if crate::sleep::asleep() {
+            scheduler::sleep(200);
+            continue;
+        }
         let now = milliseconds();
         // Scrolling carrying on after a flick.
         if let Some(gestures) = &mut gestures {

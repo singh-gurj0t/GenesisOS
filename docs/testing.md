@@ -56,6 +56,14 @@ against test vectors at every boot.
   ACPI tables (on Windows the DSDT is in the registry) with a pretend
   embedded controller. [`aml/`](architecture.md#aml) says how the Victus's
   went.
+- `cargo run -p genesis-aml --example sleep -- dsdt.aml ssdt*.aml` says what
+  the same tables say about sleeping: the sleep states (`\_S3_` and so on),
+  the lid and which embedded controller event tells it, and the low-power S0
+  idle device's `_DSM` functions. On the Victus: `\_S0_`, `\_S4_` and
+  `\_S5_` only (no S3), the lid `\_SB.LID0` (told by `_Q8A`), and
+  `\_SB.PEPD` with Intel's functions 0 to 6 and none of Microsoft's. (Each
+  of Windows' copies is under HKEY_LOCAL_MACHINE\HARDWARE\ACPI, its bytes
+  in the value 00000000.)
 - `cargo run -p genesis-tls --example get -- xkcd.com` tries the TLS client
   against a real server.
 - `cargo run -p genesis-js --release --example test262`, driven by

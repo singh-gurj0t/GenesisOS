@@ -35,8 +35,15 @@ picture.
   works) and against the Victus's own tables on the build machine, not on
   the laptop itself. Genesis looks for the firmware's events every 50 ms
   rather than taking its interrupt, and its AML interpreter doesn't load
-  further tables (`Load`) or wait on mutexes (nothing else runs AML). No
-  sleep or hibernation yet, and closing the lid does nothing.
+  further tables (`Load`) or wait on mutexes (nothing else runs AML).
+- **Sleeping is new and untried on a real laptop**, and off unless
+  Settings, Power turns it on for the lid. It's suspend-to-idle (the
+  Victus has no S3): the screen's backlight goes off, Wi-Fi turns off and
+  the processor idles, but with no graphics driver the display engine
+  stays on and the first core's timer keeps ticking, so the platform may
+  not reach its deepest state (S0ix): `battery` says how much of the sleep
+  it did. USB, the disks and sound aren't put into low-power states, the
+  touchpad isn't powered down (only not read), and there's no hibernation.
 - **Sound is output only**, with no microphone (laptops' microphones need
   Intel's DSP firmware) and no headphone-jack switching: speakers and
   headphones play together.

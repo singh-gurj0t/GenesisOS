@@ -295,6 +295,20 @@ the firmware's ACPI tables, which Genesis runs with an AML interpreter of
 its own ([`aml/`](architecture.md#aml)); `battery` in the terminal shows
 what it found and did.
 
+### Sleeping when the lid closes
+
+On laptops that sleep the modern way (suspend-to-idle, as most made since
+2020 do, the HP Victus among them), Genesis can sleep when the lid closes:
+turn on **Sleep when the lid closes** in Settings, Power. It's off until
+it has been tried on a real laptop. Closing the lid locks the screen,
+turns Wi-Fi off, turns the screen's backlight off and lets the processor
+idle; opening it (or pressing the power button) brings it all back, to the
+lock screen, and Wi-Fi joins its network again. `standby 10` in the
+terminal tries it for ten seconds without closing the lid, and `battery`
+then says how it went: how long it slept, what the firmware was told, and
+how much of the time the processor and the platform spent in their
+deepest idle states.
+
 ### Scrolling
 
 The mouse wheel scrolls whatever is under it, three rows a notch; two
@@ -341,6 +355,7 @@ everywhere, apps included:
   [Security](security.md#encrypted-files)).
 - Sound: the volume and the startup chime.
 - Pointer and clock: how fast the pointer moves, and 24- or 12-hour time.
+- Power: how the PC sleeps, and **Sleep when the lid closes** (laptops).
 - About this PC: the processor, memory, screen, network and sound card.
 
 Settings are saved in `/data/genesis/settings.txt` and come back at the

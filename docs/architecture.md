@@ -111,7 +111,10 @@ An interpreter for AML, the bytecode in a PC's ACPI tables: loads the DSDT
 and SSDTs into a namespace (devices, methods, names, operation regions and
 their fields) and runs methods, reaching the hardware through a handler
 (memory, I/O ports, PCI configuration space, the embedded controller). Also
-what a battery's `_BIX`, `_BIF` and `_BST` mean (`battery`). Code outside
+what a battery's `_BIX`, `_BIF` and `_BST` mean (`battery`), how to
+tell the firmware about sleeping through its low-power S0 idle device's
+`_DSM` (`lps0`), and where its LPIT says the low-power idle states' time
+is counted (`lpit`). Code outside
 methods that fails while loading is skipped term by term, and it measures
 its own stack (about 700 bytes a level of nesting). On the Victus's 480 KB
 DSDT: 6,612 objects in 15 ms, nothing skipped ([Testing](testing.md#trying-real-tables-servers-and-streams)
@@ -138,7 +141,8 @@ Inside `kernel/src/`:
 | `i2c.rs` | I2C through the DesignWare controllers in Intel chipsets (waking them, and giving them a register address if the firmware left them without) |
 | `touchpad.rs` | Touchpads on I2C (HID over I2C): finding one (three tries, a stuck bus started again at standard speed), switching it to report fingers, and reading it |
 | `wifi/` | Wi-Fi cards: which one, which firmware it runs, and whether that's on the boot drive (reading its registers only). Turned on, a thread of its own runs the card: `card.rs` starts an AX211 with its firmware and radio settings, sends its firmware commands (reading its error log if it stops) and send queues, sets it up as a station (keeping the country's rules the firmware gives) and scans the channels they allow; `card/join.rs` joins a network (the channel and its width, the router as a station, authentication, association, WPA2's keys), moves frames between the card and the network stack, leaves when the router announces a channel switch, and leaves; `mod.rs` picks a network's router (5 GHz when it's heard well) and steps down when one refuses. Starting, scanning and joining on 2.4 GHz work on the Victus; 5 GHz and wider channels are waiting to be tried there; `memtest` checks its memory layout |
-| `laptop.rs` | A laptop's own hardware, through its firmware's AML: loads the tables, turns ACPI mode on, tells the firmware the embedded controller is ready (`_REG`) and runs its start-up as Windows would; then, every 50 ms, runs the `_Qxx` method the embedded controller asks for and acts on what it tells devices (brightness keys, the battery, the charger), watches the power button, and reads the battery every 15 s |
+| `laptop.rs` | A laptop's own hardware, through its firmware's AML: loads the tables, turns ACPI mode on, tells the firmware the embedded controller is ready (`_REG`) and runs its start-up as Windows would; then, every 50 ms, runs the `_Qxx` method the embedded controller asks for and acts on what it tells devices (brightness keys, the battery, the charger, the lid), watches the power button, and reads the battery every 15 s; it finds the lid and the low-power S0 idle device, and does the sleeping |
+| `sleep.rs` | Sleeping (suspend-to-idle): what the desktop, the touchpad and `standby` need to know (asleep, asked to sleep, asked to lock), and the LPIT's counters of time spent in the low-power idle states |
 | `ec.rs` | The embedded controller: reading and writing its 256 bytes, and asking what happened, through its two I/O ports |
 | `keychain.rs` | Secrets kept for you (Wi-Fi passwords), sealed on the drive with ChaCha20-Poly1305 under a key from your password's PBKDF2, opened at sign-in, sealed again when the password changes |
 | `rtc.rs` | The real-time clock: the date and time |
