@@ -83,7 +83,8 @@ that, without the site's menus.
 
 **Style sheets count**: a page with them is drawn in its own colours on its
 own background, as in Chrome (others keep Genesis's look). Browser reads
-the page's `<style>`s and the sheets it links to (and `@import`s), with
+the page's `<style>`s and the sheets it links to (and `@import`s: up to 48
+sheets and 8 MB of them), with
 `@media` (the window's width, dark or light), CSS variables (`var()`), and
 the cascade's rules (specificity, `!important`, the `style` attribute,
 inheritance). What they decide: what's hidden (`display: none`,
@@ -102,6 +103,24 @@ absolute, fixed and sticky) go where Chrome puts them, layered by
 the box under the pointer first). Old pages' attributes count too (`bgcolor`,
 `width`, `align`, `<center>`, `cellpadding`, `<font>`), so Hacker News
 looks like itself.
+
+**Text is Genesis's own** ([Text and fonts](text-and-fonts.md)): pages are
+set in Noto at the sizes and weights their CSS asks for (italic and
+monospace too), shaped and broken into lines by `text/`, so Hindi, Punjabi
+and Arabic read as they should. Lines are as tall as Chrome makes them
+(taller where Devanagari or Arabic needs the room), and `monospace` is
+shrunk as Chrome does. **Right-to-left pages** (`dir="rtl"` or
+`direction: rtl`, as Arabic Wikipedia's) run from the right: their lines
+(with any left-to-right words in them kept in order), list bullets, flex
+rows, grid columns and table columns. Tab titles and text boxes'
+placeholders in other scripts are drawn in these fonts too. Browser reads
+the fonts from the boot drive
+(`/boot/genesis/fonts`, about 2.6 MB) the first time a page needs them, and
+keeps the glyphs it has drawn (up to 4 MB) and the lines it has shaped.
+Buttons the page styles look as it styles them (their background and
+border, their words in its colour and font, as big as Chrome makes them);
+others look like Genesis's own. A button shows only the words its page
+shows: an icon button's label for screen readers isn't drawn.
 
 The **Reader** button beside the address (or Alt+R) shows a page as a
 reader view instead: just its main text, in one column; pages without style
@@ -190,7 +209,8 @@ build machine (see [Testing](testing.md#tests-on-the-build-machine)):
   cookies (keeping them, and which to send where), reading HTML into a tree
   (a DOM, built the way browsers build it, with CSS selectors), style sheets
   and each element's style (the cascade, `@media`, `var()`), laying the page
-  out as boxes (`boxes`: block and inline layout, flexbox, grid, tables), the
+  out as boxes (`boxes`: block and inline layout, flexbox, grid, tables,
+  measuring text through `measure`, which `text/` answers in Browser), the
   tree into a reader view's document (forms included), running the page's
   scripts (`document`, elements, events, `window`, timers) and their
   requests (`fetch`, `XMLHttpRequest`, `WebSocket`, under CORS; `network`:

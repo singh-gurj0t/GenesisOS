@@ -30,6 +30,7 @@ use crate::css::{self, Align, Env, Length, LineHeight, Overflow, Position, Sheet
 use crate::dom::{DOCUMENT, NodeId, PseudoElement, Tree};
 use crate::html;
 use crate::layout::{Frame, Page, Shown};
+use crate::measure::Measure;
 use crate::script::{Scripts, Shared, arg, method, node_of, property, shared, text_arg, wrap};
 
 /// The most layouts one run of scripts may ask for (a page that changes
@@ -57,6 +58,9 @@ pub struct State {
     observers: Vec<Observer>,
     /// Layouts done (since the counter was last reset).
     pub layouts: u32,
+    /// What text is measured with (as the browser lays the page out);
+    /// Genesis's ready-made faces if not set.
+    measure: Option<Rc<dyn Measure>>,
 }
 
 impl Default for State {
@@ -72,6 +76,7 @@ impl Default for State {
             scrolled_boxes: Vec::new(),
             observers: Vec::new(),
             layouts: 0,
+            measure: None,
         }
     }
 }
@@ -115,7 +120,10 @@ impl State {
                 Some(&(w, h)) => Shown::Loaded(w, h),
                 None => Shown::Waiting,
             };
-            let mut page = boxes::layout(tree, &styles, &document, self.env.width as i32, &shown);
+            let mut page = match &self.measure {
+                Some(measure) => boxes::layout_with(tree, &styles, &document, self.env.width, &**measure, &shown),
+                None => boxes::layout(tree, &styles, &document, self.env.width as i32, &shown),
+            };
             for (&node, &(x, y)) in &self.box_scrolls {
                 if let Some(m) = page.scroller_of(node) {
                     page.scroll_box_to(m, x, y);
@@ -1001,6 +1009,14 @@ impl Scripts {
     /// Gives scripts the page's fetched style sheets and the window's
     /// size and colours (before they run, so their first measurements
     /// are right).
+    /// What the page's text is measured with, as the browser lays it out
+    /// (so what scripts measure is what's drawn).
+    pub fn set_measure(&mut self, measure: Rc<dyn Measure>) {
+        let mut p = self.page.borrow_mut();
+        p.geometry.measure = Some(measure);
+        p.geometry.forget();
+    }
+
     pub fn set_style_sheets(&mut self, sheets: &[(NodeId, Sheet)], env: Env) {
         let mut p = self.page.borrow_mut();
         p.geometry.sheets = Rc::new(sheets.to_vec());

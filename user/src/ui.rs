@@ -431,6 +431,14 @@ impl Ui {
         self.window.blend_rect(0, 0, width, height, Color(4, 5, 12), 150);
     }
 
+    /// Somewhere to click that draws nothing (what's there is drawn
+    /// already, as a web page's own buttons are). Returns whether it was
+    /// clicked.
+    pub fn area(&mut self, id: u32, rect: Rect) -> bool {
+        self.press(id, rect, false);
+        self.enabled && self.released && self.hovered(rect) && self.active == Some(id)
+    }
+
     /// A button. Returns whether it was clicked.
     pub fn button(&mut self, id: u32, rect: Rect, label: &str, style: Style) -> bool {
         self.press(id, rect, false);
