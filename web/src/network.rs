@@ -203,6 +203,11 @@ pub fn decode_text(bytes: &[u8], content_type: &str) -> String {
 /// An `ArrayBuffer` holding `bytes` (made through the engine's
 /// `Uint8Array`, if it has one).
 pub(crate) fn array_buffer(i: &mut Interp, bytes: &[u8]) -> Thrown<Value> {
+    // The engine's own, copied at once (byte by byte through a Uint8Array
+    // takes seconds for a video's segments).
+    if i.get(&Value::Object(i.global.clone()), "ArrayBuffer").is_ok_and(|c| c.is_callable()) {
+        return Ok(i.array_buffer(bytes.to_vec()));
+    }
     let global = Value::Object(i.global.clone());
     let make = i.get(&global, "Uint8Array")?;
     if !make.is_callable() {
@@ -223,6 +228,9 @@ pub(crate) fn array_buffer(i: &mut Interp, bytes: &[u8]) -> Thrown<Value> {
 pub(crate) fn bytes_of(i: &mut Interp, value: &Value) -> Thrown<Option<Vec<u8>>> {
     let Value::Object(object) = value else { return Ok(None) };
     if let Some(bytes) = fetch::blob_bytes(object) {
+        return Ok(Some(bytes));
+    }
+    if let Some(bytes) = i.bytes_of(value) {
         return Ok(Some(bytes));
     }
     let global = Value::Object(i.global.clone());

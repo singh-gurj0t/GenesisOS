@@ -12,3 +12,4 @@ edition.workspace = true
 genesis-fonts = { path = "../fonts" }
 genesis-js = { path = "../js" }
 genesis-text = { path = "../text" }
+genesis-media = { path = "../media" }

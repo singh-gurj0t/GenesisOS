@@ -71,6 +71,9 @@ pub struct Tree {
     pub hover: Option<NodeId>,
     pub focus: Option<NodeId>,
     pub active: Option<NodeId>,
+    /// Each `<video>`'s picture size, once known (laid out at it when CSS
+    /// doesn't say; see `crate::media`).
+    pub media_sizes: alloc::collections::BTreeMap<NodeId, (u32, u32)>,
 }
 
 impl Default for Tree {
@@ -82,7 +85,14 @@ impl Default for Tree {
 impl Tree {
     /// A tree with just the document node.
     pub fn new() -> Tree {
-        Tree { nodes: vec![Node { data: Data::Document, parent: None, children: Vec::new() }], generation: 0, hover: None, focus: None, active: None }
+        Tree {
+            nodes: vec![Node { data: Data::Document, parent: None, children: Vec::new() }],
+            generation: 0,
+            hover: None,
+            focus: None,
+            active: None,
+            media_sizes: alloc::collections::BTreeMap::new(),
+        }
     }
 
     /// A new node, not in the tree yet. `None` when the page has as many as

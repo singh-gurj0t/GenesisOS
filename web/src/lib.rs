@@ -39,6 +39,7 @@ pub mod http;
 pub mod json;
 pub mod layout;
 pub mod measure;
+pub mod media;
 pub mod network;
 pub mod script;
 pub mod url;

@@ -94,8 +94,8 @@ SILK, CELT and hybrid, stereo, multistream), in fixed point.
 
 ### `media/`
 
-Video and sound in web pages, without the hardware (not wired into Browser
-yet; see [Video in web pages](media.md)): the HTML media element's model
+Video and sound in web pages, without the hardware (Browser plays through
+it; see [Video in web pages](media.md)): the HTML media element's model
 (`<video>`, `<audio>`: ready and network states, playing, pausing, seeking,
 `buffered`, `seekable` and `played`, and their events in the HTML spec's
 order), Media Source Extensions (`MediaSource` and `SourceBuffer`: the coded

@@ -131,6 +131,8 @@ pub(crate) struct Element {
     /// Frames the player has shown and dropped (getVideoPlaybackQuality).
     pub frames_shown: u32,
     pub frames_dropped: u32,
+    /// Counts the seeks (so the player knows to start over).
+    pub seeks: u32,
 }
 
 impl Element {
@@ -176,6 +178,7 @@ impl Element {
             fetched: false,
             frames_shown: 0,
             frames_dropped: 0,
+            seeks: 0,
         }
     }
 }
@@ -684,6 +687,12 @@ impl Media {
     }
 
     /// `getVideoPlaybackQuality()`: (totalVideoFrames, droppedVideoFrames).
+    /// How many seeks the element has made: a player starts its decoders
+    /// over when this changes.
+    pub fn seek_count(&self, el: ElementId) -> u32 {
+        self.el(el).seeks
+    }
+
     pub fn playback_quality(&self, el: ElementId) -> (u32, u32) {
         let e = self.el(el);
         (e.frames_shown.saturating_add(e.frames_dropped), e.frames_dropped)
@@ -954,6 +963,7 @@ impl Media {
         // Close the stretch played so far.
         self.advance(el);
         let e = self.el_mut(el);
+        e.seeks = e.seeks.wrapping_add(1);
         if let Some(from) = e.played_from.take() {
             let to = e.position;
             e.played.add(from, to);

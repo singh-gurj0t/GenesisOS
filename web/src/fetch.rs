@@ -247,14 +247,14 @@ pub(crate) fn readable(reply: &mut Reply, page_origin: &str, credentials: bool, 
 
 // Values kept on objects out of scripts' sight.
 
-fn hidden(object: &Obj, key: &str) -> Value {
+pub(crate) fn hidden(object: &Obj, key: &str) -> Value {
     match object.borrow().own(key) {
         Some(Slot::Data { value, .. }) => value.clone(),
         _ => Value::Undefined,
     }
 }
 
-fn this_object(i: &Interp, this: &Value) -> Thrown<Obj> {
+pub(crate) fn this_object(i: &Interp, this: &Value) -> Thrown<Obj> {
     match this {
         Value::Object(object) => Ok(object.clone()),
         _ => Err(i.error("TypeError", "Illegal invocation")),
@@ -514,7 +514,7 @@ fn listeners(i: &mut Interp, target: &Obj) -> Thrown<Vec<(String, Value)>> {
 }
 
 /// Fires event `kind` at `target`, with `extra` properties on the event.
-fn fire_on(i: &mut Interp, target: &Obj, kind: &str, extra: Vec<(&str, Value)>) {
+pub(crate) fn fire_on(i: &mut Interp, target: &Obj, kind: &str, extra: Vec<(&str, Value)>) {
     let Ok(page) = shared(i) else { return };
     let this = Value::Object(target.clone());
     let event = new_event(&page, kind, false, false);
@@ -552,7 +552,7 @@ fn fire_on(i: &mut Interp, target: &Obj, kind: &str, extra: Vec<(&str, Value)>) 
 
 /// `addEventListener`, `removeEventListener` and `dispatchEvent` for
 /// objects that aren't nodes.
-fn install_listeners(i: &mut Interp, proto: &Obj) {
+pub(crate) fn install_listeners(i: &mut Interp, proto: &Obj) {
     method(i, proto, "addEventListener", 2, |i, this, a| {
         let o = this_object(i, this)?;
         let kind = text_arg(i, a, 0)?;
