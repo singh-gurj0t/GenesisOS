@@ -26,7 +26,8 @@ use crate::files::{self, OpenFile, Shared};
 use crate::net::{self, Ip, tcp};
 use crate::process::Process;
 use crate::scheduler;
-use crate::syscall::{user_bytes, user_bytes_mut};
+use crate::syscall::check_user_memory;
+use crate::usercopy;
 
 pub const AF_UNIX: u64 = 1;
 const AF_INET: u64 = 2;
@@ -208,7 +209,7 @@ fn write_record(address: u64, len_at: u64, record: &[u8]) -> Result<(), Errno> {
     let room: u32 = get(len_at)?;
     let count = (room as usize).min(record.len());
     if count > 0 {
-        user_bytes_mut(address, count as u64).map_err(errno)?.copy_from_slice(&record[..count]);
+        usercopy::write(address, &record[..count]).map_err(errno)?;
     }
     put(len_at, &(record.len() as u32))
 }
@@ -570,7 +571,7 @@ fn unix_target(process: &Process, address: u64, len: u64) -> Result<Option<Arc<U
 #[allow(clippy::too_many_arguments)]
 pub fn sendto(process: &Process, slot: usize, fd: u64, buffer: u64, len: u64, flags: u64, address: u64, address_len: u64) -> Result<u64, Errno> {
     let (socket, nonblocking) = socket_of(process, fd)?;
-    let data = user_bytes(buffer, len.min(1 << 20)).map_err(errno)?;
+    let data = &usercopy::vec(buffer, len.min(1 << 20)).map_err(errno)?[..];
     if let Some(unix) = socket.unix() {
         let to = unix_target(process, address, address_len)?;
         return unix::send(&unix, slot, data, Vec::new(), to, nonblocking || flags & MSG_DONTWAIT != 0, flags & MSG_NOSIGNAL != 0);
@@ -584,13 +585,18 @@ pub fn sendto(process: &Process, slot: usize, fd: u64, buffer: u64, len: u64, fl
 #[allow(clippy::too_many_arguments)]
 pub fn recvfrom(process: &Process, slot: usize, fd: u64, buffer: u64, len: u64, flags: u64, address: u64, len_at: u64) -> Result<u64, Errno> {
     let (socket, nonblocking) = socket_of(process, fd)?;
-    let buffer = user_bytes_mut(buffer, len.min(1 << 20)).map_err(errno)?;
+    // Received here, then copied (see `usercopy`).
+    let (to, len) = (buffer, len.min(1 << 20));
+    check_user_memory(to, len, true).map_err(errno)?;
+    let mut buffer = vec![0u8; len as usize];
     if let Some(unix) = socket.unix() {
-        let got = unix::receive(&unix, slot, buffer, nonblocking || flags & MSG_DONTWAIT != 0, flags & MSG_PEEK != 0)?;
+        let got = unix::receive(&unix, slot, &mut buffer, nonblocking || flags & MSG_DONTWAIT != 0, flags & MSG_PEEK != 0)?;
+        usercopy::write(to, &buffer[..got.count.min(buffer.len())]).map_err(errno)?;
         write_sender(address, len_at, &got.from)?;
         return Ok(if flags & MSG_TRUNC != 0 { got.whole } else { got.count } as u64);
     }
-    let (count, from) = receive(&socket, slot, buffer, nonblocking, flags)?;
+    let (count, from) = receive(&socket, slot, &mut buffer, nonblocking, flags)?;
+    usercopy::write(to, &buffer[..count.min(buffer.len())]).map_err(errno)?;
     if let Some(from) = from {
         write_address(address, len_at, from)?;
     }
@@ -698,7 +704,9 @@ pub fn sendmsg(process: &Process, slot: usize, fd: u64, at: u64, flags: u64) -> 
         if data.len() as u64 + len > 1 << 20 {
             return Err(EMSGSIZE);
         }
-        data.extend_from_slice(user_bytes(base, len).map_err(errno)?);
+        let start = data.len();
+        data.resize(start + len as usize, 0);
+        usercopy::read(base, &mut data[start..]).map_err(errno)?;
     }
     if let Some(unix) = socket.unix() {
         let files = passed_files(process, header.control, header.control_len)?;
@@ -717,7 +725,7 @@ fn scatter(pieces: &[(u64, u64)], data: &[u8]) -> Result<(), Errno> {
         if take == 0 {
             break;
         }
-        user_bytes_mut(base, take as u64).map_err(errno)?.copy_from_slice(&data[done..done + take]);
+        usercopy::write(base, &data[done..done + take]).map_err(errno)?;
         done += take;
     }
     Ok(())
@@ -904,7 +912,7 @@ pub fn getsockopt(process: &Process, fd: u64, level: u64, option: u64, value: u6
     let room: u32 = get(len_at)?;
     let bytes = answer.to_le_bytes();
     let count = (room as usize).min(4);
-    user_bytes_mut(value, count as u64).map_err(errno)?.copy_from_slice(&bytes[..count]);
+    usercopy::write(value, &bytes[..count]).map_err(errno)?;
     put(len_at, &4u32).map(|()| 0)
 }
 

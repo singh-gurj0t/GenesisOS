@@ -279,7 +279,8 @@ fn race(checks: &mut Checks, path: &str) {
             let _ = file.seek((round as u64 * 7 * MIB) % (90 * MIB));
             READING.store(true, SeqCst);
             // Read into the buffer, which the other thread may give back
-            // part way: the system call must still finish.
+            // part way: the system call must still finish (failing, if
+            // the buffer went first).
             let target = unsafe { core::slice::from_raw_parts_mut(buffer as *mut u8, MIB as usize) };
             if file.read(target).is_err() {
                 faults += 1;
@@ -314,7 +315,10 @@ fn race(checks: &mut Checks, path: &str) {
         }
     }
     let faults = reader.join();
-    checks.check(faults.is_some(), &format!("{} reads into buffers given back under them ({given_back} given back); the kernel went on", ROUNDS.load(SeqCst)));
+    // (A read whose buffer went before it finished fails: "bad memory
+    // address".)
+    let failed = faults.unwrap_or(0);
+    checks.check(faults.is_some(), &format!("{} reads into buffers given back under them ({given_back} given back, {failed} of the reads failed for it); the kernel went on", ROUNDS.load(SeqCst)));
 }
 
 fn encrypt(checks: &mut Checks, password: &str) {

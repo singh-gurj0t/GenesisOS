@@ -576,9 +576,9 @@ fn mem() {
         ram.free / MIB
     );
     println!("Heap: {} KiB in use, {} KiB mapped", heap.used / KIB, heap.mapped / KIB);
-    let holes = crate::process::HOLES_FILLED.load(core::sync::atomic::Ordering::Relaxed);
-    if holes > 0 {
-        println!("Pages put back for system calls into memory their program gave back: {holes}");
+    let stopped = crate::usercopy::STOPPED.load(core::sync::atomic::Ordering::Relaxed);
+    if stopped > 0 {
+        println!("Copies stopped short by memory their program took away: {stopped}");
     }
 }
 

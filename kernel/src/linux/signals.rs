@@ -22,7 +22,8 @@ use super::processes::{self, SIGNALS};
 use super::threads;
 use super::{EFAULT, EINVAL, ERESTART, Errno, State, get, put};
 use crate::process::USER_FLAGS_KEPT;
-use crate::syscall::{Registers, user_bytes, user_bytes_mut};
+use crate::syscall::Registers;
+use crate::usercopy;
 
 pub const SIGINT: u32 = 2;
 pub const SIGQUIT: u32 = 3;
@@ -381,7 +382,7 @@ fn push_frame(state: &State, registers: &mut UserRegisters, signal: u32, action:
     // neither).
     let mut fx = FxArea([0; FX_SIZE as usize]);
     unsafe { core::arch::asm!("fxsave64 [{}]", in(reg) fx.0.as_mut_ptr(), options(nostack)) };
-    let written = user_bytes_mut(fx_at, FX_SIZE).map(|memory| memory.copy_from_slice(&fx.0)).and_then(|()| user_bytes_mut(sp, FRAME as u64).map(|memory| memory.copy_from_slice(&frame)));
+    let written = usercopy::write(fx_at, &fx.0).and_then(|()| usercopy::write(sp, &frame));
     if written.is_err() {
         return false;
     }
@@ -463,7 +464,7 @@ pub fn fault(state: &State, vector: u64, error: u64, cr2: u64, registers: &mut U
 /// blocked signals come back from the frame (its stack pointer now just
 /// above where the handler returned to).
 pub fn sigreturn(_state: &State, registers: &mut Registers) -> Outcome {
-    let Ok(context) = user_bytes(registers.rsp, 304) else {
+    let Ok(context) = usercopy::vec(registers.rsp, 304) else {
         return Outcome::Die(SIGSEGV);
     };
     let word = |offset: usize| u64::from_le_bytes(context[offset..offset + 8].try_into().unwrap_or_default());
@@ -477,11 +478,10 @@ pub fn sigreturn(_state: &State, registers: &mut Registers) -> Outcome {
     // clear, which `fxrstor` would fault on).
     let fx_at = m(23);
     if fx_at != 0 {
-        let Ok(saved) = user_bytes(fx_at, FX_SIZE) else {
-            return Outcome::Die(SIGSEGV);
-        };
         let mut fx = FxArea([0; FX_SIZE as usize]);
-        fx.0.copy_from_slice(saved);
+        if usercopy::read(fx_at, &mut fx.0).is_err() {
+            return Outcome::Die(SIGSEGV);
+        }
         let mxcsr = u32::from_le_bytes(fx.0[24..28].try_into().unwrap_or_default()) & 0xFFFF;
         fx.0[24..28].copy_from_slice(&mxcsr.to_le_bytes());
         unsafe { core::arch::asm!("fxrstor64 [{}]", in(reg) fx.0.as_ptr(), options(nostack)) };

@@ -14,7 +14,7 @@ use alloc::vec::Vec;
 use spin::Mutex;
 
 use super::signals::{self, SIGPIPE};
-use super::{EAGAIN, EBADF, EINTR, EINVAL, EPIPE, ERESTART, Errno, get, processes, put, terminal};
+use super::{EAGAIN, EBADF, EFAULT, EINTR, EINVAL, EPIPE, ERESTART, Errno, get, processes, put, terminal};
 use crate::files::{OpenFile, Shared};
 use crate::process::Process;
 use crate::scheduler::{self, ThreadId};
@@ -97,21 +97,45 @@ impl Pipe {
     /// Reads into `buffer`: what's there, or waits for something (0 at the
     /// end: the writing end closed).
     pub fn read(&self, buffer: &mut [u8], nonblocking: bool, slot: usize) -> Result<usize, Errno> {
-        if buffer.is_empty() {
+        let len = buffer.len();
+        let mut copy = |at: usize, piece: &[u8]| {
+            buffer[at..at + piece.len()].copy_from_slice(piece);
+            true
+        };
+        self.read_with(len, nonblocking, slot, &mut copy)
+    }
+
+    /// Reads up to `len` bytes, as `read`, handing them to `copy` a piece
+    /// at a time (where in what's read it goes, and the bytes), which says
+    /// whether it could put it in place (into a program's memory, which may
+    /// be gone). What it couldn't stays in the pipe; EFAULT if that's all.
+    pub fn read_with(&self, len: usize, nonblocking: bool, slot: usize, copy: &mut dyn FnMut(usize, &[u8]) -> bool) -> Result<usize, Errno> {
+        if len == 0 {
             return Ok(0);
         }
         loop {
             {
                 let mut inner = self.inner.lock();
                 if !inner.data.is_empty() {
-                    let count = buffer.len().min(inner.data.len());
-                    for (to, byte) in buffer.iter_mut().zip(inner.data.drain(..count)) {
-                        *to = byte;
+                    let count = len.min(inner.data.len());
+                    let (first, second) = inner.data.as_slices();
+                    let first = &first[..count.min(first.len())];
+                    let second = &second[..count - first.len()];
+                    let taken = if !copy(0, first) {
+                        0
+                    } else if second.is_empty() || copy(first.len(), second) {
+                        count
+                    } else {
+                        first.len()
+                    };
+                    if taken == 0 {
+                        return Err(EFAULT);
                     }
+                    inner.data.drain(..taken);
                     let waiting = core::mem::take(&mut inner.waiting);
                     drop(inner);
                     wake(waiting);
-                    return Ok(count);
+                    return Ok(taken);
                 }
                 if !inner.writing {
                     return Ok(0);
@@ -132,9 +156,13 @@ impl Pipe {
         }
     }
 
-    /// Writes all of `data`, waiting for room as it's read. EPIPE (and
-    /// SIGPIPE) if nobody reads it any more.
-    pub fn write(&self, data: &[u8], nonblocking: bool, slot: usize) -> Result<usize, Errno> {
+    /// Writes `len` bytes, waiting for room as it's read; EPIPE (and
+    /// SIGPIPE) if nobody reads it any more. `copy` puts them into the pipe
+    /// a piece at a time as room comes (where in what's written the piece
+    /// starts, and where it goes), saying whether it could (from a
+    /// program's memory, which may be gone). If it couldn't, what went
+    /// before counts; EFAULT if nothing did.
+    pub fn write_with(&self, len: usize, nonblocking: bool, slot: usize, copy: &mut dyn FnMut(usize, &mut [u8]) -> bool) -> Result<usize, Errno> {
         let mut done = 0;
         loop {
             {
@@ -146,16 +174,30 @@ impl Pipe {
                     return if done > 0 { Ok(done) } else { Err(EPIPE) };
                 }
                 let room = SIZE - inner.data.len();
-                let left = data.len() - done;
+                let left = len - done;
                 // A small write goes in whole or waits.
                 if room > 0 && (left > ATOMIC || room >= left) {
                     let count = room.min(left);
-                    inner.data.extend(&data[done..done + count]);
+                    let at = inner.data.len();
+                    inner.data.resize(at + count, 0);
+                    // The new bytes, at the end: in the deque's second
+                    // stretch, or the end of its first and all its second.
+                    let (first, second) = inner.data.as_mut_slices();
+                    let copied = if at >= first.len() {
+                        copy(done, &mut second[at - first.len()..])
+                    } else {
+                        let split = first.len() - at;
+                        copy(done, &mut first[at..]) && (second.is_empty() || copy(done + split, second))
+                    };
+                    if !copied {
+                        inner.data.truncate(at);
+                        return if done > 0 { Ok(done) } else { Err(EFAULT) };
+                    }
                     done += count;
                     let waiting = core::mem::take(&mut inner.waiting);
                     drop(inner);
                     wake(waiting);
-                    if done == data.len() {
+                    if done == len {
                         return Ok(done);
                     }
                     continue;

@@ -181,6 +181,7 @@ Inside `kernel/src/`:
 | `vectors.rs` | Each app thread's vector registers (x87, SSE, AVX), saved and loaded on every switch with XSAVE (or FXSAVE) |
 | `process.rs` | Apps: address spaces, the program loader, entering user mode, apps' blocks of memory of their own (given back to the computer when freed, forgotten only by the cores running the app), and how much memory an app may have |
 | `syscall.rs` | System calls, the only way apps can reach the kernel (a Linux program's go to `linux.rs`) |
+| `usercopy.rs` | The kernel's only way into an app's memory: copies to it and from it, and one atomic change (for `futex`), whose page faults fail the call instead of stopping Genesis (see [An app's memory in a system call](#an-apps-memory-in-a-system-call)) |
 | `linux.rs` | Linux programs: starting one as Linux does (its arguments, environment and auxiliary vector on its stack) and answering Linux's system calls with Genesis's files, memory, time and futexes (see [Linux programs](#linux-programs)) |
 | `linux/memory.rs` | A Linux program's memory: its areas (`mmap`, `munmap`, `mprotect`, `mremap`, `brk`), each page given when it's first touched |
 | `linux/memfd.rs` | Memory shared by its descriptor (`memfd_create`) or by a name in `/dev/shm` (`shm_open`): pages, made as they're touched, that every program mapping them (MAP_SHARED), and the desktop, see the same |
@@ -263,10 +264,10 @@ while the app runs, and files don't sit in memory while they're open:
   app with one thread asks none.
 - **A system call can't be pulled out from under.** If one of an app's
   threads gives back memory another's system call is reading a file into,
-  the kernel's write faults: the fault handler puts a zero-filled page
-  there and the call finishes (`Process::fill_hole`), rather than the
-  kernel crashing. (The app's own code touching freed memory still
-  crashes the app, as it should.)
+  the copy into it stops there and the call fails, rather than the
+  kernel crashing (see [An app's memory in a system call](#an-apps-memory-in-a-system-call)).
+  (The app's own code touching freed memory still crashes the app, as it
+  should.)
 - **A share for each app, and the kernel's own.** An app can have up to
   three quarters of the computer's memory, and 1/32 of it (16 to 256 MiB)
   is the kernel's alone, so an app that asks for everything gets a failed
@@ -292,6 +293,74 @@ System calls (`syscall.rs`) are the only way apps can reach the kernel.
 Apps make them through the `genesis` library (`user/`), where every call
 that can fail returns a `Result`: [Writing an app](writing-apps.md) lists
 what it offers.
+
+### An app's memory in a system call
+
+Many system calls read or write the calling app's memory: a file read
+into its buffer, a path, a structure. Another thread of the same app can
+take that memory away while the call is using it, perhaps while the call
+waits (a read waiting for a pipe): `munmap` it, `mprotect` it, or give a
+block back (MEMORY_UNMAP). Since part 85, that can't stop Genesis:
+
+- **Checked, then copied.** The kernel checks the memory first
+  (`check_user_memory`: in the app's half, there, and allowed; written
+  only if it's writable), but never keeps a reference into it. It copies,
+  through `usercopy.rs`, the only code that touches an app's memory: one
+  `rep movsb` for copies both ways, and one `lock cmpxchg` for `futex`'s
+  FUTEX_WAKE_OP. Each copy checks again just before it starts.
+- **A fault there isn't the kernel's.** Each of those two instructions
+  has a way out. A page fault at one, at an address in the app's half,
+  goes to the fault handler (`interrupts.rs`). A Linux program's page is
+  first given as the program's own fault would give it (a page it has but
+  hadn't touched, or one shared after `fork`), and the copy goes on.
+  Otherwise the instruction goes to its way out, and the copy says how
+  much it didn't do. The call fails with "bad memory address" (a Linux
+  program gets EFAULT). Any other page fault in the kernel still stops
+  Genesis. The shell's `mem` counts the copies stopped short.
+- **Read first, copied after.** A call that may wait reads into the
+  kernel's own buffer and copies out after (a file, a socket, a
+  terminal), and a write copies the app's bytes in first. Pipes are
+  copied straight in and out, a piece at a time as room comes: what a
+  read couldn't put in place stays in the pipe, and a write counts what
+  went before (EFAULT if nothing did), as Linux does.
+- **Write-protect on every core.** The kernel faults too when it writes
+  a read-only page (CR0's WP bit; a core starts without it). So a page
+  made read-only or `PROT_NONE`, or shared after `fork`, is never written
+  behind the app's back.
+
+Why this way. The other way was to put a page in: on such a fault, map
+a spare page where the memory was, let the copy finish into it, and take
+it away when the call returns. Genesis did that for its own apps' blocks
+(`Process::fill_hole`, since part 69). For Linux programs it doesn't
+hold up. While the call runs, the program's other threads would find a
+page where they unmapped one, and allocators often map new memory right
+where they just unmapped some. A page made read-only or `PROT_NONE`
+still holds the program's data, so there's nothing to swap in. Copies
+with a way out are how Linux does it: each call's change is small and
+local, the fault handler's part is a few lines, and the program sees
+what Linux would give it. Genesis's own apps use the same paths, so
+`fill_hole` is gone: a read into a block given back meanwhile fails,
+rather than finishing into a fresh page.
+
+Where it still differs from Linux:
+
+- A write that copies the app's bytes in before it waits (to a file, a
+  socket or a terminal) writes them all, even if they're unmapped while
+  it waits, as if the unmapping came after the call.
+- A read from a socket, a terminal or a pseudo-terminal whose buffer
+  goes while it waits loses what it read; Linux keeps it for the next
+  read.
+- A copy already under way can still read memory made `PROT_NONE`
+  (Genesis keeps those pages, only out of the program's reach), where
+  Linux would stop with EFAULT. (The check before each copy sees it.)
+
+`linuxtest` checks it: a write into a full pipe, waiting, whose buffer is
+unmapped gets EFAULT (and from a half-full pipe, a short count); a read
+waiting for a pipe into memory unmapped, made `PROT_NONE` or made
+read-only gets EFAULT, and the next read gets what came; and a 1 MiB
+read from `/dev/zero` and write to `/dev/null`, whose buffer's last page
+another thread keeps unmapping and mapping again, get all or EFAULT each
+time (the copy itself meets the hole: `mem` counts them).
 
 ## Linux programs
 

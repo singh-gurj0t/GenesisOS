@@ -10,6 +10,7 @@ use core::sync::atomic::Ordering::Relaxed;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec;
 
 use common::layout::USER_END;
 use common::paging::{PRESENT, USER, WRITABLE};
@@ -18,7 +19,7 @@ use crate::gdt::{KERNEL_CODE, KERNEL_DATA};
 use crate::gui::client::{self, Event};
 use crate::gui::settings;
 use crate::process::Process;
-use crate::{accounts, audio, clipboard, console, cpu, files, fs, interrupts, keyboard, memory, rtc, scheduler, smp};
+use crate::{accounts, audio, clipboard, console, cpu, files, fs, interrupts, keyboard, memory, rtc, scheduler, smp, usercopy};
 
 // System call numbers; they must match user/src/lib.rs.
 const EXIT: u64 = 0;
@@ -297,7 +298,7 @@ fn process_call(process: &Arc<Process>, number: u64, [a1, a2, a3, a4, a5]: [u64;
     // Programs can't reach Genesis's own folder on a data drive (the
     // account and settings).
     let path = |address, len| -> Result<String> {
-        let path = fs::absolute(&process.cwd(), user_str(address, len)?);
+        let path = fs::absolute(&process.cwd(), &user_str(address, len)?);
         if fs::is_private(&path) {
             return Err("that folder belongs to Genesis");
         }
@@ -305,11 +306,11 @@ fn process_call(process: &Arc<Process>, number: u64, [a1, a2, a3, a4, a5]: [u64;
     };
     match number {
         WRITE => {
-            let data = user_bytes(a2, a3.min(MAX_TRANSFER))?;
+            let data = usercopy::vec(a2, a3.min(MAX_TRANSFER))?;
             // (The table is held only to find the file: writing to the
             // disk mustn't hold up the program's other files.)
             let file = process.files.lock().get(a1)?;
-            Ok(file.lock().write(data)? as u64)
+            Ok(file.lock().write(&data)? as u64)
         }
         OPEN => {
             if !process.files.lock().has_room() {
@@ -319,17 +320,23 @@ fn process_call(process: &Arc<Process>, number: u64, [a1, a2, a3, a4, a5]: [u64;
             process.files.lock().add(file)
         }
         READ => {
-            let buffer = user_bytes_mut(a2, a3.min(MAX_TRANSFER))?;
+            let len = a3.min(MAX_TRANSFER);
+            check_user_memory(a2, len, true)?;
             // Waiting for a key mustn't hold the file table.
             if process.files.lock().is_keyboard(a1) {
-                if let Some(first) = buffer.first_mut() {
-                    *first = keyboard::read_key();
-                    return Ok(1);
+                if len == 0 {
+                    return Ok(0);
                 }
-                return Ok(0);
+                usercopy::write(a2, &[keyboard::read_key()])?;
+                return Ok(1);
             }
             let file = process.files.lock().get(a1)?;
-            Ok(file.lock().read(buffer)? as u64)
+            // Read here first, then copied: the program's memory may go
+            // while the file is read (see `usercopy`).
+            let mut buffer = vec![0; len as usize];
+            let count = file.lock().read(&mut buffer)?;
+            usercopy::write(a2, &buffer[..count])?;
+            Ok(count as u64)
         }
         CLOSE => {
             let file = process.files.lock().take(a1)?;
@@ -358,10 +365,10 @@ fn process_call(process: &Arc<Process>, number: u64, [a1, a2, a3, a4, a5]: [u64;
         LAST_ERROR => copy_out(process.last_error().as_bytes(), a1, a2, true),
         // (title, title length, width, height, where to put the pixels' address)
         WINDOW_CREATE => {
-            let title = format!("{}", LossyText(user_bytes(a1, a2.min(256))?));
-            let pixels_out = user_bytes_mut(a5, 8)?;
+            let title = format!("{}", LossyText(&usercopy::vec(a1, a2.min(256))?));
+            check_user_memory(a5, 8, true)?;
             let (handle, pixels) = client::create(process, &title, a3, a4)?;
-            pixels_out.copy_from_slice(&pixels.to_le_bytes());
+            usercopy::write(a5, &pixels.to_le_bytes())?;
             Ok(handle)
         }
         WINDOW_PRESENT => {
@@ -370,11 +377,11 @@ fn process_call(process: &Arc<Process>, number: u64, [a1, a2, a3, a4, a5]: [u64;
         }
         // (window, where to put the event, whether to wait): 1 if there was one
         WINDOW_EVENT => {
-            let out = user_bytes_mut(a2, size_of::<Event>() as u64)?;
+            check_user_memory(a2, size_of::<Event>() as u64, true)?;
             match process.window(a1)?.next_event(a3 != 0) {
                 Some(event) => {
                     let bytes = unsafe { core::slice::from_raw_parts(&raw const event as *const u8, size_of::<Event>()) };
-                    out.copy_from_slice(bytes);
+                    usercopy::write(a2, bytes)?;
                     Ok(1)
                 }
                 None => Ok(0),
@@ -389,9 +396,9 @@ fn process_call(process: &Arc<Process>, number: u64, [a1, a2, a3, a4, a5]: [u64;
         // (thread, where to put its exit code): waits for a thread the
         // program started to end, and cleans it up.
         THREAD_JOIN => {
-            user_bytes_mut(a2, 8)?;
+            check_user_memory(a2, 8, true)?;
             let code = scheduler::join(a1 as usize)?;
-            user_bytes_mut(a2, 8)?.copy_from_slice(&code.to_le_bytes());
+            usercopy::write(a2, &code.to_le_bytes())?;
             Ok(0)
         }
         // (thread): the program won't join it; it's cleaned up once it ends.
@@ -406,7 +413,7 @@ fn process_call(process: &Arc<Process>, number: u64, [a1, a2, a3, a4, a5]: [u64;
         MEMORY_RESIZE => process.resize(a1, a2, a3),
         // (window, title, title length)
         WINDOW_SET_TITLE => {
-            let title = format!("{}", LossyText(user_bytes(a2, a3.min(256))?));
+            let title = format!("{}", LossyText(&usercopy::vec(a2, a3.min(256))?));
             process.window(a1)?.set_title(&title);
             Ok(0)
         }
@@ -465,7 +472,7 @@ fn process_call(process: &Arc<Process>, number: u64, [a1, a2, a3, a4, a5]: [u64;
                 return Err("there's no sound card");
             }
             let count = a2.min(audio::MAX_QUEUED as u64 * 2);
-            let bytes = user_bytes(a1, count * 2)?;
+            let bytes = usercopy::vec(a1, count * 2)?;
             let samples: alloc::vec::Vec<i16> = bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
             let owner = scheduler::current() + 1;
             while audio::queued(owner) > audio::MAX_QUEUED && !scheduler::should_stop() {
@@ -542,11 +549,11 @@ fn process_call(process: &Arc<Process>, number: u64, [a1, a2, a3, a4, a5]: [u64;
             if capacity == 0 {
                 return Err("there's no room to read into");
             }
-            user_bytes_mut(a2, capacity)?;
+            check_user_memory(a2, capacity, true)?;
             let timeout = (a4 != u64::MAX).then_some(a4);
             match crate::net::stream::read(&process.streams, a1, capacity as usize, timeout) {
                 Ok(crate::net::stream::Read::Data(data)) => {
-                    user_bytes_mut(a2, data.len() as u64)?.copy_from_slice(&data);
+                    usercopy::write(a2, &data)?;
                     Ok(data.len() as u64)
                 }
                 Ok(crate::net::stream::Read::End) => Ok(0),
@@ -560,11 +567,11 @@ fn process_call(process: &Arc<Process>, number: u64, [a1, a2, a3, a4, a5]: [u64;
         // (stream, data, length): sends bytes on a stream that switched to
         // a WebSocket
         NET_STREAM_WRITE => {
-            let data = user_bytes(a2, a3.min(crate::net::stream::MAX_WRITE as u64))?;
             if a3 > crate::net::stream::MAX_WRITE as u64 {
                 return Err("that's too much to send at once");
             }
-            Ok(crate::net::stream::write(&process.streams, a1, data).map(|()| a3).unwrap_or_else(|why| process.fail(&why)))
+            let data = usercopy::vec(a2, a3)?;
+            Ok(crate::net::stream::write(&process.streams, a1, &data).map(|()| a3).unwrap_or_else(|why| process.fail(&why)))
         }
         // (window, smallest width, smallest height); 0 and 0 to not allow it
         WINDOW_SET_RESIZABLE => {
@@ -573,7 +580,7 @@ fn process_call(process: &Arc<Process>, number: u64, [a1, a2, a3, a4, a5]: [u64;
         }
         // (text, length)
         CLIPBOARD_SET => {
-            clipboard::set(user_bytes(a1, a2.min(clipboard::MAX as u64))?);
+            clipboard::set(&usercopy::vec(a1, a2.min(clipboard::MAX as u64))?);
             Ok(0)
         }
         // (buffer, capacity): how long the text is; copied only if it fits
@@ -582,7 +589,7 @@ fn process_call(process: &Arc<Process>, number: u64, [a1, a2, a3, a4, a5]: [u64;
         SETTINGS_GET => copy_out(settings::current().to_text().as_bytes(), a1, a2, false),
         // (text, length): "name=value" lines to change
         SETTINGS_SET => {
-            let text = format!("{}", LossyText(user_bytes(a1, a2.min(4096))?));
+            let text = format!("{}", LossyText(&usercopy::vec(a1, a2.min(4096))?));
             settings::change(&text).map(|()| 0)
         }
         // (buffer, capacity): facts about the computer, as "name=value" lines
@@ -621,7 +628,7 @@ static OVERSIZED: spin::Mutex<Option<(usize, String, alloc::vec::Vec<u8>)>> = sp
 fn copy_out(bytes: &[u8], address: u64, capacity: u64, partial: bool) -> Result<u64> {
     if bytes.len() as u64 <= capacity || partial {
         let count = bytes.len().min(capacity as usize);
-        user_bytes_mut(address, count as u64)?.copy_from_slice(&bytes[..count]);
+        usercopy::write(address, &bytes[..count])?;
     }
     Ok(bytes.len() as u64)
 }
@@ -643,9 +650,10 @@ impl fmt::Display for LossyText<'_> {
 
 /// Checks the program may access `address..address + len`: all of it in
 /// the program half, mapped, and reachable from user mode (and writable,
-/// if `write`).
+/// if `write`). Only a check: the memory is then used through `usercopy`,
+/// as another thread of the program may take it away meanwhile.
 pub(crate) fn check_user_memory(address: u64, len: u64, write: bool) -> Result<()> {
-    const BAD_ADDRESS: &str = "the program passed a bad memory address";
+    use crate::usercopy::BAD_ADDRESS;
     let end = address.checked_add(len).ok_or(BAD_ADDRESS)?;
     if end > USER_END {
         return Err(BAD_ADDRESS);
@@ -665,24 +673,6 @@ pub(crate) fn check_user_memory(address: u64, len: u64, write: bool) -> Result<(
     Ok(())
 }
 
-/// The program's memory at `address..address + len`, to read.
-pub(crate) fn user_bytes(address: u64, len: u64) -> Result<&'static [u8]> {
-    if len == 0 {
-        return Ok(&[]);
-    }
-    check_user_memory(address, len, false)?;
-    Ok(unsafe { core::slice::from_raw_parts(address as *const u8, len as usize) })
-}
-
-/// The program's memory at `address..address + len`, to write into.
-pub(crate) fn user_bytes_mut(address: u64, len: u64) -> Result<&'static mut [u8]> {
-    if len == 0 {
-        return Ok(&mut []);
-    }
-    check_user_memory(address, len, true)?;
-    Ok(unsafe { core::slice::from_raw_parts_mut(address as *mut u8, len as usize) })
-}
-
 /// The longest request a program may send through NET_FETCH: its address,
 /// headers and body together.
 const MAX_REQUEST: u64 = 512 * 1024;
@@ -693,14 +683,14 @@ fn long_text_arg(address: u64, len: u64, max: u64) -> Result<String> {
     if len > max {
         return Err("that request is too long");
     }
-    Ok(String::from(core::str::from_utf8(user_bytes(address, len)?).map_err(|_| "that isn't valid text")?))
+    String::from_utf8(usercopy::vec(address, len)?).map_err(|_| "that isn't valid text")
 }
 
 /// A short piece of text (a name, a password) from the program.
 fn text_arg(address: u64, len: u64) -> Result<String> {
-    Ok(String::from(core::str::from_utf8(user_bytes(address, len.min(256))?).map_err(|_| "that isn't valid text")?))
+    String::from_utf8(usercopy::vec(address, len.min(256))?).map_err(|_| "that isn't valid text")
 }
 
-fn user_str(address: u64, len: u64) -> Result<&'static str> {
-    core::str::from_utf8(user_bytes(address, len.min(4096))?).map_err(|_| "a name isn't valid text")
+fn user_str(address: u64, len: u64) -> Result<String> {
+    String::from_utf8(usercopy::vec(address, len.min(4096))?).map_err(|_| "a name isn't valid text")
 }

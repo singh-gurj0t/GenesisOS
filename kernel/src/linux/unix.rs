@@ -490,7 +490,7 @@ pub fn read_name(at: u64, len: u64) -> Result<Vec<u8>, Errno> {
     if !(2..=2 + MAX_NAME as u64).contains(&len) {
         return Err(EINVAL);
     }
-    let bytes = crate::syscall::user_bytes(at, len).map_err(errno)?;
+    let bytes = crate::usercopy::vec(at, len).map_err(errno)?;
     if u16::from_le_bytes([bytes[0], bytes[1]]) != 1 {
         return Err(EINVAL);
     }

@@ -74,7 +74,8 @@ against test vectors at every boot.
   open in a program can't be deleted or replaced; `bigtest memory` checks
   big blocks go back to the computer, come back zero-filled and grow where
   they are; `bigtest race FILE` gives buffers back while another thread's
-  system call reads into them, 150 times; `bigtest sealed FILE BYTES`
+  system call reads into them, 150 times (a read whose buffer went first
+  fails; the kernel goes on); `bigtest sealed FILE BYTES`
   checks an encrypted file is kept in 64 KiB pieces (turning encryption on
   can't be undone, so try that on a copy of the test disk). Each ends with
   `bigtest: PASS`.
@@ -103,7 +104,14 @@ against test vectors at every boot.
   threads (two sharing memory, joined as `pthread_join` does, a futex
   between them, `tgkill` to one, `exit_group` from one, a process going on
   after its first thread ends, `fork` from a thread, `execve` with another
-  running), and ends with `linuxtest: PASS`. For a real one,
+  running), memory taken away from a thread's system call by another
+  thread (a write waiting for room in a full pipe and in a half-full one,
+  its buffer unmapped; a read waiting for a pipe, its buffer unmapped,
+  made `PROT_NONE` or made read-only; 1 MiB read from `/dev/zero` and
+  written to `/dev/null`, 300 times each, while another thread keeps
+  unmapping and mapping again the buffer's last page), and ends with
+  `linuxtest: PASS`. After it, the shell's `mem` says how many copies
+  stopped short at memory taken away. For a real one,
   BusyBox's static x86-64 build (from busybox.net; kept outside the
   repository, in `%LOCALAPPDATA%\genesis-os\linux`) can be served to
   QEMU and fetched onto the test disk (`fetch http://10.0.2.2:8077/busybox

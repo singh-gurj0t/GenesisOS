@@ -305,6 +305,13 @@ picture.
   that every program mapping it shared gets, written back to the file
   when the last lets go of it or the file's closed; until then, the file
   read through a descriptor is as it was on the drive.
+- **Memory taken away during a call, mostly as Linux.** If a thread
+  unmaps (or protects) memory another thread's system call is using, the
+  call fails with EFAULT, as on Linux, but: a write to a file, a socket
+  or a terminal copies its bytes in before it waits, so it writes them
+  all; a read from a socket or a terminal loses what it read; and a copy
+  already under way can still read memory made `PROT_NONE`. See [An app's
+  memory in a system call](architecture.md#an-apps-memory-in-a-system-call).
 - **Only some of /proc**: a folder for each process (`stat`, `status`,
   `cmdline`, `comm`, `exe`), `self`, `stat`, `mounts`, `meminfo`,
   `uptime`, `version`, `loadavg` and `cpuinfo`: enough for `ps`, `top`,
@@ -319,8 +326,6 @@ picture.
   (network packets, websites' TLS, drives and USB devices, programs'
   system calls) has been reviewed and hardened, but some gaps are known:
   a program can still use up the kernel's memory (there are no per-program
-  limits yet), SMAP isn't used, a Linux program can stop Genesis by
-  taking away memory (`munmap`) that a system call of another of its
-  threads is still reading or writing, a TLS connection the network cuts off
+  limits yet), SMAP isn't used, a TLS connection the network cuts off
   with a plain TCP close is taken as finished, and certificates with name
   constraints are refused rather than checked.

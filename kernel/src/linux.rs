@@ -59,9 +59,9 @@ use spin::Mutex;
 use crate::files::{self, OpenFile, Shared};
 use crate::process::{self, Process};
 use crate::scheduler::ThreadId;
-use crate::syscall::{Registers, check_user_memory, user_bytes, user_bytes_mut};
+use crate::syscall::{Registers, check_user_memory};
 use crate::memory as ram;
-use crate::{console, cpu, fs, interrupts, random, rtc, scheduler};
+use crate::{console, cpu, fs, interrupts, random, rtc, scheduler, usercopy};
 
 use signals::Outcome;
 
@@ -1010,7 +1010,7 @@ fn answer(process: &Arc<Process>, state: &State, number: u64, [a1, a2, a3, a4, a
             if (cwd.len() as u64) > a2 {
                 return Err(ERANGE);
             }
-            user_bytes_mut(a1, cwd.len() as u64).map_err(errno)?.copy_from_slice(&cwd);
+            usercopy::write(a1, &cwd).map_err(errno)?;
             Ok(cwd.len() as u64)
         }
         nr::CHDIR => {
@@ -1197,13 +1197,10 @@ fn answer(process: &Arc<Process>, state: &State, number: u64, [a1, a2, a3, a4, a
         nr::SYSINFO => sysinfo(a1),
         nr::GETRLIMIT => rlimit(a1, 0, a2),
         nr::PRLIMIT64 => rlimit(a2, a3, a4),
-        nr::GETRUSAGE => user_bytes_mut(a2, 144).map_err(errno).map(|b| {
-            b.fill(0);
-            0
-        }),
+        nr::GETRUSAGE => usercopy::zero(a2, 144).map_err(errno).map(|()| 0),
         nr::TIMES => {
             if a1 != 0 {
-                user_bytes_mut(a1, 32).map_err(errno)?.fill(0);
+                usercopy::zero(a1, 32).map_err(errno)?;
             }
             Ok(interrupts::ticks() / 10)
         }
@@ -1222,9 +1219,12 @@ fn answer(process: &Arc<Process>, state: &State, number: u64, [a1, a2, a3, a4, a
             Ok(0)
         }
         nr::GETRANDOM => {
-            let buffer = user_bytes_mut(a1, a2.min(1 << 20)).map_err(errno)?;
-            random::secure(buffer);
-            Ok(buffer.len() as u64)
+            let len = a2.min(1 << 20);
+            check_user_memory(a1, len, true).map_err(errno)?;
+            let mut buffer = vec![0; len as usize];
+            random::secure(&mut buffer);
+            usercopy::write(a1, &buffer).map_err(errno)?;
+            Ok(len)
         }
         nr::FUTEX => futex(state, a1, a2, a3, a4, a5, a6),
         nr::MEMBARRIER => membarrier(a1),
@@ -1331,22 +1331,22 @@ const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
 /// The user programs run as (FAT has no owners; this one owns everything).
 const USER_ID: u64 = 1000;
 
-/// A value from the program's memory.
+/// A value from the program's memory (plain numbers: any bytes are one).
 fn get<T: Copy>(address: u64) -> Result<T, Errno> {
-    let bytes = user_bytes(address, size_of::<T>() as u64).map_err(|_| EFAULT)?;
-    Ok(unsafe { bytes.as_ptr().cast::<T>().read_unaligned() })
+    let mut value = core::mem::MaybeUninit::<T>::zeroed();
+    let bytes = unsafe { core::slice::from_raw_parts_mut(value.as_mut_ptr().cast::<u8>(), size_of::<T>()) };
+    usercopy::read(address, bytes).map_err(|_| EFAULT)?;
+    Ok(unsafe { value.assume_init() })
 }
 
 /// Puts a value into the program's memory.
 fn put<T: Copy>(address: u64, value: &T) -> Result<(), Errno> {
-    let bytes = user_bytes_mut(address, size_of::<T>() as u64).map_err(|_| EFAULT)?;
     let from = unsafe { core::slice::from_raw_parts((value as *const T).cast::<u8>(), size_of::<T>()) };
-    bytes.copy_from_slice(from);
-    Ok(())
+    usercopy::write(address, from).map_err(|_| EFAULT)
 }
 
-/// A NUL-terminated string from the program's memory (a path), checked a
-/// page at a time.
+/// A NUL-terminated string from the program's memory (a path), copied a
+/// piece at a time (never past the page the NUL is on).
 fn read_cstr(address: u64) -> Result<String, Errno> {
     read_cstr_up_to(address, 4096)
 }
@@ -1354,19 +1354,19 @@ fn read_cstr(address: u64) -> Result<String, Errno> {
 /// The same, of up to `most` bytes.
 fn read_cstr_up_to(address: u64, most: u64) -> Result<String, Errno> {
     let mut bytes = Vec::new();
+    let mut piece = [0u8; 256];
     let mut at = address;
     while (bytes.len() as u64) < most {
-        let page_left = ram::PAGE_SIZE - at % ram::PAGE_SIZE;
-        check_user_memory(at, page_left, false).map_err(|_| EFAULT)?;
-        let chunk = unsafe { core::slice::from_raw_parts(at as *const u8, page_left as usize) };
-        match chunk.iter().position(|&b| b == 0) {
+        let size = (ram::PAGE_SIZE - at % ram::PAGE_SIZE).min(piece.len() as u64) as usize;
+        usercopy::read(at, &mut piece[..size]).map_err(|_| EFAULT)?;
+        match piece[..size].iter().position(|&b| b == 0) {
             Some(end) => {
-                bytes.extend_from_slice(&chunk[..end]);
+                bytes.extend_from_slice(&piece[..end]);
                 return String::from_utf8(bytes).map_err(|_| EINVAL);
             }
-            None => bytes.extend_from_slice(chunk),
+            None => bytes.extend_from_slice(&piece[..size]),
         }
-        at += page_left;
+        at += size as u64;
     }
     Err(ENAMETOOLONG)
 }
@@ -1531,43 +1531,63 @@ fn kind(file: &Shared) -> Kind {
 }
 
 fn read(process: &Process, state: &State, descriptor: u64, address: u64, len: u64) -> Result<u64, Errno> {
-    let buffer = user_bytes_mut(address, len.min(MAX_TRANSFER)).map_err(errno)?;
+    let len = len.min(MAX_TRANSFER);
+    check_user_memory(address, len, true).map_err(errno)?;
     let file = file(process, descriptor)?;
     let nonblocking = file.status() & O_NONBLOCK as u32 != 0;
-    match kind(&file) {
-        Kind::Terminal => terminal::read(buffer, nonblocking, state.slot).map(|n| n as u64),
-        Kind::Pipe(pipe) if matches!(*file.lock(), OpenFile::PipeIn(_)) => pipe.read(buffer, nonblocking, state.slot).map(|n| n as u64),
-        Kind::Socket(socket) => sockets::read(&socket, state.slot, buffer, nonblocking),
-        Kind::Counter(counter) => counter.read(buffer, nonblocking, state.slot).map(|n| n as u64),
-        Kind::Timer(timer) => timer.read(buffer, nonblocking, state.slot).map(|n| n as u64),
-        Kind::Pty(pty, true) => pty.master_read(buffer, nonblocking, state.slot).map(|n| n as u64),
-        Kind::Pty(pty, false) => pty.slave_read(buffer, nonblocking, state.slot).map(|n| n as u64),
+    let kind = kind(&file);
+    // A pipe's bytes go straight into the program's memory; what doesn't
+    // go (it was taken away meanwhile) stays in the pipe, as on Linux.
+    if let Kind::Pipe(pipe) = &kind
+        && matches!(*file.lock(), OpenFile::PipeIn(_))
+    {
+        let mut copy = |at: usize, piece: &[u8]| usercopy::write(address + at as u64, piece).is_ok();
+        return pipe.read_with(len as usize, nonblocking, state.slot, &mut copy).map(|n| n as u64);
+    }
+    // Anything else is read into the kernel, then copied: the program may
+    // take its memory away while the read waits (see `usercopy`).
+    let mut buffer = vec![0; len as usize];
+    let count = match kind {
+        Kind::Terminal => terminal::read(&mut buffer, nonblocking, state.slot).map(|n| n as u64),
+        Kind::Socket(socket) => sockets::read(&socket, state.slot, &mut buffer, nonblocking),
+        Kind::Counter(counter) => counter.read(&mut buffer, nonblocking, state.slot).map(|n| n as u64),
+        Kind::Timer(timer) => timer.read(&mut buffer, nonblocking, state.slot).map(|n| n as u64),
+        Kind::Pty(pty, true) => pty.master_read(&mut buffer, nonblocking, state.slot).map(|n| n as u64),
+        Kind::Pty(pty, false) => pty.slave_read(&mut buffer, nonblocking, state.slot).map(|n| n as u64),
         _ => {
             let mut opened = file.lock();
             readable(&file, &mut opened)?;
-            opened.read(buffer).map(|n| n as u64).map_err(errno)
+            opened.read(&mut buffer).map(|n| n as u64).map_err(errno)
         }
-    }
+    }?;
+    usercopy::write(address, &buffer[..(count as usize).min(buffer.len())]).map_err(errno)?;
+    Ok(count)
 }
 
 /// `pread64`: reads into `address` (`len` bytes at most) from `offset` in
 /// the file, not moving where it is.
 fn pread(process: &Process, descriptor: u64, address: u64, len: u64, offset: u64) -> Result<u64, Errno> {
-    let buffer = user_bytes_mut(address, len.min(MAX_TRANSFER)).map_err(errno)?;
+    let len = len.min(MAX_TRANSFER);
+    check_user_memory(address, len, true).map_err(errno)?;
     let shared = file(process, descriptor)?;
-    let mut file = shared.lock();
-    readable(&shared, &mut file)?;
-    match &mut *file {
-        OpenFile::Reading { file, .. } => file.read_at(offset, buffer).map(|n| n as u64).map_err(errno),
-        OpenFile::Editing { file, .. } => Ok(file.read_at(offset, buffer) as u64),
-        OpenFile::Memory { memory, .. } => Ok(memory.read_at(offset, buffer) as u64),
-        _ => Err(ESPIPE),
-    }
+    let mut buffer = vec![0; len as usize];
+    let count = {
+        let mut file = shared.lock();
+        readable(&shared, &mut file)?;
+        match &mut *file {
+            OpenFile::Reading { file, .. } => file.read_at(offset, &mut buffer).map_err(errno)?,
+            OpenFile::Editing { file, .. } => file.read_at(offset, &mut buffer),
+            OpenFile::Memory { memory, .. } => memory.read_at(offset, &mut buffer),
+            _ => return Err(ESPIPE),
+        }
+    };
+    usercopy::write(address, &buffer[..count]).map_err(errno)?;
+    Ok(count as u64)
 }
 
 /// `pwrite64`: writes `len` bytes from `address` at `offset` in the file.
 fn pwrite(process: &Process, descriptor: u64, address: u64, len: u64, offset: u64) -> Result<u64, Errno> {
-    let data = user_bytes(address, len.min(MAX_TRANSFER)).map_err(errno)?;
+    let data = &usercopy::vec(address, len.min(MAX_TRANSFER)).map_err(errno)?[..];
     let file = file(process, descriptor)?;
     let mut file = file.lock();
     if let OpenFile::Writing(writer) = &*file
@@ -1594,15 +1614,27 @@ fn readable(file: &Shared, opened: &mut OpenFile) -> Result<(), Errno> {
 }
 
 fn write(process: &Process, state: &State, descriptor: u64, address: u64, len: u64) -> Result<u64, Errno> {
-    let data = user_bytes(address, len.min(MAX_TRANSFER)).map_err(errno)?;
+    let len = len.min(MAX_TRANSFER);
+    check_user_memory(address, len, false).map_err(errno)?;
     let file = file(process, descriptor)?;
     let nonblocking = file.status() & O_NONBLOCK as u32 != 0;
-    match kind(&file) {
+    let kind = kind(&file);
+    // Into a pipe a piece at a time, copied as room comes; if the rest is
+    // taken away meanwhile, what went counts (EFAULT if nothing), as on
+    // Linux.
+    if let Kind::Pipe(pipe) = &kind
+        && matches!(*file.lock(), OpenFile::PipeOut(_))
+    {
+        let mut copy = |at: usize, piece: &mut [u8]| usercopy::read(address + at as u64, piece).is_ok();
+        return pipe.write_with(len as usize, nonblocking, state.slot, &mut copy).map(|n| n as u64);
+    }
+    // Anything else gets a copy first (see `read`).
+    let data = &usercopy::vec(address, len).map_err(errno)?[..];
+    match kind {
         Kind::Terminal => {
             terminal::write(data);
             Ok(data.len() as u64)
         }
-        Kind::Pipe(pipe) if matches!(*file.lock(), OpenFile::PipeOut(_)) => pipe.write(data, nonblocking, state.slot).map(|n| n as u64),
         Kind::Socket(socket) => sockets::write(&socket, state.slot, data, nonblocking),
         Kind::Counter(counter) => counter.write(data, nonblocking, state.slot).map(|n| n as u64),
         Kind::Timer(_) => Err(EINVAL),
@@ -2054,7 +2086,7 @@ fn wait4(state: &State, pid: i64, status: u64, options: u64, usage: u64) -> Resu
                     put(status, &how)?;
                 }
                 if usage != 0 {
-                    user_bytes_mut(usage, 144).map_err(errno)?.fill(0);
+                    usercopy::zero(usage, 144).map_err(errno)?;
                 }
                 return Ok(pid as u64);
             }
@@ -2406,7 +2438,7 @@ fn readlink(process: &Process, folder: i64, address: u64, buffer: u64, size: u64
         }
     };
     let count = (target.len() as u64).min(size);
-    user_bytes_mut(buffer, count).map_err(errno)?.copy_from_slice(&target.as_bytes()[..count as usize]);
+    usercopy::write(buffer, &target.as_bytes()[..count as usize]).map_err(errno)?;
     Ok(count)
 }
 
@@ -2481,7 +2513,9 @@ fn sendfile(process: &Process, to: u64, from: u64, offset: u64, count: u64) -> R
 
 /// Lists a folder into the program's buffer as Linux's `linux_dirent64`s.
 fn getdents(process: &Process, descriptor: u64, address: u64, size: u64) -> Result<u64, Errno> {
-    let buffer = user_bytes_mut(address, size.min(1 << 20)).map_err(errno)?;
+    let size = size.min(1 << 20);
+    check_user_memory(address, size, true).map_err(errno)?;
+    let mut buffer = vec![0; size as usize];
     let file = file(process, descriptor)?;
     let mut file = file.lock();
     let OpenFile::Folder { path, entries, next } = &mut *file else {
@@ -2508,6 +2542,7 @@ fn getdents(process: &Process, descriptor: u64, address: u64, size: u64) -> Resu
         used += length;
         *next += 1;
     }
+    usercopy::write(address, &buffer[..used]).map_err(errno)?;
     Ok(used as u64)
 }
 
@@ -2825,25 +2860,27 @@ fn futex(state: &State, address: u64, operation: u64, value: u64, timeout: u64, 
             if !other.is_multiple_of(4) {
                 return Err(EINVAL);
             }
-            let word = user_bytes_mut(other, 4).map_err(|_| EFAULT)?;
-            let cell = unsafe { &*(word.as_mut_ptr() as *const core::sync::atomic::AtomicU32) };
             let (op, test) = ((third >> 28) & 0xF, (third >> 24) & 0xF);
             let mut argument = ((third >> 12) & 0xFFF) as u32;
             let against = (third & 0xFFF) as u32;
             if op & 8 != 0 {
                 argument = 1 << argument.min(31);
             }
-            let old = cell
-                .try_update(core::sync::atomic::Ordering::SeqCst, core::sync::atomic::Ordering::SeqCst, |old| {
-                    Some(match op & 7 {
-                        0 => argument,
-                        1 => old.wrapping_add(argument),
-                        2 => old | argument,
-                        3 => old & !argument,
-                        _ => old ^ argument,
-                    })
-                })
-                .unwrap_or(0);
+            // Changed atomically (another thread may change it too).
+            let mut old = get::<u32>(other)?;
+            loop {
+                let new = match op & 7 {
+                    0 => argument,
+                    1 => old.wrapping_add(argument),
+                    2 => old | argument,
+                    3 => old & !argument,
+                    _ => old ^ argument,
+                };
+                match usercopy::exchange(other, old, new).map_err(|_| EFAULT)? {
+                    found if found == old => break,
+                    found => old = found,
+                }
+            }
             let passes = match test {
                 0 => old == against,
                 1 => old != against,

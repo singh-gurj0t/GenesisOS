@@ -342,19 +342,12 @@ impl Process {
         Ok(start)
     }
 
-    /// Maps zero-filled pages at `start` on. (A page already there, left by
-    /// `fill_hole`, is cleared.) All or nothing.
+    /// Maps zero-filled pages at `start` on. All or nothing.
     fn fill(&self, start: u64, pages: u64) -> Result<(), &'static str> {
         let flags = WRITABLE | memory::no_execute();
         let mut space = self.memory.lock();
         let mut done = 0;
-        while done < pages {
-            let page = start + done * PAGE_SIZE;
-            let existed = paging::lookup(&KernelFrames, space.tables, page).is_some();
-            let Some(frame) = space.page(page, flags) else { break };
-            if existed {
-                unsafe { core::ptr::write_bytes(memory::phys_to_virt(frame) as *mut u8, 0, PAGE_SIZE as usize) };
-            }
+        while done < pages && space.page(start + done * PAGE_SIZE, flags).is_some() {
             done += 1;
         }
         self.own_pages.store(space.pages, Relaxed);
@@ -431,24 +424,6 @@ impl Process {
         memory::flush_program(tables, start, pages - keep);
         frames.into_iter().for_each(memory::release_frame);
         Ok(())
-    }
-
-    /// The kernel touched the program's memory at `address`, in a block it
-    /// gave back meanwhile (another of its threads did, during a system
-    /// call that was using it): a zero-filled page goes there, so the call
-    /// finishes harmlessly. Returns whether it did. Called with interrupts
-    /// off, from the page fault.
-    pub fn fill_hole(&self, address: u64) -> bool {
-        // (Not a Linux program's: its memory is kept by linux/memory.rs, and
-        // a page it shares with a copy of itself mustn't become writable.)
-        if !(MAP_AREA..MAP_AREA_END).contains(&address) || self.linux.is_some() {
-            return false;
-        }
-        let mut space = self.memory.lock();
-        let done = space.page(address / PAGE_SIZE * PAGE_SIZE, WRITABLE | memory::no_execute()).is_some();
-        self.own_pages.store(space.pages, Relaxed);
-        HOLES_FILLED.fetch_add(done as u64, Relaxed);
-        done
     }
 }
 
@@ -646,9 +621,6 @@ impl Process {
         result
     }
 }
-
-/// How many times `fill_hole` has filled a hole (for `mem`).
-pub static HOLES_FILLED: AtomicU64 = AtomicU64::new(0);
 
 /// Where position-independent programs are loaded.
 const PROGRAM_BASE: u64 = 0x40_0000;
@@ -1294,10 +1266,8 @@ fn resume_user_mode(resume: usize) {
     }
     scheduler::set_fs_base(fs_base);
     scheduler::set_gs_base(gs_base);
-    if let Some((address, pid)) = child_tid
-        && let Ok(memory) = crate::syscall::user_bytes_mut(address, 4)
-    {
-        memory.copy_from_slice(&pid.to_le_bytes());
+    if let Some((address, pid)) = child_tid {
+        let _ = crate::usercopy::write(address, &pid.to_le_bytes());
     }
     // What `iretq` and the pops below take, in order.
     let frame: [u64; 20] = [

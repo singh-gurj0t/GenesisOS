@@ -133,6 +133,7 @@ const ENOMEM: i64 = 12;
 const EEXIST: i64 = 17;
 const ELOOP: i64 = 40;
 const ETIMEDOUT: i64 = 110;
+const EFAULT: i64 = 14;
 
 /// A Linux system call: only RAX (the result), RCX and R11 may change.
 unsafe fn syscall(number: u64, a: [u64; 6]) -> i64 {
@@ -285,6 +286,7 @@ extern "C" fn start(stack: *const u64) -> ! {
     shared_memory();
     waiting_and_terminals();
     threads();
+    memory_taken_away();
     wakeups::run(300, 2);
     finish();
 }
@@ -1882,6 +1884,184 @@ fn threads() {
     });
     let (_, status) = wait(pid);
     check(status == 6 << 8, format_args!("execve with another thread running: it ends first, then the program runs ({status:#x})"));
+}
+
+/// What `blocked_writer` writes from, how much, and what it got.
+struct Writer {
+    buffer: core::sync::atomic::AtomicU64,
+    len: core::sync::atomic::AtomicU64,
+    got: core::sync::atomic::AtomicI64,
+}
+
+static WRITER: Writer = Writer {
+    buffer: core::sync::atomic::AtomicU64::new(0),
+    len: core::sync::atomic::AtomicU64::new(0),
+    got: core::sync::atomic::AtomicI64::new(0),
+};
+
+/// Writes `WRITER`'s buffer to descriptor `fd` (waiting for room).
+extern "C" fn blocked_writer(fd: u64) {
+    use core::sync::atomic::Ordering::SeqCst;
+    let got = sys(WRITE, &[fd, WRITER.buffer.load(SeqCst), WRITER.len.load(SeqCst)]);
+    WRITER.got.store(got, SeqCst);
+}
+
+/// Reads everything left in the pipe whose ends are `ends` (the writing
+/// end closed first): how many bytes of `first` came, then of `second`,
+/// then of anything else.
+fn drain(ends: [i32; 2], first: u8, second: u8) -> (usize, usize, usize) {
+    sys(CLOSE, &[ends[1] as u64]);
+    let mut buffer = [0u8; 4096];
+    let mut counts = (0, 0, 0);
+    loop {
+        let got = sys(READ, &[ends[0] as u64, buffer.as_mut_ptr() as u64, buffer.len() as u64]);
+        if got <= 0 {
+            break;
+        }
+        for &byte in &buffer[..got as usize] {
+            match byte {
+                _ if byte == first && counts.1 == 0 && counts.2 == 0 => counts.0 += 1,
+                _ if byte == second && counts.2 == 0 => counts.1 += 1,
+                _ => counts.2 += 1,
+            }
+        }
+    }
+    sys(CLOSE, &[ends[0] as u64]);
+    counts
+}
+
+/// Set to end `unmapper`.
+static STOP_UNMAPPING: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Takes the page at `page` away and gives it back (a fresh one, zero),
+/// over and over, until told to stop.
+extern "C" fn unmapper(page: u64) {
+    use core::sync::atomic::Ordering::SeqCst;
+    while STOP_UNMAPPING.load(SeqCst) == 0 {
+        sys(MUNMAP, &[page, 4096]);
+        // (MAP_FIXED: in the same place.)
+        sys(MMAP, &[page, 4096, 3, 0x32, u64::MAX, 0]);
+    }
+}
+
+/// A thread's system call using memory another thread takes away
+/// meanwhile (`munmap`, `mprotect`): Genesis goes on, and the call fails
+/// as on Linux. (These stopped Genesis, the kernel's own access faulting.)
+fn memory_taken_away() {
+    use core::sync::atomic::Ordering::SeqCst;
+    const BIG: u64 = 256 << 10;
+    const PIPE_SIZE: usize = 64 << 10;
+
+    // A big write into a pipe, waiting for room, its buffer unmapped
+    // meanwhile; the pipe then drained. From a full pipe nothing of it
+    // went: EFAULT. From a half-full one, what fit before it waited went:
+    // a short count. (Linux the same.)
+    for already in [PIPE_SIZE, PIPE_SIZE / 2] {
+        let mut ends = [0i32; 2];
+        sys(PIPE, &[ends.as_mut_ptr() as u64]);
+        let filler = [b'a'; 4096];
+        for _ in 0..already / filler.len() {
+            sys(WRITE, &[ends[1] as u64, filler.as_ptr() as u64, filler.len() as u64]);
+        }
+        let buffer = sys(MMAP, &[0, BIG, 3, 0x22, u64::MAX, 0]) as u64;
+        unsafe { core::ptr::write_bytes(buffer as *mut u8, b'b', BIG as usize) };
+        WRITER.buffer.store(buffer, SeqCst);
+        WRITER.len.store(BIG, SeqCst);
+        WRITER.got.store(0, SeqCst);
+        let mut tid = 0u32;
+        spawn(blocked_writer, ends[1] as u64, stack(), &raw mut tid);
+        nap(30);
+        let unmapped = sys(MUNMAP, &[buffer, BIG]);
+        // Room for the writer: it wakes, and finds its buffer gone.
+        let mut first = [0u8; PIPE_SIZE];
+        let mut read = 0;
+        while read < PIPE_SIZE {
+            let got = sys(READ, &[ends[0] as u64, first[read..].as_mut_ptr() as u64, (PIPE_SIZE - read) as u64]);
+            if got <= 0 {
+                break;
+            }
+            read += got as usize;
+        }
+        join(&raw mut tid);
+        let got = WRITER.got.load(SeqCst);
+        let (a, b, other) = drain(ends, b'a', b'b');
+        let wrote = PIPE_SIZE - already;
+        let a_first = first[..already].iter().all(|&x| x == b'a') && first[already..read].iter().all(|&x| x == b'b');
+        let expected = if wrote == 0 { -EFAULT } else { wrote as i64 };
+        check(
+            unmapped == 0 && got == expected && read == PIPE_SIZE && a_first && a + b + other == 0,
+            format_args!("a write into a {} pipe, waiting, its buffer unmapped: {got} ({}), then {read} bytes drained, the pipe empty after", if wrote == 0 { "full" } else { "half-full" }, if wrote == 0 { "EFAULT" } else { "what went before" }),
+        );
+    }
+
+    // A read waiting for a pipe, into memory unmapped (or made out of
+    // reach, or read-only) meanwhile: EFAULT, and what came stays in the
+    // pipe for the next read. (Linux the same.)
+    for how in ["unmapped", "PROT_NONE", "PROT_READ"] {
+        let page = sys(MMAP, &[0, 4096, 3, 0x22, u64::MAX, 0]) as u64;
+        unsafe { core::ptr::write_volatile(page as *mut u8, 0) };
+        READER.buffer.store(page, SeqCst);
+        READER.got.store(0, SeqCst);
+        let mut ends = [0i32; 2];
+        sys(PIPE, &[ends.as_mut_ptr() as u64]);
+        let mut tid = 0u32;
+        spawn(blocked_reader, ends[0] as u64, stack(), &raw mut tid);
+        nap(30);
+        let changed = match how {
+            "unmapped" => sys(MUNMAP, &[page, 4096]),
+            "PROT_NONE" => sys(MPROTECT, &[page, 4096, 0]),
+            _ => sys(MPROTECT, &[page, 4096, 1]),
+        };
+        sys(WRITE, &[ends[1] as u64, b"still here".as_ptr() as u64, 10]);
+        join(&raw mut tid);
+        let got = READER.got.load(SeqCst);
+        let mut again = [0u8; 16];
+        let reread = sys(READ, &[ends[0] as u64, again.as_mut_ptr() as u64, 16]);
+        // Nothing was written behind the program's back.
+        let untouched = how == "unmapped" || {
+            sys(MPROTECT, &[page, 4096, 3]);
+            let now: [u8; 10] = unsafe { core::ptr::read_volatile(page as *const [u8; 10]) };
+            now == [0; 10]
+        };
+        if how != "unmapped" {
+            sys(MUNMAP, &[page, 4096]);
+        }
+        sys(CLOSE, &[ends[0] as u64]);
+        sys(CLOSE, &[ends[1] as u64]);
+        check(
+            changed == 0 && got == -EFAULT && reread == 10 && &again[..10] == b"still here" && untouched,
+            format_args!("a read waiting for a pipe into memory {how} meanwhile: {got} (EFAULT); the next read gets what came ({reread} bytes)"),
+        );
+    }
+
+    // The kernel copying 1 MiB into and out of memory whose last page
+    // another thread keeps unmapping and mapping again: the page can go
+    // after the call checked it, while the copy is on its way there, so
+    // the copy itself meets the hole (or a fresh page, given as it's
+    // touched). Each call gets all, or EFAULT.
+    const MIB: u64 = 1 << 20;
+    let buffer = sys(MMAP, &[0, MIB, 3, 0x22, u64::MAX, 0]) as u64;
+    let zero = sys(OPEN, &[c"/dev/zero".as_ptr() as u64, 0]);
+    let null = sys(OPEN, &[c"/dev/null".as_ptr() as u64, 1]);
+    for (name, fd, call) in [("a read from /dev/zero", zero, READ), ("a write to /dev/null", null, WRITE)] {
+        STOP_UNMAPPING.store(0, SeqCst);
+        let mut tid = 0u32;
+        spawn(unmapper, buffer + MIB - 4096, stack(), &raw mut tid);
+        let (mut whole, mut faulted, mut other) = (0, 0, 0);
+        for _ in 0..300 {
+            match sys(call, &[fd as u64, buffer, MIB]) {
+                got if got == MIB as i64 => whole += 1,
+                got if got == -EFAULT => faulted += 1,
+                _ => other += 1,
+            }
+        }
+        STOP_UNMAPPING.store(1, SeqCst);
+        join(&raw mut tid);
+        check(zero >= 0 && null >= 0 && other == 0, format_args!("{name} of 1 MiB, its last page unmapped and mapped again meanwhile, 300 times: {whole} whole, {faulted} EFAULT, {other} else"));
+    }
+    sys(CLOSE, &[zero as u64]);
+    sys(CLOSE, &[null as u64]);
+    sys(MUNMAP, &[buffer, MIB]);
 }
 
 #[panic_handler]

@@ -60,6 +60,7 @@ mod storage;
 mod syscall;
 mod touchpad;
 mod usb;
+mod usercopy;
 mod vault;
 mod vectors;
 mod wifi;

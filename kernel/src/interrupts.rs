@@ -200,14 +200,10 @@ extern "sysv64" fn dispatch(frame: &mut InterruptFrame) {
         BREAKPOINT => {
             BREAKPOINTS.fetch_add(1, Ordering::Relaxed);
         }
-        // The kernel reaching a program's memory the program gave back
-        // during the system call (see `Process::fill_hole`): go on.
-        PAGE_FAULT if frame.cs & 3 == 0 && kernel_fault_is_hole() => {}
-        // The kernel writing a system call's answer into a Linux program's
-        // memory, where the page went read-only meanwhile (another of its
-        // threads forked while this one waited: every page is shared then,
-        // until written) or isn't there yet: given, as to the program.
-        PAGE_FAULT if frame.cs & 3 == 0 && scheduler::is_linux() && linux_page_given_to_kernel(frame) => {}
+        // The kernel copying to or from a program's memory (see
+        // `usercopy`), which changed after the system call checked it:
+        // the copy stops there, and the call fails.
+        PAGE_FAULT if frame.cs & 3 == 0 && in_user_copy(frame) => user_copy_fault(frame),
         // A Linux program touching memory it has but hadn't used yet: the
         // page is given now (see linux/memory.rs), and it goes on.
         PAGE_FAULT if frame.cs & 3 == 3 && scheduler::is_linux() && linux_page_given(frame) => {}
@@ -256,11 +252,25 @@ extern "sysv64" fn dispatch(frame: &mut InterruptFrame) {
     }
 }
 
-/// Whether a page fault in the kernel was at a program's memory the
-/// program gave back while a system call used it, now filled again.
-fn kernel_fault_is_hole() -> bool {
-    let address = cpu::read_cr2();
-    address < common::layout::USER_END && scheduler::current_process().is_some_and(|process| process.fill_hole(address))
+/// Whether a page fault in the kernel was one of `usercopy`'s copies, at
+/// a program's address (any other is a fault in the kernel itself).
+fn in_user_copy(frame: &InterruptFrame) -> bool {
+    crate::usercopy::way_out(frame.rip).is_some() && cpu::read_cr2() < common::layout::USER_END
+}
+
+/// One of `usercopy`'s copies met a program's memory it may not use. A
+/// Linux program's page is first given as to the program, if it would be:
+/// one it has but hadn't used yet, or one shared after `fork` (another of
+/// its threads forked while this one waited: every page is shared then,
+/// until written). Then the copy goes on; otherwise it stops, short.
+fn user_copy_fault(frame: &mut InterruptFrame) {
+    if scheduler::is_linux() && linux_page_given_to_kernel(frame) {
+        return;
+    }
+    if let Some(way_out) = crate::usercopy::way_out(frame.rip) {
+        frame.rip = way_out;
+        crate::usercopy::STOPPED.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Whether a Linux program's fault goes to its signal handler (made to run
@@ -300,8 +310,8 @@ fn linux_page_given(frame: &InterruptFrame) -> bool {
     given
 }
 
-/// See the arm that calls it. Only if interrupts were on (no lock held
-/// with them off: giving the page may wait for the program's locks, which
+/// For `user_copy_fault`. Only if interrupts were on (no lock held with
+/// them off: giving the page may wait for the program's locks, which
 /// another of its threads, interrupted, may hold).
 fn linux_page_given_to_kernel(frame: &InterruptFrame) -> bool {
     const INTERRUPTS_ON: u64 = 0x200;
