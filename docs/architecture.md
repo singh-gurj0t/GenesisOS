@@ -1,0 +1,271 @@
+# How Genesis is built
+
+The parts of Genesis, what's inside the kernel, how it boots, how memory is
+laid out, and how the desktop draws smoothly. [Writing an
+app](writing-apps.md) covers the `genesis` library apps are built on, and
+[Testing](testing.md) how each part is checked.
+
+- [The parts](#the-parts)
+- [More about some parts](#more-about-some-parts)
+- [Inside the kernel](#inside-the-kernel)
+- [How it boots](#how-it-boots)
+- [Memory layout](#memory-layout)
+- [System calls](#system-calls)
+- [Smooth drawing](#smooth-drawing)
+
+## The parts
+
+What each folder holds. Most of them are also tested on the build machine
+(see [Testing](testing.md#tests-on-the-build-machine)).
+
+| Folder | What it is | More |
+|---|---|---|
+| `boot/` | The bootloader: a UEFI app that loads the kernel and apps (checking them against their signed list, `verify.rs`), then hands over the machine | [How it boots](#how-it-boots) |
+| `kernel/` | The kernel | [Inside the kernel](#inside-the-kernel) |
+| `common/` | Code the bootloader and kernel share: boot info, ELF reader, page tables, address layout | |
+| `user/` | `genesis`, the library every app uses: system calls, `println!`, files, memory, the clipboard, windows, the app toolkit, threads (`thread`), locks (`sync`: futexes, `Mutex`, `Condvar`), what the processor can do (`cpu`), entry point | [Writing an app](writing-apps.md) |
+| `programs/` | Apps. Every folder here is built and put on the boot drive | [Apps](using-genesis.md#apps) |
+| `fonts/` | Google's Noto fonts, and Noto Sans turned into glyph bitmaps for the desktop and apps | [Text and fonts](text-and-fonts.md#the-fonts) |
+| `text/` | Text in any size and the world's scripts, all our own | [Text and fonts](text-and-fonts.md#the-text-engine) |
+| `gfx/` | The desktop's pixel maths on whole rows, in plain Rust and in SSE2 assembly | [Below](#gfx) |
+| `image/` | Reading pictures, all our own, and writing PNGs | [Below](#image) |
+| `svg/` | SVG pictures drawn at any size, all our own | [Below](#svg) |
+| `video/` | Video, all our own: a VP9 decoder and the WebM and IVF containers | [Below](#video) |
+| `av1/` | An AV1 decoder, all our own | [Below](#av1) |
+| `audio/` | Sound formats, our own: an Opus decoder | [Below](#audio) |
+| `media/` | Video and sound in web pages, without the hardware | [Below](#media) |
+| `web/` | The Browser's hardware-free half | [Browser](browser.md#how-its-built) |
+| `http/` | HTTP/1.1 for streaming downloads, hardware-free | [Browser](browser.md#how-its-built) |
+| `js/` | Genesis's JavaScript engine | [Browser](browser.md#how-its-built) |
+| `tls/` | TLS 1.3 and 1.2 and their cryptography, all our own | [Networking](networking.md#https) |
+| `wifi/` | Wi-Fi's hardware-free half | [Networking](networking.md#how-its-built) |
+| `firmware/` | Intel's Wi-Fi firmware for the AX211 (not in the repository: [`firmware/README.md`](../firmware/README.md) says where to get it) | [Networking](networking.md#how-its-built) |
+| `hid/` | The touchpad driver's hardware-free half: HID report descriptors, touch gestures, and finding touchpads in the ACPI tables | |
+| `aml/` | An interpreter for AML, the bytecode in a PC's ACPI tables | [Below](#aml) |
+| `calc/` | Arithmetic for Search's answers: numbers, `+ - * / % ^`, brackets | |
+| `tools/secureboot/` | `genesis-sign`, Genesis's own signing tool (for the build machine): Authenticode signatures for EFI programs, and the signed list of the kernel's and programs' hashes; `make-key.ps1` makes the key. `secureboot/` holds the key's certificate | [Secure Boot](secure-boot.md) |
+
+## More about some parts
+
+### `gfx/`
+
+The desktop's pixel maths on whole rows (mixing, tinting, stretching,
+shrinking, blurring), in plain Rust and in SSE2 assembly that zeroes the
+vector registers when done. [Smooth drawing](#smooth-drawing) says what it
+buys.
+
+### `image/`
+
+Reading pictures, all our own: PNG (with DEFLATE), JPEG (baseline and
+progressive), GIF, BMP and WebP (lossy, lossless, with alpha, and animated,
+composited as libwebp does), and SVG through `svg/`; and writing PNGs
+(DEFLATE with LZ77 and the fixed codes), for screenshots.
+
+### `svg/`
+
+SVG pictures drawn at any size, all our own: a forgiving XML reader, CSS
+(`<style>` rules, the `style` attribute, inheritance, `var()`), paths
+(every command, arcs included), the shapes, `use` and `symbol`, `viewBox`,
+transforms, strokes (joins, caps, dashes), gradients, patterns, clip paths
+and masks, filters (blurs, drop shadows, colour matrices, blending) and
+embedded pictures, with an anti-aliased rasterizer.
+
+### `video/`
+
+Video, all our own: a VP9 decoder (profile 0, 8-bit 4:2:0: every block
+size, intra and inter prediction, the transforms, the loop filter, tiles,
+scaled references) and the WebM and IVF containers. Its constant tables are
+generated from libvpx's source (`video/tools`). [Video in
+Genesis](video.md) has the whole story.
+
+### `av1/`
+
+An AV1 decoder, all our own and following the specification's decoding
+process: the three profiles, 8, 10 and 12-bit, every chroma format, every
+coding tool, the filters (deblocking, CDEF, loop restoration,
+super-resolution, film grain), tiles on threads, and Annex B. Its tables are
+generated from the specification's source (`av1/tools/gen_tables.py`).
+Exact, but not fast yet (see [Video in Genesis](video.md#stage-5-av1-and-4k)).
+
+### `audio/`
+
+Sound formats, our own: an Opus decoder (RFC 6716 with RFC 8251's updates:
+SILK, CELT and hybrid, stereo, multistream), in fixed point.
+
+### `media/`
+
+Video and sound in web pages, without the hardware (not wired into Browser
+yet; see [Video in web pages](media.md)): the HTML media element's model
+(`<video>`, `<audio>`: ready and network states, playing, pausing, seeking,
+`buffered`, `seekable` and `played`, and their events in the HTML spec's
+order), Media Source Extensions (`MediaSource` and `SourceBuffer`: the coded
+frame processing algorithm, removal, eviction, `timestampOffset`, append
+windows, segments and sequence modes, `changeType`) and the byte streams
+they read: WebM, and fragmented MP4 with `vp09`, `av01` and `Opus` tracks.
+
+### `aml/`
+
+An interpreter for AML, the bytecode in a PC's ACPI tables: loads the DSDT
+and SSDTs into a namespace (devices, methods, names, operation regions and
+their fields) and runs methods, reaching the hardware through a handler
+(memory, I/O ports, PCI configuration space, the embedded controller). Also
+what a battery's `_BIX`, `_BIF` and `_BST` mean (`battery`). Code outside
+methods that fails while loading is skipped term by term, and it measures
+its own stack (about 700 bytes a level of nesting). On the Victus's 480 KB
+DSDT: 6,612 objects in 15 ms, nothing skipped ([Testing](testing.md#trying-real-tables-servers-and-streams)
+says how to run a PC's own tables).
+
+## Inside the kernel
+
+Inside `kernel/src/`:
+
+| File | What it does |
+|---|---|
+| `main.rs` | Startup sequence |
+| `console.rs` | Screen driver: pixels, text, scrolling, crash output |
+| `serial.rs` | Serial port, for debug output to the host PC |
+| `cpu.rs` | Wrappers for low-level CPU instructions |
+| `gdt.rs` | Each core's segment table and task state: kernel and user segments, emergency stack |
+| `smp.rs` | Multi-core: each core's own state, and starting the other cores |
+| `interrupts.rs` | Interrupt table, crash screen, stopping crashed apps |
+| `acpi.rs` | Reads the firmware's ACPI tables to find CPU cores and interrupt controllers, how to turn the PC off, and where its events are (the AML in them runs in `laptop.rs`) |
+| `apic.rs` | The APIC interrupt controllers and their timer |
+| `keyboard.rs` | PS/2 keyboard driver, and the controller it shares with the mouse |
+| `mouse.rs` | PS/2 mouse driver |
+| `i2c.rs` | I2C through the DesignWare controllers in Intel chipsets (waking them, and giving them a register address if the firmware left them without) |
+| `touchpad.rs` | Touchpads on I2C (HID over I2C): finding one (three tries, a stuck bus started again at standard speed), switching it to report fingers, and reading it |
+| `wifi/` | Wi-Fi cards: which one, which firmware it runs, and whether that's on the boot drive (reading its registers only). Turned on, a thread of its own runs the card: `card.rs` starts an AX211 with its firmware and radio settings, sends its firmware commands (reading its error log if it stops) and send queues, sets it up as a station and scans; `card/join.rs` joins a network (the channel, the router as a station, authentication, association, WPA2's keys), moves frames between the card and the network stack, and leaves. Starting and scanning work on the Victus; joining is waiting to be tried there; `memtest` checks its memory layout |
+| `laptop.rs` | A laptop's own hardware, through its firmware's AML: loads the tables, turns ACPI mode on, tells the firmware the embedded controller is ready (`_REG`) and runs its start-up as Windows would; then, every 50 ms, runs the `_Qxx` method the embedded controller asks for and acts on what it tells devices (brightness keys, the battery, the charger), watches the power button, and reads the battery every 15 s |
+| `ec.rs` | The embedded controller: reading and writing its 256 bytes, and asking what happened, through its two I/O ports |
+| `keychain.rs` | Secrets kept for you (Wi-Fi passwords), sealed on the drive with ChaCha20-Poly1305 under a key from your password's PBKDF2, opened at sign-in, sealed again when the password changes |
+| `rtc.rs` | The real-time clock: the date and time |
+| `gui/surface.rs` | Off-screen pictures: smooth rounded shapes, lines, shadows, text, copying, frosted glass; whole rows go through `gfx/` with SSE (interrupts off while it runs) |
+| `gui/theme.rs` | "Glass": the colours (dark or light, one accent of four) and the tints of frosted glass, looked up as the desktop draws |
+| `gui/settings.rs` | The user's settings: kept on disk, changed by the Settings app, applied live |
+| `gui/icons.rs` | Icons: the painted pictures from `assets\icons`, or drawn from shapes; cached at each size |
+| `gui/assets.rs` | Reading the pictures in `genesis\assets` on the boot drive, and stretching a wallpaper to the screen |
+| `gui/anim.rs` | Springs: how everything on the desktop moves, in fixed point, stepped by the timer |
+| `gui/cursor.rs` | The mouse pointer, drawn once with smooth edges and a soft shadow |
+| `gui/wallpaper.rs` | The wallpapers (Aurora's glows of colour, a contour map of invented terrain, dots, plain), and the blurred title-bar glass made from them, drawn on a thread of their own when the look changes (then faded in), so the desktop never waits for it; the other appearance isn't kept ready, as that's two screens' worth of memory. The blurred backdrop for the lock screen and Task View is made when they open and let go after, as it's a whole screen's worth of memory |
+| `gui/desktop.rs` | Window manager and compositor: windows and their animations, the pointer; redraws only what changed (and any glass it touches) |
+| `gui/desktop/bar.rs`, `island.rs`, `dock.rs`, `start.rs` | The capsules along the top, the Dynamic Island, the shelf and the launcher |
+| `gui/splash.rs` | The boot animation: the mark rising (six pictures from `kernel/splash`, built into the kernel, fading into each other) and a bar filling as Genesis starts, drawn by a thread of its own |
+| `gui/apps.rs` | Terminal, Files (with file operations), text viewer, About |
+| `gui/taskman.rs` | Task Manager: processes (with End task), performance graphs, every thread, and the hardware; from counters the kernel keeps (ticks per thread and core, pages per program, bytes through disks and the network card) |
+| `gui/client.rs` | Windows for apps: pixels shared with the app (resized with the window), and the events sent to it |
+| `pci.rs` | Finds devices on the PCI bus |
+| `ahci.rs` | SATA disk driver (AHCI): reads and writes sectors by DMA |
+| `nvme.rs` | NVMe SSD driver: admin and I/O queues, reading and writing a page at a time |
+| `usb.rs` | USB through xHCI: finding devices (and noticing them come and go), boot-protocol keyboards and mice, USB sticks and drives (SCSI over bulk-only transport), hubs (up to five deep), and phones sharing their connection (RNDIS and CDC Ethernet) |
+| `block.rs` | Block devices: disks and slices of them (partitions) |
+| `storage.rs` | The disks found, and their partitions (MBR and GPT) |
+| `fat.rs` | The FAT16/FAT32 filesystem: read, write, folders, long names, formatting |
+| `fs.rs` | Mount points: `/boot` (read-only), `/data` (volumes labelled GENESIS), `/disk1`... (anything else, read-only) |
+| `accounts.rs` | The user's account: name, and a check value made from the password's salted PBKDF2 |
+| `vault.rs` | Encrypted files: the file key (sealed with a key from the password, opened at sign-in), sealing files as they're written and opening them as they're read, and sealing the files already there |
+| `crypto.rs` | SHA-256, HMAC and PBKDF2 (from `tls/`, with the processor's SHA instructions if it has them), checked against test vectors at boot |
+| `random.rs` | Random numbers (RDRAND where there is one, mixed with the clock) |
+| `hda.rs` | HD Audio driver: codec commands, finding the output path (to speakers and headphones before HDMI), the playback stream; Intel's own controller first, its "Smart Sound" DSP included |
+| `audio.rs` | The mixer: programs' sound queues, volume, the startup chime |
+| `e1000.rs` | Intel e1000 network card driver |
+| `rtl8168.rs` | Realtek RTL8111/8168 network card driver (the wired network in many laptops) |
+| `report.rs` | The hardware report saved to the GENESIS drive |
+| `net/` | TCP/IP: Ethernet, ARP, IPv4, ICMP, UDP (`mod.rs`, which also switches between a cable and a phone), DHCP, DNS (answers kept for their lifetime, up to 5 minutes) and TCP with HTTP (GET and POST, and unpacking gzip); apps' streaming downloads and the connections kept open for them, up to 6 per server (`stream.rs`), which can also switch to a WebSocket and then carry bytes both ways |
+| `gui/lock.rs` | The lock screen (checking the password on a thread of its own), and making the account the first time |
+| `files.rs` | Each app's open files: keyboard, screen and files on disk |
+| `memory.rs` | Physical memory manager, kernel page tables, kernel stacks |
+| `heap.rs` | Kernel heap, so kernel code can use `Box`, `Vec` and `String`. Big allocations (128 KiB and up: whole-screen pictures, photos, window snapshots) get pages of their own, which go straight back when freed, so the heap doesn't stay grown |
+| `scheduler.rs` | Threads and preemptive multitasking; apps' own threads (joining, futexes) |
+| `vectors.rs` | Each app thread's vector registers (x87, SSE, AVX), saved and loaded on every switch with XSAVE (or FXSAVE) |
+| `process.rs` | Apps: address spaces, the program loader, entering user mode |
+| `syscall.rs` | System calls, the only way apps can reach the kernel |
+| `shell.rs` | The `genesis>` command line |
+
+## How it boots
+
+1. The PC's UEFI firmware runs our bootloader, `EFI\BOOT\BOOTX64.EFI`.
+2. The bootloader reads `genesis\kernel.elf` and every app in
+   `genesis\programs\` from the boot drive. It loads the kernel into the top
+   of the address space with the protections the kernel file asks for: code
+   read-only, data not executable.
+3. It builds the kernel's page tables, records the memory map, screen and
+   ACPI location, leaves the firmware behind and jumps into the kernel.
+4. The kernel installs its segment and interrupt tables, takes over memory
+   management, starts the heap, and switches from the legacy PIC to the APIC.
+5. It starts the scheduler, and the boot code becomes the shell thread.
+6. It wakes the other cores. The firmware leaves them asleep. When woken,
+   each starts in 16-bit real mode, the mode of 1978's 8086, at a page below
+   1 MiB. A small trampoline there (in `smp.rs`) walks it through 32-bit mode
+   into 64-bit mode and into the kernel. There the core sets up its own
+   tables and timer and starts taking threads.
+7. It scans the PCI bus, starts the SATA controller and reads each disk's
+   partitions. It mounts the volume holding the kernel at `/boot`
+   (read-only, to keep the OS safe) and other FAT volumes at `/data`.
+8. It starts the desktop. The console moves into the terminal window, and
+   the shell carries on there. If the kernel crashes, the crash report
+   still takes over the whole screen.
+
+The bootloader also checks the kernel and every program against their
+signed list of hashes (with Secure Boot on, a changed kernel doesn't
+start): see [Security](security.md#secure-boot).
+
+## Memory layout
+
+| Virtual address | Contents |
+|---|---|
+| `0x0000_0000_0040_0000` | the running app's code and data (each app has its own) |
+| `0x0000_1000_0000_0000` | the app's heap, growing upward as it asks for memory (up to 1 GiB) |
+| `0x0000_5000_0000_0000` | the app's windows' pixels, which the desktop reads too (32 MiB per window) |
+| `0x0000_7FFF_FFFF_0000` | top of the running app's stack |
+| `0xFFFF_8000_0000_0000` | all physical memory (the "direct map") |
+| `0xFFFF_C000_0000_0000` | the kernel heap |
+| `0xFFFF_E000_0000_0000` | kernel stacks, each above an unmapped guard page |
+| `0xFFFF_FFFF_8000_0000` | the kernel itself |
+
+The kernel half is the same in every address space, but apps can't touch it.
+Anything not listed, including address 0, is unmapped, so a bad pointer
+faults instead of quietly corrupting memory.
+
+## System calls
+
+System calls (`syscall.rs`) are the only way apps can reach the kernel.
+Apps make them through the `genesis` library (`user/`), where every call
+that can fail returns a `Result`: [Writing an app](writing-apps.md) lists
+what it offers.
+
+## Smooth drawing
+
+The heaviest drawing (frosted glass, fading popups in and out, dimming the
+screen for Task View, stretching windows as they open and close, shadows)
+uses the processor's SSE instructions, four pixels at a time, from
+hand-written assembly in `gfx/` that gives exactly the same pixels as the
+plain version. `gfxbench` in the terminal times each job both ways. On an
+i7-12650H, frosting a panel the size of the launcher takes 0.8 ms instead of
+2.3 ms, and dimming the whole screen 0.95 ms instead of 4.6 ms: SSE is 2.5
+to 5 times faster, well inside the 6.9 ms a frame lasts at 144 Hz.
+
+- Only what changed is drawn again, as a few separate rectangles (a
+  clock ticking at the top and a cursor blinking in a window don't make
+  everything between them be drawn); and what the pointer isn't over
+  goes straight to the screen.
+- The shelf keeps its glass from frame to frame while only the
+  wallpaper is behind it, so icons lifting under the pointer don't make
+  it blur the wallpaper again. Glass that a frame doesn't reach isn't
+  blurred at all.
+- Windows wholly hidden behind another aren't drawn, nor the wallpaper
+  behind a window that covers what changed: typing in an app that fills
+  the screen draws only that app.
+- The apps' icons are read and shrunk on another core while the lock
+  screen is up, so the desktop never stops to do it the first time.
+- The PCI bus is scanned once, at startup (tens of thousands of slow
+  port reads), so Task Manager opens at once instead of freezing the
+  desktop for a tenth of a second.
+- `frames` in the terminal shows how long the desktop took to draw
+  since you last asked, part by part (wallpaper, windows, shadows, the
+  shelf, the island...), with the longest frame, and how long each app
+  took to open; and `.\tests\frames-bench.ps1` measures four everyday
+  situations headless. In QEMU on that i7, a frame takes about 0.5 ms
+  while the pointer moves along the shelf or drags a window, and the
+  first frame after signing in about 4 ms (it was 150 ms while it read
+  the icons). In Browser, **Ctrl+Shift+P** says how long its own
+  drawing took (in the status bar and the terminal).

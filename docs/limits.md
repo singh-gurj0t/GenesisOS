@@ -1,0 +1,165 @@
+# Known limits
+
+Known limits to fix next, by area. The [roadmap](roadmap.md) has the bigger
+picture.
+
+- [Hardware](#hardware)
+- [Networking and TLS](#networking-and-tls)
+- [Browser](#browser)
+- [Desktop and apps](#desktop-and-apps)
+- [Kernel](#kernel)
+- [Security](#security)
+
+## Hardware
+
+- **The touchpad driver has met one touchpad**, the Victus's ELAN pad,
+  which works (pointing, tap to click, two-finger scrolling). QEMU has no
+  I2C touchpad, so elsewhere only its hardware-free half is tested. It
+  polls the pad every few milliseconds, as Genesis has no driver for the
+  pad's interrupt pin (a GPIO), and it knows Intel's I2C controllers only.
+  When the firmware leaves the I2C controller where it can't be reached
+  (on the Victus, inside the graphics' memory), Genesis moves it to free
+  address space and checks it answers there. `touchpad` shows what it did.
+- **USB hubs are only tested in QEMU**, whose hub is a full speed one.
+  High speed (USB 2) and SuperSpeed (USB 3) hubs follow the specification
+  but haven't met real hardware yet.
+- **USB drives are read 4 KiB at a time**, with the controller polled, so
+  big copies are slow. Drives with 4 KiB sectors, and USB card readers with
+  several slots, aren't supported yet.
+- **The battery and the firmware's keys are new**, and so far tried in
+  QEMU (which has no battery: its tables load, and the power button
+  works) and against the Victus's own tables on the build machine, not on
+  the laptop itself. Genesis looks for the firmware's events every 50 ms
+  rather than taking its interrupt, and its AML interpreter doesn't load
+  further tables (`Load`) or wait on mutexes (nothing else runs AML). No
+  sleep or hibernation yet, and closing the lid does nothing.
+- **Sound is output only**, with no microphone (laptops' microphones need
+  Intel's DSP firmware) and no headphone-jack switching: speakers and
+  headphones play together.
+- **The disk drivers wait by polling.** It holds the disk's lock for the
+  whole transfer instead of sleeping until the disk interrupts.
+- **Untested outside Genesis.** The FAT32 that Genesis writes hasn't been
+  opened with another OS's tools yet.
+- **The mouse must be captured in QEMU.** The PS/2 mouse reports movement,
+  not position, so QEMU has to take over the host mouse. A USB tablet
+  driver would let it move freely in and out of the window.
+
+## Networking and TLS
+
+- **Networking is basic.** Intel e1000 cards, Realtek RTL8111/8168 ones
+  (whose driver hasn't met a real chip yet: QEMU has no such card; `net`
+  shows what it says), and phones' USB tethering (tested with QEMU's RNDIS
+  device; not yet with a real phone).
+- **Wi-Fi is new**: on the Victus's AX211 the firmware starts, is set up
+  and scans (tried there); joining a network (open or WPA2-Personal) and
+  passing data to the network stack are written, from Linux's iwlwifi for
+  this firmware's command versions, and the 802.11 and WPA2 sides are
+  tested on the build machine, but joining hasn't been tried on the laptop
+  yet. Associations are the plain (non-HT) kind for now, so Wi-Fi is slower
+  than it could be; WPA3-only networks will need SAE.
+- **TCP is a simple client**: what arrives after a lost packet is kept until
+  the gap is filled, but what we send that's lost is resent from the first
+  byte not acknowledged, its window stops at 64 KB (no window scaling or
+  SACK), and the DHCP lease isn't renewed (QEMU's lasts a day).
+- **TLS is the modern kind only**: 1.3, and 1.2 with ECDHE key exchange
+  and AES-128-GCM or ChaCha20-Poly1305. Servers that only offer older
+  ciphers (CBC, RC4, 3DES, the RSA or DHE key exchanges), only AES-256, or
+  only TLS 1.1 and older are refused, and so are those that want a
+  certificate from us in TLS 1.3. Certificates aren't checked for
+  revocation, and the trusted roots are the 36 public ones the Windows PC
+  Genesis was built on had (`tools/export-roots.ps1` exports them again; a
+  site whose root isn't among them is refused, as is one that leaves out
+  its intermediate certificate). Certificate dates are checked against the
+  PC's clock, which Genesis reads as local time. The AES code uses table
+  lookups, and the P-256 and P-384 arithmetic isn't constant-time, which can
+  leak timing to other programs on the same machine; ChaCha20 and X25519
+  are offered first for that reason.
+
+## Browser
+
+**Browser runs most pages, but not yet big sites' apps.**
+
+- Pages' scripts run on Genesis's own bytecode engine, which has no JIT and
+  still misses some of the language (it passes 91% of test262), so sites
+  built as big JavaScript apps (most big ones) are slow or don't work yet.
+- Requests' bodies can only be text, and `FormData` is sent as a plain
+  form (not multipart, so no file uploads). Downloads can be up to 64 MiB,
+  as Genesis's files can.
+- Layout doesn't draw `rotate()`, box shadows, outlines or background
+  images; gradients are drawn as a mix of their end colours, partial
+  opacity blends only backgrounds and borders, transitions and animations
+  jump to their end, grids have no named areas or template rows, and
+  tables no `rowspan`.
+- Text comes in Genesis's few bitmap sizes and Latin letters only, so other
+  scripts show as "?" (`text/` has every size and script, but Browser
+  doesn't use it yet: see [Text and fonts](text-and-fonts.md)).
+- A site whose script hides its plain controls to build its own
+  (Wikipedia's search box, say) loses them when that script needs more than
+  Genesis has. `localStorage` lasts while the page is open, `alert` shows
+  in the status bar, and `confirm` answers no.
+- YouTube is read from its data instead, but its videos don't play there:
+  YouTube's own player needs far more of the web than Browser has; see
+  [Video in Genesis](video.md).
+- Pictures are PNG, JPEG, GIF (the first frame), WebP and SVG files; SVG
+  written into the page itself (`<svg>` elements) isn't drawn.
+- Forms' tick boxes and lists send what the page set, and can't be changed
+  yet; boxes for a password show dots, but go over the connection like any
+  other answer (fine over HTTPS). Sites that sign you in with JavaScript
+  (most big ones) still can't, cookies or not.
+- Which domains are public ones (like `.co.uk`) is guessed from their
+  shape, as there's no list of them yet.
+- Find only finds words on one line.
+
+## Desktop and apps
+
+- **Photos doesn't read EXIF**, so a phone photo taken sideways shows
+  sideways.
+- **Paint's window stays one size**, since its picture lives in the
+  window's pixels. Resizing would need a canvas of its own.
+- **Rename stays in the same folder.** Moving a file to another folder is
+  a copy and a delete for now.
+- **An app can have at most 16 windows open at once.** A closed window's
+  memory is freed straight away, so it can open new ones as it goes.
+- **The terminal stays dark in light mode**, and Bounce keeps its own night
+  sky.
+- **Settings can't change the screen size.** The bootloader reads it from
+  the boot drive, which Genesis keeps read-only; use `run.ps1 -Resolution`.
+- **Notes is a first version.** The scrollbar can't be dragged (the wheel
+  and keys scroll), find ignores case for English letters only, and a very
+  long note gets slow to edit, because it's laid out again after every
+  change. (**Ctrl+F** finds, **Ctrl+H** replaces.)
+- **Start shows as many programs as fit.** Past that it says how many more
+  there are, and typing finds them; it will need to scroll.
+- **There are no pipes yet.** An app's output can't be sent into another
+  app or a file.
+- **Only one app at a time can wait for the keyboard.**
+- **Debug builds of apps are large (about 775 KiB)** because they carry debug
+  info. Release builds are much smaller.
+
+## Kernel
+
+- **A sleeping core can be slow to wake.** When a thread becomes ready, an
+  idle core only notices at its next timer tick, up to 1 ms later. A
+  wake-up interrupt would fix that.
+- **One lock for all scheduling.** That's fine for a handful of cores; many
+  cores would want a run queue per core.
+- **Open files live in memory.** A file is read whole when opened and
+  written back when closed, which suits small files only (up to 64 MiB).
+- **Apps never give memory back while they run.** Their heap only grows;
+  it all returns when the app ends.
+- **The kernel heap grows but never shrinks.** The pages it maps for small
+  allocations stay with it; only big allocations (128 KiB and up) get pages
+  of their own, which go straight back when freed.
+
+## Security
+
+- **One account, and encryption hides contents, not names.** With
+  **Encrypt my files** on, someone with the drive can't read your files,
+  but can see their names, folders and sizes. It's off until you turn it on.
+- **Security is reviewed, not proven.** Every place outside data comes in
+  (network packets, websites' TLS, drives and USB devices, programs'
+  system calls) has been reviewed and hardened, but some gaps are known:
+  a program can still use up the kernel's memory (there are no per-program
+  limits yet), SMAP isn't used, a TLS connection the network cuts off
+  with a plain TCP close is taken as finished, and certificates with name
+  constraints are refused rather than checked.
