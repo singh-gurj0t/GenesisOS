@@ -151,6 +151,13 @@ impl SharedMemory {
         Ok(count)
     }
 
+    /// The frame of page `page`, made if it's not been touched yet, with no
+    /// share taken: for who keeps this memory, sealed against shrinking,
+    /// for as long as it uses the frame. None past its end.
+    pub fn frame_of(&self, page: u64) -> Option<u64> {
+        Self::frame(&mut self.inner.lock(), page)
+    }
+
     /// The frame of page `page` (made if it's not been touched yet), with a
     /// share taken for whoever maps it, who gives it back with
     /// `memory::release_frame`. None past its end.

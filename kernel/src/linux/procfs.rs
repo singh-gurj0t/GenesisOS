@@ -10,7 +10,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering::Relaxed;
 
-use super::{State, processes};
+use super::{State, drm, processes};
 use crate::memory as ram;
 use crate::{fs, interrupts, rtc, scheduler, smp};
 
@@ -27,7 +27,7 @@ const FILES: [&str; 7] = ["meminfo", "uptime", "version", "loadavg", "cpuinfo", 
 /// The files in each process's folder.
 const PROCESS_FILES: [&str; 5] = ["stat", "status", "cmdline", "comm", "mounts"];
 
-fn listed(name: &str, is_dir: bool, marked: bool) -> fs::Listed {
+pub fn listed(name: &str, is_dir: bool, marked: bool) -> fs::Listed {
     fs::Listed { name: String::from(name), is_dir, size: 0, modified: (0, 0), marked }
 }
 
@@ -160,12 +160,19 @@ fn see(entry: &processes::Entry) -> Seen {
 /// What's at `path` in Linux's /sys, of which Genesis makes up only the
 /// processors (`devices/system/cpu`): which are there and online, as
 /// Wine counts them for Windows programs (GetLogicalProcessorInformation
-/// fails without them) and glibc for `sysconf`.
+/// fails without them) and glibc for `sysconf`. And the graphics chip, when
+/// programs see it (see `drm`).
 pub fn sys(path: &str) -> Option<Node> {
     let rest = path.strip_prefix("/sys")?.trim_matches('/');
     let folder = |names: &[&str]| Node::Folder(names.iter().map(|name| listed(name, true, false)).collect());
+    if let Some(node) = drm::sys(rest) {
+        return Some(node);
+    }
+    let shown = drm::present();
     Some(match rest {
+        "" if shown => folder(&["dev", "devices"]),
         "" => folder(&["devices"]),
+        "devices" if shown => folder(&["pci0000:00", "system"]),
         "devices" => folder(&["system"]),
         "devices/system" => folder(&["cpu"]),
         "devices/system/cpu" => Node::Folder(["online", "possible", "present"].iter().map(|name| listed(name, false, false)).collect()),

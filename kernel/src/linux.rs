@@ -16,6 +16,7 @@
 //! memory (`threads`). A call Genesis doesn't have answers ENOSYS, and the
 //! terminal says so once per call.
 
+mod drm;
 mod events;
 mod locks;
 mod memfd;
@@ -35,6 +36,7 @@ mod tls;
 pub mod unix;
 mod xattr;
 
+pub use drm::{Client as RenderClient, calls as gpu_calls, show as show_gpu};
 pub use events::{Counter, Epoll, Timer};
 pub use pty::{Master as PtyMaster, Slave as PtySlave};
 pub use locks::opening_closed as unlock_opening;
@@ -1539,7 +1541,7 @@ fn find(asked: &str, follow: bool) -> Result<String, Errno> {
 /// Files Genesis makes up (/dev's, /proc's and /sys's: see `procfs`),
 /// which aren't on any drive.
 fn is_special(path: &str) -> bool {
-    matches!(path, "/dev/null" | "/dev/tty" | "/dev/zero" | "/dev/urandom" | "/dev/random" | "/proc" | "/dev/shm" | "/dev/ptmx" | "/dev/pts" | "/dev/snd")
+    matches!(path, "/dev/null" | "/dev/tty" | "/dev/zero" | "/dev/urandom" | "/dev/random" | "/proc" | "/dev/shm" | "/dev/ptmx" | "/dev/pts" | "/dev/snd" | drm::FOLDER | drm::NODE)
         || made_up(path)
         || path.starts_with("/dev/shm/")
         || path.starts_with("/dev/pts/")
@@ -1565,6 +1567,9 @@ fn special_exists(path: &str) -> bool {
     // The sound card's, if there's a card.
     if path == "/dev/snd" || path.starts_with("/dev/snd/") {
         return sound::present() && (path == "/dev/snd" || path == sound::CONTROL || path == sound::PLAYBACK);
+    }
+    if path == drm::FOLDER || path == drm::NODE {
+        return drm::present();
     }
     match shm_name(path) {
         Some(name) => memfd::named_size(name).is_some(),
@@ -1616,6 +1621,7 @@ fn described(file: &OpenFile) -> String {
         OpenFile::Timer(_) => String::from("anon_inode:[timerfd]"),
         OpenFile::SoundControl => String::from(sound::CONTROL),
         OpenFile::SoundPcm(_) => String::from(sound::PLAYBACK),
+        OpenFile::RenderNode(_) => String::from(drm::NODE),
         _ => String::from("anon_inode:[file]"),
     }
 }
@@ -1665,6 +1671,7 @@ enum Kind {
     Pty(Arc<pty::Pty>, bool),
     /// A sound stream, or (none) the sound card's control device.
     Sound(Option<Arc<SoundPcm>>),
+    RenderNode(Arc<RenderClient>),
     Other,
 }
 
@@ -1680,6 +1687,7 @@ fn kind(file: &Shared) -> Kind {
         OpenFile::PtySlave(slave) => Kind::Pty(slave.0.clone(), false),
         OpenFile::SoundControl => Kind::Sound(None),
         OpenFile::SoundPcm(pcm) => Kind::Sound(Some(pcm.clone())),
+        OpenFile::RenderNode(client) => Kind::RenderNode(client.clone()),
         _ => Kind::Other,
     }
 }
@@ -1755,6 +1763,8 @@ fn read(process: &Process, state: &State, descriptor: u64, address: u64, len: u6
         // A playback stream isn't read; the card's control device has no
         // events to.
         Kind::Sound(Some(_)) => Err(EINVAL),
+        // (Only a screen's node has events to read.)
+        Kind::RenderNode(_) => Err(EAGAIN),
         Kind::Sound(None) if nonblocking => Err(EAGAIN),
         Kind::Sound(None) => pipes::wait_for(state.slot, None, |_| Ok(0)),
         _ => {
@@ -1877,7 +1887,7 @@ fn write(process: &Process, state: &State, descriptor: u64, address: u64, len: u
         Kind::Pty(pty, true) => pty.master_write(data).map(|n| n as u64),
         Kind::Pty(pty, false) => pty.slave_write(data, nonblocking, state.slot).map(|n| n as u64),
         Kind::Sound(Some(pcm)) => pcm.write(data, nonblocking, state.slot),
-        Kind::Sound(None) => Err(EINVAL),
+        Kind::Sound(None) | Kind::RenderNode(_) => Err(EINVAL),
         _ => {
             file.write(data).map(|n| n as u64).map_err(errno)
         }
@@ -2513,6 +2523,16 @@ fn open_now(process: &Process, asked: &str, flags: u64) -> Result<Option<u64>, E
             OpenFile::Folder { path, follows: None, entries, next: 0 }
         }
         _ if path.starts_with("/dev/snd") => sound::open(&path)?,
+        // The graphics chip's render node (see linux/drm.rs).
+        drm::FOLDER if drm::present() => {
+            if writing {
+                return Err(EISDIR);
+            }
+            let entries = vec![dot(".", &path), dot("..", &path), fs::Listed { name: String::from(drm::NAME), is_dir: false, size: 0, modified: (0, 0), marked: false }];
+            OpenFile::Folder { path, follows: None, entries, next: 0 }
+        }
+        drm::FOLDER => return Err(ENOENT),
+        drm::NODE => drm::open(process.linux.as_ref().map_or("?", |state| state.name.as_str()))?,
         "/dev/tty" if let Some(terminal) = process.linux.as_ref().and_then(|state| pty::of_session(processes::entry(state.slot).session)) => {
             return add_opened(process, terminal, flags).map(Some);
         }
@@ -2942,6 +2962,9 @@ fn stat_path(process: &Process, folder: i64, address: u64, buffer: u64, follow: 
         _ if path.starts_with("/dev/snd") && !special_exists(&path) => return Err(ENOENT),
         "/dev/snd" => stat_record(0o040755, 0, 0, inode(&path), 0),
         sound::CONTROL => stat_record(0o020666, 0, 0, inode(&path), sound::CONTROL_DEVICE),
+        drm::FOLDER | drm::NODE if !drm::present() => return Err(ENOENT),
+        drm::FOLDER => stat_record(0o040755, 0, 0, inode(&path), 0),
+        drm::NODE => stat_record(0o020666, 0, 0, inode(&path), drm::DEVICE),
         sound::PLAYBACK => stat_record(0o020666, 0, 0, inode(&path), sound::PLAYBACK_DEVICE),
         _ if path.starts_with("/dev/shm/") => stat_record(0o100600, memfd::named_size(shm_name(&path).ok_or(ENOENT)?).ok_or(ENOENT)?, 0, inode(&path), 0),
         _ => {
@@ -2993,6 +3016,7 @@ fn fstat(process: &Process, descriptor: u64, buffer: u64) -> Result<u64, Errno> 
         OpenFile::PtySlave(slave) => stat_record(0o020620, 0, 0, 0x8800 + slave.0.number as u64, 0x8800 + slave.0.number as u64),
         OpenFile::SoundControl => stat_record(0o020666, 0, 0, inode(sound::CONTROL), sound::CONTROL_DEVICE),
         OpenFile::SoundPcm(_) => stat_record(0o020666, 0, 0, inode(sound::PLAYBACK), sound::PLAYBACK_DEVICE),
+        OpenFile::RenderNode(_) => stat_record(0o020666, 0, 0, inode(drm::NODE), drm::DEVICE),
         OpenFile::Closed => return Err(EBADF),
     };
     put(buffer, &record).map(|()| 0)
@@ -3042,6 +3066,7 @@ fn ioctl(process: &Process, state: &State, descriptor: u64, request: u64, argume
         Kind::Pty(pty, master) => pty::Pty::ioctl(&pty, process, state.slot, master, request, argument),
         Kind::Sound(Some(pcm)) => pcm.ioctl(request, argument, file.status() & O_NONBLOCK as u32 != 0, state.slot),
         Kind::Sound(None) => sound::control_ioctl(request, argument),
+        Kind::RenderNode(client) => drm::ioctl(&client, process, state.slot, request, argument),
         Kind::Pipe(pipe) if request == FIONREAD => put(argument, &(pipe.available() as u32)).map(|()| 0),
         Kind::Socket(socket) if request == FIONREAD => put(argument, &(sockets::available(&socket) as u32)).map(|()| 0),
         _ => Err(ENOTTY),
@@ -3055,7 +3080,7 @@ fn access_of(file: &Shared) -> (bool, bool) {
         _ if file.status() & WRITES_ONLY != 0 => (false, true),
         OpenFile::Writing(_) | OpenFile::Screen | OpenFile::Caught(_) | OpenFile::PipeOut(_) => (false, true),
         OpenFile::Editing { file, .. } => (true, file.writes()),
-        OpenFile::Nothing | OpenFile::Socket(_) | OpenFile::Memory { .. } | OpenFile::Epoll(_) | OpenFile::Counter(_) | OpenFile::Timer(_) | OpenFile::PtyMaster(_) | OpenFile::PtySlave(_) | OpenFile::SoundControl | OpenFile::SoundPcm(_) => (true, true),
+        OpenFile::Nothing | OpenFile::Socket(_) | OpenFile::Memory { .. } | OpenFile::Epoll(_) | OpenFile::Counter(_) | OpenFile::Timer(_) | OpenFile::PtyMaster(_) | OpenFile::PtySlave(_) | OpenFile::SoundControl | OpenFile::SoundPcm(_) | OpenFile::RenderNode(_) => (true, true),
         _ => (true, false),
     }
 }

@@ -24,6 +24,11 @@ pub fn page_entry(address: u64, pat: u32) -> u64 {
     entry
 }
 
+/// The cache setting a page's entry picks.
+pub fn pat_of(entry: u64) -> u32 {
+    (entry >> 3 & 0b11 | entry >> 5 & 0b100) as u32
+}
+
 /// An entry pointing at the next level's table.
 pub fn table_entry(address: u64) -> u64 {
     address & ADDRESS | PRESENT | WRITABLE
@@ -35,6 +40,9 @@ pub const PAT: [u32; 8] = {
     use crate::regs::{PAT_UC, PAT_WB, PAT_WC, PAT_WT};
     [PAT_WB, PAT_WC, PAT_WT, PAT_UC, PAT_WB, PAT_WB, PAT_WB, PAT_WB]
 };
+/// The index of the write-back setting in [`PAT`]: the GPU and the
+/// processor share the last-level cache, so each sees what the other wrote.
+pub const WRITE_BACK: u32 = 0;
 /// The index of the uncached setting in [`PAT`].
 pub const UNCACHED: u32 = 3;
 
@@ -53,6 +61,9 @@ mod tests {
         assert_eq!(page_entry(0x8000_0000, UNCACHED), 0x8000_001B);
         assert_eq!(page_entry(0x8000_0000, 0), 0x8000_0003);
         assert_eq!(page_entry(0x8000_0000, 4), 0x8000_0083);
+        for pat in 0..8 {
+            assert_eq!(pat_of(page_entry(0xFFFF_F000, pat)), pat);
+        }
         assert_eq!(table_entry(0x1234_5000), 0x1234_5003);
         assert_eq!(indices(0x10_0000), [0, 0, 0, 256]);
         assert_eq!(indices(5 << 39 | 7 << 30 | 9 << 21 | 11 << 12 | 0x123), [5, 7, 9, 11]);

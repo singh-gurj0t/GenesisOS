@@ -342,6 +342,9 @@ picture.
   grid of 400 of them 68 to 177 times a second (see
   [Graphics](architecture.md#3d-drawn-by-the-processor)). Modern games
   need the GPU, which Genesis doesn't draw 3D with yet; none was tried.
+  (There's a [render node](architecture.md#the-render-node-devdrirenderd128)
+  for Mesa's Intel driver, off unless asked for, but behind it is a
+  simulated chip that draws nothing.)
   There's no Vulkan (Alpine's `mesa-vulkan-swrast` and `vulkan-loader`
   aren't installed: a download). Frames that wait for the screen (swap
   interval 1, which Wine's OpenGL uses unless a program asks otherwise)

@@ -350,6 +350,8 @@ pub fn mmap(process: &Process, areas: &Mutex<Areas>, hint: u64, len: u64, prot: 
             OpenFile::Memory { memory, .. } => (shared, private) = (Some(memory.clone() as Arc<dyn Pages>), true),
             // A sound stream's buffer, to write into (see sound.rs).
             OpenFile::SoundPcm(pcm) => shared = Some(pcm.mapping(offset, len)? as Arc<dyn Pages>),
+            // A buffer of the graphics chip's (see drm.rs).
+            OpenFile::RenderNode(client) => shared = Some(super::drm::mapping(client, offset, len)? as Arc<dyn Pages>),
             OpenFile::Writing(_) => return Err(EACCES),
             _ => return Err(ENODEV),
         }

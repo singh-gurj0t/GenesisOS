@@ -116,6 +116,35 @@ pub fn crystal(rpm_config0: u32) -> &'static str {
     }
 }
 
+/// How fast the engines' timestamps count, as i915's
+/// `gen11_read_clock_frequency` works it out: the crystal's frequency,
+/// halved up to three times. (0 if it's not known: a clock that isn't the
+/// crystal's, or a crystal i915 doesn't know.)
+pub fn timestamp_hz(ctc_mode: u32, rpm_config0: u32) -> u32 {
+    let crystal = match (rpm_config0 >> 3) & 7 {
+        0 => 24_000_000,
+        1 => 19_200_000,
+        2 => 38_400_000,
+        3 => 25_000_000,
+        _ => 0,
+    };
+    if ctc_mode & 1 != 0 { 0 } else { crystal >> (3 - (rpm_config0 >> 1 & 3)) }
+}
+
+/// The render engine's timestamp now, waking the chip for it. `None` if it
+/// doesn't wake.
+pub fn timestamp(hw: &mut impl Hardware) -> Option<u64> {
+    forcewake::get_render_and_gt(hw).ok()?;
+    let (low, high) = (RENDER_BASE + RING_TIMESTAMP, RENDER_BASE + RING_TIMESTAMP_UDW);
+    let (before, mut lower, upper) = (hw.read(high), hw.read(low), hw.read(high));
+    if upper != before {
+        // The lower half ran over between the two.
+        lower = hw.read(low);
+    }
+    forcewake::put_render_and_gt(hw);
+    Some((upper as u64) << 32 | lower as u64)
+}
+
 /// The GT's speed now, in MHz, from GEN12_RPSTAT1 (0 while it sleeps).
 pub fn speed_now(rpstat1: u32) -> u32 {
     (((rpstat1 >> 11) & 0x1FF) * 50 + 1) / 3

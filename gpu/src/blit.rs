@@ -403,7 +403,8 @@ mod tests {
         let text = outcome.lines.join("\n");
         eprintln!("{text}");
         assert!(outcome.drew, "{text}");
-        assert!(sim.cache_errors.is_empty(), "{:?}", sim.cache_errors);
+        assert!(sim.ram.errors.is_empty(), "{:?}", sim.ram.errors);
+        assert!(sim.errors.is_empty(), "{:?}", sim.errors);
         assert!(text.contains("All 4096 pixels"), "{text}");
         assert!(text.contains("context 1 to idle (it finished its ring)"), "{text}");
         let setup = outcome.setup.unwrap();

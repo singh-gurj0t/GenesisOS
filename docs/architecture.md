@@ -42,7 +42,7 @@ What each folder holds. Most of them are also tested on the build machine
 | `wifi/` | Wi-Fi's hardware-free half | [Networking](networking.md#how-its-built) |
 | `bluetooth/` | Bluetooth's hardware-free half: HCI, and starting Intel's controllers | [Networking](networking.md#bluetooth) |
 | `firmware/` | Intel's Wi-Fi firmware for the AX211 (not in the repository: [`firmware/README.md`](../firmware/README.md) says where to get it) | [Networking](networking.md#how-its-built) |
-| `gpu/` | The GPU driver's hardware-free half: Intel's Gen12 graphics (registers, forcewake, the GGTT, a context image, commands, the driver's steps), tested against a simulated GPU | [Graphics](#graphics-the-gpu) |
+| `gpu/` | The GPU driver's hardware-free half: Intel's Gen12 graphics (registers, forcewake, the GGTT, a context image, commands, the driver's steps, and what the render node answers), tested against a simulated GPU | [Graphics](#graphics-the-gpu) |
 | `hid/` | The touchpad driver's hardware-free half: HID report descriptors, touch gestures, and finding touchpads in the ACPI tables | |
 | `aml/` | An interpreter for AML, the bytecode in a PC's ACPI tables | [Below](#aml) |
 | `calc/` | Arithmetic for Search's answers: numbers, `+ - * / % ^`, brackets | |
@@ -1274,7 +1274,7 @@ give Linux programs the interface of one of Linux's two Intel drivers,
 backed by its own GPU driver. What follows comes from Linux's interface
 headers (`include/uapi/drm/i915_drm.h`, `xe_drm.h`) and its xe driver's
 device list. Mesa's own source is behind a bot check, so which calls it
-makes, in which order, is to be recorded rather than assumed (stage B2).
+makes, in which order, was recorded rather than assumed (stage B2, below).
 
 **Finding the device.** A render node, `/dev/dri/renderD128` (character
 device 226:128), opened by programs that draw but don't set modes.
@@ -1297,18 +1297,29 @@ Both share DRM's own calls: closing buffers (GEM_CLOSE), syncobjs
 (fences as handles: create, wait, signal, reset, timelines), and PRIME
 (a buffer as a dma-buf file, to hand to the desktop or another program).
 
-**Which.** xe's interface is the better fit for Genesis: the program
-picks every GPU address and asks for it with VM_BIND, which is what
-[`gpu::vm`](../gpu/src/vm.rs) already does, and there are no
-relocations or caching domains to emulate. But Linux's xe drives Alder
-Lake-P only when forced (`require_force_probe` in its `xe_pci.c`), so
-Mesa's i915 path is the one tested on this chip. The recording (B2)
-decides: whichever Mesa runs on with fewer surprises.
+**Which: i915's.** On paper xe's fits Genesis better: the program picks
+every GPU address and asks for it with VM_BIND, which is what
+[`gpu::vm`](../gpu/src/vm.rs) does, and there are no relocations or
+caching domains to emulate. But Alpine's Mesa (26.3.2) was shown both, on
+the simulated Alder Lake-P:
+
+- as i915's, `iris` starts without a word of complaint, makes its context
+  and sends its first batch;
+- as xe's, it says *"Support for this platform is experimental with Xe
+  KMD, bug reports may be ignored"* (Linux's own xe drives this chip only
+  when forced: `require_force_probe` in its `xe_pci.c`).
+
+And what made i915's look the worse fit turns out not to matter: on this
+chip `iris` gives every buffer its GPU address itself (softpinned), so the
+batch comes with a list of buffers and where each goes, which is bound as
+VM_BIND would. It asks for no relocations, and moves each buffer to the
+processor's caching domain once, when it's new.
 
 **Memory.** On an integrated GPU every buffer is ordinary memory: pages
 a program owns (counted in its share, like its other memory), mapped
 twice, into its own address space (mmap of the render node at the offset
-GEM_MMAP_OFFSET gave) and into its GPU address space (VM_BIND). The
+GEM_MMAP_OFFSET gave) and into its GPU address space (by the batch that
+first uses it). The
 processor and GPU share the last-level cache, so most buffers are
 write-back and coherent; the cache setting is the PAT index in each
 page's entry ([`ppgtt`](../gpu/src/ppgtt.rs)).
@@ -1347,18 +1358,64 @@ drivers need neither the HuC (media) nor the DMC (display power).
   (`gpu::vm`): buffers bound and unbound at the program's addresses,
   page tables made and given back, tested against the simulated GPU's
   own walk of the tables.
-- **B2 (hardware-free):** the render node in the Linux layer, answering
-  from the simulated chip (DRM's VERSION, i915's GETPARAM and QUERY or
-  xe's DEVICE_QUERY, sysfs), with a recording mode that logs every call
-  Mesa's iris makes as it starts. Shown only when asked for, so programs
-  meanwhile keep llvmpipe.
-- **B3 (on the laptop, after stage 2 has run there):** buffers,
-  VM_BIND, one execution queue on the render engine (its 14-page context
-  and i915's workarounds), syncobjs polled; `eglinfo` names iris and a
-  triangle draws.
+- **B2, done (hardware-free):** the render node in the Linux layer,
+  answering from the simulated chip (see below).
+- **B3 (on the laptop, after stage 2 has run there):** the same node
+  answering from the real chip: batches on its render engine (its 14-page
+  context and i915's workarounds), syncobjs polled; `eglinfo` names iris
+  and a triangle draws.
 - **B4:** interrupts (MSI), dma-buf sharing with the desktop, timeouts
   and resets per program, several programs at once.
 - **B5:** Vulkan: ANV (Alpine's `mesa-vulkan-intel`, a download that
   needs the user's OK) and Wine's Vulkan, which its own vkd3d turns
   Direct3D 12 into; Direct3D 9 to 11 on Vulkan rather than OpenGL needs
   DXVK (Windows DLLs from outside, also a download).
+
+### The render node: `/dev/dri/renderD128`
+
+Stage B2 of that design. It isn't there unless someone types `gpu node
+on` in the terminal: Mesa takes a render node as soon as it sees one, and
+what answers now is a **simulated** Alder Lake-P, which checks what a
+program would have the GPU do, and draws nothing. `gpu node off` takes it
+away again, and Mesa draws with the processor as before.
+
+- **The calls** are in the hardware-free half
+  ([`gpu/src/node`](../gpu/src/node/mod.rs)), tested on the build machine:
+  DRM's own (`calls.rs`: VERSION, GET_CAP, GEM_CLOSE, PRIME, syncobjs with
+  their timelines) and i915's (`i915.rs`: GETPARAM, QUERY, buffers, address
+  spaces, contexts, EXECBUFFER2, waits, reset statistics). Every structure
+  a program passes is read and checked field by field, flags Linux doesn't
+  know are refused as Linux does, and one program's handles, buffers,
+  spaces and fences are no use to another. What Genesis hasn't got is
+  answered as an i915 without it would: no userptr, no tiling by fences,
+  no PXP, no performance counters.
+- **The kernel's half** (`kernel/src/linux/drm.rs`) gives it a program's
+  memory, descriptors, and buffers: each is shared memory like `memfd`'s,
+  sealed against shrinking, so `mmap` and PRIME work as they do there. In
+  `/sys` it makes up what libdrm and Mesa's loader read:
+  `/sys/dev/char/226:128/device/` with `vendor`, `device`, `revision`,
+  `subsystem_*`, `uevent` and `drm/`.
+- **The simulated chip** ([`gpu/src/sim.rs`](../gpu/src/sim.rs)) goes over
+  each batch command by command, through the program's own GPU page tables:
+  every command must be one Gen12 has, of the right length and in memory
+  that's bound; stores, loads, register moves, jumps and nested batches are
+  done, drawing is counted. A batch that reads what isn't bound, uses the
+  GGTT, waits for what never comes or doesn't end is *stuck*, costs its
+  context, and says where and why.
+- **The recording.** Each call goes to the serial port as a line (`[gpu]
+  gltest: I915_GEM_CREATE_EXT 64 KiB -> handle 6`), and `gpu calls` shows
+  the last 30 (`gpu calls all`: the last 6000). Calls the node doesn't
+  know are noted with their numbers and answered ENOTTY.
+
+What `iris` does as it starts (recorded with `tests/3d`'s `gltest`):
+VERSION; GETPARAM (revision, timestamp frequency, context isolation and a
+few it can do without), QUERY (topology, memory regions, engines; the
+hardware configuration table and the GuC's version, which this chip's i915
+hasn't got without the GuC); the aperture's and the GPU address space's
+sizes; one GEM_CREATE to try tiling with; whether syncobjs can be waited
+for; then a context with an address space of its own, some twenty buffers
+of 4 KiB to 2 MiB, all write-back, and a batch for the render engine with
+14 of them, waited for by a syncobj. That first batch is 216 commands,
+three of them draws (`3DPRIMITIVE`), and the simulated chip goes through it
+to its end. About a hundred calls in all. `gltest` then says that nothing
+was drawn, which is so.

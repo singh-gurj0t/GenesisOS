@@ -51,6 +51,8 @@ pub const FORCEWAKE_TIMEOUT_US: u64 = 50_000;
 
 /// RPM_CONFIG0: the crystal's frequency (bits 5:3). Always on.
 pub const RPM_CONFIG0: u32 = 0x0D00;
+/// CTC_MODE: which clock the timestamps come from (bit 0: not the crystal).
+pub const CTC_MODE: u32 = 0xA26C;
 /// GEN11_EU_DISABLE: one bit per pair of EUs, the same in every DSS.
 pub const EU_DISABLE: u32 = 0x9134;
 /// GEN11_GT_SLICE_ENABLE (bits 7:0).
@@ -131,6 +133,9 @@ pub const RING_RESET_CTL: u32 = 0xD0;
 pub const RESET_REQUEST: u32 = 1 << 0;
 pub const RESET_READY: u32 = 1 << 1;
 pub const RESET_CATASTROPHIC: u32 = 1 << 2;
+/// The engine's timestamp, and its upper half.
+pub const RING_TIMESTAMP: u32 = 0x358;
+pub const RING_TIMESTAMP_UDW: u32 = 0x35C;
 pub const RING_EXECLIST_STATUS_LO: u32 = 0x234;
 pub const RING_EXECLIST_STATUS_HI: u32 = 0x238;
 /// RING_MODE_GEN7 (masked): bit 3 turns the legacy ring mode off, so the

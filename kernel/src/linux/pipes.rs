@@ -270,6 +270,7 @@ pub(super) fn readiness(file: &Shared) -> (bool, bool, bool) {
         OpenFile::SoundPcm(pcm) => return pcm.readiness(),
         // (A sound card's control device: no events to read.)
         OpenFile::SoundControl => return (false, true, false),
+        OpenFile::RenderNode(_) => return (false, false, false),
         _ => return (true, true, false),
     };
     match pipe {

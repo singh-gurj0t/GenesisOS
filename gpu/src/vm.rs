@@ -16,8 +16,8 @@ use crate::Hardware;
 use crate::ggtt::PAGE;
 use crate::ppgtt::{self, PRESENT};
 
-/// Addresses go up to 2^47 (the low half of a 48-bit space).
-pub const TOP: u64 = 1 << 47;
+/// Addresses have 48 bits.
+pub const TOP: u64 = 1 << 48;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Problem {
@@ -164,6 +164,14 @@ impl Vm {
         None
     }
 
+    /// Gives back all its tables (nothing may be running in it).
+    pub fn free(self, hw: &mut impl Hardware) {
+        for &table in self.used.keys() {
+            hw.free(table, 1);
+        }
+        hw.free(self.pml4, 1);
+    }
+
     /// How many tables it has below the top.
     pub fn tables(&self) -> usize {
         self.used.len()
@@ -190,15 +198,15 @@ mod tests {
         assert_eq!(vm.bind(&mut sim, 0x7F_FFFF_F000, &[0x1000], 0), Err(Problem::Taken(0x7F_FFFF_F000)));
         assert_eq!(vm.bind(&mut sim, 0x123, &[0x1000], 0), Err(Problem::BadAddress));
         assert_eq!(vm.bind(&mut sim, TOP - PAGE, &[0x1000, 0x2000], 0), Err(Problem::BadAddress));
-        assert!(sim.cache_errors.is_empty(), "{:?}", sim.cache_errors);
+        assert!(sim.ram.errors.is_empty(), "{:?}", sim.ram.errors);
         // The GPU walks them the same way.
-        assert_eq!(sim.walk(vm.pml4, 0x80_0000_0008), Some(0x9000_3008));
+        assert_eq!(sim.walk(vm.pml4, 0x80_0000_0008), Some((0x9000_3008, ppgtt::UNCACHED)));
         assert_eq!(vm.unbind(&mut sim, 0x80_0000_0000, 1), 1);
         assert_eq!(vm.translate(&mut sim, 0x80_0000_0000), None);
         assert_eq!(vm.tables(), 3);
         assert_eq!(vm.unbind(&mut sim, 0x7F_FFFF_E000, 2), 2);
         assert_eq!(vm.tables(), 0);
-        assert_eq!(sim.freed, 6);
+        assert_eq!(sim.ram.freed, 6);
         // Nothing left in the top table.
         assert_eq!(sim.walk(vm.pml4, 0x7F_FFFF_E000), None);
     }
@@ -211,8 +219,8 @@ mod tests {
         // The same GPU address in each, different pages.
         first.bind(&mut sim, 0x10_0000, &[0xA000_0000], ppgtt::UNCACHED).unwrap();
         second.bind(&mut sim, 0x10_0000, &[0xB000_0000], ppgtt::UNCACHED).unwrap();
-        assert_eq!(sim.walk(first.pml4, 0x10_0010), Some(0xA000_0010));
-        assert_eq!(sim.walk(second.pml4, 0x10_0010), Some(0xB000_0010));
+        assert_eq!(sim.walk(first.pml4, 0x10_0010), Some((0xA000_0010, ppgtt::UNCACHED)));
+        assert_eq!(sim.walk(second.pml4, 0x10_0010), Some((0xB000_0010, ppgtt::UNCACHED)));
         // Neither reaches what only the other has.
         second.bind(&mut sim, 0x20_0000, &[0xC000_0000], ppgtt::UNCACHED).unwrap();
         assert_eq!(sim.walk(first.pml4, 0x20_0000), None);

@@ -53,6 +53,84 @@ pub fn color_fill(address: u64, pitch: u32, (x1, y1): (u32, u32), (x2, y2): (u32
     ]
 }
 
+/// A command as the simulated chip goes over it: what it's called, and how
+/// many dwords it has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Command {
+    pub name: &'static str,
+    pub length: u32,
+}
+
+/// Which command `head` starts, by the bits every command has: its client
+/// (31:29), then an opcode, and the length less two in the lowest bits.
+/// `None` if no command starts like that.
+pub fn decode(head: u32) -> Option<Command> {
+    let command = |name, length| Some(Command { name, length });
+    match head >> 29 {
+        0 => {
+            let opcode = head >> 23 & 0x3F;
+            let name = match opcode {
+                0x00 => "MI_NOOP",
+                0x01 => "MI_SET_PREDICATE",
+                0x02 => "MI_USER_INTERRUPT",
+                0x05 => "MI_ARB_CHECK",
+                0x08 => "MI_ARB_ON_OFF",
+                0x0A => "MI_BATCH_BUFFER_END",
+                0x0C => "MI_PREDICATE",
+                0x0D => "MI_TOPOLOGY_FILTER",
+                0x0E => "MI_SET_APPID",
+                0x1A => "MI_MATH",
+                0x1B => "MI_SEMAPHORE_SIGNAL",
+                0x1C => "MI_SEMAPHORE_WAIT",
+                0x20 => "MI_STORE_DATA_IMM",
+                0x22 => "MI_LOAD_REGISTER_IMM",
+                0x24 => "MI_STORE_REGISTER_MEM",
+                0x26 => "MI_FLUSH_DW",
+                0x28 => "MI_REPORT_PERF_COUNT",
+                0x29 => "MI_LOAD_REGISTER_MEM",
+                0x2A => "MI_LOAD_REGISTER_REG",
+                0x2E => "MI_COPY_MEM_MEM",
+                0x2F => "MI_ATOMIC",
+                0x31 => "MI_BATCH_BUFFER_START",
+                0x36 => "MI_CONDITIONAL_BATCH_BUFFER_END",
+                _ => return None,
+            };
+            let length = match opcode {
+                0x00..=0x0F => 1,
+                0x20 => (head & 0x3FF) + 2,
+                0x26 => (head & 0x3F) + 2,
+                _ => (head & 0xFF) + 2,
+            };
+            command(name, length)
+        }
+        2 => command("2D", (head & 0xFF) + 2),
+        3 => {
+            let (pipeline, opcode) = (head >> 27 & 3, head >> 24 & 7);
+            let name = match head >> 16 {
+                0x6101 => "STATE_BASE_ADDRESS",
+                0x6904 => "PIPELINE_SELECT",
+                0x7105 => "GPGPU_WALKER",
+                0x7A00 => "PIPE_CONTROL",
+                0x7B00 => "3DPRIMITIVE",
+                _ => match pipeline {
+                    2 => "MEDIA state",
+                    3 => "3DSTATE",
+                    _ => "common state",
+                },
+            };
+            match (pipeline, opcode) {
+                (1, 0..2) => command(name, 1),
+                // 3DSTATE_VF_STATISTICS is the one without a length.
+                (3, _) if head >> 16 == 0x780B => command(name, 1),
+                (2, 1 | 2) => command(name, (head & 0xFFFF) + 2),
+                (0, 0..2) | (2, 0) | (3, 0..4) => command(name, (head & 0xFF) + 2),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -64,5 +142,23 @@ mod tests {
         assert_eq!(flush_then_store(0x2008, 2), [0x1300_4002, 0x200C, 0, 2]);
         let fill = color_fill(0x1_0010_0000, 256, (0, 0), (64, 64), 0xFF33_6699);
         assert_eq!(fill, [0x5430_0005, 0x03F0_0100, 0, 0x0040_0040, 0x0010_0000, 1, 0xFF33_6699]);
+    }
+
+    #[test]
+    fn lengths() {
+        let length = |head| decode(head).map(|command| command.length);
+        assert_eq!(decode(MI_BATCH_BUFFER_END), Some(Command { name: "MI_BATCH_BUFFER_END", length: 1 }));
+        // The encoders and the decoder agree.
+        assert_eq!(length(store(0x1000, 7)[0]), Some(4));
+        assert_eq!(length(flush_then_store(0x2008, 2)[0]), Some(4));
+        assert_eq!(length(color_fill(0, 256, (0, 0), (1, 1), 0)[0]), Some(7));
+        assert_eq!(length(load_register_immediate(3)), Some(7));
+        // PIPE_CONTROL and 3DPRIMITIVE, as i915 and the manuals have them.
+        assert_eq!(decode(0x7A00_0004), Some(Command { name: "PIPE_CONTROL", length: 6 }));
+        assert_eq!(decode(0x7B00_0005), Some(Command { name: "3DPRIMITIVE", length: 7 }));
+        assert_eq!(decode(0x6904_0300), Some(Command { name: "PIPELINE_SELECT", length: 1 }));
+        // What isn't a command.
+        assert_eq!(decode(0xFFFF_FFFF), None);
+        assert_eq!(decode(0x2000_0000), None);
     }
 }

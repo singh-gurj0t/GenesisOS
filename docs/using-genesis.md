@@ -557,6 +557,9 @@ commands:
   (its fuses, clocks, power saving and what the display shows); `gpu
   blit` gives its blitter a first job, filling a test picture. Nothing
   else uses the GPU yet: see [Graphics](architecture.md#graphics-the-gpu).
+  `gpu node on` shows Linux programs a *simulated* GPU, to see what their
+  3D driver would ask of a real one (`gpu calls`): it draws nothing, so 3D
+  programs show empty pictures until `gpu node off`.
 - `battery` shows the battery and charger, and what the firmware's AML
   did: whether ACPI mode was on, the embedded controller, each event
   (`_Q11`, say) and what it told which device.

@@ -16,13 +16,16 @@
 //!   commands put in its ring.
 //! - [`blit`]: stage 2, running a ring on the blitter through execlists and
 //!   checking what it drew, with a way out if it doesn't finish.
+//! - [`node`]: the render node, `/dev/dri/renderD128`: the calls a Linux
+//!   program's 3D driver makes, as Linux's i915 answers them.
 //! - [`vm`]: a program's own GPU address space, its buffers bound where it
 //!   asks (the start of letting programs use the GPU, see
 //!   docs/architecture.md).
 //!
 //! Everything touches the chip through [`Hardware`], which the kernel
 //! implements with the real registers and memory, and the tests with a
-//! simulated GPU.
+//! simulated GPU ([`sim`]), which the kernel has too, for the render node on
+//! a computer without the chip.
 
 #![cfg_attr(not(test), no_std)]
 
@@ -35,10 +38,10 @@ pub mod forcewake;
 pub mod ggtt;
 pub mod ids;
 pub mod info;
+pub mod node;
 pub mod ppgtt;
 pub mod regs;
-#[cfg(test)]
-mod sim;
+pub mod sim;
 pub mod vm;
 
 /// What the driver needs from the computer.
