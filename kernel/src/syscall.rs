@@ -70,6 +70,7 @@ const NET_STREAM_READ: u64 = 45;
 const NET_STREAM_CLOSE: u64 = 46;
 const AUDIO_PENDING: u64 = 48;
 const AUDIO_FLUSH: u64 = 49;
+const NET_STREAM_WRITE: u64 = 50;
 
 /// Returned for calls that fail; LAST_ERROR then says why.
 const ERROR: u64 = u64::MAX;
@@ -443,6 +444,15 @@ fn process_call(process: &Arc<Process>, number: u64, [a1, a2, a3, a4, a5]: [u64;
         // (stream): closes it (keeping the connection for the next request
         // if the answer was all read)
         NET_STREAM_CLOSE => crate::net::stream::close(&process.streams, a1).map(|()| 0),
+        // (stream, data, length): sends bytes on a stream that switched to
+        // a WebSocket
+        NET_STREAM_WRITE => {
+            let data = user_bytes(a2, a3.min(crate::net::stream::MAX_WRITE as u64))?;
+            if a3 > crate::net::stream::MAX_WRITE as u64 {
+                return Err("that's too much to send at once");
+            }
+            Ok(crate::net::stream::write(&process.streams, a1, data).map(|()| a3).unwrap_or_else(|why| process.fail(&why)))
+        }
         // (window, smallest width, smallest height); 0 and 0 to not allow it
         WINDOW_SET_RESIZABLE => {
             process.window(a1)?.set_resizable(a2.min(2048) as usize, a3.min(2048) as usize);

@@ -81,6 +81,7 @@ mod call {
     pub const NET_STREAM_CLOSE: u64 = 46;
     pub const AUDIO_PENDING: u64 = 48;
     pub const AUDIO_FLUSH: u64 = 49;
+    pub const NET_STREAM_WRITE: u64 = 50;
 }
 
 pub mod cpu;
@@ -484,12 +485,14 @@ pub mod net {
     /// a `body` of any text, and `cookies`. Returns the whole response, as
     /// `fetch` does.
     pub fn send(url: &str, method: &str, headers: &[(&str, &str)], body: Option<&str>, cookies: Option<&str>) -> Result<Vec<u8>> {
-        fetch(&request_text(url, method, headers, body, cookies)?)
+        fetch(&request_text(url, method, headers, body, cookies, false)?)
     }
 
     /// A request as the text the kernel takes: the address, then a line
     /// each for the method, the cookies and each header, then the body.
-    fn request_text(url: &str, method: &str, headers: &[(&str, &str)], body: Option<&str>, cookies: Option<&str>) -> Result<String> {
+    /// (With `gzip`, the body is asked for compressed: the program unpacks
+    /// it, as `Content-Encoding: gzip` in the answer says.)
+    fn request_text(url: &str, method: &str, headers: &[(&str, &str)], body: Option<&str>, cookies: Option<&str>, gzip: bool) -> Result<String> {
         // Line breaks would start lines of their own.
         let broken = |text: &str| text.contains(['\n', '\r']);
         if broken(url) || broken(method) || headers.iter().any(|(name, value)| broken(name) || broken(value)) || cookies.is_some_and(broken) {
@@ -504,6 +507,9 @@ pub mod net {
         }
         for (name, value) in headers {
             text.push_str(&alloc::format!("\nHeader: {name}: {value}"));
+        }
+        if gzip {
+            text.push_str("\nEncoding: gzip");
         }
         if let Some(body) = body {
             text.push_str(&alloc::format!("\nBody: {}\n{body}", body.len()));
@@ -578,14 +584,50 @@ pub mod net {
         /// Sends a request of any kind, as `send` does, and waits for the
         /// answer's head.
         pub fn request(url: &str, method: &str, headers: &[(&str, &str)], body: Option<&str>, cookies: Option<&str>) -> Result<Stream> {
-            let text = request_text(url, method, headers, body, cookies)?;
+            Stream::request_with(url, method, headers, body, cookies, false)
+        }
+
+        /// The same, asking for the body compressed (gzip) if the server
+        /// can: then the answer says `Content-Encoding: gzip`, and the
+        /// program unpacks what it reads.
+        pub fn request_compressed(url: &str, method: &str, headers: &[(&str, &str)], body: Option<&str>, cookies: Option<&str>) -> Result<Stream> {
+            Stream::request_with(url, method, headers, body, cookies, true)
+        }
+
+        fn request_with(url: &str, method: &str, headers: &[(&str, &str)], body: Option<&str>, cookies: Option<&str>, gzip: bool) -> Result<Stream> {
+            let text = request_text(url, method, headers, body, cookies, gzip)?;
             let handle = check(unsafe { syscall(call::NET_STREAM_OPEN, text.as_ptr() as u64, text.len() as u64, 0, 0) })?;
+            Ok(Stream::with_head(handle))
+        }
+
+        /// Opens a WebSocket: asks `url` (http:// or https://, for ws://
+        /// and wss://) to switch to one, with `headers` (the
+        /// `Sec-WebSocket-*` ones and `Origin`; Genesis writes `Upgrade`
+        /// and `Connection`) and `cookies`, and waits for the answer's
+        /// head. If the server agrees (status 101), the stream is two-way:
+        /// `read` gives the server's bytes as they come, and `write` sends
+        /// the program's (the program does the WebSocket's framing).
+        pub fn websocket(url: &str, headers: &[(&str, &str)], cookies: Option<&str>) -> Result<Stream> {
+            let mut text = request_text(url, "GET", headers, None, cookies, false)?;
+            text.push_str("\nUpgrade: websocket");
+            let handle = check(unsafe { syscall(call::NET_STREAM_OPEN, text.as_ptr() as u64, text.len() as u64, 0, 0) })?;
+            Ok(Stream::with_head(handle))
+        }
+
+        /// The stream for `handle`, with the answer's head read.
+        fn with_head(handle: u64) -> Stream {
             let length = unsafe { syscall(call::NET_STREAM_HEAD, handle, 0, 0, 0) };
             let mut head = vec![0u8; if length == FAILED { 0 } else { length as usize }];
             unsafe { syscall(call::NET_STREAM_HEAD, handle, head.as_mut_ptr() as u64, head.len() as u64, 0) };
             let head = String::from_utf8_lossy(&head).into_owned();
             let status = head.split(' ').nth(1).and_then(|code| code.parse().ok()).unwrap_or(0);
-            Ok(Stream { handle, status, head })
+            Stream { handle, status, head }
+        }
+
+        /// Sends bytes on a stream that switched to a WebSocket (at most 1
+        /// MiB at a time).
+        pub fn write(&mut self, data: &[u8]) -> Result<()> {
+            check(unsafe { syscall(call::NET_STREAM_WRITE, self.handle, data.as_ptr() as u64, data.len() as u64, 0) }).map(|_| ())
         }
 
         /// The status code: 200, 206 for a range, 404...
