@@ -31,5 +31,6 @@ present ([Testing](testing.md#tests-on-the-build-machine) has the command).
 Windows draw text in Noto Sans: `draw_text`, or `draw_text_in` with a size
 from `genesis::gui::fonts` ([Writing an app](writing-apps.md#apps-with-windows)).
 
-Browser doesn't use all of this yet: see [Limits](limits.md#browser) for
-the fonts and sizes it has.
+Browser sets pages' text with it, reading the fonts from the boot drive
+([Browser](browser.md#style-sheets-and-layout)); [Limits](limits.md#browser)
+says what it doesn't do yet.

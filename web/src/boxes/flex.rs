@@ -231,19 +231,32 @@ impl<'a> Engine<'a> {
             };
             let mut left = x + start;
             let mut placed: Vec<(usize, super::Marks, super::Marks, Laid, f32)> = Vec::new();
+            // (Each item's margin box, across.)
+            let mut spans: Vec<(f32, f32)> = Vec::new();
             let mut line_height = 0.0f32;
             for (k, &i) in row.iter().enumerate() {
                 let item = sizes[i].id;
-                if sizes[i].auto_left {
+                // (Right to left, the row's turned round after: its left
+                // auto margins come after it here.)
+                let (auto_before, auto_after) = if style.rtl { (sizes[i].auto_right, sizes[i].auto_left) } else { (sizes[i].auto_left, sizes[i].auto_right) };
+                if auto_before {
                     left += per_auto;
                 }
                 let marks = self.marks();
                 let (laid, top_margin, bottom_margin) = self.flex_item(item, left, cursor, widths[k], container_height.filter(|_| single));
                 placed.push((i, marks, self.marks(), laid, top_margin));
+                spans.push((left, widths[k] + sizes[i].margins));
                 line_height = line_height.max(laid.height + top_margin + bottom_margin);
                 left += widths[k] + sizes[i].margins + b.gap.1 + between;
-                if sizes[i].auto_right {
+                if auto_after {
                     left += per_auto;
+                }
+            }
+            // Right to left, a row starts at the right: turned round within
+            // the container.
+            if style.rtl {
+                for (&(_, marks, end, _, _), &(left, outer)) in placed.iter().zip(&spans) {
+                    self.shift(marks, end, 2.0 * x + width - 2.0 * left - outer, 0.0);
                 }
             }
             // A single row fills the container's height, if it has one.
@@ -539,8 +552,10 @@ impl<'a> Engine<'a> {
             let mut height = set_rows.get(r).copied().filter(|h| *h >= 0.0).unwrap_or(b.auto_rows);
             let set = set_rows.get(r).is_some_and(|h| *h >= 0.0);
             for &(item, _, c, rows, cols) in cells.iter().filter(|c| c.1 == r) {
-                let left = x + widths[..c].iter().sum::<f32>() + gap_column * c as f32;
+                let offset = widths[..c].iter().sum::<f32>() + gap_column * c as f32;
                 let w = widths[c..(c + cols).min(n)].iter().sum::<f32>() + gap_column * (cols - 1) as f32;
+                // (Right to left, the columns start at the right.)
+                let left = if style.rtl { x + width - offset - w } else { x + offset };
                 let marks = self.marks();
                 let (laid, outer) = self.grid_item(item, left, cursor, w, cb_height);
                 if first_baseline.is_none() {
@@ -795,10 +810,15 @@ impl<'a> Engine<'a> {
         let mut column = 0;
         let mut height = 0.0f32;
         let mut placed: Vec<(Id, Laid)> = Vec::new();
+        // (Right to left, the columns start at the right: turned round
+        // within the table.)
+        let rtl = cells.first().and_then(|&c| self.style(c)).is_some_and(|s| s.rtl);
+        let whole = widths.iter().sum::<f32>() + spacing * (widths.len() + 1) as f32;
         for &cell in cells {
             let span = self.span(cell).min(widths.len().saturating_sub(column)).max(1);
             let Some(w) = widths.get(column..column + span).map(|w| w.iter().sum::<f32>() + spacing * (span - 1) as f32) else { break };
-            let laid = self.block_box(cell, left, y, w, Given { width: Some(w), bfc: true, ..Given::default() });
+            let at = if rtl { 2.0 * x + whole - left - w } else { left };
+            let laid = self.block_box(cell, at, y, w, Given { width: Some(w), bfc: true, ..Given::default() });
             height = height.max(laid.height);
             placed.push((cell, laid));
             left += w + spacing;
@@ -921,6 +941,7 @@ impl<'a> Engine<'a> {
                     Some(index) => {
                         let field = &self.document.fields[index];
                         match field.control {
+                            Control::Submit | Control::Button if layout::button_label(field).is_empty() => 0.0,
                             Control::Submit | Control::Button => Font::Bold.face().width(layout::button_label(field)) as f32 + 36.0 - edges.horizontal(),
                             Control::Text { .. } => 220.0 - edges.horizontal(),
                             _ => 0.0,

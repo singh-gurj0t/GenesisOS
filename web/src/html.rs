@@ -743,6 +743,26 @@ pub fn document_styled(tree: &Tree, styles: Option<&Styles>) -> Document {
     read(tree, styles, true)
 }
 
+/// The words in an element that its page's style shows (as `Tree::words`
+/// gives them, without what's hidden: `display: none`, or only for screen
+/// readers).
+fn shown_words(tree: &Tree, styles: Option<&Styles>, id: NodeId) -> String {
+    let mut text = String::new();
+    let mut stack: Vec<NodeId> = tree.children(id).iter().rev().copied().collect();
+    while let Some(n) = stack.pop() {
+        match &tree.nodes[n].data {
+            Data::Text(t) => text.push_str(t),
+            Data::Element { .. } if styles.and_then(|s| s.get(n)).is_some_and(|s| s.hidden) => {}
+            Data::Element { .. } => {
+                text.push(' ');
+                stack.extend(tree.children(n).iter().rev());
+            }
+            _ => {}
+        }
+    }
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Reads all of a page (not just its main content), for laying it out as
 /// boxes: its links, pictures and fields, by element.
 pub fn document_whole(tree: &Tree, styles: &Styles) -> Document {
@@ -805,14 +825,24 @@ fn read(tree: &Tree, styles: Option<&Styles>, reader: bool) -> Document {
                 {
                     builder.document.fields[field].value = tree.text_content(id);
                 }
-                // A button's label is the words in it (if it didn't have one).
+                // A button shows the words in it, as in Chrome: in the
+                // page's own style, those it shows (an icon's button keeps
+                // its words for screen readers only), whatever its
+                // `aria-label` says (that's for screen readers too); in
+                // the reader view, its label if it has one.
                 if name == "button"
                     && let Some(field) = builder.button.take()
                 {
-                    let words = tree.words(id);
+                    let words = shown_words(tree, builder.styles, id);
+                    let styled = builder.styles.is_some();
                     let field = &mut builder.document.fields[field];
-                    if field.hint.is_empty() {
-                        field.hint = if words.is_empty() { String::from("Submit") } else { words };
+                    if styled && (!words.is_empty() || field.control != Control::Submit) {
+                        field.hint = words;
+                    } else if field.hint.is_empty() {
+                        field.hint = match field.control {
+                            Control::Submit if words.is_empty() => String::from("Submit"),
+                            _ => words,
+                        };
                     }
                 }
                 if VOID.contains(&name.as_str()) {
@@ -1100,6 +1130,23 @@ spacing</pre>
         assert_eq!(buttons, [("Add one", Control::Button, NO_FORM), ("Reset", Control::Button, NO_FORM), ("Inside", Control::Button, 0)]);
         assert!(!doc.blocks.iter().any(|b| b.text().contains("one")));
         assert!(doc.fields.iter().all(|f| f.node.is_some()));
+    }
+
+    #[test]
+    fn buttons_show_only_their_shown_words() {
+        // (Wikipedia's contents: an icon's button whose words are for
+        // screen readers only, hidden as its style sheet does.)
+        let tree = dom::parse(
+            "<style>.icon-only span + span { display: block; clip: rect(1px, 1px, 1px, 1px); width: 1px; height: 1px; margin: -1px; \
+             border: 0; padding: 0; overflow: hidden; position: absolute !important }</style>\
+             <button class=icon-only><span class=icon></span><span>Toggle Evolution subsection</span></button>\
+             <button>Add <span style='display:none'>secretly</span>one</button>             <button aria-label='Hide Contents'>hide</button><button class=icon-only aria-label='Menu'><span></span></button>",
+        );
+        let styles = crate::css::compute(&tree, &[], &crate::css::Env { width: 1000.0, height: 700.0, dark: false });
+        let doc = document_whole(&tree, &styles);
+        let labels: Vec<&str> = doc.fields.iter().map(|f| f.hint.as_str()).collect();
+        // (`aria-label`s are for screen readers: Chrome shows the words.)
+        assert_eq!(labels, ["", "Add one", "hide", ""]);
     }
 
     #[test]

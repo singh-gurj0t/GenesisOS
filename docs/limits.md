@@ -96,9 +96,15 @@ picture.
   opacity blends only backgrounds and borders, transitions and animations
   jump to their end, grids have no named areas or template rows, and
   tables no `rowspan`.
-- Text comes in Genesis's few bitmap sizes and Latin letters only, so other
-  scripts show as "?" (`text/` has every size and script, but Browser
-  doesn't use it yet: see [Text and fonts](text-and-fonts.md)).
+- Text is set in Genesis's Noto fonts only: pages' own fonts (`@font-face`)
+  aren't used, and scripts beyond Latin, Greek, Cyrillic, Devanagari,
+  Gurmukhi and Arabic (Chinese, Japanese, Korean, emoji, Bengali, ...) show
+  as boxes. Right-to-left text follows the Unicode Bidirectional Algorithm
+  only roughly: a line's left-to-right words keep their order, but
+  `<bdi>`, `unicode-bidi` and a `dir` inside a line aren't honoured. The
+  window's title, what's typed in text boxes, buttons the page doesn't
+  style and the reader view keep the desktop's bitmap text, Latin letters
+  only.
 - A site whose script hides its plain controls to build its own
   (Wikipedia's search box, say) loses them when that script needs more than
   Genesis has. `localStorage` lasts while the page is open, `alert` shows
