@@ -58,6 +58,12 @@ const PORT_CHANGES: u32 = 0x00FE_0000;
 
 // TRB types.
 const NORMAL: u32 = 1;
+/// TRB control bits: an event if a short packet ends the transfer here
+/// (ISP), more TRBs of the same transfer follow (chain), an event when
+/// it's done (IOC).
+const SHORT_EVENT: u32 = 1 << 2;
+const CHAIN: u32 = 1 << 4;
+const COMPLETION_EVENT: u32 = 1 << 5;
 const SETUP: u32 = 2;
 const DATA: u32 = 3;
 const STATUS: u32 = 4;
@@ -111,9 +117,10 @@ impl Ring {
         }
         self.next += 1;
         if self.next == RING - 1 {
-            // Hand the link TRB over too, and go round.
+            // Hand the link TRB over too, and go round. In the middle of a
+            // chain of TRBs (one transfer), it's part of the chain too.
             let link = memory::phys_to_virt(self.base + (RING as u64 - 1) * 16) + 12;
-            unsafe { (link as *mut u32).write_volatile(LINK << 10 | 1 << 1 | self.cycle as u32) };
+            unsafe { (link as *mut u32).write_volatile(LINK << 10 | (control & CHAIN) | 1 << 1 | self.cycle as u32) };
             self.next = 0;
             self.cycle = !self.cycle;
         }
@@ -153,11 +160,36 @@ struct Drive {
     out_endpoint: u8,
     in_ring: Ring,
     out_ring: Ring,
-    /// A page for the command and status wrappers, and one for data.
+    /// A page for the command and status wrappers, and a run of pages for
+    /// data: the most one READ(10) or WRITE(10) moves.
     wrappers: u64,
     data: u64,
+    data_pages: u64,
+    max_transfer: usize,
+    /// The bulk endpoints' packet sizes.
+    in_packet: u32,
+    out_packet: u32,
     tag: u32,
 }
+
+impl Drive {
+    /// Gives back its memory, once the controller no longer uses it (its
+    /// slot is disabled).
+    fn free(self) {
+        memory::free_frame(self.in_ring.base);
+        memory::free_frame(self.out_ring.base);
+        memory::free_frame(self.wrappers);
+        memory::free_contiguous(self.data, self.data_pages);
+    }
+}
+
+/// The most one READ(10) or WRITE(10) asks of a drive: 240 sectors
+/// (120 KiB) up to high speed, as Linux asks (some drives fail more), and
+/// 256 KiB at SuperSpeed. Each command costs three transfers and a wait
+/// whatever it carries, so this is what makes a drive fast: a page a time
+/// read a stick at a few MB/s.
+const HIGH_SPEED_TRANSFER: usize = 240 * SECTOR_SIZE;
+const SUPER_SPEED_TRANSFER: usize = 256 * 1024;
 
 /// A network device: a phone sharing its connection (USB tethering).
 struct NetDevice {
@@ -481,9 +513,6 @@ impl UsbDisk {
     }
 }
 
-/// READ(10) and WRITE(10) carry at most this many sectors here: a page.
-const SECTORS_PER_COMMAND: usize = 4096 / SECTOR_SIZE;
-
 impl BlockDevice for UsbDisk {
     fn sectors(&self) -> u64 {
         self.sectors
@@ -492,8 +521,9 @@ impl BlockDevice for UsbDisk {
     fn read(&self, lba: u64, buffer: &mut [u8]) -> block::Result<()> {
         block::check_range(lba, buffer.len(), self.sectors)?;
         self.with(|controller, index| {
-            for (i, chunk) in buffer.chunks_mut(SECTORS_PER_COMMAND * SECTOR_SIZE).enumerate() {
-                let at = lba + (i * SECTORS_PER_COMMAND) as u64;
+            let most = controller.drives[index].max_transfer;
+            for (i, chunk) in buffer.chunks_mut(most).enumerate() {
+                let at = lba + (i * most / SECTOR_SIZE) as u64;
                 controller.scsi(index, &read_write(0x28, at, chunk.len()), true, chunk.len() as u32).ok_or("the USB drive couldn't read that")?;
                 let data = memory::phys_to_virt(controller.drives[index].data) as *const u8;
                 unsafe { core::ptr::copy_nonoverlapping(data, chunk.as_mut_ptr(), chunk.len()) };
@@ -505,8 +535,9 @@ impl BlockDevice for UsbDisk {
     fn write(&self, lba: u64, buffer: &[u8]) -> block::Result<()> {
         block::check_range(lba, buffer.len(), self.sectors)?;
         self.with(|controller, index| {
-            for (i, chunk) in buffer.chunks(SECTORS_PER_COMMAND * SECTOR_SIZE).enumerate() {
-                let at = lba + (i * SECTORS_PER_COMMAND) as u64;
+            let most = controller.drives[index].max_transfer;
+            for (i, chunk) in buffer.chunks(most).enumerate() {
+                let at = lba + (i * most / SECTOR_SIZE) as u64;
                 let data = memory::phys_to_virt(controller.drives[index].data) as *mut u8;
                 unsafe { core::ptr::copy_nonoverlapping(chunk.as_ptr(), data, chunk.len()) };
                 controller.scsi(index, &read_write(0x2A, at, chunk.len()), false, chunk.len() as u32).ok_or("the USB drive couldn't write that")?;
@@ -948,8 +979,36 @@ impl Controller {
         self.command(input, 0, CONFIGURE_ENDPOINT << 10 | (slot as u32) << 24).ok_or("its endpoints couldn't be set up")?;
 
         let id = NEXT_DRIVE.fetch_add(1, Ordering::Relaxed);
-        let (wrappers, data) = (memory::allocate_zeroed_frame().ok_or(MEMORY)?, memory::allocate_zeroed_frame().ok_or(MEMORY)?);
-        self.drives.push(Drive { id, slot, place, in_endpoint, out_endpoint, in_ring, out_ring, wrappers, data, tag: 0 });
+        let wanted = if place.speed >= 4 { SUPER_SPEED_TRANSFER } else { HIGH_SPEED_TRANSFER };
+        let pages = (wanted / 4096) as u64;
+        let wrappers = memory::allocate_zeroed_frame().ok_or(MEMORY)?;
+        // A run of pages; failing that, one (and a page per command).
+        let (data, data_pages, max_transfer) = match memory::allocate_contiguous(pages) {
+            Some(run) => (run, pages, wanted),
+            None => match memory::allocate_zeroed_frame() {
+                Some(page) => (page, 1, 4096),
+                None => {
+                    memory::free_frame(wrappers);
+                    return Err(MEMORY);
+                }
+            },
+        };
+        self.drives.push(Drive {
+            id,
+            slot,
+            place,
+            in_endpoint,
+            out_endpoint,
+            in_ring,
+            out_ring,
+            wrappers,
+            data,
+            data_pages,
+            max_transfer,
+            in_packet: inward.1.max(1),
+            out_packet: outward.1.max(1),
+            tag: 0,
+        });
         let index = self.drives.len() - 1;
         let page = memory::phys_to_virt(data) as *const u8;
         let bytes = |range: core::ops::Range<usize>| unsafe { core::slice::from_raw_parts(page.add(range.start), range.len()) };
@@ -983,7 +1042,9 @@ impl Controller {
                 return Ok(());
             }
         };
-        self.drives.pop();
+        if let Some(drive) = self.drives.pop() {
+            drive.free();
+        }
         result
     }
 
@@ -1404,15 +1465,49 @@ impl Controller {
 
     /// One bulk transfer for drive `index`: `length` bytes at `buffer`, in
     /// or out. Returns how many bytes moved.
+    ///
+    /// A TRB's buffer may not cross a 64 KiB boundary, so a long transfer
+    /// is a chain of TRBs, each up to the next boundary, each saying how
+    /// many packets are left after it (TD Size). The last asks for an
+    /// event when it's done; every one for an event if a short packet
+    /// ends the transfer there.
     fn bulk(&mut self, index: usize, inward: bool, buffer: u64, length: u32) -> Option<u32> {
+        const MOST: usize = 8;
         let drive = &mut self.drives[index];
         let (slot, endpoint) = (drive.slot, if inward { drive.in_endpoint } else { drive.out_endpoint });
+        let packet = if inward { drive.in_packet } else { drive.out_packet };
         let ring = if inward { &mut drive.in_ring } else { &mut drive.out_ring };
-        // An event on completion, or as soon as a short packet ends it.
-        let address = ring.push(buffer, length, NORMAL << 10 | 1 << 5 | 1 << 2);
+        // Each TRB's address, and where its piece starts in the transfer.
+        let mut pieces = [(0u64, 0u32); MOST];
+        let mut count = 0;
+        let mut done = 0;
+        while done < length || count == 0 {
+            let start = buffer + done as u64;
+            let size = ((0x1_0000 - (start & 0xFFFF)) as u32).min(length - done);
+            let last = done + size == length || count == MOST - 1;
+            let size = if last { length - done } else { size };
+            let packets_left = (length - done - size).div_ceil(packet).min(31);
+            let control = NORMAL << 10 | SHORT_EVENT | if last { COMPLETION_EVENT } else { CHAIN };
+            pieces[count] = (ring.push(start, size | packets_left << 17, control), done);
+            count += 1;
+            done += size;
+            if last {
+                break;
+            }
+        }
+        let pieces = &pieces[..count];
         write32(self.doorbells + slot as u64 * 4, endpoint as u32);
-        let event = self.wait_event(|e| (e[3] >> 10) & 0x3F == TRANSFER_EVENT && (e[3] >> 24) as u8 == slot && (e[0] as u64 | (e[1] as u64) << 32) == address)?;
-        matches!(event[2] >> 24, SUCCESS | SHORT_PACKET).then(|| length - (event[2] & 0xFF_FFFF).min(length))
+        let event = self.wait_event(|e| {
+            (e[3] >> 10) & 0x3F == TRANSFER_EVENT && (e[3] >> 24) as u8 == slot && pieces.iter().any(|p| p.0 == (e[0] as u64 | (e[1] as u64) << 32))
+        })?;
+        let address = event[0] as u64 | (event[1] as u64) << 32;
+        let at = pieces.iter().position(|p| p.0 == address)?;
+        // How far the transfer got: to the end of the TRB the event is for,
+        // less what that TRB didn't move.
+        let end = pieces.get(at + 1).map_or(length, |next| next.1);
+        let moved = end - (event[2] & 0xFF_FFFF).min(end - pieces[at].1);
+        let complete = at == count - 1 && event[2] >> 24 == SUCCESS;
+        (complete || event[2] >> 24 == SHORT_PACKET).then_some(moved)
     }
 
     /// A SCSI command for drive `index`, wrapped for bulk-only transport,
@@ -1449,7 +1544,8 @@ impl Controller {
         let gone = |other: &Place| other.same(&place) || other.behind(&place);
         self.unused.retain(|u| !gone(&u.0));
         let mut slots: Vec<u8> = take_where(&mut self.devices, |d| gone(&d.place)).iter().map(|d| d.slot).collect();
-        for drive in take_where(&mut self.drives, |d| gone(&d.place)) {
+        let drives = take_where(&mut self.drives, |d| gone(&d.place));
+        for drive in &drives {
             self.unplugged.push(drive.id);
             slots.push(drive.slot);
         }
@@ -1460,6 +1556,10 @@ impl Controller {
         }
         for slot in slots {
             self.command(0, 0, DISABLE_SLOT << 10 | (slot as u32) << 24);
+        }
+        // The controller is done with their rings and buffers now.
+        for drive in drives {
+            drive.free();
         }
     }
 
