@@ -402,13 +402,16 @@ each stage stands.
 
 ### Music
 
-Plays the songs in a folder, one after another: FLAC (16 and 24 bits, any
-rate), WAV, and Opus in Ogg (`.opus`, `.ogg`), each decoded by Genesis's
-own decoders and changed to the sound card's 48 kHz. It opens on
+Plays the songs in a folder, one after another: MP3 (MPEG-1 Layer III, at
+32, 44.1 and 48 kHz, gapless where the file says how: LAME's header or
+iTunes' note), FLAC (16 and 24 bits, any rate), WAV, and Opus in Ogg
+(`.opus`, `.ogg`), each decoded by Genesis's own decoders and changed to
+the sound card's 48 kHz. It opens on
 `/data/Music` (or `/data`); `music song.flac` plays a song and lists its
 folder, `music folder` lists another. Double-clicking a song in Files, or
 dropping one on Music or its dock icon, plays it. The song's name and
-artist come from its tags. **Space** plays and pauses, **←** and **→** jump
+artist come from its tags (ID3 in MP3s, in any script: a Hindi title shows
+in Devanagari). **Space** plays and pauses, **←** and **→** jump
 5 seconds, **Enter** plays the song chosen, and a click on the bar jumps
 there; Back goes to the start of the song (or, near its start, the one
 before). The sound is fed from a thread of its own, so drawing the window

@@ -6,6 +6,9 @@
 //!   `tone48-24.flac`, the same encoded by Windows' own FLAC encoder (Media
 //!   Foundation, through WinRT's MediaTranscoder). FLAC is lossless, so
 //!   decoding must give back the WAV's samples exactly.
+//! - `tone44.mp3`, `tone44-low.mp3`, `bear48.mp3`: the same signals (and
+//!   the bear clip) encoded to MP3 by Windows' encoder, and Edge's decodes
+//!   of them (`*-mp3-edge44.s16`, `bear48-mp3-edge.s16`).
 //! - `bear.opus`: Chromium's media/test/data/bear-opus.webm's Opus packets
 //!   copied into Ogg pages (RFC 7845). Edge decodes it to the same length
 //!   (131,208 samples), and Edge's float decoder and ours agree to ~59 dB.
@@ -114,4 +117,42 @@ fn ogg_opus_length_and_tags() {
     while song.decode(&mut pcm) {}
     // 131,520 granule less the 312-sample pre-skip, as Edge decodes it.
     assert_eq!(pcm.len() / 2, 131_208);
+}
+
+/// MP3s made by Windows' own encoder (MPEG-1 Layer III, joint stereo: mid/
+/// side and intensity stereo, short blocks; 320 and 96 kbit/s at 44.1 kHz
+/// and 320 at 48 kHz), against Edge's decodeAudioData at the files' own
+/// rates (`edge_decode.py song.mp3 out.s16 44100`): within 1 either way,
+/// sample for sample, at the same length (iTunes' gapless note honoured).
+#[test]
+fn mp3_matches_edge() {
+    let Some(folder) = folder() else { return };
+    for (name, edge) in [("tone44.mp3", "tone44-mp3-edge44.s16"), ("tone44-low.mp3", "tone44-low-mp3-edge44.s16"), ("bear48.mp3", "bear48-mp3-edge.s16")] {
+        let (Ok(data), Ok(reference)) = (std::fs::read(folder.join(name)), std::fs::read(folder.join(edge))) else { continue };
+        let mut mp3 = genesis_audio::mp3::Mp3::open(data).unwrap();
+        let mut ours = Vec::new();
+        while mp3.read(&mut ours) {}
+        let reference: Vec<i16> = reference.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+        assert_eq!(ours.len(), reference.len(), "{name}: length");
+        let worst = ours.iter().zip(&reference).map(|(&a, &b)| (a as i32 - b as i32).abs()).max().unwrap();
+        assert!(worst <= 1, "{name}: off by up to {worst}");
+    }
+}
+
+#[test]
+fn mp3_seeking_lands_exactly() {
+    let Some(folder) = folder() else { return };
+    let Ok(data) = std::fs::read(folder.join("bear48.mp3")) else { return };
+    let decode = |seek: Option<u64>| {
+        let mut song = Song::open(data.clone()).unwrap();
+        if let Some(ms) = seek {
+            song.seek_ms(ms);
+        }
+        let mut pcm = Vec::new();
+        while song.decode(&mut pcm) {}
+        pcm
+    };
+    let (whole, from_1s) = (decode(None), decode(Some(1000)));
+    assert_eq!(whole.len() / 2, 131_208);
+    assert!(from_1s == whole[48_000 * 2..]);
 }

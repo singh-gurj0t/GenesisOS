@@ -142,8 +142,9 @@ picture.
   InScript is the only layout (no phonetic typing, no AltGr characters
   such as ॐ yet), the choice isn't remembered after a restart, and the
   arrow keys step over a joined letter one character at a time.
-- **Music plays FLAC, WAV and Ogg Opus only.** MP3, AAC (`.m4a`) and Ogg
-  Vorbis aren't decoded yet; Music says so when asked to play one. A song
+- **Music plays MP3, FLAC, WAV and Ogg Opus.** AAC (`.m4a`), Ogg Vorbis
+  and the lower-rate MP3s (MPEG-2 and 2.5: 24 kHz and under) aren't
+  decoded yet; Music says so when asked to play one. A song
   is read whole into memory (so up to 64 MB), there's no shuffle, repeat
   or playlist, and album covers aren't shown.
 - **Drag and drop carries one thing at a time** (Files selects only one),

@@ -5,7 +5,8 @@
 //! By default `out.raw` gets what the sound card would: 48 kHz, 16-bit
 //! stereo, little-endian. With `--raw` (FLAC only) it gets the samples
 //! exactly as decoded, at the file's own rate and channels, as 32-bit
-//! little-endian numbers, to compare with the original bit for bit.
+//! little-endian numbers, to compare with the original bit for bit. With
+//! `--native` (MP3 only) it gets 16-bit stereo at the file's own rate.
 
 use genesis_audio::flac::Flac;
 use genesis_audio::music::Song;
@@ -18,7 +19,16 @@ fn main() {
     let data = std::fs::read(input).unwrap();
     let mut out = Vec::new();
     let started = std::time::Instant::now();
-    if raw {
+    if args.iter().any(|a| a == "--native") {
+        // An MP3 at its own rate (no resampling), 16-bit stereo.
+        let mut mp3 = genesis_audio::mp3::Mp3::open(data).unwrap();
+        let mut pcm = Vec::new();
+        while mp3.read(&mut pcm) {}
+        for s in &pcm {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        println!("MP3 at {} Hz: {} frames", mp3.sample_rate, pcm.len() / 2);
+    } else if raw {
         let mut flac = Flac::open(data).unwrap();
         println!("{} total {}", flac.describe(), flac.info.total_samples);
         let mut samples = 0u64;

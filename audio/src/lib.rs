@@ -8,6 +8,7 @@
 extern crate alloc;
 
 pub mod flac;
+pub mod mp3;
 pub mod music;
 pub mod ogg;
 pub mod opus;

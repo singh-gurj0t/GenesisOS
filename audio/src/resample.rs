@@ -11,7 +11,7 @@ fn gcd(a: u64, b: u64) -> u64 {
 }
 
 /// sin(x), to about 1e-13, without a maths library.
-fn sin(x: f64) -> f64 {
+pub(crate) fn sin(x: f64) -> f64 {
     let turns = (x / (2.0 * PI)) as i64;
     let mut x = x - turns as f64 * 2.0 * PI;
     if x > PI {
@@ -27,7 +27,7 @@ fn sin(x: f64) -> f64 {
     sum
 }
 
-fn cos(x: f64) -> f64 {
+pub(crate) fn cos(x: f64) -> f64 {
     sin(x + PI / 2.0)
 }
 

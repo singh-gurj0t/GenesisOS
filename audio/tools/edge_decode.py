@@ -12,6 +12,8 @@ import tempfile
 import threading
 
 source, output = sys.argv[1], sys.argv[2]
+# The rate to decode at (Edge resamples to it): 48 kHz unless given.
+RATE = sys.argv[3] if len(sys.argv) > 3 else '48000'
 PORT = 8093
 PAGE = b"""<!doctype html><script>
 fetch('/song').then(r => r.arrayBuffer()).then(data => new OfflineAudioContext(2, 48000, 48000).decodeAudioData(data)).then(b => {
@@ -23,7 +25,7 @@ fetch('/song').then(r => r.arrayBuffer()).then(data => new OfflineAudioContext(2
   }
   return fetch('/result?rate=' + b.sampleRate + '&channels=' + b.numberOfChannels, {method: 'POST', body: pcm.buffer});
 }).catch(e => fetch('/result?error=' + encodeURIComponent(String(e)), {method: 'POST', body: ''}));
-</script>"""
+</script>""".replace(b'48000, 48000', f'{RATE}, {RATE}'.encode())
 done = threading.Event()
 result = {}
 

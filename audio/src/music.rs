@@ -1,4 +1,4 @@
-//! A song, whatever its format (WAV, FLAC, or Opus in Ogg), decoded to
+//! A song, whatever its format (MP3, FLAC, WAV, or Opus in Ogg), decoded to
 //! what the sound card plays: 48 kHz, 16-bit stereo.
 
 use alloc::format;
@@ -6,6 +6,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::flac::Flac;
+use crate::mp3::Mp3;
 use crate::ogg::OggOpus;
 use crate::resample::Resampler;
 use crate::tags::Tags;
@@ -20,6 +21,7 @@ enum Format {
     Wav(Wav),
     Flac(Flac),
     Opus(OggOpus),
+    Mp3(Mp3),
 }
 
 pub struct Song {
@@ -55,7 +57,7 @@ impl Song {
         } else if data.starts_with(b"OggS") {
             Format::Opus(OggOpus::open(data)?)
         } else if head.len() >= 2 && head[0] == 0xFF && head[1] & 0xE0 == 0xE0 {
-            return Err("MP3 isn't one Genesis plays yet");
+            Format::Mp3(Mp3::open(data)?)
         } else if data.get(4..8) == Some(b"ftyp") {
             return Err("M4A (AAC) isn't one Genesis plays yet");
         } else {
@@ -65,6 +67,7 @@ impl Song {
             Format::Wav(w) => (w.sample_rate, Some(w.frames()), Tags::default()),
             Format::Flac(f) => (f.info.sample_rate, Some(f.info.total_samples).filter(|&t| t > 0), f.tags.clone()),
             Format::Opus(o) => (RATE, o.total, o.tags.clone()),
+            Format::Mp3(m) => (m.sample_rate, Some(m.total), m.tags.clone()),
         };
         let resampler = (rate != RATE).then(|| Resampler::new(rate, RATE));
         Ok(Song { format, tags, rate, total, position: 0, skip: 0, resampler, decoded: Vec::new() })
@@ -77,6 +80,7 @@ impl Song {
             Format::Wav(w) => format!("WAV, {khz} kHz, {}-bit{}", w.bits, if w.float { " float" } else { "" }),
             Format::Flac(f) => format!("FLAC, {khz} kHz, {}-bit", f.info.bits),
             Format::Opus(o) => format!("Opus, {} channel{}", o.channels(), if o.channels() == 1 { "" } else { "s" }),
+            Format::Mp3(m) => format!("MP3, {khz} kHz, {} kbit/s", m.bitrate_kbps),
         }
     }
 
@@ -104,6 +108,7 @@ impl Song {
         let more = match &mut self.format {
             Format::Wav(w) => w.read(4096, &mut self.decoded) > 0,
             Format::Opus(o) => o.read(&mut self.decoded),
+            Format::Mp3(m) => m.read(&mut self.decoded),
             Format::Flac(f) => match f.decode_frame() {
                 Ok(Some(_)) => {
                     let bits = f.info.bits;
@@ -149,6 +154,10 @@ impl Song {
             }
             Format::Opus(o) => {
                 o.seek(target);
+                self.skip = 0;
+            }
+            Format::Mp3(m) => {
+                m.seek(target);
                 self.skip = 0;
             }
         }

@@ -42,8 +42,8 @@ underneath. We wrote all of it ourselves:
 - **Security**: programs kept apart, a lock screen, encrypted files, a
   firewall with no open ports, and Secure Boot with Genesis's own key.
   ([Security](docs/security.md))
-- **Video and sound**: VP9 and AV1 video with Opus sound, and FLAC, WAV
-  and Ogg Opus music, from decoders of its own. ([Video in
+- **Video and sound**: VP9 and AV1 video with Opus sound, and MP3, FLAC,
+  WAV and Ogg Opus music, from decoders of its own. ([Video in
   Genesis](docs/video.md), [Music](docs/using-genesis.md#music))
 - **Text** in any size, shaped for Devanagari, Gurmukhi and Arabic as well
   as Latin. ([Text and fonts](docs/text-and-fonts.md))
