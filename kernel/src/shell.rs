@@ -34,6 +34,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("mem", "Show memory usage"),
     ("memtest", "Test the memory manager and heap"),
     ("gfxbench", "Time the desktop's drawing, with SSE and without"),
+    ("diskbench", "Time writing and reading a file on a drive, e.g. 'diskbench /data 32' (MB); it's checked and deleted after"),
     ("frames", "Show how long the desktop took to draw, part by part, since last asked"),
     ("programs", "List the programs on the boot drive"),
     ("run", "Run a program, e.g. 'run hello'; add '&' to run it in the background"),
@@ -271,6 +272,7 @@ fn execute(line: &str, cwd: &mut String) {
             },
             Err(_) => error(format_args!("Say which thread to end, e.g. 'kill 6' ('ps' lists them).")),
         },
+        "diskbench" => diskbench(cwd, rest),
         // Not a built-in command: maybe it's a program.
         _ if program_exists(cwd, command) => run_program(cwd, line),
         _ => error(format_args!("Unknown command '{command}'. Type 'help' or 'programs' for a list.")),
@@ -550,6 +552,48 @@ fn disks() {
                 None => println!("{indent}{label}  {size}, no filesystem (try 'format {}')", volume.name),
             }
         }
+    }
+}
+
+/// Writes a file of the given size (16 MB unless said) in a folder, reads
+/// it back, checks every byte, says how fast each went, and deletes it.
+fn diskbench(cwd: &str, arguments: &str) {
+    let (folder, megabytes) = arguments.trim().split_once(' ').unwrap_or((arguments.trim(), "16"));
+    if folder.is_empty() {
+        return error(format_args!("Say which folder to time, e.g. 'diskbench /data 32' (on a GENESIS drive)."));
+    }
+    let Some(bytes) = megabytes.trim().parse::<usize>().ok().filter(|mb| (1..=256).contains(mb)).map(|mb| mb << 20) else {
+        return error(format_args!("Say a size from 1 to 256 MB."));
+    };
+    let path = format!("{}/diskbench.tmp", fs::absolute(cwd, folder).trim_end_matches('/'));
+    // Bytes that don't repeat, so a misplaced block can't pass for right.
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    let data: Vec<u8> = (0..bytes)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect();
+    let mhz = cycle_counter_mhz();
+    let since = |from: u64| ((cycles() - from) / mhz / 1000).max(1);
+    let rate = |ms: u64| format!("{:.1} MB/s", bytes as f64 / 1000.0 / ms as f64);
+    let started = cycles();
+    if let Err(problem) = fs::write(&path, &data) {
+        return error(format_args!("Couldn't write {path}: {problem}."));
+    }
+    let wrote = since(started);
+    let started = cycles();
+    let back = fs::read(&path);
+    let read = since(started);
+    let _ = fs::remove(&path);
+    match back {
+        Ok(back) if back == data => {
+            println!("{} MB written in {wrote} ms ({}), read in {read} ms ({}); every byte read back right.", bytes >> 20, rate(wrote), rate(read))
+        }
+        Ok(_) => error(format_args!("What was read back from {path} isn't what was written!")),
+        Err(problem) => error(format_args!("Couldn't read {path} back: {problem}.")),
     }
 }
 

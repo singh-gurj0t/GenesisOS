@@ -448,7 +448,8 @@ commands:
   - `tree` draws the current folder (or `tree /boot`) as a tree.
 
 `frames` and `gfxbench` measure the desktop's drawing: see
-[Smooth drawing](architecture.md#smooth-drawing).
+[Smooth drawing](architecture.md#smooth-drawing). `diskbench /data 32` times
+writing and reading a drive: see [Testing](testing.md#measuring-the-drives-speed).
 
 ![Apps using files](file-apps.png)
 
