@@ -11,6 +11,7 @@
 
 use alloc::boxed::Box;
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -121,6 +122,9 @@ enum Item {
     Digit(bool),
     Word(bool),
     Space(bool),
+    /// `\p{...}` (and, true, `\P{...}`): a Unicode property's
+    /// characters.
+    Set(Rc<[(u32, u32)]>, bool),
 }
 
 #[derive(Clone, Debug)]
@@ -224,6 +228,51 @@ fn upper(c: char) -> char {
     }
 }
 
+fn in_ranges(ranges: &[(u32, u32)], c: char) -> bool {
+    let c = c as u32;
+    let i = ranges.partition_point(|&(_, hi)| hi < c);
+    ranges.get(i).is_some_and(|&(lo, _)| lo <= c)
+}
+
+/// The characters `\p{body}` names (`General_Category=Lu`, `Lu`,
+/// `Script=Latin`, `scx=Grek`, `Alphabetic`...), or None if it names no
+/// property ECMAScript has.
+fn property(body: &str) -> Option<Rc<[(u32, u32)]>> {
+    use crate::uniprops as u;
+    fn find<T: Copy>(table: &[(&str, T)], name: &str) -> Option<T> {
+        table.binary_search_by(|(n, _)| (*n).cmp(name)).ok().map(|i| table[i].1)
+    }
+    fn general_category(value: &str) -> Option<Rc<[(u32, u32)]>> {
+        let parts = find(&u::GC_NAMES, value)?;
+        let mut all: Vec<(u32, u32)> = Vec::new();
+        for p in parts {
+            all.extend_from_slice(find(&u::GENERAL_CATEGORY, p)?);
+        }
+        all.sort_unstable();
+        // Merge neighbours.
+        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(all.len());
+        for (a, b) in all {
+            match merged.last_mut() {
+                Some(last) if a <= last.1 + 1 => last.1 = last.1.max(b),
+                _ => merged.push((a, b)),
+            }
+        }
+        Some(merged.into())
+    }
+    match body.split_once('=') {
+        Some((name, value)) => match name {
+            "General_Category" | "gc" => general_category(value),
+            "Script" | "sc" => find(&u::SCRIPT, find(&u::SCRIPT_NAMES, value)?).map(Rc::from),
+            "Script_Extensions" | "scx" => find(&u::SCRIPT_EXTENSIONS, find(&u::SCRIPT_NAMES, value)?).map(Rc::from),
+            _ => None,
+        },
+        None => general_category(body).or_else(|| {
+            let name = find(&u::BINARY_ALIASES, body).unwrap_or(body);
+            find(&u::BINARY, name).map(Rc::from)
+        }),
+    }
+}
+
 fn same(a: char, b: char, ignore_case: bool) -> bool {
     a == b || (ignore_case && (lower(a) == lower(b) || upper(a) == upper(b)))
 }
@@ -236,6 +285,7 @@ impl Class {
                 Item::Digit(not) => c.is_ascii_digit() != not,
                 Item::Word(not) => is_word(c) != not,
                 Item::Space(not) => is_space(c) != not,
+                Item::Set(ref ranges, not) => in_ranges(ranges, c) != not,
             })
         };
         let hit = test(c) || (ignore_case && (test(lower(c)) || test(upper(c))));
@@ -250,6 +300,8 @@ struct Parser<'a> {
     groups: usize,
     names: Vec<(String, usize)>,
     depth: usize,
+    /// The u (or v) flag: `\p{...}` allowed.
+    unicode: bool,
 }
 
 type Parsed<T> = Result<T, String>;
@@ -460,6 +512,7 @@ impl Parser<'_> {
         let c = self.next()?;
         Ok(match c {
             'd' | 'D' | 'w' | 'W' | 's' | 'S' => Node::Class(Class { items: vec![shorthand(c)], negated: false }),
+            'p' | 'P' if self.unicode => Node::Class(Class { items: vec![self.property_escape(c == 'P')?], negated: false }),
             '1'..='9' => {
                 let mut number = c.to_digit(10).unwrap() as usize;
                 while let Some(d) = self.peek().and_then(|c| c.to_digit(10)) {
@@ -481,6 +534,21 @@ impl Parser<'_> {
             }
             other => Node::Char(self.character_escape(other)?),
         })
+    }
+
+    /// After `\p` or `\P`: `{name}` or `{name=value}`.
+    fn property_escape(&mut self, negated: bool) -> Parsed<Item> {
+        if !self.eat('{') {
+            return self.error("Invalid property name");
+        }
+        let close = self.chars[self.at..].iter().position(|&c| c == '}').map(|n| n + self.at);
+        let Some(close) = close else { return self.error("Invalid property name") };
+        let body: String = self.chars[self.at..close].iter().collect();
+        self.at = close + 1;
+        match property(&body) {
+            Some(ranges) => Ok(Item::Set(ranges, negated)),
+            None => self.error("Invalid property name"),
+        }
     }
 
     /// The character an escape like `\n` or `\x41` stands for.
@@ -546,7 +614,13 @@ impl Parser<'_> {
             }
             let first = if c == '\\' { self.class_escape()? } else { Err(c) };
             match first {
-                Ok(item) => items.push(item),
+                Ok(item) => {
+                    // With u, a set can't be a range's end (`[\d-z]`).
+                    if self.unicode && self.peek() == Some('-') && self.peek_at(1).is_some_and(|c| c != ']') {
+                        return self.error("Invalid character class");
+                    }
+                    items.push(item)
+                }
                 Err(from) => {
                     if self.peek() == Some('-') && self.peek_at(1).is_some_and(|c| c != ']') {
                         self.at += 1;
@@ -554,6 +628,7 @@ impl Parser<'_> {
                         let to = if c == '\\' {
                             match self.class_escape()? {
                                 Err(to) => to,
+                                Ok(_) if self.unicode => return self.error("Invalid character class"),
                                 Ok(item) => {
                                     // `[a-\d]`: a, -, and digits.
                                     items.extend([Item::Range(from, from), Item::Range('-', '-'), item]);
@@ -581,6 +656,7 @@ impl Parser<'_> {
         let c = self.next()?;
         Ok(match c {
             'd' | 'D' | 'w' | 'W' | 's' | 'S' => Ok(shorthand(c)),
+            'p' | 'P' if self.unicode => Ok(self.property_escape(c == 'P')?),
             'b' => Err('\u{8}'),
             '-' => Err('-'),
             other => Err(self.character_escape(other)?),
@@ -718,7 +794,7 @@ enum Frame {
 impl Regex {
     pub fn new(source: &str, flags: &str) -> Result<Regex, String> {
         let flags = Flags::parse(flags)?;
-        let mut parser = Parser { source, chars: source.chars().collect(), at: 0, groups: 0, names: Vec::new(), depth: 0 };
+        let mut parser = Parser { source, chars: source.chars().collect(), at: 0, groups: 0, names: Vec::new(), depth: 0, unicode: flags.unicode };
         let root = parser.disjunction()?;
         if parser.at < parser.chars.len() {
             return parser.error("Unmatched ')'");
