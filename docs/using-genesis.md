@@ -393,7 +393,10 @@ ball, and **C** to start over.
 ## Files
 
 - Click to select, double-click to open: a folder opens, a text file
-  opens in Notes, a picture in Photos, and a program (`.elf`) runs.
+  opens in Notes, a picture in Photos, a program (`.elf`) runs, and a zip
+  archive is unpacked into a folder beside it (named after it). Paths in
+  an archive that would lead outside that folder are skipped, and one that
+  would unpack to more than 512 MB or 10,000 files isn't unpacked.
 - The toolbar makes a **New folder** (then type its name), **Renames**,
   **Cuts**, **Copies** and **Pastes** (folders with everything in them;
   paste into another folder, or the same one for a copy; pasting what

@@ -136,6 +136,9 @@ picture.
 
 - **Photos reads only EXIF's orientation**, to show a phone photo the
   right way up; the date, place and camera aren't shown yet.
+- **Zip archives only unpack**: Files can't make one yet, and encrypted
+  archives, ones over 4 GB (ZIP64) and compression other than DEFLATE
+  (bzip2, LZMA) aren't read.
 - **Paint's window stays one size**, since its picture lives in the
   window's pixels. Resizing would need a canvas of its own.
 - **An app can have at most 16 windows open at once.** A closed window's
