@@ -281,6 +281,32 @@ doesn't connect to anything yet: scanning, joining and WPA2 come later.
 If the laptop stops responding, hold the power button. Nothing is
 written to the stick while it runs, and Windows isn't touched.
 
+### Trying Wi-Fi's interrupts
+
+The card interrupts by MSI once it's running, but Genesis only trusts that
+after 20 lots of frames have each come with an interrupt (see
+[Networking](networking.md#interrupts)). None of it has run on the AX211
+yet. With Wi-Fi joined to a network:
+
+1. `wifi`: just after "Wi-Fi: in ..." it should say "Interrupts: by
+   message (MSI), on trial: N of 20" (or "proved" already), and its log
+   "Interrupts: by message (MSI, vector 38)". "none (...)" or "given up
+   on" says why not.
+2. Open a web page or two, then `wifi` again: "proved", and in the log
+   "Interrupts proved themselves". Pages should load as quickly as before.
+3. Leave it alone for a minute, then `wakeups 10`: the Wi-Fi thread should
+   turn about 10 to 30 times a second (it was about 100 before: an
+   estimate, depending on what the router sends), and Wi-Fi still works
+   after (open a page).
+4. `standby 10`, then `wifi`: on trial again from 0 (sleep turns Wi-Fi off
+   and on), proving itself again with traffic.
+5. Leave the network and join it again (the Wi-Fi panel): it should still
+   say "proved".
+
+If it ever says "given up on", Wi-Fi goes on working as before (looked at
+by the clock): bring back `genesis\hardware-report.txt` (its Wi-Fi section)
+and say what you were doing then.
+
 ### Trying Bluetooth
 
 Genesis's Bluetooth has only met a simulated controller, so each step here

@@ -144,6 +144,13 @@ static REQUESTS: Mutex<VecDeque<Request>> = Mutex::new(VecDeque::new());
 /// has frames to send.
 pub static BELL: Bell = Bell::new();
 
+/// The card interrupted (`interrupts::WIFI_VECTOR`; called with interrupts
+/// off): the thread looks.
+pub fn interrupted() {
+    card::interrupted();
+    BELL.ring();
+}
+
 /// Asks Wi-Fi's thread to do something (if Wi-Fi is on).
 pub fn request(request: Request) {
     if RUNNING.load(SeqCst) {
@@ -190,6 +197,7 @@ pub fn status() -> Vec<String> {
         lines.push(String::from(TETHERING));
     } else {
         lines.push(format!("Wi-Fi: {}.", describe(&state())));
+        lines.extend(card::hearing());
     }
     let started = STARTED.lock();
     if !started.is_empty() {
@@ -540,6 +548,8 @@ fn run(_: usize) {
                 keep(&log);
             }
         }
+        // What the card raised, seen to (if it interrupts).
+        running.heard();
         // In a network: frames both ways, every millisecond or so.
         if let Some(now) = joined.as_mut() {
             if let Some(why) = running.service(now) {
@@ -559,6 +569,11 @@ fn run(_: usize) {
             }
         } else {
             running.idle();
+        }
+        // Its interrupts on again; and whether what was found came with one.
+        if let Some(news) = running.listened() {
+            log.push(news);
+            keep(&log);
         }
         if running.failed() {
             log.push(format!("The firmware stopped: {}.", running.error_report()));
@@ -583,11 +598,12 @@ fn run(_: usize) {
             RUNNING.store(false, SeqCst);
             return;
         }
-        // The card is looked at, not heard (it doesn't interrupt yet): all
-        // the time while there's traffic, less and less after it. What's
+        // The card is looked at all the time while there's traffic, less
+        // and less after it; once its interrupts have proved themselves,
+        // it's heard when quiet, and looked at only every 100 ms. What's
         // sent rings, so an answer is never waited for long.
         let Some(now) = &joined else {
-            BELL.wait(20);
+            BELL.wait(running.patience(20));
             continue;
         };
         let (so_far, at) = (now.traffic.ours.wrapping_add(now.traffic.sent), now_ms());
@@ -597,7 +613,7 @@ fn run(_: usize) {
         match at - traffic_at {
             ..50 => crate::scheduler::sleep(1),
             ..500 => drop(BELL.wait(4)),
-            _ => drop(BELL.wait(10)),
+            _ => drop(BELL.wait(running.patience(10))),
         }
     }
 }

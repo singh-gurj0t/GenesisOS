@@ -94,6 +94,23 @@ the router's beacons once nothing's been sent or received for 100 ms
 charger it stays awake, for the quickest answers. It changes as the charger
 comes and goes, and the Wi-Fi log says so.
 
+### Interrupts
+
+Once it's running, the card interrupts by a message (MSI), the plain way
+iwlwifi has when it doesn't use MSI-X: for the causes iwlwifi has it
+interrupt for, its interrupts off as soon as one comes, and on again once
+Wi-Fi's thread has acknowledged them and taken what the card wrote (with
+iwlwifi's one-shot periodic interrupt 8 ms after frames, for any it hadn't
+yet said were written). The thread doesn't trust them at first: it goes on
+looking at the card by the clock (10 ms apart when a network's quiet) until
+20 lots of frames in a row have each come with an interrupt. Then, when
+it's quiet, it waits for one, looking only every 100 ms. If a look ever
+finds frames that no interrupt announced (within 10 ms), it gives them up
+until Genesis restarts, and looks by the clock as before. Stopping the card
+(Wi-Fi off, sleep) switches its interrupts off; starting it sets them up
+again, on trial; leaving a network sets them up again too. `wifi` says how
+they're going: on trial (how many of the 20), proved, or given up on and why.
+
 ### How it's built
 
 - **`wifi/`** is Wi-Fi's hardware-free half: which Intel Wi-Fi card a PC

@@ -338,6 +338,7 @@ impl Running {
         keys.extend(joined.group_keys.iter().copied());
         undo(driver, &self.own, &keys, joined.protected, joined.network.group_cipher);
         log.push(format!("   Left {}.", joined.network.name()));
+        self.interrupts_again();
     }
 
     /// The traffic since joining `joined`, with the card's reports on what

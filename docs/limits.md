@@ -243,12 +243,14 @@ picture.
   the core that made it so is busy, that wakes a sleeping core at its next
   tick, up to 1 ms later. A sleep ends at a tick too, up to 1 ms late.
 - **Some hardware is still looked at rather than heard**, which wakes the
-  processor when nothing's happened: the Wi-Fi card (100 times a second
-  while in a network, 1,000 while there's traffic), cable network cards
-  with a cable in (as often), the touchpad (20 to 60 times), and the lid,
-  power button and embedded controller (20 times). They could interrupt;
-  Genesis takes the interrupts of USB controllers, the keyboard and the
-  mouse only. `wakeups` counts what wakes it.
+  processor when nothing's happened: the Wi-Fi card until its interrupts
+  have proved themselves (100 times a second while in a network, then 10
+  when it's quiet; 1,000 while there's traffic either way), cable network
+  cards with a cable in (as often), the touchpad (20 to 60 times), and the
+  lid, power button and embedded controller (20 times). They could
+  interrupt; Genesis takes the interrupts of USB controllers, the Wi-Fi
+  card (on trial: see [Networking](networking.md#interrupts)), the
+  keyboard and the mouse only. `wakeups` counts what wakes it.
 - **The time needs a steady cycle counter.** It's counted by the
   processor's (its TSC) if that says it's invariant, as every processor
   since about 2008 does. On one that doesn't, or in a virtual machine that
