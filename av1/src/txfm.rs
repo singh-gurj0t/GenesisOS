@@ -9,13 +9,26 @@ fn round2(x: i64, n: u32) -> i64 {
     if n == 0 { x } else { (x + (1 << (n - 1))) >> n }
 }
 
-fn brev(num_bits: u32, x: usize) -> usize {
-    let mut t = 0;
-    for i in 0..num_bits {
-        let bit = (x >> i) & 1;
-        t += bit << (num_bits - 1 - i);
+/// 6-bit reversals: brev(n, x) is BREV6[x] >> (6 - n) for x < 1 << n.
+static BREV6: [u8; 64] = {
+    let mut t = [0u8; 64];
+    let mut x = 0;
+    while x < 64 {
+        let mut r = 0;
+        let mut i = 0;
+        while i < 6 {
+            r |= ((x >> i) & 1) << (5 - i);
+            i += 1;
+        }
+        t[x] = r as u8;
+        x += 1;
     }
     t
+};
+
+#[inline]
+fn brev(num_bits: u32, x: usize) -> usize {
+    (BREV6[x] >> (6 - num_bits)) as usize
 }
 
 /// cos128( angle ) for angle & 255, from Cos128_Lookup.
@@ -416,8 +429,10 @@ fn col_kind(tx_type: usize) -> Kind {
 }
 
 /// The 2-D inverse transform process (section 7.13.3): `dequant` holds the
-/// block's coefficients in rows of `min(w, 32)`; `residual` gets w * h values
-/// in rows of w.
+/// block's coefficients in rows of `min(w, 32)`, of which only the first
+/// `rows` may be nonzero (and only the first coefficient when `dc_only`);
+/// `residual` gets w * h values in rows of w.
+#[allow(clippy::too_many_arguments)]
 pub fn inverse_transform_2d(
     dequant: &[i32],
     residual: &mut [i32],
@@ -425,6 +440,8 @@ pub fn inverse_transform_2d(
     tx_type: usize,
     lossless: bool,
     bit_depth: u32,
+    rows: usize,
+    dc_only: bool,
 ) {
     let log2w = Tx_Width_Log2[tx_sz] as u32;
     let log2h = Tx_Height_Log2[tx_sz] as u32;
@@ -437,8 +454,29 @@ pub fn inverse_transform_2d(
     let col_clamp = (bit_depth + 6).max(16);
     let rk = row_kind(tx_type);
     let ck = col_kind(tx_type);
+    let lo = -(1i64 << (col_clamp - 1));
+    let hi = (1i64 << (col_clamp - 1)) - 1;
+    if dc_only && !lossless && rk == Kind::Dct && ck == Kind::Dct {
+        // The DCT of (a, 0, 0, ...) is Round2(a * 2896, 12) everywhere
+        // (clamped by the butterflies' H steps): the block is one value.
+        let mut dc = dequant[0] as i64;
+        if log2w.abs_diff(log2h) == 1 {
+            dc = round2(dc * 2896, 12);
+        }
+        let rlo = -(1i64 << (row_clamp - 1));
+        let rhi = (1i64 << (row_clamp - 1)) - 1;
+        let r0 = round2(round2(dc * 2896, 12).clamp(rlo, rhi), row_shift).clamp(lo, hi);
+        let v = round2(round2(r0 * 2896, 12).clamp(lo, hi), col_shift);
+        residual[..w * h].fill(v as i32);
+        return;
+    }
     let mut t = [0i32; 64];
     for i in 0..h {
+        if i >= rows {
+            // A row of zeros transforms to zeros.
+            residual[i * w..(i + 1) * w].fill(0);
+            continue;
+        }
         for j in 0..w {
             t[j] = if i < 32 && j < 32 { dequant[i * tw + j] } else { 0 };
         }
@@ -456,8 +494,6 @@ pub fn inverse_transform_2d(
                 Kind::Identity => inverse_identity(&mut t, log2w),
             }
         }
-        let lo = -(1i64 << (col_clamp - 1));
-        let hi = (1i64 << (col_clamp - 1)) - 1;
         for j in 0..w {
             residual[i * w + j] = (round2(t[j] as i64, row_shift)).clamp(lo, hi) as i32;
         }

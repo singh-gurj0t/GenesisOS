@@ -8,7 +8,8 @@
 //! ARGON at it). ARGON_DIRS picks directories (default: the profile 0, 1
 //! and 2 core and not-Annex-B sets, as dav1d's tests/dav1d_argon.bash
 //! does); ARGON_FILTER limits the run to stream names containing it;
-//! ARGON_THREADS=n decodes each stream on a pool of n threads.
+//! ARGON_THREADS=n decodes each stream on a pool of n threads; ARGON_PLAIN=1
+//! turns the AVX2 code off.
 //!
 //!   cargo test -p genesis-av1 --release --test argon -- --nocapture
 
@@ -85,6 +86,7 @@ fn check(stream: &Path, md5_file: &Path) -> Result<usize, String> {
     let want = std::fs::read_to_string(md5_file).map_err(|e| e.to_string())?;
     let want = want.split_whitespace().next().unwrap_or("").to_lowercase();
     let mut dec = Decoder::new();
+    dec.set_simd(std::env::var_os("ARGON_PLAIN").is_none());
     if let Some(n) = std::env::var("ARGON_THREADS").ok().and_then(|v| v.parse().ok()) {
         dec.set_pool(std::sync::Arc::new(genesis_av1::pool::StdPool::new(n)));
     }

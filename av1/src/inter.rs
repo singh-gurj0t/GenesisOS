@@ -6,6 +6,7 @@
 use crate::decode::{block_height, block_width, TileDec, INTRA};
 use crate::frame::{Mv, Plane};
 use crate::header::get_relative_dist;
+use crate::simd;
 use crate::tables::*;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -14,13 +15,15 @@ pub struct InterScratch {
     pub preds: [Vec<i32>; 2],
     pub mask: Vec<u8>,
     pub inter: Vec<i32>,
+    /// The AVX2 filters' 16-bit intermediate.
+    pub inter16: Vec<i16>,
     pub obmc: Vec<i32>,
 }
 
 impl InterScratch {
     /// No buffers (a placeholder while the real ones are borrowed).
     fn empty() -> InterScratch {
-        InterScratch { preds: [Vec::new(), Vec::new()], mask: Vec::new(), inter: Vec::new(), obmc: Vec::new() }
+        InterScratch { preds: [Vec::new(), Vec::new()], mask: Vec::new(), inter: Vec::new(), inter16: Vec::new(), obmc: Vec::new() }
     }
 }
 
@@ -30,9 +33,37 @@ impl Default for InterScratch {
             preds: [vec![0; 128 * 128], vec![0; 128 * 128]],
             mask: vec![0; 128 * 128],
             inter: vec![0; 300 * 128],
+            inter16: vec![0; (128 + 7) * 128],
             obmc: vec![0; 128 * 128],
         }
     }
+}
+
+/// The AVX2 horizontal pass for `n` rows of `w` (4 or a multiple of 8):
+/// `src` points 3 samples left of the first output's position.
+///
+/// # Safety
+/// AVX2 must be available; each row reads w + 7 samples, and `dst` has
+/// n rows of w.
+#[allow(clippy::too_many_arguments)]
+unsafe fn h_pass(src: *const u16, stride: isize, dst: *mut i16, w: usize, n: usize, int_x: bool, filt: *const i16, shift: u64) {
+    // SAFETY: as the caller promises.
+    unsafe {
+        match (w == 4, int_x) {
+            (true, true) => simd::mc_h1_w4(src.add(3), stride, dst, n, shift),
+            (true, false) => simd::mc_h8_w4(src, stride, dst, n, filt, shift),
+            (false, true) => simd::mc_h1(src.add(3), stride, dst, w as isize, w, n, shift),
+            (false, false) => simd::mc_h8(src, stride, dst, w as isize, w, n, filt, shift),
+        }
+    }
+}
+
+/// The picture area for a block's `h` rows of `w` at (x, y): its stride
+/// and first sample, checked to be inside the plane.
+fn block_dst(p: &mut Plane, x: usize, y: usize, w: usize, h: usize) -> (usize, *mut u16) {
+    let stride = p.stride;
+    assert!(h > 0 && x + w <= stride && (y + h - 1) * stride + x + w <= p.data.len());
+    (stride, p.data[y * stride + x..].as_mut_ptr())
 }
 
 #[inline]
@@ -232,6 +263,7 @@ impl TileDec<'_> {
         filters: [u8; 2],
         rnd: &Rounding,
         inter: &mut [i32],
+        inter16: &mut [i16],
         out: &mut [i32],
     ) {
         let (sub_x, sub_y) = if plane > 0 { (self.seq.subsampling_x, self.seq.subsampling_y) } else { (0, 0) };
@@ -260,7 +292,63 @@ impl TileDec<'_> {
             let y0 = (y >> 10) - 3;
             let inside_x = x0 >= 0 && x0 + w as i64 + 7 <= last_x + 1;
             let int_x = (x >> 6) & SUBPEL_MASK as i64 == 0;
+            let int_y = ((y & 1023) >> 6) & SUBPEL_MASK as i64 == 0;
             let mut row_buf = [0u16; 128 + 8];
+            if self.f.avx2 && (w % 8 == 0 || w == 4) {
+                // A whole-sample vertical position needs only the h rows
+                // the centre tap reads.
+                let (first, rows) = if int_y { (3, h) } else { (0, h + 7) };
+                let shift0 = rnd.round0 as u64;
+                let stride = p.stride;
+                let filt_x = filt_x.as_ptr();
+                let top = y0 + first;
+                assert!(inter16.len() >= rows * w && out.len() >= h * w);
+                // SAFETY: AVX2 is available (f.avx2); the source rows are
+                // clamped to the picture, and with inside_x each reads
+                // x0..x0 + w + 7 <= last_x + 1 <= stride (otherwise the
+                // edge-extended row_buf, w + 7 long); the intermediate has
+                // rows * w and out h * w elements (checked above).
+                unsafe {
+                    if inside_x && top >= 0 && top + rows as i64 - 1 <= last_y {
+                        let start = top as usize * stride + x0 as usize;
+                        assert!(start + (rows - 1) * stride + w + 7 <= p.data.len());
+                        let src = p.data[start..].as_ptr();
+                        h_pass(src, stride as isize, inter16.as_mut_ptr(), w, rows, int_x, filt_x, shift0);
+                    } else {
+                        for row in 0..rows {
+                            let ry = (top + row as i64).clamp(0, last_y) as usize;
+                            let src = p.row(ry);
+                            let s: &[u16] = if inside_x {
+                                &src[x0 as usize..x0 as usize + w + 7]
+                            } else {
+                                for (k, v) in row_buf[..w + 7].iter_mut().enumerate() {
+                                    *v = src[(x0 + k as i64).clamp(0, last_x) as usize];
+                                }
+                                &row_buf[..w + 7]
+                            };
+                            h_pass(s.as_ptr(), 0, inter16[row * w..].as_mut_ptr(), w, 1, int_x, filt_x, shift0);
+                        }
+                    }
+                    let shift1 = rnd.round1 as u64;
+                    if w == 4 {
+                        if !int_y {
+                            simd::mc_v8_w4(inter16.as_ptr(), out.as_mut_ptr(), h, filt_y.as_ptr(), shift1);
+                        } else if h % 2 == 0 {
+                            // Rows of 4, contiguous: as rows of 8.
+                            simd::mc_v1(inter16.as_ptr(), 8, out.as_mut_ptr(), 8, 8, h / 2, shift1);
+                        } else {
+                            for (o, &v) in out[..h * 4].iter_mut().zip(&inter16[..h * 4]) {
+                                *o = round2((v as i64) << 7, rnd.round1) as i32;
+                            }
+                        }
+                    } else if int_y {
+                        simd::mc_v1(inter16.as_ptr(), w as isize, out.as_mut_ptr(), w as isize, w, h, shift1);
+                    } else {
+                        simd::mc_v8(inter16.as_ptr(), w as isize, out.as_mut_ptr(), w as isize, w, h, filt_y.as_ptr(), shift1);
+                    }
+                }
+                return;
+            }
             for row in 0..inter_h {
                 let ry = (y0 + row as i64).clamp(0, last_y) as usize;
                 let src = p.row(ry);
@@ -288,7 +376,6 @@ impl TileDec<'_> {
                     }
                 }
             }
-            let int_y = ((y & 1023) >> 6) & SUBPEL_MASK as i64 == 0;
             for row in 0..h {
                 let o = &mut out[row * w..row * w + w];
                 if int_y {
@@ -532,7 +619,7 @@ impl TileDec<'_> {
                 }
             } else {
                 let (sx, sy, stx, sty) = self.scale_mv(plane, r.scale_width, r.scale_height, x, y, mv);
-                self.block_inter(plane, &r, sx, sy, stx, sty, w, h, cand.interp_filter, &rnd, &mut scratch.inter, out);
+                self.block_inter(plane, &r, sx, sy, stx, sty, w, h, cand.interp_filter, &rnd, &mut scratch.inter, &mut scratch.inter16, out);
             }
         }
         let is_inter_intra = self.b.is_inter && self.b.ref_frame[1] == INTRA;
@@ -566,7 +653,33 @@ impl TileDec<'_> {
             }
         }
         let max = (1i64 << bd) - 1;
-        if !is_compound && !is_inter_intra {
+        let fast = self.f.avx2 && (w % 8 == 0 || w == 4);
+        if fast && !is_compound && !is_inter_intra {
+            let p = &mut self.f.cur.planes[plane];
+            let (stride, dst) = block_dst(p, x, y, w, h);
+            let src = scratch.preds[0].as_ptr();
+            // SAFETY: AVX2 is available; block_dst checked the h rows of w.
+            unsafe {
+                if w == 4 {
+                    simd::put_w4(src, dst, stride as isize, h, max as u64);
+                } else {
+                    simd::put(src, dst, stride as isize, w, h, max as u64);
+                }
+            }
+        } else if fast && ct == COMPOUND_AVERAGE {
+            let p = &mut self.f.cur.planes[plane];
+            let (stride, dst) = block_dst(p, x, y, w, h);
+            let (a, b) = (scratch.preds[0].as_ptr(), scratch.preds[1].as_ptr());
+            let shift = 1 + rnd.post as u64;
+            // SAFETY: as above; both predictions have h rows of w.
+            unsafe {
+                if w == 4 {
+                    simd::avg_w4(a, b, dst, stride as isize, h, shift, max as u64);
+                } else {
+                    simd::avg(a, b, dst, stride as isize, w, h, shift, max as u64);
+                }
+            }
+        } else if !is_compound && !is_inter_intra {
             let p = &mut self.f.cur.planes[plane];
             for i in 0..h {
                 let row = p.row_mut(y + i);
@@ -583,6 +696,27 @@ impl TileDec<'_> {
                     row[x + j] = v.clamp(0, max) as u16;
                 }
             }
+        } else if self.f.avx2 && w % 4 == 0 && ct == COMPOUND_DISTANCE {
+            let (fwd, bck) = self.distance_weights(cand_row, cand_col);
+            let p = &mut self.f.cur.planes[plane];
+            let (stride, dst) = block_dst(p, x, y, w, h);
+            let weights = fwd as u32 as u64 | (bck as u32 as u64) << 32;
+            // SAFETY: AVX2 is available; block_dst checked the h rows of w,
+            // and both predictions have h rows of w. The weights add up to
+            // 16, so the sums stay far inside 32 bits.
+            unsafe {
+                simd::dist(
+                    scratch.preds[0].as_ptr(),
+                    scratch.preds[1].as_ptr(),
+                    dst,
+                    stride as isize,
+                    w,
+                    h,
+                    weights,
+                    4 + rnd.post as u64,
+                    max as u64,
+                )
+            };
         } else if ct == COMPOUND_DISTANCE {
             let (fwd, bck) = self.distance_weights(cand_row, cand_col);
             let p = &mut self.f.cur.planes[plane];
@@ -722,7 +856,7 @@ impl TileDec<'_> {
         {
             let r = self.ref_pic(plane, cand.ref_frame[0]);
             let (sx, sy, stx, sty) = self.scale_mv(plane, r.scale_width, r.scale_height, pred_x, pred_y, mv);
-            self.block_inter(plane, &r, sx, sy, stx, sty, pred_w, pred_h, cand.interp_filter, &rnd, &mut scratch.inter, &mut scratch.obmc);
+            self.block_inter(plane, &r, sx, sy, stx, sty, pred_w, pred_h, cand.interp_filter, &rnd, &mut scratch.inter, &mut scratch.inter16, &mut scratch.obmc);
         }
         let max = (1i64 << self.seq.bit_depth) - 1;
         let mask: &[u8] = match if pass == 0 { pred_h } else { pred_w } {

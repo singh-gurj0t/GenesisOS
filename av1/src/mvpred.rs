@@ -2,11 +2,10 @@
 //! (section 7.9).
 
 use crate::decode::{block_height, block_width, TileDec, INTRA, NONE_REF};
-use crate::frame::{Mv, INVALID_MV};
+use crate::frame::Mv;
 use crate::header::get_relative_dist;
 use crate::tables::*;
 use crate::Decoder;
-use alloc::vec;
 
 #[inline]
 fn round2signed(x: i64, n: u32) -> i64 {
@@ -248,11 +247,14 @@ impl TileDec<'_> {
             self.mvp.zero_mv_context = 1;
         }
         let n = self.mvp.num_mv_found;
+        let (mv, dist) = self.f.mf[mfi];
+        if dist == 0 {
+            // MotionFieldMvs is invalid here for every reference.
+            return;
+        }
+        let projected = |r: i8| get_mv_projection(mv, self.f.mf_ref_dist[r as usize], dist);
         if !is_compound {
-            let mut cand = self.f.motion_field_mvs[self.b.ref_frame[0] as usize][mfi];
-            if cand[0] == INVALID_MV {
-                return;
-            }
+            let mut cand = projected(self.b.ref_frame[0]);
             self.lower_mv_precision(&mut cand);
             if delta_row == 0 && delta_col == 0 {
                 let g = self.mvp.global_mvs[0];
@@ -267,14 +269,8 @@ impl TileDec<'_> {
                 self.mvp.num_mv_found += 1;
             }
         } else {
-            let mut c0 = self.f.motion_field_mvs[self.b.ref_frame[0] as usize][mfi];
-            if c0[0] == INVALID_MV {
-                return;
-            }
-            let mut c1 = self.f.motion_field_mvs[self.b.ref_frame[1] as usize][mfi];
-            if c1[0] == INVALID_MV {
-                return;
-            }
+            let mut c0 = projected(self.b.ref_frame[0]);
+            let mut c1 = projected(self.b.ref_frame[1]);
             self.lower_mv_precision(&mut c0);
             self.lower_mv_precision(&mut c1);
             if delta_row == 0 && delta_col == 0 {
@@ -693,8 +689,10 @@ impl Decoder {
         let w8 = fh.mi_cols >> 1;
         let h8 = fh.mi_rows >> 1;
         let n = f.mf_stride * (f.mi_alloc_rows >> 1);
-        for r in LAST_FRAME..=ALTREF_FRAME {
-            f.motion_field_mvs[r] = vec![[INVALID_MV, INVALID_MV]; n];
+        f.mf.clear();
+        f.mf.resize(n, ([0; 2], 0));
+        for dst in LAST_FRAME..=ALTREF_FRAME {
+            f.mf_ref_dist[dst] = get_relative_dist(seq, fh.order_hint, fh.order_hints[dst]);
         }
         let last_idx = fh.ref_frame_idx[0];
         let cur_gold_order_hint = fh.order_hints[GOLDEN_FRAME];
@@ -730,11 +728,8 @@ impl Decoder {
                             let (pos_y8, vy) = project_pos(y8 as i32, proj_mv[0], dst_sign, h8 as i32, MAX_OFFSET_HEIGHT as i32);
                             let (pos_x8, vx) = project_pos(x8 as i32, proj_mv[1], dst_sign, w8 as i32, MAX_OFFSET_WIDTH as i32);
                             if vy && vx {
-                                for dst in LAST_FRAME..=ALTREF_FRAME {
-                                    let ref_to_dst = get_relative_dist(seq, fh.order_hint, fh.order_hints[dst]);
-                                    let p = get_mv_projection(mv, ref_to_dst, ref_offset);
-                                    f.motion_field_mvs[dst][pos_y8 as usize * f.mf_stride + pos_x8 as usize] = p;
-                                }
+                                // ref_offset > 0: marks the position valid.
+                                f.mf[pos_y8 as usize * f.mf_stride + pos_x8 as usize] = (mv, ref_offset);
                             }
                         }
                     }
