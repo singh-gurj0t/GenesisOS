@@ -89,7 +89,12 @@ picture.
   (first the world's, then the country it learns from what it hears): it
   probes only where they allow, listens elsewhere, and joins a radar (DFS)
   channel only to a router heard there, leaving at once when the router
-  announces a channel switch. WPA3-only networks will need SAE.
+  announces a channel switch. On battery, the card dozes between the
+  router's beacons once nothing's been sent or received for 100 ms, as
+  iwlwifi does by default (the router keeps what comes for it meanwhile,
+  so the first packet after a pause can wait up to a beacon interval,
+  about a tenth of a second); on the charger it stays awake. WPA3-only
+  networks will need SAE.
 - **TCP is a simple client**: what arrives after a lost packet is kept until
   the gap is filled, but what we send that's lost is resent from the first
   byte not acknowledged, its window stops at 64 KB (no window scaling or

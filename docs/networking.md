@@ -85,6 +85,15 @@ are allowed, need radar detection or are listened on only), and stops the
 card again. [Genesis on a real
 PC](real-hardware.md#trying-wifi-start) has more on trying it.
 
+### Power saving
+
+The card's own power saving is always on (it powers down what it isn't
+using), as iwlwifi has it. In a network, on battery, it also dozes between
+the router's beacons once nothing's been sent or received for 100 ms
+(iwlwifi's "balanced" default, without skipping beacons or U-APSD); on the
+charger it stays awake, for the quickest answers. It changes as the charger
+comes and goes, and the Wi-Fi log says so.
+
 ### How it's built
 
 - **`wifi/`** is Wi-Fi's hardware-free half: which Intel Wi-Fi card a PC

@@ -1171,7 +1171,10 @@ fn set_up(driver: &mut Driver, subsystem: u16, wide_answer: bool, log: &mut Vec<
         ("sharing with Bluetooth", setup::BT_CONFIG, setup::bt_config().to_vec()),
         ("the chip's timing", setup::SOC_CONFIG, soc.to_vec()),
         ("temperature handling", setup::TEMPERATURE_THRESHOLDS, setup::temperature_thresholds().to_vec()),
-        ("power saving", setup::POWER_TABLE, setup::power_table(false).to_vec()),
+        // (The card's own power saving on, as iwlwifi has it unless told
+        // to stay awake: it powers down what it isn't using. Dozing while
+        // in a network is the MAC's, set once joined.)
+        ("power saving", setup::POWER_TABLE, setup::power_table(true).to_vec()),
     ];
     for (what, id, payload) in steps {
         if let Err(why) = driver.command(id, &payload) {

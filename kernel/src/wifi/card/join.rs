@@ -346,6 +346,12 @@ impl Running {
         joined.traffic_line(self.driver.acked, self.driver.unacked)
     }
 
+    /// In a network: lets the card doze between beacons once idle for 100
+    /// ms (`manage`), or keeps it awake, as iwlwifi's power management does.
+    pub fn power_save(&mut self, manage: bool) -> Result<(), String> {
+        self.driver.command(station::MAC_POWER, &station::mac_power(manage)).map(|_| ())
+    }
+
     /// While not in a network: what the card sent, let go (so it never
     /// runs out of places to put it).
     pub fn idle(&mut self) {
@@ -374,7 +380,9 @@ fn join_network(driver: &mut Driver, own: &Address, network: &Network, pmk: Opti
         ("listening on it", station::RLC_CONFIG, station::RLC_VERSION, station::rlc_config().to_vec()),
         ("pointing the link at it", scan::LINK_CONFIG, 0, station::link_modify(own, 0, &link_info(network, false)).to_vec()),
         ("making the link active", scan::LINK_CONFIG, 0, station::link_modify(own, station::LINK_ACTIVE | station::LINK_RATES, &link_info(network, true)).to_vec()),
-        ("power", station::MAC_POWER, 0, station::mac_power().to_vec()),
+        // (No dozing while joining: the handshake's frames come promptly.
+        // Once in, it follows the battery: see `power_save`.)
+        ("power", station::MAC_POWER, 0, station::mac_power(false).to_vec()),
         ("the router as a station", station::STA_CONFIG, 0, station::sta_config(&network.bssid, 0, true, ht, vht).to_vec()),
         ("rate control", tx::TLC_CONFIG, 0, tx::tlc_config(STATION, rates, 3, ht, vht, tx::TLC_20MHZ).to_vec()),
     ];

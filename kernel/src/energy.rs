@@ -155,6 +155,11 @@ pub fn measure(seconds: u64) -> Vec<String> {
     lines
 }
 
+/// Whether the PC runs on its battery now (not on the charger).
+pub fn on_battery() -> bool {
+    laptop::battery().is_some_and(|b| !b.plugged_in)
+}
+
 /// The discrete graphics chip, if the PC has one: a display controller
 /// that isn't Intel's (NVIDIA's RTX 3050 on the Victus), which Genesis
 /// never uses.

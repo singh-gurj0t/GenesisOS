@@ -206,11 +206,23 @@ pub fn mcast_filter(bssid: &[u8; 6]) -> [u8; 12] {
     bytes
 }
 
-/// MAC_PM_POWER_TABLE: MAC 0, no power saving, keep-alive 25 s.
-pub fn mac_power() -> [u8; 40] {
+/// MAC_PM_POWER_TABLE (version 2's layout): MAC 0, keep-alive 25 s, power
+/// saving allowed; with `manage`, the card dozes between beacons once
+/// nothing's been sent or received for 100 ms (the router keeps what comes
+/// for it meanwhile), as iwlwifi's default "balanced" scheme has it once
+/// joined: no skipping of DTIMs, no U-APSD (iwlwifi leaves both off for
+/// networks).
+pub fn mac_power(manage: bool) -> [u8; 40] {
+    const SAVE: u16 = 1 << 0;
+    const MANAGE: u16 = 1 << 1;
+    const IDLE_US: u32 = 100_000;
     let mut bytes = [0u8; 40];
-    put(&mut bytes, 4, &1u16.to_le_bytes());
+    put(&mut bytes, 4, &(SAVE | if manage { MANAGE } else { 0 }).to_le_bytes());
     put(&mut bytes, 6, &25u16.to_le_bytes());
+    if manage {
+        put32(&mut bytes, 8, IDLE_US);
+        put32(&mut bytes, 12, IDLE_US);
+    }
     bytes
 }
 
@@ -294,6 +306,17 @@ mod tests {
         assert_eq!((u32_at(&link, 136), u32_at(&link, 140)), (100, 300));
         // Best effort: CW 15 to 1023, AIFS 2, its FIFO.
         assert_eq!(&link[68..74], &[15, 0, 0xFF, 3, 2, 0x04]);
+    }
+
+    #[test]
+    fn power_saving() {
+        // As before: allowed, not managed, keep-alive 25 s.
+        let plain = mac_power(false);
+        assert_eq!((u16::from_le_bytes([plain[4], plain[5]]), u16::from_le_bytes([plain[6], plain[7]]), u32_at(&plain, 8)), (1, 25, 0));
+        // Managed: both flags, iwlwifi's 100 ms timeouts, nothing else.
+        let managed = mac_power(true);
+        assert_eq!((u16::from_le_bytes([managed[4], managed[5]]), u32_at(&managed, 8), u32_at(&managed, 12)), (3, 100_000, 100_000));
+        assert!(managed[16..].iter().all(|&b| b == 0));
     }
 
     #[test]
