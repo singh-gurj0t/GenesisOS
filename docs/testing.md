@@ -73,6 +73,8 @@ against test vectors at every boot.
 `.\run.ps1 -Headless` boots without a window; it prints the serial log and
 saves a screenshot. `.\run.ps1 -Headless -Type help,"run hello"` does the
 same, typing these commands into the OS first.
+Several can run at once (from different worktrees, say): each types
+through QEMU's monitor on port 55555, or the next free port.
 
 For automated tests, `-Type` also takes these steps. A screenshot is saved
 as `target\name.png`.

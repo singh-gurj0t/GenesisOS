@@ -262,7 +262,41 @@ pub fn remove(path: &str) -> Result<()> {
 /// Gives the file or folder at `path` a new name, in the same folder.
 pub fn rename(path: &str, new_name: &str) -> Result<()> {
     let (mount, inner) = resolve_for_change(path)?;
+    refuse_moving_account(&inner)?;
     mount.volume.rename(&inner, new_name)
+}
+
+/// Moves a file or folder to `to`, which mustn't exist yet. On one drive
+/// only its entry moves; between drives, or into or out of the part of the
+/// data drive that's encrypted, it's copied and then deleted.
+pub fn move_to(from: &str, to: &str) -> Result<()> {
+    let (from_mount, from_inner) = resolve_for_change(from)?;
+    let (to_mount, to_inner) = resolve_for_change(to)?;
+    refuse_moving_account(&from_inner)?;
+    if !exists(from) {
+        return Err("no such file or folder");
+    }
+    if exists(to) {
+        return Err("something with that name is already there");
+    }
+    if is_dir(from) && to.len() > from.len() && to.as_bytes()[..from.len()].eq_ignore_ascii_case(from.as_bytes()) && to.as_bytes()[from.len()] == b'/' {
+        return Err("a folder can't be moved into itself");
+    }
+    if from_mount.name == to_mount.name && vault::applies(&from_mount.name, &from_inner) == vault::applies(&to_mount.name, &to_inner) {
+        return from_mount.volume.move_entry(&from_inner, &to_inner);
+    }
+    copy(from, to)?;
+    remove_all(from)
+}
+
+/// The data drive's `genesis` folder holds the account and the key to your
+/// files, which are found by where they are: renaming or moving it would
+/// lose them.
+fn refuse_moving_account(inner: &str) -> Result<()> {
+    if inner.trim_matches('/').eq_ignore_ascii_case("genesis") {
+        return Err("that folder holds your account and the key to your files, so it stays where it is");
+    }
+    Ok(())
 }
 
 /// How deep folders inside folders may go for deleting and copying

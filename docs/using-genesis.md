@@ -344,7 +344,9 @@ changes asks whether to save them.
 
 ### Photos
 
-Shows pictures (PNG, JPEG, GIF and BMP files), fitted to the window. The
+Shows pictures (PNG, JPEG, GIF, BMP, WebP and SVG files), fitted to the window,
+and the right way up: a phone photo taken sideways is turned as the phone
+noted in it (its EXIF orientation), here and everywhere else. The
 arrow keys, or **←** and **→**, go through the pictures in the folder. The
 mouse wheel or **+** and **-** zoom, **0** fits the picture again and **1**
 shows it at its real size. Drag a big picture to move around it.
@@ -386,12 +388,13 @@ ball, and **C** to start over.
 - Click to select, double-click to open: a folder opens, a text file
   opens in Notes, a picture in Photos, and a program (`.elf`) runs.
 - The toolbar makes a **New folder** (then type its name), **Renames**,
-  **Copies** and **Pastes** (folders with everything in them; paste
-  into another folder, or the same one for a copy), and **Deletes**
-  (press it twice: the first press asks).
+  **Cuts**, **Copies** and **Pastes** (folders with everything in them;
+  paste into another folder, or the same one for a copy; pasting what
+  was cut moves it, which on the same drive is instant however big it
+  is), and **Deletes** (press it twice: the first press asks).
 - By keyboard: arrow keys to move, Enter to open, Backspace to go up a
-  folder; **Ctrl+N** new folder, **F2** rename, **Ctrl+C** copy,
-  **Ctrl+V** paste, **Delete** delete, **Esc** cancels.
+  folder; **Ctrl+N** new folder, **F2** rename, **Ctrl+X** cut,
+  **Ctrl+C** copy, **Ctrl+V** paste, **Delete** delete, **Esc** cancels.
 
 ![Files, with its toolbar for organizing](files-organize.png)
 
@@ -412,9 +415,10 @@ commands:
 - `spin 5` keeps every core busy for 5 seconds while the shell stays
   responsive.
 - `shutdown` turns the computer off; `reboot` restarts it.
-- `ls`, `cd`, `cat`, `write notes.txt Hello`, `cp`, `rename`, `mkdir` and
-  `rm` work with files. `cp` copies folders too, and `rm -r` deletes a
-  folder with everything in it.
+- `ls`, `cd`, `cat`, `write notes.txt Hello`, `cp`, `mv`, `rename`,
+  `mkdir` and `rm` work with files. `cp` copies folders too, `mv` moves
+  a file or folder into another folder (or to a new name), and `rm -r`
+  deletes a folder with everything in it.
 - `disks` lists disks and partitions; `lspci` lists the hardware on the
   PCI bus.
 - `js` runs JavaScript, on Genesis's own engine: on its own it's a console
