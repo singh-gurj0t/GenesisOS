@@ -262,7 +262,7 @@ fn execute(line: &str, cwd: &mut String) {
             Err(_) => error(format_args!("Say which thread to end, e.g. 'kill 6' ('ps' lists them).")),
         },
         // Not a built-in command: maybe it's a program.
-        _ if load_program(cwd, command).is_ok() => run_program(cwd, line),
+        _ if program_exists(cwd, command) => run_program(cwd, line),
         _ => error(format_args!("Unknown command '{command}'. Type 'help' or 'programs' for a list.")),
     }
 }
@@ -373,19 +373,66 @@ fn programs() {
     }
 }
 
-/// Finds a program by path, or by name in the boot drive's program folder,
-/// and reads it. Returns its name and its file.
-fn load_program(cwd: &str, target: &str) -> Result<(String, Vec<u8>), &'static str> {
+/// A program to run: one of Genesis's, as the bootloader loaded it, or a
+/// file named by its path.
+enum ProgramFile {
+    Loaded(&'static [u8]),
+    Read(Vec<u8>),
+}
+
+impl ProgramFile {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            ProgramFile::Loaded(bytes) => bytes,
+            ProgramFile::Read(bytes) => bytes,
+        }
+    }
+}
+
+/// Finds the program `target` names: a path ("/data/mine.elf"), or the
+/// name of one of Genesis's programs. Those run from the copies the
+/// bootloader loaded at startup, which (with Secure Boot) it checked
+/// against Genesis's signed list: never from the boot drive's files,
+/// which could have changed since. Returns its name and file.
+fn load_program(cwd: &str, target: &str) -> Result<(String, ProgramFile), &'static str> {
     if target.contains('/') || target.ends_with(".elf") {
         let path = fs::absolute(cwd, target);
         let name = path.rsplit('/').next().unwrap_or("").trim_end_matches(".elf");
-        return Ok((String::from(name), fs::read(&path)?));
+        return Ok((String::from(name), ProgramFile::Read(read_program(&path)?)));
     }
-    if let Ok(file) = fs::read(&format!("{PROGRAM_FOLDER}/{target}.elf")) {
-        return Ok((String::from(target), file));
+    let module = process::find(target).ok_or_else(|| {
+        if fs::exists(&format!("{PROGRAM_FOLDER}/{target}.elf")) {
+            "it wasn't loaded at startup (it doesn't match Genesis's signed list)"
+        } else {
+            "no such program; type 'programs' to see them"
+        }
+    })?;
+    Ok((String::from(target), ProgramFile::Loaded(process::module_file(module))))
+}
+
+/// Whether `target` names a program `load_program` would find, without
+/// reading it.
+fn program_exists(cwd: &str, target: &str) -> bool {
+    if target.contains('/') || target.ends_with(".elf") {
+        let path = fs::absolute(cwd, target);
+        return fs::exists(&path) && !fs::is_dir(&path);
     }
-    let module = process::find(target).ok_or("no such program; type 'programs' to see them")?;
-    Ok((String::from(target), process::module_file(module).to_vec()))
+    process::find(target).is_some()
+}
+
+/// Reads a program file only as far as a loader needs: its headers and
+/// segments, not the debug information that may follow (most of a
+/// development build).
+fn read_program(path: &str) -> Result<Vec<u8>, &'static str> {
+    const FIRST: usize = 64 * 1024;
+    let start = fs::read_prefix(path, FIRST)?;
+    let needed = common::elf::Elf::parse(&start)?.loaded_size()?;
+    if needed <= start.len() as u64 {
+        let mut start = start;
+        start.truncate(needed as usize);
+        return Ok(start);
+    }
+    fs::read_prefix(path, usize::try_from(needed).map_err(|_| "the program is too big")?)
 }
 
 /// Runs "program arguments...", in the background if it ends with '&'.
@@ -403,7 +450,7 @@ fn run_program(cwd: &str, command_line: &str) {
         }
     };
     let name = name.as_str();
-    match process::spawn(name, &file, args.trim(), cwd) {
+    match process::spawn(name, file.bytes(), args.trim(), cwd) {
         Err(problem) => error(format_args!("Couldn't start {name}: {problem}.")),
         Ok(id) if background => {
             scheduler::detach(id);
