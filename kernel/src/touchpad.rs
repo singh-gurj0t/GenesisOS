@@ -373,6 +373,27 @@ fn start(bus: &mut Controller, address: u16, hid: HidDescriptor) -> Result<(), S
     read_forever(device, mode, mouse, descriptor.numbered, buffer);
 }
 
+/// The time between one report and the next while a finger's on the pad
+/// (in ms): how many, their sum, the longest, and how many over 12 ms.
+static GAPS: AtomicU64 = AtomicU64::new(0);
+static GAP_TOTAL: AtomicU64 = AtomicU64::new(0);
+static GAP_LONGEST: AtomicU64 = AtomicU64::new(0);
+static GAPS_LONG: AtomicU64 = AtomicU64::new(0);
+
+/// How evenly the pad's reports came while a finger was on it, for the
+/// hardware report.
+pub fn evenness() -> Option<alloc::string::String> {
+    let count = GAPS.load(Ordering::Relaxed);
+    (count > 0).then(|| {
+        format!(
+            "While touched: a report every {:.1} ms on average, the longest wait {} ms, {} waits over 12 ms (of {count})",
+            GAP_TOTAL.load(Ordering::Relaxed) as f32 / count as f32,
+            GAP_LONGEST.load(Ordering::Relaxed),
+            GAPS_LONG.load(Ordering::Relaxed)
+        )
+    })
+}
+
 /// Reads the pad every few milliseconds, and moves the pointer.
 fn read_forever(mut device: Device, mode: Mode, mouse: Option<Mouse>, numbered: bool, mut buffer: Vec<u8>) -> ! {
     let mut frames = Frames::default();
@@ -393,6 +414,16 @@ fn read_forever(mut device: Device, mode: Mode, mouse: Option<Mouse>, numbered: 
             Ok(0) => failures = 0,
             Ok(length) => {
                 failures = 0;
+                // How evenly reports come while a finger moves.
+                let gap = now.saturating_sub(last_report);
+                if gap < 100 {
+                    GAPS.fetch_add(1, Ordering::Relaxed);
+                    GAP_TOTAL.fetch_add(gap, Ordering::Relaxed);
+                    GAP_LONGEST.fetch_max(gap, Ordering::Relaxed);
+                    if gap > 12 {
+                        GAPS_LONG.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 last_report = now;
                 let report = &buffer[2..length];
                 let (id, body) = if numbered { (report[0], &report[1..]) } else { (0, report) };
@@ -421,11 +452,14 @@ fn read_forever(mut device: Device, mode: Mode, mouse: Option<Mouse>, numbered: 
                 }
             }
         }
-        // Quick while it's in use; less often when it's been idle a while,
-        // or isn't answering.
+        // Quickest while a finger's on it (it sends about every 8 ms: read
+        // a moment after, not up to a whole wait later, so the pointer
+        // moves evenly); less often when it's been idle a while, or isn't
+        // answering.
         let wait = match () {
             _ if failures > 10 => 500,
             _ if now.saturating_sub(last_report) > 2000 => 16,
+            _ if now.saturating_sub(last_report) < 100 => 2,
             _ => 5,
         };
         scheduler::sleep(wait);

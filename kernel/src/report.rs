@@ -76,6 +76,11 @@ pub fn text() -> String {
     section(&mut out, "Processor and memory");
     let memory = memory::stats();
     let _ = writeln!(out, "Processor: {}", processor());
+    if let Some(speed) = crate::cpu::busy_speed_mhz(20) {
+        let kind = crate::cpu::core_kind();
+        let on = if kind.is_empty() { String::new() } else { format!(" ({kind})") };
+        let _ = writeln!(out, "Speed: {} when busy, on the core writing this{on}", crate::cpu::ghz_text(speed));
+    }
     let _ = writeln!(out, "Memory: {} MiB managed, {} MiB free", memory.total >> 20, memory.free >> 20);
 
     section(&mut out, "Boot log and notices");
@@ -133,12 +138,20 @@ pub fn text() -> String {
     section(&mut out, "Wi-Fi");
     wifi::status().iter().for_each(|line| out.push_str(&format!("{line}\n")));
 
+    section(&mut out, "Drawing (since starting, or since `frames` last asked)");
+    for line in crate::gui::profile::report() {
+        let _ = writeln!(out, "{line}");
+    }
+
     section(&mut out, "Touchpad");
     let lines = touchpad::status();
     if lines.is_empty() {
         out.push_str("Not looked for: no Intel serial (I2C) controllers.\n");
     }
     lines.iter().for_each(|line| out.push_str(&format!("{line}\n")));
+    if let Some(line) = touchpad::evenness() {
+        let _ = writeln!(out, "{line}");
+    }
 
     section(&mut out, "Battery, charger and keys (through the firmware's AML)");
     let lines = laptop::report();

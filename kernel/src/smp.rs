@@ -195,6 +195,7 @@ extern "sysv64" fn ap_entry(cpu: &'static Cpu) -> ! {
     // page tables (which use them).
     cpu::set_page_attributes();
     cpu::enable_protections();
+    cpu::enable_speed_shift();
     crate::vectors::enable_this_cpu();
     unsafe { cpu::write_cr3(memory::kernel_tables()) };
     cpu.tables.store(gdt::init_ap(), Relaxed);
