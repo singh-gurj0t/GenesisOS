@@ -73,6 +73,8 @@ pub struct Page {
     pub(crate) net: crate::network::Net,
     pub(crate) jar: Option<Rc<RefCell<Jar>>>,
     pub(crate) cookies_changed: bool,
+    /// The page's layout as scripts see it (see `crate::geometry`).
+    pub(crate) geometry: crate::geometry::State,
 }
 
 impl Page {
@@ -147,6 +149,7 @@ impl Scripts {
             net: crate::network::Net::default(),
             jar: None,
             cookies_changed: false,
+            geometry: crate::geometry::State::default(),
         }));
         let mut interp = Interp::new();
         interp.hold_timers = true;
@@ -407,7 +410,7 @@ fn node_arg(i: &Interp, args: &[Value], n: usize) -> Thrown<NodeId> {
 }
 
 /// The object standing for a node: the same one each time.
-fn wrap(page: &Shared, id: NodeId) -> Value {
+pub(crate) fn wrap(page: &Shared, id: NodeId) -> Value {
     let mut p = page.borrow_mut();
     if let Some(Some(object)) = p.wrappers.get(id) {
         return Value::Object(object.clone());
@@ -958,6 +961,7 @@ fn install(i: &mut Interp, page: &Shared) {
     constructor(i, "Text", &text, illegal);
     constructor(i, "Document", &document, illegal);
     crate::fetch::install(i, page);
+    crate::geometry::install(i, page);
 }
 
 fn install_node(i: &mut Interp, node: &Obj) {

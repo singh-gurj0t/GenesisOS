@@ -342,7 +342,13 @@ Genesis mark is a disc cut by a horizon: something rising.
     margins; flexbox rows and columns (growing, shrinking, wrapping, gaps,
     `justify-content`, `align-items`); grids; tables, with columns as wide
     as their contents need; inline boxes (tags, buttons); and pictures and
-    fields at their CSS sizes. Old pages' attributes count too (`bgcolor`,
+    fields at their CSS sizes. **Floats** and **positioned boxes**
+    (relative, absolute, fixed and sticky) go where Chrome puts them,
+    layered by `z-index`, and boxes with `overflow` scroll on their own
+    (the wheel scrolls the box under the pointer first). Pages' scripts
+    can **measure the page**: `getBoundingClientRect`, `offsetWidth` and
+    the rest, `getComputedStyle`, `matchMedia`, scrolling, and
+    `ResizeObserver` and `IntersectionObserver`. Old pages' attributes count too (`bgcolor`,
     `width`, `align`, `<center>`, `cellpadding`, `<font>`), so Hacker News
     looks like itself. The **Reader** button beside the address (or
     Alt+R) shows a page as a reader view instead: just its main text, in
@@ -1072,28 +1078,28 @@ Known limits to fix next:
   window's pixels. Resizing would need a canvas of its own.
 - **Rename stays in the same folder.** Moving a file to another folder is
   a copy and a delete for now.
-- **Browser runs small scripts, not big sites' apps.** Pages' scripts
-  run, but scripts can't measure the layout (sizes and positions read as
-  0), there are no modules, and the engine is a
-  simple interpreter: sites built as big JavaScript apps (most big ones)
-  still don't work. Its `await` waits in place, so a script awaiting an
-  answer from the network holds up that page's other scripts (not the
-  window) until it comes. Requests' bodies can only be text, and
-  `FormData` is sent as a plain form (not multipart, so no file uploads).
-  Downloads can be up to 64 MiB, as Genesis's files can, and pages come
-  over the network uncompressed. The box layout has no floats
-  (they're blocks), positioned boxes stay where they'd be in the flow, and
-  text comes in Genesis's few sizes; SVG pictures aren't drawn. A site whose script hides its
-  plain controls to build its own (Wikipedia's search box, say) loses them
-  when that script needs more than Genesis has. `localStorage` lasts while
-  the page is open, `alert` shows in the status bar, and `confirm`
-  answers no.
-  (YouTube is read from its data instead, but its videos don't play
-  there: YouTube's own player needs far more of the web than Browser
-  has; see docs/video.md). Pictures are PNG, JPEG
-  and GIF (the first frame) only: WebP and SVG ones show their
-  descriptions. The fonts have Latin letters only, so other scripts show as
-  "?". Forms' tick boxes and lists send what the page set, and can't be
+- **Browser runs most pages, but not yet big sites' apps.** Pages'
+  scripts run on Genesis's own bytecode engine, which has no JIT and still
+  misses some of the language (it passes 91% of test262), so sites built
+  as big JavaScript apps (most big ones) are slow or don't work yet.
+  Requests' bodies can only be text, and `FormData` is sent as a plain
+  form (not multipart, so no file uploads). Downloads can be up to 64
+  MiB, as Genesis's files can. Layout doesn't draw `rotate()`, box
+  shadows, outlines or background images; gradients are drawn as a mix
+  of their end colours, partial opacity blends only backgrounds and
+  borders, transitions and animations jump to their end, grids have no
+  named areas or template rows, and tables no `rowspan`. Text comes in
+  Genesis's few bitmap sizes and Latin letters only, so other scripts
+  show as "?" (`text/` has every size and script, but Browser doesn't
+  use it yet). A site whose script hides its plain controls to build its
+  own (Wikipedia's search box, say) loses them when that script needs
+  more than Genesis has. `localStorage` lasts while the page is open,
+  `alert` shows in the status bar, and `confirm` answers no. (YouTube is
+  read from its data instead, but its videos don't play there: YouTube's
+  own player needs far more of the web than Browser has; see
+  docs/video.md.) Pictures are PNG, JPEG, GIF (the first frame), WebP and
+  SVG files; SVG written into the page itself (`<svg>` elements) isn't
+  drawn. Forms' tick boxes and lists send what the page set, and can't be
   changed yet; boxes for a password show dots, but go over the connection
   like any other answer (fine over HTTPS). Sites that sign you in with
   JavaScript (most big ones) still can't, cookies or not. Which domains

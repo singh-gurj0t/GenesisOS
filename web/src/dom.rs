@@ -63,6 +63,14 @@ pub struct Node {
 #[derive(Clone, Debug)]
 pub struct Tree {
     pub nodes: Vec<Node>,
+    /// Counts the changes made to the tree (layout done for one count is
+    /// out of date at the next).
+    pub generation: u64,
+    /// The element the pointer is over, the one with the keyboard's focus,
+    /// and the one being pressed (for `:hover`, `:focus` and `:active`).
+    pub hover: Option<NodeId>,
+    pub focus: Option<NodeId>,
+    pub active: Option<NodeId>,
 }
 
 impl Default for Tree {
@@ -74,7 +82,7 @@ impl Default for Tree {
 impl Tree {
     /// A tree with just the document node.
     pub fn new() -> Tree {
-        Tree { nodes: vec![Node { data: Data::Document, parent: None, children: Vec::new() }] }
+        Tree { nodes: vec![Node { data: Data::Document, parent: None, children: Vec::new() }], generation: 0, hover: None, focus: None, active: None }
     }
 
     /// A new node, not in the tree yet. `None` when the page has as many as
@@ -119,6 +127,7 @@ impl Tree {
     }
 
     pub fn set_attribute(&mut self, id: NodeId, key: &str, value: &str) {
+        self.generation += 1;
         if let Some(Data::Element { attributes, .. }) = self.nodes.get_mut(id).map(|n| &mut n.data) {
             let key = key.to_ascii_lowercase();
             match attributes.iter_mut().find(|(k, _)| *k == key) {
@@ -129,6 +138,7 @@ impl Tree {
     }
 
     pub fn remove_attribute(&mut self, id: NodeId, key: &str) {
+        self.generation += 1;
         if let Some(Data::Element { attributes, .. }) = self.nodes.get_mut(id).map(|n| &mut n.data) {
             let key = key.to_ascii_lowercase();
             attributes.retain(|(k, _)| *k != key);
@@ -181,6 +191,7 @@ impl Tree {
 
     /// Takes `id` out of its parent (it can be put back elsewhere).
     pub fn detach(&mut self, id: NodeId) {
+        self.generation += 1;
         if let Some(parent) = self.parent(id) {
             self.nodes[parent].children.retain(|&c| c != id);
             self.nodes[id].parent = None;
@@ -209,6 +220,7 @@ impl Tree {
             return Err("the node before which the new node is to be inserted is not a child of this node");
         }
         self.detach(child);
+        self.generation += 1;
         let children = &mut self.nodes[parent].children;
         let at = before.and_then(|b| children.iter().position(|&c| c == b)).unwrap_or(children.len());
         children.insert(at, child);
@@ -222,6 +234,7 @@ impl Tree {
 
     /// Takes out all of `id`'s children.
     pub fn clear(&mut self, id: NodeId) {
+        self.generation += 1;
         for child in core::mem::take(&mut self.nodes[id].children) {
             self.nodes[child].parent = None;
         }
@@ -285,8 +298,20 @@ impl Tree {
         text.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
+    /// Sets the element the pointer is over, the one with the focus, or
+    /// the one being pressed (`:hover`, `:focus`, `:active`). (It counts
+    /// as a change to the page only if `restyled`: if the page's look
+    /// depends on it.)
+    pub fn set_state(&mut self, hover: Option<NodeId>, focus: Option<NodeId>, active: Option<NodeId>, restyled: bool) {
+        (self.hover, self.focus, self.active) = (hover, focus, active);
+        if restyled {
+            self.generation += 1;
+        }
+    }
+
     /// Replaces a node's children with `text` (or a text node's text).
     pub fn set_text_content(&mut self, id: NodeId, text: &str) {
+        self.generation += 1;
         if let Data::Text(t) = &mut self.nodes[id].data {
             *t = text.to_string();
             return;
@@ -523,6 +548,13 @@ impl Tree {
             Pseudo::Root => self.parent(id) == Some(DOCUMENT),
             Pseudo::Nth { a, b, from_end, of_type } => nth(*a, *b, self.position(id, *from_end, *of_type)),
             Pseudo::Link => matches!(name, "a" | "area") && self.attribute(id, "href").is_some(),
+            Pseudo::Hover => self.hover.is_some_and(|h| self.contains(id, h)),
+            Pseudo::Focus => self.focus == Some(id),
+            Pseudo::FocusWithin => self.focus.is_some_and(|f| self.contains(id, f)),
+            Pseudo::Active => self.active.is_some_and(|a| self.contains(id, a)),
+            // (Rules for these parts are kept apart, and matched against
+            // the element they're of.)
+            Pseudo::Before | Pseudo::After => true,
             Pseudo::Not(inner) => !self.matches(id, inner),
             Pseudo::Is(inner, _) => self.matches(id, inner),
             Pseudo::Never => false,
@@ -926,9 +958,26 @@ enum Pseudo {
     Not(Selector),
     /// `:is()`, and `:where()` (which adds nothing to specificity).
     Is(Selector, bool),
-    /// What never matches here: states (`:hover`, `:focus`), and the
-    /// parts browsers draw themselves (`::before`, `::placeholder`).
+    /// States: the pointer's over it (or something in it), it has the
+    /// focus, something in it has, it's being pressed.
+    Hover,
+    Focus,
+    FocusWithin,
+    Active,
+    /// Content put before and after what's in it (`::before`, `::after`).
+    Before,
+    After,
+    /// What never matches here: the parts browsers draw themselves
+    /// (`::placeholder`, `::-webkit-scrollbar`), states Genesis doesn't
+    /// have (`:visited`).
     Never,
+}
+
+/// A part of an element that style sheets give content of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PseudoElement {
+    Before,
+    After,
 }
 
 /// Something one of an element's ancestors must have, for a selector to
@@ -1001,6 +1050,48 @@ impl Selector {
         needs
     }
 
+    /// The part of the element its (first) selector picks, if it picks a
+    /// part (`li::before`) rather than the element.
+    pub fn pseudo_element(&self) -> Option<PseudoElement> {
+        let (_, last) = self.0.first()?.last()?;
+        last.pseudo.iter().find_map(|p| match p {
+            Pseudo::Before => Some(PseudoElement::Before),
+            Pseudo::After => Some(PseudoElement::After),
+            _ => None,
+        })
+    }
+
+    /// Whether it asks about a state (`:hover`, `:focus`, `:active`), so
+    /// that what it picks changes as the pointer moves or the focus does.
+    pub fn stateful(&self) -> bool {
+        fn compound(c: &Compound) -> bool {
+            c.pseudo.iter().any(|p| match p {
+                Pseudo::Hover | Pseudo::Focus | Pseudo::FocusWithin | Pseudo::Active => true,
+                Pseudo::Not(inner) | Pseudo::Is(inner, _) => inner.stateful(),
+                _ => false,
+            })
+        }
+        self.0.iter().any(|complex| complex.iter().any(|(_, c)| compound(c)))
+    }
+
+    /// The parts of it that ask about a state, without the state: what an
+    /// element whose state changes must match for this selector to pick
+    /// something else (`.menu:hover .item` gives `.menu`).
+    pub fn state_compounds(&self) -> Vec<Selector> {
+        let mut out = Vec::new();
+        for complex in &self.0 {
+            for (_, compound) in complex {
+                let stateful = compound.pseudo.iter().any(|p| matches!(p, Pseudo::Hover | Pseudo::Focus | Pseudo::FocusWithin | Pseudo::Active));
+                if stateful {
+                    let mut bare = compound.clone();
+                    bare.pseudo.retain(|p| !matches!(p, Pseudo::Hover | Pseudo::Focus | Pseudo::FocusWithin | Pseudo::Active | Pseudo::Before | Pseudo::After));
+                    out.push(Selector(vec![vec![(Combinator::Descendant, bare)]]));
+                }
+            }
+        }
+        out
+    }
+
     /// What its (first) selector's element must have.
     pub fn key(&self) -> Key {
         let Some((_, last)) = self.0.first().and_then(|complex| complex.last()) else { return Key::Any };
@@ -1026,6 +1117,7 @@ fn compound_specificity(compound: &Compound) -> (u32, u32, u32) {
         sum = match pseudo {
             Pseudo::Not(inner) | Pseudo::Is(inner, false) => add(sum, inner.specificity()),
             Pseudo::Is(_, true) => sum,
+            Pseudo::Before | Pseudo::After => add(sum, (0, 0, 1)),
             _ => add(sum, (0, 1, 0)),
         };
     }
@@ -1197,6 +1289,12 @@ fn read_compound(chars: &[char], at: &mut usize, lenient: bool) -> Option<Compou
                 let bracketed = chars.get(*at) == Some(&'(');
                 let nth = |a: i32, b: i32, from_end: bool, of_type: bool| Pseudo::Nth { a, b, from_end, of_type };
                 let pseudo = match (name.as_str(), bracketed) {
+                    ("before", false) if lenient => Pseudo::Before,
+                    ("after", false) if lenient => Pseudo::After,
+                    ("hover", false) => Pseudo::Hover,
+                    ("focus" | "focus-visible", false) => Pseudo::Focus,
+                    ("focus-within", false) => Pseudo::FocusWithin,
+                    ("active", false) => Pseudo::Active,
                     // A part of the element drawn by the browser.
                     _ if element || matches!(name.as_str(), "before" | "after" | "first-line" | "first-letter") => {
                         if !lenient {
@@ -1369,7 +1467,8 @@ mod tests {
         assert_eq!(select("ul + p, input:checked").len(), 2);
         assert_eq!(select("div span, ul ~ div > span"), ["<span>s</span>"]);
         assert_eq!(select("*").len(), tree.by_name(DOCUMENT, "*").len());
-        assert!(Selector::parse("li:hover").is_none());
+        assert!(Selector::parse("li::before").is_none());
+        assert_eq!(select("li:hover").len(), 0);
         assert!(Selector::parse("li[").is_none());
         assert!(Selector::parse("a >").is_none());
     }
