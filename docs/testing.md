@@ -143,6 +143,11 @@ against test vectors at every boot.
   (`@key ctrl-shift-v`), pastes that same text into its shell, and
   `sleep 30` there stops at Ctrl+C. `trace wayland` in Genesis's shell
   logs the Wayland messages (how a lost key was found).
+- Menus: `waylandtest` opens one at its window's bottom right where it
+  doesn't fit, and checks it was flipped up and left, to (340, 220) (a
+  screenshot shows it drawn). `waylandtest keys` opens one where the
+  mouse is, holding the keyboard; the keyboard must go to it, and a click
+  in the window outside it (`@move -30 -30`, `@click`) must close it.
 - Real Wayland programs (their downloads OK'd beforehand): `apk add wev`,
   then `wev` in `sh`, with `Hi` typed in its window, the mouse, the wheel
   and Alt+F4 (its log shows each key as libxkbcommon read it). `apk add

@@ -245,8 +245,10 @@ picture.
   repeats it, but a game can't tell it's held), the keymap is the US one
   (typing in Hindi or Punjabi doesn't reach it), the clipboard holds
   text only (no pictures, no files), and nothing is dragged between
-  windows. Its menus (popups) close as they open, the window itself is
-  drawn without transparency (its own alpha is ignored; its subsurfaces'
+  windows. Its menus (popups) open, but within its window: one that
+  doesn't fit there is flipped or slid inside it (or cut shorter), never
+  drawn past the window's edge. The window itself is drawn without
+  transparency (its own alpha is ignored; its subsurfaces'
   counts), and there's no scaling. Programs made only for X11 don't run
   (there's no Xwayland). Holes can't be punched in
   shared memory (`fallocate`), which `foot` notes and does without.

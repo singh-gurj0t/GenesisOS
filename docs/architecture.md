@@ -472,6 +472,16 @@ Linux program:
   (`App::other_button`), and Ctrl with a letter, which Genesis passes on
   as its control code, as that letter's key with Ctrl held. `trace
   wayland` logs every request and event.
+  Since part 80, menus (xdg_popup) are placed by their positioner's
+  rules (a rectangle on the parent, the point of it they hang from,
+  which way they grow, an offset), within the area the protocol lets
+  the server pick: its window. One that doesn't fit is flipped if it may
+  be and fits then, and slid inside either way. A popup is drawn as part
+  of its window's picture, over the window and its subsurfaces (popups
+  of popups over those), so the desktop needn't know of it. The mouse
+  over a popup is the popup's; one that grabs takes the keyboard, and a
+  click elsewhere in the window, another window taking focus, or a
+  resize, closes the window's popups (`popup_done`, topmost first).
 - **Waiting, Linux's newer ways** (since part 78; `linux/events.rs`). An
   epoll set notes which descriptors to watch and for what, without
   keeping them open; waiting on it looks at each as `poll` does

@@ -10,14 +10,18 @@
 //! `waylandtest N` then keeps its window open N seconds (or until it's
 //! closed), redrawing it at whatever size the user makes it.
 //!
-//! It also puts a half-clear square over its picture (a subsurface), and
+//! It also puts a half-clear square over its picture (a subsurface),
 //! copies text and pastes it back (the clipboard, which is Genesis's: what
-//! it copied is left there, `echo pasted from the clipboard`).
+//! it copied is left there, `echo pasted from the clipboard`), and opens a
+//! menu (an xdg_popup) at its bottom right, where it doesn't fit: the
+//! server must flip it up and left.
 //!
 //! `waylandtest keys TEXT` checks the keyboard and the mouse instead: the
 //! keymap it's given, that typing TEXT (and Enter) in its window gives
 //! TEXT, and that the mouse moving onto it, clicking and turning the wheel
-//! is heard; and that Genesis draws its title bar (xdg-decoration).
+//! is heard; that Genesis draws its title bar (xdg-decoration); and that a
+//! menu opened at the mouse takes the keyboard, and a click outside it
+//! closes it.
 
 #![no_std]
 #![no_main]
@@ -144,6 +148,13 @@ const SUBCOMPOSITOR: u32 = 100_003;
 const SQUARE_SURFACE: u32 = 100_004;
 const SQUARE: u32 = 100_005;
 const SQUARE_BUFFER: u32 = 100_006;
+const POSITIONER: u32 = 100_007;
+const MENU_XDG: u32 = 100_008;
+const MENU_SURFACE: u32 = 100_009;
+const MENU: u32 = 100_010;
+const MENU_BUFFER: u32 = 100_011;
+const MENU_WIDTH: usize = 120;
+const MENU_HEIGHT: usize = 80;
 /// What it copies (and leaves on the clipboard), and the square's side.
 const COPIED: &[u8] = b"echo pasted from the clipboard";
 const SQUARE_SIDE: usize = 96;
@@ -224,12 +235,21 @@ struct Client {
     keymap_size: u32,
     decoration_mode: u32,
     keyboard_in: bool,
+    /// The surface the keyboard's on.
+    keyboard_on: u32,
+    /// The menu: where its configure put it, that configure's serial, and
+    /// whether it's been closed (popup_done).
+    menu_at: Option<(i32, i32, i32, i32)>,
+    menu_configure: u32,
+    menu_done: bool,
     shift: bool,
     typed: [u8; 64],
     typed_len: usize,
     enter_pressed: bool,
     pointer_in: Option<(i32, i32)>,
     pointer_moves: u32,
+    /// Where the mouse is now (on the surface it's on).
+    pointer_at: (i32, i32),
     buttons: [bool; 2],
     scrolled: i32,
     synced: bool,
@@ -350,6 +370,9 @@ impl Client {
                 }
             }
             (DATA_SOURCE, 2) => self.copy_done = true,
+            (MENU, 0) => self.menu_at = Some((args[0] as i32, args[1] as i32, args[2] as i32, args[3] as i32)),
+            (MENU, 1) => self.menu_done = true,
+            (MENU_XDG, 0) => self.menu_configure = args[0],
             (DATA_DEVICE, 0) => {
                 self.offer = args[0];
                 self.offer_text = false;
@@ -381,7 +404,10 @@ impl Client {
                 }
                 self.keymap = Some(good);
             }
-            (KEYBOARD, 1) => self.keyboard_in = true,
+            (KEYBOARD, 1) => {
+                self.keyboard_in = true;
+                self.keyboard_on = args[1];
+            }
             (KEYBOARD, 2) => self.keyboard_in = false,
             (KEYBOARD, 3) if args[3] == 1 => {
                 let code = args[2] as usize;
@@ -396,9 +422,15 @@ impl Client {
                 }
             }
             (KEYBOARD, 4) => self.shift = args[1] & 1 != 0,
-            (POINTER, 0) => self.pointer_in = Some((args[2] as i32 / 256, args[3] as i32 / 256)),
+            (POINTER, 0) => {
+                self.pointer_in = Some((args[2] as i32 / 256, args[3] as i32 / 256));
+                self.pointer_at = (args[2] as i32 / 256, args[3] as i32 / 256);
+            }
             (POINTER, 1) => self.pointer_in = None,
-            (POINTER, 2) => self.pointer_moves += 1,
+            (POINTER, 2) => {
+                self.pointer_moves += 1;
+                self.pointer_at = (args[1] as i32 / 256, args[2] as i32 / 256);
+            }
             (POINTER, 3) if args[2] == 0x110 => self.buttons[(args[3] == 0) as usize] = true,
             (POINTER, 4) => self.scrolled += args[2] as i32 / 256,
             (callback, 0) if callback == self.callback => self.callback_done = true,
@@ -417,6 +449,65 @@ impl Client {
         }
         ready(self)
     }
+}
+
+/// Opens a menu on the window, `MENU_WIDTH` by `MENU_HEIGHT`: below and
+/// right of `anchor` (a rectangle on the window), flipped or slid if it
+/// doesn't fit there, and holding the keyboard and mouse if `grab`; then
+/// draws it (from `offset` in the pool, `pixels`). Where it was put.
+fn open_menu(client: &mut Client, pixels: &mut [u32], offset: usize, anchor: (i32, i32, i32, i32), grab: bool) -> Option<(i32, i32, i32, i32)> {
+    let (w, h) = (MENU_WIDTH as i32, MENU_HEIGHT as i32);
+    client.send(Message::new(WM_BASE, 1).uint(POSITIONER));
+    client.send(Message::new(POSITIONER, 1).int(w).int(h));
+    client.send(Message::new(POSITIONER, 2).int(anchor.0).int(anchor.1).int(anchor.2).int(anchor.3));
+    // Hanging from the bottom right, growing down and right; it may slide
+    // and flip (both ways) to fit.
+    client.send(Message::new(POSITIONER, 3).uint(8));
+    client.send(Message::new(POSITIONER, 4).uint(8));
+    client.send(Message::new(POSITIONER, 5).uint(1 | 2 | 4 | 8));
+    client.send(Message::new(COMPOSITOR, 0).uint(MENU_SURFACE));
+    client.send(Message::new(WM_BASE, 2).uint(MENU_XDG).uint(MENU_SURFACE));
+    client.send(Message::new(MENU_XDG, 2).uint(MENU).uint(XDG_SURFACE).uint(POSITIONER));
+    client.send(Message::new(POSITIONER, 0));
+    if grab {
+        client.send(Message::new(MENU, 1).uint(SEAT).uint(0));
+    }
+    client.send(Message::new(MENU_SURFACE, 6));
+    if !client.until(5000, |c| c.menu_configure != 0 && c.menu_at.is_some()) {
+        return None;
+    }
+    client.send(Message::new(MENU_XDG, 4).uint(client.menu_configure));
+    // A pale menu with a border, its first item lit.
+    for y in 0..MENU_HEIGHT {
+        for x in 0..MENU_WIDTH {
+            let edge = x == 0 || y == 0 || x == MENU_WIDTH - 1 || y == MENU_HEIGHT - 1;
+            pixels[y * MENU_WIDTH + x] = if edge {
+                0xFF80_70A0
+            } else if (6..30).contains(&y) && (4..MENU_WIDTH - 4).contains(&x) {
+                0xFFD8_D0EC
+            } else {
+                0xFFF4_F1F8
+            };
+        }
+    }
+    client.send(Message::new(POOL, 0).uint(MENU_BUFFER).int(offset as i32).int(w).int(h).int(w * 4).uint(1));
+    client.send(Message::new(MENU_SURFACE, 1).uint(MENU_BUFFER).int(0).int(0));
+    client.send(Message::new(MENU_SURFACE, 6));
+    client.synced = false;
+    client.send(Message::new(DISPLAY, 0).uint(SYNC));
+    client.until(5000, |c| c.synced);
+    client.menu_at
+}
+
+/// Closes the menu (it's done with, its surface and buffer too).
+fn close_menu(client: &mut Client) {
+    client.send(Message::new(MENU, 0));
+    client.send(Message::new(MENU_XDG, 0));
+    client.send(Message::new(MENU_SURFACE, 0));
+    client.send(Message::new(MENU_BUFFER, 0));
+    client.synced = false;
+    client.send(Message::new(DISPLAY, 0).uint(SYNC));
+    client.until(5000, |c| c.synced);
 }
 
 /// Draws frame `frame` into `pixels` (`width` by `height`): a quiet
@@ -483,12 +574,17 @@ extern "C" fn start(stack: *const u64) -> ! {
         keymap_size: 0,
         decoration_mode: 0,
         keyboard_in: false,
+        keyboard_on: 0,
+        menu_at: None,
+        menu_configure: 0,
+        menu_done: false,
         shift: false,
         typed: [0; 64],
         typed_len: 0,
         enter_pressed: false,
         pointer_in: None,
         pointer_moves: 0,
+        pointer_at: (0, 0),
         buttons: [false; 2],
         scrolled: 0,
         synced: false,
@@ -524,8 +620,9 @@ extern "C" fn start(stack: *const u64) -> ! {
 
     // Shared memory for two buffers, as big as the window may become.
     let buffer_bytes = MAX_WIDTH * MAX_HEIGHT * 4;
-    // (Two buffers, then the square's.)
-    let pool_bytes = buffer_bytes * 2 + SQUARE_SIDE * SQUARE_SIDE * 4;
+    // (Two buffers, then the square's, then the menu's.)
+    let menu_offset = buffer_bytes * 2 + SQUARE_SIDE * SQUARE_SIDE * 4;
+    let pool_bytes = menu_offset + MENU_WIDTH * MENU_HEIGHT * 4;
     let memory = sys(MEMFD_CREATE, &[c"waylandtest".as_ptr() as u64, 1]);
     let sized = sys(FTRUNCATE, &[memory as u64, pool_bytes as u64]);
     let mapped = sys(MMAP, &[0, pool_bytes as u64, 3, 1, memory as u64, 0]);
@@ -535,6 +632,7 @@ extern "C" fn start(stack: *const u64) -> ! {
         finish();
     }
     let pixels = |i: usize| unsafe { core::slice::from_raw_parts_mut((mapped as usize + i * buffer_bytes) as *mut u32, MAX_WIDTH * MAX_HEIGHT) };
+    let menu_pixels = || unsafe { core::slice::from_raw_parts_mut((mapped as usize + menu_offset) as *mut u32, MENU_WIDTH * MENU_HEIGHT) };
     // (The file goes beside the message, not in it.)
     client.send_with_file(Message::new(SHM, 0).uint(POOL).int(pool_bytes as i32), memory);
     let make_buffers = |client: &Client, width: usize, height: usize| {
@@ -610,6 +708,19 @@ extern "C" fn start(stack: *const u64) -> ! {
         check(clicked, format_args!("the mouse came onto it at ({}, {}) and the left button went down and up", at.0, at.1));
         let scrolled = client.until(30_000, |c| c.scrolled != 0);
         check(scrolled, format_args!("the wheel scrolled it {} pixels", client.scrolled));
+
+        // A menu at the mouse, holding the keyboard; a click outside it
+        // closes it.
+        let (x, y) = client.pointer_at;
+        let placed = open_menu(&mut client, menu_pixels(), menu_offset, (x, y, 1, 1), true);
+        let (mx, my, _, _) = placed.unwrap_or((-1, -1, 0, 0));
+        let held = client.until(3000, |c| c.keyboard_on == MENU_SURFACE);
+        check(placed.is_some() && held, format_args!("a menu (xdg_popup) at the mouse ({x}, {y}): put at ({mx}, {my}), the keyboard its while it grabs"));
+        say!("waylandtest: click in its window, outside the menu");
+        let closed = client.until(60_000, |c| c.menu_done);
+        let back = client.until(3000, |c| c.keyboard_on == SURFACE);
+        check(closed && back, format_args!("a click outside it closed it (popup_done), and the keyboard came back to the window"));
+        close_menu(&mut client);
     }
     if !keys {
         // A subsurface: a square, half clear, over the window's top left.
@@ -653,6 +764,14 @@ extern "C" fn start(stack: *const u64) -> ! {
         sys(CLOSE, &[ends[0] as u64]);
         let text = core::str::from_utf8(&pasted[..got]).unwrap_or("?");
         check(copied && &pasted[..got] == COPIED, format_args!("the clipboard: copied, taken into Genesis's, offered back and pasted: \"{text}\""));
+
+        // A menu at the bottom right, where it doesn't fit below and right
+        // of its anchor: it must be flipped up and left, into the window.
+        let anchor = (WIDTH as i32 - 20, HEIGHT as i32 - 20, 10, 10);
+        let placed = open_menu(&mut client, menu_pixels(), menu_offset, anchor, false);
+        let want = (WIDTH as i32 - 20 - MENU_WIDTH as i32, HEIGHT as i32 - 20 - MENU_HEIGHT as i32, MENU_WIDTH as i32, MENU_HEIGHT as i32);
+        let (mx, my, mw, mh) = placed.unwrap_or((-1, -1, 0, 0));
+        check(placed == Some(want), format_args!("a menu (xdg_popup), where it doesn't fit: flipped up and left to ({mx}, {my}), {mw}x{mh}"));
     }
     check(!client.error, format_args!("no protocol errors"));
     let failed = unsafe { FAILED };
@@ -684,6 +803,9 @@ extern "C" fn start(stack: *const u64) -> ! {
     }
     if client.closed {
         say!("waylandtest: its window was closed");
+    }
+    if !keys {
+        close_menu(&mut client);
     }
     client.send(Message::new(TOPLEVEL, 0));
     client.send(Message::new(XDG_SURFACE, 0));

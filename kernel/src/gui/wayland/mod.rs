@@ -30,8 +30,11 @@
 //! its window, blended by their alpha), and wl_data_device_manager's
 //! clipboard: Genesis's own, text, which a program copying fills (read
 //! from it through a pipe) and every program is offered (written into the
-//! pipe each gives to paste). Not yet: popups (one is dismissed at once),
-//! dragging, scaling.
+//! pipe each gives to paste), and xdg_popup: menus, placed by their
+//! positioner within their window (the area the protocol lets the server
+//! pick), drawn on it, given the mouse over them and the keyboard while
+//! they grab it, and dismissed by a click elsewhere. Not yet: dragging,
+//! scaling.
 
 mod keymap;
 mod window;
@@ -265,8 +268,8 @@ enum Object {
     WmBase,
     XdgSurface(XdgSurface),
     Toplevel { surface: u32, xdg_surface: u32, title: String, name: String },
-    Positioner,
-    Popup,
+    Positioner(Placement),
+    Popup(Popup),
     Output,
     /// A seat, and its keyboards and pointers: at the version the seat
     /// was bound at.
@@ -286,9 +289,128 @@ enum Object {
     Subsurface { surface: u32 },
 }
 
+/// A positioner's rules for placing a popup: its size; the rectangle on
+/// its parent it's placed by (in the parent's window geometry), which
+/// point of that it hangs from and which way it grows from there (xdg's
+/// numbers: 0 the middle, 1 top, 2 bottom, 3 left, 4 right, 5 top left, 6
+/// bottom left, 7 top right, 8 bottom right), how far off, and how it may
+/// be moved to fit (bits: slide, flip, resize; x then y).
+#[derive(Clone, Copy, Default)]
+struct Placement {
+    size: (i32, i32),
+    anchor_rect: (i32, i32, i32, i32),
+    anchor: u32,
+    gravity: u32,
+    adjust: u32,
+    offset: (i32, i32),
+}
+
+/// A popup (a menu): its xdg_surface and surface, the xdg_surface it's on,
+/// the rules it was placed by, where it is in the window's picture (its
+/// window geometry's top left, and its size), and whether it holds the
+/// keyboard and mouse (`grab`).
+struct Popup {
+    xdg_surface: u32,
+    surface: u32,
+    parent: u32,
+    placement: Placement,
+    rect: (i32, i32, i32, i32),
+    grabbed: bool,
+}
+
+const FLIP_X: u32 = 4;
+const FLIP_Y: u32 = 8;
+
+/// The point of `rect` named `anchor`.
+fn anchor_point((x, y, w, h): (i32, i32, i32, i32), anchor: u32) -> (i32, i32) {
+    let px = match anchor {
+        3 | 5 | 6 => x,
+        4 | 7 | 8 => x + w,
+        _ => x + w / 2,
+    };
+    let py = match anchor {
+        1 | 5 | 7 => y,
+        2 | 6 | 8 => y + h,
+        _ => y + h / 2,
+    };
+    (px, py)
+}
+
+/// Where something `size` big goes from `point`, growing `gravity`-wards.
+fn grow((px, py): (i32, i32), gravity: u32, (w, h): (i32, i32)) -> (i32, i32) {
+    let x = match gravity {
+        3 | 5 | 6 => px - w,
+        4 | 7 | 8 => px,
+        _ => px - w / 2,
+    };
+    let y = match gravity {
+        1 | 5 | 7 => py - h,
+        2 | 6 | 8 => py,
+        _ => py - h / 2,
+    };
+    (x, y)
+}
+
+/// The same point or direction, left and right (or top and bottom)
+/// swapped.
+fn flip_x(edge: u32) -> u32 {
+    match edge {
+        3 => 4,
+        4 => 3,
+        5 => 7,
+        7 => 5,
+        6 => 8,
+        8 => 6,
+        other => other,
+    }
+}
+
+fn flip_y(edge: u32) -> u32 {
+    match edge {
+        1 => 2,
+        2 => 1,
+        5 => 6,
+        6 => 5,
+        7 => 8,
+        8 => 7,
+        other => other,
+    }
+}
+
+/// Where a popup goes (its top left and size, in the window's picture),
+/// placed by `placement` on a parent whose window geometry's top left is
+/// at `origin`, kept within `area`: flipped if that's allowed and fits
+/// then, and slid (and if need be shrunk) to stay inside.
+fn place(placement: &Placement, origin: (i32, i32), area: (i32, i32)) -> (i32, i32, i32, i32) {
+    let (w, h) = (placement.size.0.clamp(1, area.0.max(1)), placement.size.1.clamp(1, area.1.max(1)));
+    let at = |anchor: u32, gravity: u32| {
+        let (x, y) = grow(anchor_point(placement.anchor_rect, anchor), gravity, (w, h));
+        (origin.0 + x + placement.offset.0, origin.1 + y + placement.offset.1)
+    };
+    let (mut x, mut y) = at(placement.anchor, placement.gravity);
+    let out_x = |x: i32| x < 0 || x + w > area.0;
+    let out_y = |y: i32| y < 0 || y + h > area.1;
+    if out_x(x) && placement.adjust & FLIP_X != 0 {
+        let (flipped, _) = at(flip_x(placement.anchor), flip_x(placement.gravity));
+        if !out_x(flipped) {
+            x = flipped;
+        }
+    }
+    if out_y(y) && placement.adjust & FLIP_Y != 0 {
+        let (_, flipped) = at(flip_y(placement.anchor), flip_y(placement.gravity));
+        if !out_y(flipped) {
+            y = flipped;
+        }
+    }
+    // Then slid inside, whatever it allows: a menu cut off can't be used.
+    (x.clamp(0, (area.0 - w).max(0)), y.clamp(0, (area.1 - h).max(0)), w, h)
+}
+
 struct XdgSurface {
     surface: u32,
     toplevel: Option<u32>,
+    /// Its popup role, if it's one.
+    popup: Option<u32>,
     /// The first configure has been sent, and acknowledged.
     configured: bool,
     acked: bool,
@@ -335,6 +457,8 @@ struct Client {
     /// The clipboard, being written to it to paste: each pipe it gave,
     /// the text, how far it's got.
     pastes: Vec<(Shared, Arc<Vec<u8>>, usize)>,
+    /// Its popups, in the order they opened (the last on top).
+    popups: Vec<u32>,
 }
 
 impl Drop for Client {
@@ -393,6 +517,7 @@ impl Client {
             offered: None,
             fetching: None,
             pastes: Vec::new(),
+            popups: Vec::new(),
         }
     }
 
@@ -578,15 +703,31 @@ impl Client {
                     *size = new as u64;
                 }
             }
-            // wl_buffer, wl_region, xdg_positioner, xdg_popup: destroy
-            // (and the rest, let be).
-            (Object::Buffer(_) | Object::Region | Object::Positioner | Object::Popup, 0) => self.delete(id),
-            (Object::Region | Object::Positioner | Object::Popup, _) => {}
+            // wl_buffer, wl_region: destroy (and the rest, let be).
+            (Object::Buffer(_) | Object::Region, 0) => self.delete(id),
+            (Object::Region, _) => {}
+            // xdg_positioner: destroy, and its rules.
+            (Object::Positioner(_), 0) => self.delete(id),
+            (Object::Positioner(_), _) => {
+                let Some(Object::Positioner(placement)) = self.objects.get_mut(&id) else { return Ok(()) };
+                match opcode {
+                    1 => placement.size = (args.int()?, args.int()?),
+                    2 => placement.anchor_rect = (args.int()?, args.int()?, args.int()?, args.int()?),
+                    3 => placement.anchor = args.uint()?,
+                    4 => placement.gravity = args.uint()?,
+                    5 => placement.adjust = args.uint()?,
+                    6 => placement.offset = (args.int()?, args.int()?),
+                    // set_reactive, set_parent_size, set_parent_configure
+                    7..=9 => {}
+                    _ => return Err(bad_opcode),
+                }
+            }
+            (Object::Popup(_), _) => self.popup(id, opcode, &mut args)?,
             // wl_surface.
             (Object::Surface(_), _) => self.surface(id, opcode, &mut args)?,
             // xdg_wm_base: destroy, create_positioner, get_xdg_surface, pong.
             (Object::WmBase, 0) => self.delete(id),
-            (Object::WmBase, 1) => self.add(args.object()?, Object::Positioner)?,
+            (Object::WmBase, 1) => self.add(args.object()?, Object::Positioner(Placement::default()))?,
             (Object::WmBase, 2) => {
                 let new = args.object()?;
                 let surface = args.object()?;
@@ -597,7 +738,7 @@ impl Client {
                     return Err(Fail(id, 0, "that surface has a role already"));
                 }
                 found.xdg = Some(new);
-                let xdg = XdgSurface { surface, toplevel: None, configured: false, acked: false, geometry: None, pending_geometry: None };
+                let xdg = XdgSurface { surface, toplevel: None, popup: None, configured: false, acked: false, geometry: None, pending_geometry: None };
                 self.add(new, Object::XdgSurface(xdg))?;
             }
             (Object::WmBase, 3) => {}
@@ -832,7 +973,7 @@ impl Client {
             if let Some(pending) = state.pending_geometry.take() {
                 state.geometry = Some(pending);
             }
-            if state.toplevel.is_some() {
+            if state.toplevel.is_some() || state.popup.is_some() {
                 first_configure = !state.configured;
                 state.configured = true;
             }
@@ -882,13 +1023,186 @@ impl Client {
 
     /// The surface at the bottom of `id`'s subsurfaces: the window's.
     fn root_of(&self, mut id: u32) -> u32 {
-        for _ in 0..MAX_DEPTH {
+        for _ in 0..MAX_DEPTH * 2 {
             match self.objects.get(&id) {
                 Some(Object::Surface(Surface { parent: Some(parent), .. })) => id = *parent,
+                // A popup's: its parent's.
+                Some(Object::Surface(Surface { xdg: Some(xdg), .. })) => match self.popup_of_xdg(*xdg) {
+                    Some(popup) => match self.objects.get(&popup.parent) {
+                        Some(Object::XdgSurface(parent)) => id = parent.surface,
+                        _ => break,
+                    },
+                    None => break,
+                },
                 _ => break,
             }
         }
         id
+    }
+
+    /// The popup xdg_surface `xdg` is, if it's one.
+    fn popup_of_xdg(&self, xdg: u32) -> Option<&Popup> {
+        let Some(Object::XdgSurface(state)) = self.objects.get(&xdg) else { return None };
+        match self.objects.get(&state.popup?) {
+            Some(Object::Popup(popup)) => Some(popup),
+            _ => None,
+        }
+    }
+
+    /// Where xdg_surface `xdg`'s window geometry's top left is in its
+    /// window's picture: a toplevel's is the picture's; a popup's, where
+    /// it's placed.
+    fn origin_of(&self, xdg: u32) -> (i32, i32) {
+        self.popup_of_xdg(xdg).map_or((0, 0), |popup| (popup.rect.0, popup.rect.1))
+    }
+
+    /// The size of the picture of the window surface `root` is: its
+    /// window geometry's (or its picture's).
+    fn window_size(&self, root: u32) -> Option<(i32, i32)> {
+        let Some(Object::Surface(surface)) = self.objects.get(&root) else { return None };
+        let (bw, bh) = (surface.size.0 as i32, surface.size.1 as i32);
+        if bw == 0 || bh == 0 {
+            return None;
+        }
+        let geometry = match surface.xdg.and_then(|xdg| self.objects.get(&xdg)) {
+            Some(Object::XdgSurface(state)) => state.geometry,
+            _ => None,
+        };
+        Some(match geometry {
+            Some((x, y, w, h)) if w > 0 && h > 0 && x >= 0 && y >= 0 && x < bw && y < bh => (w.min(bw - x), h.min(bh - y)),
+            _ => (bw, bh),
+        })
+    }
+
+    /// Places popup `id` by its rules, within its window.
+    fn place_popup(&mut self, id: u32) {
+        let Some(Object::Popup(popup)) = self.objects.get(&id) else { return };
+        let (parent, placement) = (popup.parent, popup.placement);
+        let origin = self.origin_of(parent);
+        let parent_surface = match self.objects.get(&parent) {
+            Some(Object::XdgSurface(state)) => state.surface,
+            _ => return,
+        };
+        let area = self.window_size(self.root_of(parent_surface)).unwrap_or((i32::MAX / 2, i32::MAX / 2));
+        let rect = place(&placement, origin, area);
+        if let Some(Object::Popup(popup)) = self.objects.get_mut(&id) {
+            popup.rect = rect;
+        }
+    }
+
+    /// The popups shown on the window of surface `root`, bottom to top.
+    fn popups_of(&self, root: u32) -> Vec<u32> {
+        self.popups
+            .iter()
+            .copied()
+            .filter(|popup| match self.objects.get(popup) {
+                Some(Object::Popup(found)) => self.root_of(found.surface) == root,
+                _ => false,
+            })
+            .collect()
+    }
+
+    /// The surface under (x, y) in the window of surface `root` (a popup's
+    /// over the window's), and the point on it (fixed-point).
+    fn surface_at(&self, root: u32, x: i32, y: i32) -> (u32, i32, i32) {
+        for popup in self.popups_of(root).into_iter().rev() {
+            let Some(Object::Popup(found)) = self.objects.get(&popup) else { continue };
+            let (px, py, pw, ph) = found.rect;
+            if x >= px && y >= py && x < px + pw && y < py + ph {
+                let (gx, gy) = match self.objects.get(&found.xdg_surface) {
+                    Some(Object::XdgSurface(XdgSurface { geometry: Some((gx, gy, _, _)), .. })) => (*gx, *gy),
+                    _ => (0, 0),
+                };
+                return (found.surface, (x - px + gx) * 256, (y - py + gy) * 256);
+            }
+        }
+        let (sx, sy) = self.on_surface(root, x, y);
+        (root, sx, sy)
+    }
+
+    /// The topmost popup of surface `root`'s window that holds the
+    /// keyboard: its surface.
+    fn grabbing(&self, root: u32) -> Option<u32> {
+        self.popups_of(root).into_iter().rev().find_map(|popup| match self.objects.get(&popup) {
+            Some(Object::Popup(found)) if found.grabbed => Some(found.surface),
+            _ => None,
+        })
+    }
+
+    /// Closes the popups of surface `root`'s window (a click elsewhere):
+    /// each is told (the topmost first), and the window shown without.
+    fn dismiss(&mut self, root: u32) {
+        for popup in self.popups_of(root).into_iter().rev() {
+            self.send(Event::new(popup, 1));
+            self.forget_popup(popup);
+        }
+        if self.focused == Some(root) {
+            self.keyboard_enter(root);
+        }
+        self.present(root);
+    }
+
+    /// Popup `id` is gone (or dismissed): it's drawn and given input no
+    /// more.
+    fn forget_popup(&mut self, id: u32) {
+        self.popups.retain(|&popup| popup != id);
+        let surface = match self.objects.get(&id) {
+            Some(Object::Popup(found)) => found.surface,
+            _ => return,
+        };
+        // (Without a word: its surface may be going too.)
+        for on in [&mut self.keyboard_on, &mut self.pointer_on] {
+            if *on == Some(surface) {
+                *on = None;
+            }
+        }
+    }
+
+    /// xdg_popup's requests.
+    fn popup(&mut self, id: u32, opcode: u16, args: &mut Args) -> Result<(), Fail> {
+        let Some(Object::Popup(found)) = self.objects.get(&id) else { return Ok(()) };
+        let (surface, xdg) = (found.surface, found.xdg_surface);
+        let root = self.root_of(surface);
+        match opcode {
+            // destroy: the window shown without it, the keyboard back.
+            0 => {
+                self.forget_popup(id);
+                if let Some(Object::XdgSurface(state)) = self.objects.get_mut(&xdg) {
+                    state.popup = None;
+                }
+                self.delete(id);
+                if self.focused == Some(root) {
+                    let to = self.grabbing(root).unwrap_or(root);
+                    self.keyboard_enter(to);
+                }
+                self.present(root);
+            }
+            // grab: it takes the keyboard (and a click elsewhere closes it).
+            1 => {
+                if let Some(Object::Popup(found)) = self.objects.get_mut(&id) {
+                    found.grabbed = true;
+                }
+                if self.focused == Some(root) {
+                    self.keyboard_enter(surface);
+                }
+            }
+            // reposition: placed again by another positioner's rules.
+            2 => {
+                let (positioner, token) = (args.object()?, args.uint()?);
+                let Some(Object::Positioner(placement)) = self.objects.get(&positioner) else {
+                    return Err(Fail(id, 0, "that isn't a positioner"));
+                };
+                let placement = *placement;
+                if let Some(Object::Popup(found)) = self.objects.get_mut(&id) {
+                    found.placement = placement;
+                }
+                self.place_popup(id);
+                self.send(Event::new(id, 2).uint(token));
+                self.configure(xdg, 0, 0);
+            }
+            _ => return Err(Fail(id, INVALID_METHOD, "no such request")),
+        }
+        Ok(())
     }
 
     /// Takes surface `id` off the surface it's a subsurface of.
@@ -935,8 +1249,30 @@ impl Client {
             Some(window) => (window.clone(), false),
             None => (Window::new(self.pid), true),
         };
+        let popups: Vec<(u32, (i32, i32))> = self
+            .popups_of(root)
+            .into_iter()
+            .filter_map(|popup| match self.objects.get(&popup) {
+                Some(Object::Popup(found)) => {
+                    let (px, py) = (found.rect.0, found.rect.1);
+                    let (gx, gy) = match self.objects.get(&found.xdg_surface) {
+                        Some(Object::XdgSurface(XdgSurface { geometry: Some((gx, gy, _, _)), acked: true, .. })) => (*gx, *gy),
+                        Some(Object::XdgSurface(XdgSurface { acked: true, .. })) => (0, 0),
+                        _ => return None,
+                    };
+                    Some((found.surface, (px - gx, py - gy)))
+                }
+                _ => None,
+            })
+            .collect();
         let this = &*self;
-        window.present(width, height, |picture| this.draw(root, (-gx, -gy), picture, (width, height), 0));
+        window.present(width, height, |picture| {
+            this.draw(root, (-gx, -gy), picture, (width, height), 0);
+            // Its popups over it, each as their alpha says.
+            for &(surface, at) in &popups {
+                this.draw(surface, at, picture, (width, height), 1);
+            }
+        });
         if new {
             self.surface_mut(root).window = Some(window.clone());
             let (title, name) = match self.objects.get(&toplevel) {
@@ -992,8 +1328,17 @@ impl Client {
     /// the program picks) and state, then the serial to acknowledge.
     fn configure(&mut self, xdg: u32, width: i32, height: i32) {
         let Some(Object::XdgSurface(state)) = self.objects.get(&xdg) else { return };
-        if let Some(toplevel) = state.toplevel {
+        let (toplevel, popup) = (state.toplevel, state.popup);
+        if let Some(toplevel) = toplevel {
             self.send(Event::new(toplevel, 0).int(width).int(height).array(&ACTIVATED.to_le_bytes()));
+        }
+        // A popup: where it is on its parent, and its size.
+        if let Some(popup) = popup
+            && let Some(Object::Popup(found)) = self.objects.get(&popup)
+        {
+            let (x, y, w, h) = found.rect;
+            let (px, py) = self.origin_of(found.parent);
+            self.send(Event::new(popup, 0).int(x - px).int(y - py).int(w).int(h));
         }
         let serial = self.next_serial();
         self.send(Event::new(xdg, 0).uint(serial));
@@ -1021,11 +1366,28 @@ impl Client {
                 state.toplevel = Some(new);
                 self.add(new, Object::Toplevel { surface, xdg_surface: id, title: String::new(), name: String::new() })?;
             }
-            // get_popup: not yet; it's dismissed at once.
+            // get_popup: placed now, shown once it's committed a picture.
             2 => {
-                let new = args.object()?;
-                self.add(new, Object::Popup)?;
-                self.send(Event::new(new, 1));
+                let (new, parent, positioner) = (args.object()?, args.object()?, args.object()?);
+                let surface = state.surface;
+                if state.toplevel.is_some() || state.popup.is_some() {
+                    return Err(Fail(id, 0, "it has a role already"));
+                }
+                let Some(Object::Positioner(placement)) = self.objects.get(&positioner) else {
+                    return Err(Fail(id, 0, "that isn't a positioner"));
+                };
+                let placement = *placement;
+                if !matches!(self.objects.get(&parent), Some(Object::XdgSurface(_))) {
+                    // (No parent: nowhere for it to be.)
+                    return Err(Fail(id, 0, "a popup needs a parent"));
+                }
+                if let Some(Object::XdgSurface(state)) = self.objects.get_mut(&id) {
+                    state.popup = Some(new);
+                }
+                let popup = Popup { xdg_surface: id, surface, parent, placement, rect: (0, 0, 0, 0), grabbed: false };
+                self.add(new, Object::Popup(popup))?;
+                self.popups.push(new);
+                self.place_popup(new);
             }
             // set_window_geometry
             3 => state.pending_geometry = Some((args.int()?, args.int()?, args.int()?, args.int()?)),
@@ -1263,10 +1625,9 @@ impl Client {
         }
     }
 
-    /// The mouse at (x, y) in `surface`'s window: its pointers enter it,
-    /// or move there.
-    fn pointer_motion(&mut self, surface: u32, x: i32, y: i32) {
-        let (sx, sy) = self.on_surface(surface, x, y);
+    /// The mouse over `surface` at (sx, sy) (fixed-point, on it): its
+    /// pointers enter it, or move there.
+    fn pointer_motion(&mut self, surface: u32, sx: i32, sy: i32) {
         let entering = self.pointer_on != Some(surface);
         if entering {
             self.pointer_leave();
@@ -1315,6 +1676,10 @@ impl Client {
                 });
                 match happened {
                     Happened::Resized(width, height) => {
+                        // (Its menus are closed: they'd be in the wrong place.)
+                        if !self.popups_of(surface).is_empty() {
+                            self.dismiss(surface);
+                        }
                         if let Some(xdg) = xdg {
                             self.configure(xdg, width as i32, height as i32);
                         }
@@ -1331,20 +1696,38 @@ impl Client {
                     }
                     Happened::Focus(true) => {
                         self.focused = Some(surface);
-                        self.keyboard_enter(surface);
+                        let to = self.grabbing(surface).unwrap_or(surface);
+                        self.keyboard_enter(to);
                     }
                     Happened::Focus(false) => {
                         if self.focused == Some(surface) {
                             self.focused = None;
                         }
-                        if self.keyboard_on == Some(surface) {
+                        if self.keyboard_on.is_some_and(|on| self.root_of(on) == surface) {
                             self.keyboard_leave();
                         }
+                        // Another window clicked: its menus close.
+                        if self.grabbing(surface).is_some() {
+                            self.dismiss(surface);
+                        }
                     }
-                    Happened::Key(code, modifiers) => self.key(surface, code, modifiers),
-                    Happened::Motion(x, y) => self.pointer_motion(surface, x, y),
+                    // (To a popup that holds the keyboard, if there is one.)
+                    Happened::Key(code, modifiers) => {
+                        let to = self.grabbing(surface).unwrap_or(surface);
+                        self.key(to, code, modifiers);
+                    }
+                    Happened::Motion(x, y) => {
+                        let (to, sx, sy) = self.surface_at(surface, x, y);
+                        self.pointer_motion(to, sx, sy);
+                    }
                     Happened::Button(x, y, button, pressed) => {
-                        self.pointer_motion(surface, x, y);
+                        let (to, sx, sy) = self.surface_at(surface, x, y);
+                        // A click off the menus closes them (and is theirs).
+                        if pressed && to == surface && self.grabbing(surface).is_some() {
+                            self.dismiss(surface);
+                            continue;
+                        }
+                        self.pointer_motion(to, sx, sy);
                         let time = now_ms();
                         for (pointer, version) in self.pointers() {
                             let serial = self.next_serial();
@@ -1353,7 +1736,7 @@ impl Client {
                         }
                     }
                     Happened::Scroll(rows) => {
-                        if self.pointer_on == Some(surface) {
+                        if self.pointer_on.is_some_and(|on| self.root_of(on) == surface) {
                             let time = now_ms();
                             // (The desktop scrolls by rows, a few a notch.)
                             let notches = (rows / crate::mouse::NOTCH_ROWS).clamp(-8, 8);
@@ -1370,7 +1753,7 @@ impl Client {
                         }
                     }
                     Happened::Left => {
-                        if self.pointer_on == Some(surface) {
+                        if self.pointer_on.is_some_and(|on| self.root_of(on) == surface) {
                             self.pointer_leave();
                         }
                     }
