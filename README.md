@@ -29,7 +29,7 @@ underneath. We wrote all of it ourselves:
   Dynamic Island, a shelf, a launcher with search, Control Center, Task
   View, windows that snap, dark and light, and everything moving on
   springs. ([Using Genesis](docs/using-genesis.md))
-- **Apps**: Browser, Notes, Photos, Music, Calculator, Video, Paint and Bounce,
+- **Apps**: Browser, Notes, Photos, Music, PDF, Calculator, Video, Paint and Bounce,
   with Files, Task Manager, Settings and a terminal. ([The
   apps](docs/using-genesis.md#apps))
 - **A web browser** with tabs, bookmarks, cookies and a cache, that loads

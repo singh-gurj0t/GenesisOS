@@ -33,6 +33,8 @@ pub enum Icon {
     Video,
     /// The music player (and songs).
     Music,
+    /// The PDF viewer (and PDFs).
+    Pdf,
     Calculator,
     Browser,
     /// Any other app: its initial on a tile.
@@ -50,6 +52,7 @@ impl Icon {
             "photos" => Icon::Photos,
             "video" => Icon::Video,
             "music" => Icon::Music,
+            "pdf" => Icon::Pdf,
             "calculator" => Icon::Calculator,
             "browser" => Icon::Browser,
             _ => Icon::Letter(name.chars().next().unwrap_or('?').to_ascii_uppercase()),
@@ -223,7 +226,7 @@ pub fn forget() {
 
 /// The apps' icons, and the sizes the desktop shows them at (title bars,
 /// the island's notices, the launcher, the shelf).
-const APPS: [Icon; 13] = [
+const APPS: [Icon; 14] = [
     Icon::Files,
     Icon::Terminal,
     Icon::Browser,
@@ -231,6 +234,7 @@ const APPS: [Icon; 13] = [
     Icon::Photos,
     Icon::Video,
     Icon::Music,
+    Icon::Pdf,
     Icon::Calculator,
     Icon::Monitor,
     Icon::Paint,
@@ -412,6 +416,18 @@ fn paint(surface: &mut Surface, icon: Icon, x: i32, y: i32, size: i32) {
             let corners = [g.point(39, 30), g.point(39, 70), g.point(74, 50)];
             let bounds = (g.x - 1, g.y - 1, g.x + g.size + 1, g.y + g.size + 1);
             surface.draw_shape(bounds, GLYPH, 255, move |px, py| triangle(px, py, corners));
+        }
+        Icon::Pdf => {
+            // A page with its corner folded, on red, and lines of text.
+            g.gradient_tile(surface, Color(244, 84, 72), Color(196, 32, 36));
+            let (x, y, w, h) = g.rect(30, 20, 42, 60);
+            surface.fill_rect(x, y, w, h, WHITE);
+            let (fx, fy, fw, fh) = g.rect(58, 20, 14, 14);
+            surface.fill_rect(fx, fy, fw, fh, Color(220, 60, 56));
+            for line in 0..4 {
+                let (lx, ly, lw, lh) = g.rect(37, 42 + line * 9, if line == 3 { 18 } else { 28 }, 3);
+                surface.fill_rect(lx, ly, lw, lh, Color(232, 120, 112));
+            }
         }
         Icon::Music => {
             // Two notes joined by a beam: white on pink.

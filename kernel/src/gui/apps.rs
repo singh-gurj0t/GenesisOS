@@ -470,6 +470,13 @@ pub fn open_path(path: &str) -> Result<(String, Option<NewWindow>), String> {
         scheduler::detach(id);
         return Ok((format!("Playing {name} in Music"), None));
     }
+    if is_pdf(name)
+        && let Some(module) = process::find("pdf")
+    {
+        let id = process::spawn("pdf", process::module_file(module), path, folder).map_err(|problem| format!("Couldn't start PDF: {problem}"))?;
+        scheduler::detach(id);
+        return Ok((format!("Opening {name}"), None));
+    }
     let contents = fs::read(path).map_err(|problem| format!("Can't open {name}: {problem}"))?;
     if let Some(program) = name.strip_suffix(".elf") {
         let id = process::spawn(program, &contents, "", folder).map_err(|problem| format!("Couldn't start {program}: {problem}"))?;
@@ -1003,6 +1010,18 @@ impl Files {
             });
             return Action::Repaint;
         }
+        if is_pdf(&entry.name)
+            && let Some(module) = process::find("pdf")
+        {
+            self.status = Some(match process::spawn("pdf", process::module_file(module), &path, &self.path) {
+                Ok(id) => {
+                    scheduler::detach(id);
+                    format!("Opened {}.", entry.name)
+                }
+                Err(problem) => format!("Couldn't start PDF: {problem}"),
+            });
+            return Action::Repaint;
+        }
         if is_song(&entry.name)
             && let Some(module) = process::find("music")
         {
@@ -1142,6 +1161,8 @@ fn file_icon(entry: &Entry) -> Icon {
         Icon::Picture
     } else if is_song(&lower) {
         Icon::Music
+    } else if is_pdf(&lower) {
+        Icon::Pdf
     } else {
         Icon::Document
     }
@@ -1497,6 +1518,11 @@ impl App for About {
 }
 
 /// Whether a file is a picture Photos opens, by its name.
+/// Whether `name` is a PDF.
+pub fn is_pdf(name: &str) -> bool {
+    name.to_ascii_lowercase().ends_with(".pdf")
+}
+
 /// Whether `name` is a song Music opens.
 pub fn is_song(name: &str) -> bool {
     let name = name.to_ascii_lowercase();

@@ -163,6 +163,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "genesis-pdf"
+version = "0.3.0"
+dependencies = [
+ "genesis-image",
+ "genesis-text",
+]
+
+[[package]]
 name = "genesis-svg"
 version = "0.3.0"
 dependencies = [
@@ -273,6 +281,15 @@ name = "paint"
 version = "0.3.0"
 dependencies = [
  "genesis",
+]
+
+[[package]]
+name = "pdf"
+version = "0.3.0"
+dependencies = [
+ "genesis",
+ "genesis-pdf",
+ "genesis-text",
 ]
 
 [[package]]

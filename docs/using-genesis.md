@@ -417,6 +417,18 @@ there; Back goes to the start of the song (or, near its start, the one
 before). The sound is fed from a thread of its own, so drawing the window
 never leaves a gap.
 
+### PDF
+
+Shows a PDF's pages, one under another, at the window's width:
+`pdf file.pdf`, or double-click a `.pdf` in Files (or drop one on the
+window or its dock icon). The mouse wheel, the arrow keys, **Page Up** and
+**Page Down** (or Space), **Home** and **End** scroll; **+** and **-** (or
+the toolbar) zoom from 50% to 200%, and **0** or Fit goes back to the
+width. Pages are drawn by Genesis's own PDF reader (`pdf/`): paths,
+colours (CMYK as Windows shows it), images (JPEG, CMYK too, and the PDF's
+own), gradients, and text in the fonts the PDF embeds (TrueType and
+OpenType), or in Noto where it doesn't.
+
 ### Paint
 
 Pick a colour and a brush from the toolbar and drag to paint. **C** clears,
