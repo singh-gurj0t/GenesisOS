@@ -57,6 +57,7 @@ use crate::sync::Mutex;
 use self::window::{Happened, WaylandWindow, Window, state};
 use self::wire::{Args, Bad, Event};
 use super::apps::{NewWindow, Request};
+use super::desktop;
 use super::icons::Icon;
 use crate::files::{OpenFile, Shared};
 use crate::linux::unix::{self, UnixSocket};
@@ -1535,6 +1536,7 @@ impl Client {
                 (true, true) => String::from("Linux program"),
             };
             NEW_WINDOWS.lock().push((window, title, width, height, name));
+            desktop::stir();
         }
         true
     }

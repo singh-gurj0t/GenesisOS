@@ -23,6 +23,8 @@ pub const KEYBOARD_VECTOR: u8 = 33;
 pub const MOUSE_VECTOR: u8 = 34;
 /// Intel's graphics, while they show the desktop (see `gpu::interrupted`).
 pub const GPU_VECTOR: u8 = 35;
+/// A USB controller's (see `usb::interrupted`).
+pub const USB_VECTOR: u8 = 36;
 pub const SPURIOUS_VECTOR: u8 = 0xFF;
 /// Another core unmapped memory: forget the old translations.
 pub const FLUSH_VECTOR: u8 = 0xFD;
@@ -42,6 +44,7 @@ const TIMER: u64 = TIMER_VECTOR as u64;
 const KEYBOARD: u64 = KEYBOARD_VECTOR as u64;
 const MOUSE: u64 = MOUSE_VECTOR as u64;
 const GPU: u64 = GPU_VECTOR as u64;
+const USB: u64 = USB_VECTOR as u64;
 const FLUSH: u64 = FLUSH_VECTOR as u64;
 const WAKE: u64 = WAKE_VECTOR as u64;
 const NUDGE: u64 = NUDGE_VECTOR as u64;
@@ -254,9 +257,9 @@ extern "sysv64" fn dispatch(frame: &mut InterruptFrame) {
             }
             let now = ticks();
             apic::end_of_interrupt();
-            if smp::current().index == 0 {
-                crate::linux::ring_alarms(now);
-            }
+            // (Any core's does: they may all but one be asleep, and it needn't
+            // be the first.)
+            crate::linux::ring_alarms(now);
             scheduler::tick(now, frame.cs & 3 == 3);
             scheduler::on_interrupt_exit();
             stop_if_ended(frame);
@@ -285,6 +288,12 @@ extern "sysv64" fn dispatch(frame: &mut InterruptFrame) {
         }
         GPU => {
             crate::gpu::interrupted();
+            apic::end_of_interrupt();
+            scheduler::on_interrupt_exit();
+            stop_if_ended(frame);
+        }
+        USB => {
+            crate::usb::interrupted();
             apic::end_of_interrupt();
             scheduler::on_interrupt_exit();
             stop_if_ended(frame);

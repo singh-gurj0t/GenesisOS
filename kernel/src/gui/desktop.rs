@@ -41,6 +41,7 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
 use super::anim::{self, Spring, lerp};
 use super::apps::{self, Action, App, Button, Kind, NewWindow, Placed, Request, edge};
@@ -53,6 +54,7 @@ use super::surface::{BLACK, BODY_STRONG, SUBTITLE, Surface, UI, WHITE, corners, 
 use super::settings::{self, Settings};
 use super::theme::{self, Accent, Appearance, palette};
 use super::wallpaper::{self, Look, Scene, Scenery};
+use crate::bell::Bell;
 use crate::gpu::screen::Frames;
 use crate::{accounts, console, fs, gpu, interrupts, keyboard, mouse, net, power, process, rtc, scheduler};
 
@@ -96,6 +98,30 @@ const DOUBLE_CLICK: u64 = 400 * interrupts::TIMER_HZ / 1000;
 /// only redraws when something changed, so this costs nothing when nothing
 /// does.
 const FRAME_MS: u64 = 5;
+/// How many frames after the last move or animation the desktop goes on
+/// looking every frame. Then it waits by its bell.
+const STILL_FRAMES: u32 = 8;
+/// How often it looks then all the same (the clock, the battery, pointers
+/// resting on buttons, windows whose programs stopped answering).
+const STILL_MS: u64 = 100;
+
+/// Rung when there may be something new to show.
+static BELL: Bell = Bell::new();
+/// It was rung for more than a new picture: something may start to move.
+static STIRRED: AtomicBool = AtomicBool::new(false);
+
+/// Tells the desktop that a program has a new picture, or the terminal new
+/// words: it shows them at once, and waits again.
+pub fn look() {
+    BELL.ring();
+}
+
+/// Tells the desktop that something else happened: a key, the mouse, a new
+/// window, a changed setting, news. What it does may take many frames.
+pub fn stir() {
+    STIRRED.store(true, SeqCst);
+    BELL.ring();
+}
 
 /// How far the pointer can reach from its hot spot, in pixels (the arrow
 /// goes right and down; the resize arrows go both ways).
@@ -2955,6 +2981,8 @@ pub fn run(desktop: usize) {
     let mut desktop = unsafe { Box::from_raw(desktop as *mut Desktop) };
     crate::audio::startup();
     let mut asleep = false;
+    // Frames since anything moved, and whether the bell ended the last wait.
+    let (mut still, mut rang) = (0, false);
     loop {
         // Going to sleep: the screen locks (it's what waking shows); asleep,
         // nothing's drawn.
@@ -2970,6 +2998,9 @@ pub fn run(desktop: usize) {
         if core::mem::take(&mut asleep) {
             desktop.damage_all();
         }
+        // (Whatever comes from here on rings for the next round.)
+        rang |= BELL.answer();
+        let stirred = STIRRED.swap(false, SeqCst);
         if gpu::screen::serve(&mut desktop.by_gpu, &mut desktop.screen) {
             desktop.damage_all();
         }
@@ -2981,7 +3012,14 @@ pub fn run(desktop: usize) {
         desktop.handle_keys();
         desktop.refresh();
         desktop.route_keyboard();
+        let changed = core::mem::take(&mut desktop.damage);
         desktop.animate();
+        let moving = !desktop.damage.is_empty();
+        changed.into_iter().for_each(|area| desktop.damage(area));
+        // A picture that a program (a video player, say) or the terminal
+        // changed is shown, and that's all; anything else may go on.
+        let drew = !desktop.damage.is_empty() || desktop.cursor_moved;
+        still = if stirred || moving || (drew && !rang) { 0 } else { still + 1 };
         if !desktop.damage.is_empty() {
             // Only what changed is drawn, and only that is copied out (with
             // the pointer, if it's there). Glass shows what's behind it, so
@@ -3006,6 +3044,10 @@ pub fn run(desktop: usize) {
         if gpu::screen::show(&mut desktop.by_gpu, &mut desktop.screen) {
             desktop.damage_all();
         }
-        scheduler::sleep(FRAME_MS);
+        // (No two frames closer than this, however often it rings.)
+        if drew || still < STILL_FRAMES {
+            scheduler::sleep(FRAME_MS);
+        }
+        rang = still >= STILL_FRAMES && BELL.wait(STILL_MS);
     }
 }

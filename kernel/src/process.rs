@@ -71,7 +71,7 @@ pub struct Process {
     thread_stacks: Mutex<[Option<ThreadId>; MAX_STARTED_THREADS]>,
     /// What its threads that have ended had of a processor (see
     /// `scheduler::Ran`).
-    ended: [AtomicU64; 3],
+    ended: [AtomicU64; 4],
     /// Its HTTP(S) streams, and connections kept open for its next
     /// requests; closed when it ends.
     pub streams: Mutex<crate::net::stream::Streams>,
@@ -201,14 +201,14 @@ impl Process {
     /// Counts the processor time of a thread of the program that has ended.
     /// (Only counters: safe under the scheduler's lock.)
     pub fn add_ended(&self, ran: scheduler::Ran) {
-        for (counter, more) in self.ended.iter().zip([ran.time, ran.program_ticks, ran.kernel_ticks]) {
+        for (counter, more) in self.ended.iter().zip([ran.time, ran.program_ticks, ran.kernel_ticks, ran.turns]) {
             counter.fetch_add(more, Relaxed);
         }
     }
 
     pub fn ended(&self) -> scheduler::Ran {
-        let [time, program_ticks, kernel_ticks] = self.ended.each_ref().map(|counter| counter.load(Relaxed));
-        scheduler::Ran { time, program_ticks, kernel_ticks }
+        let [time, program_ticks, kernel_ticks, turns] = self.ended.each_ref().map(|counter| counter.load(Relaxed));
+        scheduler::Ran { time, program_ticks, kernel_ticks, turns }
     }
 
     /// Starts another thread in the program, at `entry` with `arg` in its
@@ -1269,7 +1269,7 @@ impl Process {
             last_error: Mutex::new(String::new()),
             window_pages: AtomicU64::new(0),
             thread_stacks: Mutex::new([None; MAX_STARTED_THREADS]),
-            ended: [const { AtomicU64::new(0) }; 3],
+            ended: [const { AtomicU64::new(0) }; 4],
             streams: Mutex::new(crate::net::stream::Streams::default()),
         }
     }

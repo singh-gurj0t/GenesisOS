@@ -429,6 +429,12 @@ fn append(c: &mut Connection, skip: usize, payload: &[u8]) {
     c.expected = c.expected.wrapping_add(take as u32);
 }
 
+/// Whether anything sent hasn't been acknowledged yet, and may need to be
+/// sent again.
+pub fn awaiting(net: &Net) -> bool {
+    net.tcp.iter().any(|c| c.state != State::Closed && c.retransmit_at.is_some())
+}
+
 /// Resends what hasn't been acknowledged in time, and forgets connections
 /// programs have let go of once they're closed.
 pub fn tick(net: &mut Net) {

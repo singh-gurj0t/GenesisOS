@@ -38,6 +38,7 @@ use genesis_bluetooth::input::Movement;
 use genesis_bluetooth::intel::{self, VendorEvent};
 use genesis_bluetooth::sim::{Packet, Sim};
 
+use crate::bell::Bell;
 use crate::sync::Mutex;
 use crate::{fs, interrupts, keychain, mouse, random, scheduler, usb};
 
@@ -124,8 +125,18 @@ impl View {
 
 /// The view changed since the desktop last looked.
 static CHANGED: AtomicBool = AtomicBool::new(false);
+
+/// What the panel shows changed.
+fn changed() {
+    CHANGED.store(true, SeqCst);
+    crate::gui::desktop::stir();
+}
+
 static VIEW: Mutex<View> = Mutex::new(View::new(State::Off, false));
 static REQUESTS: Mutex<VecDeque<Request>> = Mutex::new(VecDeque::new());
+/// Rung for the thread when the controller sent something, or something's
+/// asked of it.
+static BELL: Bell = Bell::new();
 /// The thread is running.
 static RUNNING: AtomicBool = AtomicBool::new(false);
 /// The controller went.
@@ -202,11 +213,14 @@ pub fn received(bulk: bool, data: &[u8]) {
             queue.push_back(if which == 2 { Packet::Data(packet) } else { Packet::Event(packet) });
         }
     }
+    drop(queue);
+    BELL.ring();
 }
 
 /// From the USB driver: the controller went.
 pub fn unplugged() {
     GONE.store(true, SeqCst);
+    BELL.ring();
 }
 
 fn now_ms() -> u64 {
@@ -231,6 +245,7 @@ pub fn present() -> bool {
 pub fn request(request: Request) {
     if RUNNING.load(SeqCst) {
         REQUESTS.lock().push_back(request);
+        BELL.ring();
     }
 }
 
@@ -256,7 +271,7 @@ pub fn turn_on() -> bool {
         if view.state == State::Stopping {
             REQUESTS.lock().retain(|request| !matches!(request, Request::Off));
             view.state = State::Starting;
-            CHANGED.store(true, SeqCst);
+            changed();
         }
         return true;
     }
@@ -265,7 +280,7 @@ pub fn turn_on() -> bool {
     REQUESTS.lock().clear();
     LOG.lock().clear();
     *VIEW.lock() = View::new(State::Starting, simulated);
-    CHANGED.store(true, SeqCst);
+    changed();
     match scheduler::spawn("Bluetooth", run, simulated as usize) {
         Some(id) => {
             scheduler::detach(id);
@@ -285,7 +300,7 @@ pub fn turn_off() {
     request(Request::Off);
     if view.state == State::Starting {
         view.state = State::Stopping;
-        CHANGED.store(true, SeqCst);
+        changed();
     }
 }
 
@@ -351,7 +366,7 @@ fn run(simulated: usize) {
         let mut view = VIEW.lock();
         *view = View::new(end, false);
     }
-    CHANGED.store(true, SeqCst);
+    changed();
     RECEIVED.lock().clear();
     RUNNING.store(false, SeqCst);
     save_report();
@@ -486,7 +501,7 @@ fn run_steps(sim: &mut Option<Sim>, inputs: &mut Inputs) -> Result<(), String> {
             let new = View { state, finding: host.discovering(), around, paired: paired.collect(), pairing, simulated: sim.is_some() };
             if *view != new {
                 *view = new;
-                CHANGED.store(true, SeqCst);
+                changed();
             }
             if started {
                 drop(view);
@@ -499,7 +514,11 @@ fn run_steps(sim: &mut Option<Sim>, inputs: &mut Inputs) -> Result<(), String> {
                 }
             }
         }
-        scheduler::sleep(4);
+        // (A held key repeats, and the simulated devices go by the time.)
+        let often = sim.is_some() || inputs.keyboards.iter().any(|(_, keys)| keys.holding());
+        // With nothing under way, what the controller has to say rings.
+        let quiet = *host.state() == host::State::Ready && !host.discovering() && host.pairing().is_none();
+        BELL.wait(if often { 4 } else if quiet { 100 } else { 20 });
     }
 }
 

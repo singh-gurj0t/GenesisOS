@@ -128,6 +128,11 @@ pub fn tick_at(at: u64) -> u64 {
     at.div_ceil(TICK)
 }
 
+/// How long it is until tick `at`, in nanoseconds.
+pub fn until_tick(at: u64) -> u64 {
+    at.saturating_mul(TICK).saturating_sub(nanoseconds())
+}
+
 /// Whether the cycle counter counts the time.
 pub fn is_steady() -> bool {
     STEADY.load(Relaxed)

@@ -26,6 +26,7 @@ use alloc::vec::Vec;
 
 use crate::sync::Mutex;
 use super::apps::{Action, App, NewWindow};
+use super::desktop;
 use super::icons::Icon;
 use super::surface::{self, Surface};
 use super::theme::palette;
@@ -174,6 +175,7 @@ pub fn create(process: &Process, title: &str, width: u64, height: u64) -> Result
     let window = Arc::new(window);
     let (handle, pixels) = process.add_window(window.clone())?;
     NEW_WINDOWS.lock().push(window);
+    desktop::stir();
     Ok((handle, pixels))
 }
 
@@ -240,10 +242,12 @@ impl AppWindow {
             (buffer.shown, buffer.shown_size, buffer.fresh) = (shown, (width, height), true);
         }
         self.state.lock().presented = true;
+        desktop::look();
     }
 
     pub fn set_title(&self, title: &str) {
         self.state.lock().new_title = Some(title.chars().take(MAX_TITLE).collect());
+        desktop::look();
     }
 
     /// When on, the close button doesn't close the window: the program
@@ -281,6 +285,7 @@ impl AppWindow {
             state.closed = true;
             state.waiter.take()
         };
+        desktop::stir();
         if let Some(id) = waiter {
             scheduler::wake(id);
         }

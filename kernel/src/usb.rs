@@ -21,10 +21,11 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering, fence};
 
+use crate::bell::Bell;
 use crate::block::{self, BlockDevice, SECTOR_SIZE};
 use crate::net::Link;
 use crate::sync::Mutex;
-use crate::{console, fs, interrupts, keyboard, memory, mouse, net, pci, scheduler, storage};
+use crate::{apic, console, fs, interrupts, keyboard, memory, mouse, net, pci, scheduler, storage};
 
 // Capability, operational and runtime registers.
 const CAPLENGTH: u64 = 0x00;
@@ -40,6 +41,7 @@ const DCBAAP: u64 = 0x30;
 const CONFIG: u64 = 0x38;
 const PORTS: u64 = 0x400;
 const IMAN: u64 = 0x20;
+const IMOD: u64 = 0x24;
 const ERSTSZ: u64 = 0x28;
 const ERSTBA: u64 = 0x30;
 const ERDP: u64 = 0x38;
@@ -404,6 +406,8 @@ struct Controller {
     dcbaa: u64,
     commands: Ring,
     events: u64,
+    /// It interrupts when there are some (or it's looked at now and then).
+    interrupts: bool,
     event_next: usize,
     event_cycle: bool,
     devices: Vec<Device>,
@@ -427,6 +431,19 @@ struct Controller {
 }
 
 static CONTROLLERS: Mutex<Vec<Controller>> = Mutex::new(Vec::new());
+/// Rung for the thread when a controller has something to say, or there's a
+/// frame for a phone.
+pub static BELL: Bell = Bell::new();
+/// How many times the controllers have interrupted.
+static INTERRUPTS: AtomicU32 = AtomicU32::new(0);
+
+/// A controller interrupted (called with interrupts off): the thread looks
+/// what it has to say.
+pub fn interrupted() {
+    INTERRUPTS.fetch_add(1, Ordering::Relaxed);
+    BELL.ring();
+}
+
 
 fn read32(address: u64) -> u32 {
     unsafe { (address as *const u32).read_volatile() }
@@ -485,7 +502,7 @@ pub fn init(devices: &[pci::Device]) -> Vec<String> {
 
 fn run(_: usize) {
     loop {
-        let (plugged, unplugged, phones) = {
+        let (plugged, unplugged, phones, patience) = {
             let mut controllers = CONTROLLERS.lock();
             let mut plugged = Vec::new();
             let mut unplugged = Vec::new();
@@ -496,7 +513,7 @@ fn run(_: usize) {
                 unplugged.append(&mut controller.unplugged);
                 phones.append(&mut controller.net_plugged);
             }
-            (plugged, unplugged, phones)
+            (plugged, unplugged, phones, controllers.iter().map(Controller::patience).min().unwrap_or(1000))
         };
         for link in phones {
             console::ok(format_args!("{}", net::attach_link(link)));
@@ -519,7 +536,7 @@ fn run(_: usize) {
                 console::notice(console::YELLOW, format_args!("USB drive {name} was unplugged.\n"));
             }
         }
-        scheduler::sleep(4);
+        BELL.wait(patience);
     }
 }
 
@@ -656,13 +673,13 @@ impl Controller {
         write32(runtime + ERSTSZ, 1);
         write64(runtime + ERDP, events);
         write64(runtime + ERSTBA, table);
-        write32(runtime + IMAN, 0); // no interrupts: we poll
+        write32(runtime + IMAN, 0); // (see `take_interrupts`)
 
         write32(operational + USBCMD, 1);
         if !wait(100, || read32(operational + USBSTS) & 1 == 0) {
             return None;
         }
-        Some(Controller {
+        let mut controller = Controller {
             operational,
             runtime,
             doorbells,
@@ -671,6 +688,7 @@ impl Controller {
             dcbaa,
             commands,
             events,
+            interrupts: false,
             event_next: 0,
             event_cycle: true,
             devices: Vec::new(),
@@ -683,7 +701,40 @@ impl Controller {
             unplugged: Vec::new(),
             deferred: Vec::new(),
             unused: Vec::new(),
-        })
+        };
+        controller.take_interrupts(device);
+        Some(controller)
+    }
+
+    /// Has the controller interrupt when it has something to say, and tries
+    /// that out: if nothing comes, it's looked at every few milliseconds, as
+    /// if it couldn't.
+    fn take_interrupts(&mut self, device: &pci::Device) {
+        /// At most one interrupt a millisecond (in steps of 250 ns).
+        const APART: u32 = 4000;
+        /// A command that does nothing but complete.
+        const NO_OP: u32 = 23 << 10;
+        let Some(address) = apic::message_address(apic::local_apic_id()) else { return };
+        let Some(before) = device.interrupt_by_message(address, interrupts::USB_VECTOR as u16) else { return };
+        write32(self.runtime + IMOD, APART);
+        write32(self.runtime + IMAN, 1 | 1 << 1);
+        write32(self.operational + USBCMD, read32(self.operational + USBCMD) | 1 << 2);
+        self.heard();
+        let so_far = INTERRUPTS.load(Ordering::Relaxed);
+        let done = self.command(0, 0, NO_OP).is_some();
+        self.interrupts = done && wait(20, || INTERRUPTS.load(Ordering::Relaxed) != so_far);
+        if !self.interrupts {
+            write32(self.operational + USBCMD, read32(self.operational + USBCMD) & !(1 << 2));
+            write32(self.runtime + IMAN, 1);
+            device.interrupt_as_before(&before);
+        }
+    }
+
+    /// Lets the controller interrupt again: it doesn't after one until it's
+    /// told. (If there's something it hasn't been asked for, it does at once.)
+    fn heard(&self) {
+        write32(self.operational + USBSTS, 1 << 3);
+        write64(self.runtime + ERDP, (self.events + self.event_next as u64 * 16) | 1 << 3);
     }
 
     fn port(&self, port: u8) -> u64 {
@@ -726,7 +777,10 @@ impl Controller {
             let out_of_time = waited >= seconds * interrupts::TIMER_HZ || waited >= interrupts::TIMER_HZ && changed();
             match self.next_event() {
                 Some(event) if wanted(&event) => return Some(event),
-                Some(event) => self.deferred.push(event),
+                Some(event) => {
+                    self.deferred.push(event);
+                    BELL.ring(); // the thread's to see to it
+                }
                 None if out_of_time => return None,
                 None => core::hint::spin_loop(),
             }
@@ -1754,8 +1808,24 @@ impl Controller {
         }
     }
 
+    /// How long it can be left alone, in milliseconds, if it doesn't
+    /// interrupt before.
+    fn patience(&self) -> u64 {
+        let holding = self.devices.iter().any(|device| device.keys.holding());
+        let sending = self.nets.iter().any(|net| !net.link.to_send.lock().is_empty());
+        match self.interrupts {
+            // (A key that's held repeats.)
+            true if holding || sending || !self.deferred.is_empty() => 4,
+            true => 1000,
+            false => 4,
+        }
+    }
+
     /// Handles whatever happened since last time.
     fn poll(&mut self) {
+        if self.interrupts {
+            self.heard();
+        }
         let mut events = core::mem::take(&mut self.deferred);
         while let Some(event) = self.next_event() {
             events.push(event);
@@ -1943,6 +2013,11 @@ impl Keys {
             self.held = Some((usage, interrupts::ticks() + interrupts::TIMER_HZ * keyboard::REPEAT_DELAY_MS as u64 / 1000));
         }
         self.last = new;
+    }
+
+    /// Whether a key is held that repeats.
+    pub fn holding(&self) -> bool {
+        self.held.is_some()
     }
 
     /// Repeats a key that's held, as PS/2 keyboards do by themselves.

@@ -60,6 +60,7 @@ static ENDED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 pub fn ask(what: Ask) -> Vec<String> {
     *ANSWER.lock() = None;
     *ASKED.lock() = Some(what);
+    crate::gui::desktop::stir();
     for _ in 0..ANSWER_MS / 10 {
         scheduler::sleep(10);
         if let Some(lines) = ANSWER.lock().take() {

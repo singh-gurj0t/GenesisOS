@@ -68,24 +68,33 @@ pub fn enable_interrupts_and_wait() {
     unsafe { asm!("sti; hlt", options(nostack)) };
 }
 
-/// The MWAIT hint for a core in tickless idle, or None to use HLT: C6
-/// (0x20) where CPUID leaf 5 lists it, else C1E (0x01), as Linux's idle
-/// driver asks for on Alder Lake. (Its tick is stopped while it sleeps,
-/// so it doesn't matter that some processors stop the APIC timer in C6.)
-pub fn idle_hint() -> Option<u32> {
-    static HINT: spin::Once<Option<u32>> = spin::Once::new();
-    *HINT.call_once(|| {
-        if cpuid(0).0 < 5 || cpuid(1).2 & (1 << 3) == 0 {
-            return None;
+/// The idle states a core can sleep in with MWAIT: its hint, and how long
+/// a sleep must be, in microseconds, for it to be worth going so deep (a
+/// deeper one saves more, and takes longer in and out). As Linux's idle
+/// driver has them for laptops' Alder Lake: C1E, C6, C8 and C10.
+const IDLE_STATES: [(u32, u64); 4] = [(0x60, DEEP_SLEEP), (0x40, 600), (0x20, 500), (0x01, 0)];
+/// What makes the deepest worth it.
+pub const DEEP_SLEEP: u64 = 700;
+
+/// The MWAIT hint for a core with nothing to do for `expected` microseconds,
+/// or None to use HLT: the deepest state worth it that CPUID leaf 5 lists.
+/// (Only C1E where the APIC timer, which is to end the sleep, stops in
+/// deeper ones.)
+pub fn idle_hint(expected: u64) -> Option<u32> {
+    static LISTED: spin::Once<[bool; IDLE_STATES.len()]> = spin::Once::new();
+    let listed = LISTED.call_once(|| {
+        if cpuid(0).0 < 6 || cpuid(1).2 & (1 << 3) == 0 {
+            return [false; IDLE_STATES.len()];
         }
         let (_, _, ecx, edx) = cpuid(5);
         // MWAIT's extensions listed, and interrupts end it.
         if ecx & 3 != 3 {
-            return None;
+            return [false; IDLE_STATES.len()];
         }
-        let listed = |hint: u32| (edx >> (((hint >> 4) + 1) * 4)) & 0xF > (hint & 0xF);
-        [0x20, 0x01].into_iter().find(|&hint| listed(hint))
-    })
+        let timer_goes_on = cpuid(6).0 & (1 << 2) != 0;
+        IDLE_STATES.map(|(hint, _)| (edx >> (((hint >> 4) + 1) * 4)) & 0xF > (hint & 0xF) && (timer_goes_on || hint == 0x01))
+    });
+    IDLE_STATES.iter().zip(listed).find(|&(&(_, worth), &listed)| listed && expected >= worth).map(|(&(hint, _), _)| hint)
 }
 
 /// Sleeps with MWAIT (`hint`) until an interrupt or a write to `watched`,

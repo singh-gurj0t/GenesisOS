@@ -134,8 +134,13 @@ pub fn alarm(slot: usize) -> (u64, u64) {
     (ALARMS[slot].load(SeqCst), INTERVALS[slot].load(SeqCst))
 }
 
-/// Sends SIGALRM to each process whose alarm is due at tick `now` (the
-/// first core's timer calls this, with interrupts off).
+/// The tick the next alarm is due at, or `u64::MAX`.
+pub fn next_alarm() -> u64 {
+    NEXT_ALARM.load(SeqCst)
+}
+
+/// Sends SIGALRM to each process whose alarm is due at tick `now` (each
+/// core's timer calls this, with interrupts off).
 pub fn ring_alarms(now: u64) {
     if now < NEXT_ALARM.load(SeqCst) {
         return;
@@ -143,6 +148,8 @@ pub fn ring_alarms(now: u64) {
     let mut woken = [0usize; MAX_PROCESSES];
     let count = with(|table| {
         let (mut count, mut next) = (0, u64::MAX);
+        // (First: an alarm set while this looks isn't lost.)
+        NEXT_ALARM.store(u64::MAX, SeqCst);
         for (slot, entry) in table.iter().enumerate() {
             let at = ALARMS[slot].load(SeqCst);
             if at == 0 {
@@ -167,7 +174,7 @@ pub fn ring_alarms(now: u64) {
                 next = next.min(at);
             }
         }
-        NEXT_ALARM.store(next, SeqCst);
+        NEXT_ALARM.fetch_min(next, SeqCst);
         count
     });
     for &thread in &woken[..count] {

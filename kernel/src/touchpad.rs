@@ -482,10 +482,11 @@ fn read_forever(mut device: Device, mode: Mode, mouse: Option<Mouse>, numbered: 
         // answering.
         let wait = match () {
             _ if failures > 10 => 500,
-            _ if now.saturating_sub(last_report) > 2000 => 16,
+            _ if now.saturating_sub(last_report) > 30_000 => 50,
+            _ if now.saturating_sub(last_report) > 2000 => 20,
             _ if now.saturating_sub(last_report) < 100 => 2,
             _ => 5,
         };
-        scheduler::sleep(wait);
+        if wait >= 20 { scheduler::sleep_in_step(wait) } else { scheduler::sleep(wait) }
     }
 }

@@ -18,6 +18,7 @@ mod ahci;
 mod apic;
 mod audio;
 mod backlight;
+mod bell;
 mod block;
 mod bluetooth;
 mod clipboard;
@@ -233,14 +234,15 @@ extern "sysv64" fn _start(raw: *const BootInfo) -> ! {
 
     let started = smp::start_other_cpus();
     ok(format_args!("{} CPU cores running", 1 + started));
-    if started > 0 {
-        let how = match cpu::idle_hint() {
-            Some(0x20) => "deeply (C6, with MWAIT)",
-            Some(_) => "in C1E (with MWAIT)",
-            None => "with HLT",
-        };
-        ok(format_args!("Idle cores but the first stop their tick and sleep {how}"));
-    }
+    let how = match cpu::idle_hint(u64::MAX) {
+        Some(0x60) => "as deep as C10",
+        Some(0x40) => "as deep as C8",
+        Some(0x20) => "as deep as C6",
+        Some(_) => "in C1E",
+        None => "with HLT",
+    };
+    let which = if time::is_steady() { "Idle cores" } else { "Idle cores but the first" };
+    ok(format_args!("{which} stop their tick and sleep {how}"));
     if let Some(apart) = time::apart() {
         console::warn(format_args!("The cores' cycle counters don't agree (by up to {apart} ns): made up for, so time goes on evenly"));
     }

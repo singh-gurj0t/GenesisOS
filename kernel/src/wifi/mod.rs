@@ -37,6 +37,7 @@ use genesis_wifi::chip::{self, CSR_HW_REV, CSR_HW_RF_ID, Chip, NEWEST_API, OLDES
 use genesis_wifi::firmware::{self, Image, Part};
 use genesis_wifi::pnvm;
 
+use crate::bell::Bell;
 use crate::sync::Mutex;
 use crate::{fs, memory, pci};
 
@@ -136,11 +137,15 @@ fn to_rejoin(found: &[Found], left: &[Vec<u8>]) -> Option<Network> {
 }
 
 static REQUESTS: Mutex<VecDeque<Request>> = Mutex::new(VecDeque::new());
+/// Rung for Wi-Fi's thread when something's asked of it, or the network
+/// has frames to send.
+pub static BELL: Bell = Bell::new();
 
 /// Asks Wi-Fi's thread to do something (if Wi-Fi is on).
 pub fn request(request: Request) {
     if RUNNING.load(SeqCst) {
         REQUESTS.lock().push_back(request);
+        BELL.ring();
     }
 }
 
@@ -385,7 +390,10 @@ fn run(_: usize) {
     let mut traffic_line: Option<usize> = None;
     // Whether a 5 GHz join has been checked for an address yet.
     let mut band_checked = false;
+    // Frames to and from this computer so far, and when there were more.
+    let (mut traffic, mut traffic_at) = (0, 0);
     loop {
+        BELL.answer();
         let mut request = REQUESTS.lock().pop_front();
         if let Some(Request::JoinSaved(network)) = request {
             match crate::keychain::get(&saved_name(&network.ssid)) {
@@ -561,7 +569,22 @@ fn run(_: usize) {
             RUNNING.store(false, SeqCst);
             return;
         }
-        crate::scheduler::sleep(if joined.is_some() { 1 } else { 20 });
+        // The card is looked at, not heard (it doesn't interrupt yet): all
+        // the time while there's traffic, less and less after it. What's
+        // sent rings, so an answer is never waited for long.
+        let Some(now) = &joined else {
+            BELL.wait(20);
+            continue;
+        };
+        let (so_far, at) = (now.traffic.ours.wrapping_add(now.traffic.sent), now_ms());
+        if so_far != traffic {
+            (traffic, traffic_at) = (so_far, at);
+        }
+        match at - traffic_at {
+            ..50 => crate::scheduler::sleep(1),
+            ..500 => drop(BELL.wait(4)),
+            _ => drop(BELL.wait(10)),
+        }
     }
 }
 

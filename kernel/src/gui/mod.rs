@@ -8,7 +8,7 @@ mod apps;
 mod assets;
 pub mod client;
 mod cursor;
-mod desktop;
+pub mod desktop;
 mod icons;
 mod lock;
 pub mod profile;

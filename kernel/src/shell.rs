@@ -70,6 +70,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("trace", "Send a Linux program's system calls to the serial port as it makes them, e.g. 'trace apk' ('trace apk 20': those taking 20 ms or more; 'trace a,b' two programs; 'trace wayland': the desktop's Wayland messages; 'trace keys': keys as Wayland programs hear them, with their times); 'trace off' stops"),
     ("fetch", "Download a page, or save a file: 'fetch https://example.com/cat.jpg cat.jpg'"),
     ("ps", "List running threads"),
+    ("wakeups", "Count what wakes the processor for some seconds: 'wakeups 10' (the fewer, the longer a battery lasts)"),
     ("cpus", "List the CPU cores and what each is running"),
     ("spin", "Keep every core busy in the background, e.g. 'spin 5' (seconds)"),
     ("sleep", "Pause the shell, e.g. 'sleep 2' (seconds)"),
@@ -565,6 +566,7 @@ fn execute(line: &str, cwd: &mut String) {
         },
         "fetch" => fetch(rest, cwd),
         "ps" => ps(),
+        "wakeups" => wakeups(rest.trim().parse().unwrap_or(10)),
         "cpus" => cpus(),
         "spin" => spin(rest.trim().parse().unwrap_or(5)),
         "sleep" => scheduler::sleep(rest.trim().parse().unwrap_or(1) * 1000),
@@ -982,6 +984,40 @@ fn ps() {
             Some(cpu) => println!("  {:<3} {:<16}  {state} on CPU {cpu}", thread.id, name),
             None => println!("  {:<3} {:<16}  {state}", thread.id, name),
         }
+    }
+}
+
+/// What wakes the processor: how many turns each thread takes in `seconds`,
+/// and how often the cores go back to sleep.
+fn wakeups(seconds: u64) {
+    let seconds = seconds.clamp(1, 600);
+    let look = || {
+        let threads: Vec<_> = scheduler::snapshot().into_iter().filter(|thread| !thread.idle && !thread.worker).collect();
+        (threads, scheduler::core_sleeps(), scheduler::core_times(), crate::time::nanoseconds())
+    };
+    let before = look();
+    scheduler::sleep(seconds * 1000);
+    let after = look();
+    let took = (after.3 - before.3).max(1);
+    // (Tenths a second, and tenths of a percent.)
+    let rate = |count: u64| (count as u128 * 10_000_000_000 / took as u128) as u64;
+    let share = |time: u64| (time as u128 * 1000 / took as u128) as u64;
+    let tenths = |value: u64| format!("{}.{}", value / 10, value % 10);
+    let sleeps: u64 = after.1.iter().zip(&before.1).map(|(after, before)| after - before).sum();
+    let idle: u64 = after.2.iter().zip(&before.2).map(|(after, before)| after.1 - before.1).sum();
+    let cores = after.1.len() as u64;
+    println!("In {seconds} s, {cores} cores went to sleep {} times a second in all, and idled {}%.", tenths(rate(sleeps)), tenths(share(idle) / cores));
+    println!("  TURNS/S     CPU  THREAD");
+    let mut rows: Vec<(u64, u64, &scheduler::ThreadInfo)> = (after.0.iter())
+        .map(|now| {
+            let was = before.0.iter().find(|was| was.id == now.id && was.started == now.started).map(|was| was.ran).unwrap_or_default();
+            (rate(now.ran.turns - was.turns), share(now.ran.time - was.time), now)
+        })
+        .filter(|row| row.0 > 0)
+        .collect();
+    rows.sort_by_key(|row| core::cmp::Reverse(row.0));
+    for (turns, time, thread) in rows {
+        println!("  {:>7}  {:>5}%  {}", tenths(turns), tenths(time), thread.name());
     }
 }
 

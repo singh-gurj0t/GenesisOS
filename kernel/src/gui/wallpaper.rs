@@ -143,6 +143,7 @@ fn work(_: usize) {
             Some((scene, appearance, accent, width, height)) => {
                 let scenery = Scenery::render(scene, appearance, accent, width, height);
                 *MADE.lock() = Some(scenery);
+                super::desktop::stir();
             }
             None => {
                 WORKING.store(false, Ordering::Release);

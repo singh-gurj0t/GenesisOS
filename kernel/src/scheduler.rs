@@ -142,6 +142,8 @@ pub struct Ran {
     pub time: u64,
     pub program_ticks: u64,
     pub kernel_ticks: u64,
+    /// How many times it was given one: each may have woken a core.
+    pub turns: u64,
 }
 
 impl Ran {
@@ -158,6 +160,7 @@ impl core::ops::AddAssign for Ran {
         self.time += other.time;
         self.program_ticks += other.program_ticks;
         self.kernel_ticks += other.kernel_ticks;
+        self.turns += other.turns;
     }
 }
 
@@ -260,6 +263,9 @@ struct Scheduler {
     /// Those asleep until a time, and the earliest such time (or earlier).
     asleep: ThreadSet,
     next_due: u64,
+    /// With every core asleep, whose timer ends that: the tick it's set for
+    /// (or `u64::MAX`), and the core. (See `idle_loop`.)
+    alarm: (u64, usize),
     /// Those that ended with nobody to wait for them, to free.
     left: ThreadSet,
     /// Those waiting on a futex (`Thread::futex`), by `futex_set`.
@@ -289,6 +295,7 @@ static SCHEDULER: Mutex<Scheduler> = Mutex::new(Scheduler {
     ready: ThreadSet::new(),
     asleep: ThreadSet::new(),
     next_due: u64::MAX,
+    alarm: (u64::MAX, 0),
     left: ThreadSet::new(),
     futexes: [ThreadSet::new(); FUTEX_SETS],
 });
@@ -433,6 +440,7 @@ impl Scheduler {
         self.change(next, |new| new.state = State::Running);
         let new = self.thread(next);
         new.interruptible = false;
+        new.ran.turns += 1;
         new.on_cpu.store(true, Relaxed);
         new.cpu = cpu.index;
         Some(Switch {
@@ -1042,6 +1050,21 @@ pub fn sleep(milliseconds: u64) {
     switch_away(State::Sleeping { until });
 }
 
+/// The end of a wait of `milliseconds` at most, begun at tick `now`: the
+/// last whole multiple of them until then. Threads that look for something
+/// now and then so do it at the same moments, and the processor wakes once
+/// for them all.
+pub fn step(now: u64, milliseconds: u64) -> u64 {
+    let ticks = (milliseconds.saturating_mul(interrupts::TIMER_HZ) / 1000).max(1);
+    let end = now.saturating_add(ticks);
+    end - end % ticks
+}
+
+/// Sleeps for `milliseconds` at most, in step with others that do.
+pub fn sleep_in_step(milliseconds: u64) {
+    switch_away(State::Sleeping { until: step(interrupts::ticks(), milliseconds) });
+}
+
 /// Ends the program that thread `id` belongs to ("End task"), every
 /// thread of it. Returns its name. Kernel threads, such as the desktop's,
 /// can't be ended.
@@ -1457,7 +1480,7 @@ pub fn core_times() -> Vec<(Ran, u64)> {
     cpu::without_interrupts(|| {
         let _turns = SCHEDULER.lock();
         for cpu in smp::cpus() {
-            let mut busy = Ran { time: cpu.busy_time.load(Relaxed), program_ticks: cpu.program_ticks.load(Relaxed), kernel_ticks: cpu.kernel_ticks.load(Relaxed) };
+            let mut busy = Ran { time: cpu.busy_time.load(Relaxed), program_ticks: cpu.program_ticks.load(Relaxed), kernel_ticks: cpu.kernel_ticks.load(Relaxed), turns: 0 };
             let mut idle = cpu.idle_time.load(Relaxed);
             let so_far = time::nanoseconds().saturating_sub(cpu.counted.load(Relaxed));
             match cpu.current.load(Relaxed) == cpu.idle.load(Relaxed) {
@@ -1468,6 +1491,11 @@ pub fn core_times() -> Vec<(Ran, u64)> {
         }
     });
     times
+}
+
+/// How many times each running core has gone to sleep for want of work.
+pub fn core_sleeps() -> Vec<u64> {
+    smp::cpus().map(|cpu| cpu.sleeps.load(Relaxed)).collect()
 }
 
 /// Every running core and the thread it's running, all at one moment.
@@ -1508,10 +1536,10 @@ pub fn tick(now: u64, in_program: bool) {
     // (Whether there are any, or more than one, is all that matters.)
     let ready = scheduler.waiting().take(2).count();
     drop(scheduler);
-    // The first core wakes a core in tickless idle for work it can't take
+    // A core that's awake wakes one in tickless idle for work it can't take
     // itself (it takes one if it's idle), one a tick.
-    if cpu.index == 0 && ready > (current == cpu.idle.load(Relaxed)) as usize
-        && let Some(core) = smp::cpus().find(|c| c.index != 0 && c.sleeping.swap(false, SeqCst))
+    if ready > (current == cpu.idle.load(Relaxed)) as usize
+        && let Some(core) = smp::cpus().find(|c| c.index != cpu.index && c.sleeping.swap(false, SeqCst))
     {
         core.reschedule.store(true, Relaxed);
         core.wake_word.fetch_add(1, SeqCst);
@@ -1547,14 +1575,16 @@ fn idle_loop(_: usize) {
     let cpu = smp::current();
     loop {
         hand_over_detached();
-        // The first core keeps ticking: it wakes sleeping threads (and
-        // other cores, for work it can't take).
-        if cpu.index == 0 {
+        // Where the first core's ticks are what counts the time, it keeps
+        // ticking (and wakes sleeping threads).
+        if cpu.index == 0 && !time::is_steady() {
+            cpu.sleeps.fetch_add(1, Relaxed);
             cpu::enable_interrupts_and_wait();
             continue;
         }
-        // Others, with nothing to do, stop their tick and sleep until an
-        // interrupt: the first core's wake-up, a TLB flush...
+        // A core with nothing to do stops its tick and sleeps until an
+        // interrupt: a device's, another core's wake-up, a TLB flush, or its
+        // timer's, set for when something's due.
         cpu::disable_interrupts();
         if cpu.reschedule.load(Relaxed) || ready_waiting() {
             cpu::enable_interrupts();
@@ -1564,11 +1594,17 @@ fn idle_loop(_: usize) {
         crate::apic::stop_tick();
         cpu.tick_stopped.store(true, SeqCst);
         cpu.sleeping.store(true, SeqCst);
-        match cpu::idle_hint() {
+        let expected = set_alarm(cpu);
+        cpu.sleeps.fetch_add(1, Relaxed);
+        let from = time::nanoseconds();
+        match cpu::idle_hint(expected) {
             Some(hint) => cpu::wait_with_mwait(&cpu.wake_word, hint),
             None => cpu::enable_interrupts_and_wait(),
         }
         cpu.sleeping.store(false, SeqCst);
+        // (What's usual, the latest sleeps counting most.)
+        let slept = (time::nanoseconds().saturating_sub(from) / 1000).min(LONG_SLEEP);
+        cpu.usual_sleep.store((cpu.usual_sleep.load(Relaxed) * 3 + slept) / 4, Relaxed);
         cpu::without_interrupts(|| resume_tick(cpu));
     }
 }
@@ -1578,10 +1614,56 @@ pub fn ready_waiting() -> bool {
     cpu::without_interrupts(|| SCHEDULER.lock().waiting().next().is_some())
 }
 
+/// Sleeps counted as longer than this (in microseconds) say no more about
+/// how long the next one will be.
+const LONG_SLEEP: u64 = 10_000;
+/// How long a core that's been woken again and again naps at most, in
+/// microseconds, before it looks whether that's over.
+const NAP: u64 = 2_000;
+
+/// For a core about to sleep with its tick stopped (interrupts off): sets
+/// its timer for the next thing that's due (a sleeping thread, a Linux
+/// program's alarm), unless another sleeping core's will do. Threads that
+/// go to sleep later are seen to by the core they ran on: it ticks while
+/// it's awake, and comes here before it sleeps. Returns how long the core
+/// can expect to sleep, in microseconds.
+///
+/// Something else may well end the sleep first. While that's usual (two
+/// programs answering each other, say), the core naps instead, lightly and
+/// not for long: it's up again at once, and if nothing came, it sleeps
+/// deeply the next time.
+fn set_alarm(cpu: &smp::Cpu) -> u64 {
+    if !time::is_steady() {
+        return u64::MAX; // the first core ticks, and wakes this one
+    }
+    let mut scheduler = SCHEDULER.lock();
+    let due = scheduler.next_due.min(crate::linux::next_alarm());
+    let ours = due < scheduler.alarm.0;
+    if ours {
+        scheduler.alarm = (due, cpu.index);
+    }
+    drop(scheduler);
+    let wait = if ours { time::until_tick(due) } else { u64::MAX };
+    let usual = cpu.usual_sleep.load(Relaxed);
+    if usual < cpu::DEEP_SLEEP {
+        crate::apic::alarm(wait.min(NAP * 1000));
+        return usual.min(wait / 1000);
+    }
+    if ours {
+        crate::apic::alarm(wait);
+    }
+    wait / 1000
+}
+
 /// A core woken from tickless idle starts its tick again (before it runs
-/// anything, so time slices go on).
+/// anything, so time slices go on), in place of the alarm it may have set.
 fn resume_tick(cpu: &smp::Cpu) {
     if cpu.tick_stopped.swap(false, SeqCst) {
+        let mut scheduler = SCHEDULER.lock();
+        if scheduler.alarm.1 == cpu.index {
+            scheduler.alarm = (u64::MAX, 0);
+        }
+        drop(scheduler);
         crate::apic::start_tick();
     }
 }

@@ -34,6 +34,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
+use crate::bell::Bell;
 use crate::e1000::{self, E1000};
 use crate::rtl8168::{self, Rtl8168};
 use crate::scheduler::ThreadId;
@@ -76,6 +77,8 @@ const LINK_QUEUE: usize = 256;
 /// (Ethernet ones) between the device and these queues; the network's
 /// thread takes and gives them here.
 pub struct Link {
+    /// Rung when there's a frame to send, for the thread that runs it.
+    bell: &'static Bell,
     pub mac: Mac,
     pub name: String,
     /// Wi-Fi (rather than a phone).
@@ -88,7 +91,8 @@ pub struct Link {
 
 impl Link {
     pub fn new(mac: Mac, name: String, wifi: bool) -> Link {
-        Link { mac, name, wifi, alive: AtomicBool::new(true), received: Mutex::new(VecDeque::new()), to_send: Mutex::new(VecDeque::new()) }
+        let bell = if wifi { &crate::wifi::BELL } else { &crate::usb::BELL };
+        Link { bell, mac, name, wifi, alive: AtomicBool::new(true), received: Mutex::new(VecDeque::new()), to_send: Mutex::new(VecDeque::new()) }
     }
 
     /// A frame for the network (dropped if it's fallen far behind).
@@ -97,6 +101,8 @@ impl Link {
         if queue.len() < LINK_QUEUE {
             queue.push_back(frame);
         }
+        drop(queue);
+        BELL.ring();
     }
 }
 
@@ -117,6 +123,8 @@ impl Card {
                 if link.alive.load(Relaxed) && queue.len() < LINK_QUEUE {
                     queue.push_back(frame.to_vec());
                 }
+                drop(queue);
+                link.bell.ring();
             }
         }
     }
@@ -422,22 +430,53 @@ pub fn wait_for<R>(ms: u64, mut done: impl FnMut(&mut Net) -> Option<R>) -> Opti
 
 /// The network thread.
 fn run(_: usize) {
+    let mut last = (0, interrupts::ticks());
     loop {
+        BELL.answer();
         // A bounded number of frames each round, so a flood can't keep the
         // network (and everyone waiting on it) locked up.
-        with(|net| {
+        let more = with(|net| {
+            let mut left = FRAMES_PER_ROUND;
             for _ in 0..FRAMES_PER_ROUND {
                 let Some(frame) = net.nic.receive() else { break };
+                left -= 1;
                 net.received += 1;
                 net.received_bytes += frame.len() as u64;
                 net.handle(&frame);
             }
             net.go_round();
             net.timers();
+            left == 0
         });
-        scheduler::sleep(2);
+        let now = interrupts::ticks();
+        let patience = with(|net| {
+            let traffic = net.received + net.sent;
+            if traffic != last.0 {
+                last = (traffic, now);
+            }
+            let quiet = (now - last.1) * 1000 / interrupts::TIMER_HZ;
+            net.patience(quiet)
+        });
+        match patience.unwrap_or(STILL_MS) {
+            _ if more == Some(true) => scheduler::sleep(1),
+            // (A card that's looked at: often, but no more than this.)
+            ACTIVE_MS => scheduler::sleep(ACTIVE_MS),
+            patience => drop(BELL.wait(patience)),
+        }
     }
 }
+
+/// Rung for the network thread when a link has frames for it, and when
+/// something's sent (its answer will come).
+static BELL: Bell = Bell::new();
+
+/// How often the network thread looks at a card that doesn't interrupt,
+/// while there's traffic, in milliseconds; for how long after the last of
+/// it; how often then; and how often when nothing can come but by a ring.
+const ACTIVE_MS: u64 = 2;
+const ACTIVE_FOR_MS: u64 = 200;
+const QUIET_MS: u64 = 10;
+const STILL_MS: u64 = 100;
 
 /// The Internet checksum: the ones' complement of the ones' complement sum
 /// of 16-bit words, starting from `sum` (for pseudo-headers).
@@ -545,6 +584,9 @@ impl Net {
         frame.extend_from_slice(&kind.to_be_bytes());
         frame.extend_from_slice(payload);
         self.nic.send(&frame);
+        if !self.nic.is_link() {
+            BELL.ring();
+        }
         self.sent += 1;
         self.sent_bytes += frame.len() as u64;
     }
@@ -912,6 +954,18 @@ impl Net {
             ports.push(connection.describe());
         }
         ports
+    }
+
+    /// How long the network thread may leave it, in milliseconds, with no
+    /// traffic for the last `quiet`.
+    fn patience(&self, quiet: u64) -> u64 {
+        match () {
+            // (A link's thread rings.)
+            _ if !self.nic.is_link() && quiet < ACTIVE_FOR_MS => ACTIVE_MS,
+            _ if !self.nic.is_link() && self.link_up() => QUIET_MS,
+            _ if tcp::awaiting(self) => QUIET_MS,
+            _ => STILL_MS,
+        }
     }
 
     fn timers(&mut self) {

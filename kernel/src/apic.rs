@@ -145,7 +145,22 @@ pub fn stop_tick() {
 
 /// Starts this core's tick again.
 pub fn start_tick() {
+    // (Stopped first: with an alarm's short count still in it, it would
+    // repeat that until the new one's written. QEMU never catches up.)
+    write(TIMER_INITIAL_COUNT, 0);
+    write(LVT_TIMER, TIMER_VECTOR as u32 | TIMER_PERIODIC);
     write(TIMER_INITIAL_COUNT, TICKS_PER_PERIOD.load(Relaxed));
+}
+
+/// Has this core's timer interrupt it once, `nanoseconds` from now, in place
+/// of its tick (sooner, if the timer can't count that far: the core then
+/// sets it again).
+pub fn alarm(nanoseconds: u64) {
+    let each = TICKS_PER_PERIOD.load(Relaxed) as u128 * TIMER_HZ as u128;
+    let count = (nanoseconds as u128 * each).div_ceil(1_000_000_000).clamp(1, u32::MAX as u128) as u32;
+    write(TIMER_INITIAL_COUNT, 0);
+    write(LVT_TIMER, TIMER_VECTOR as u32);
+    write(TIMER_INITIAL_COUNT, count);
 }
 
 /// Interrupts every other core with `vector`, an ordinary interrupt.

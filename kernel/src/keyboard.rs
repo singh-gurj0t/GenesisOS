@@ -327,6 +327,11 @@ impl KeyQueue {
 static TERMINAL_KEYS: KeyQueue = KeyQueue::new();
 /// Keys for the desktop, which passes them to the window in front.
 static DESKTOP_KEYS: KeyQueue = KeyQueue::new();
+/// Queues a key for the desktop, and tells it.
+fn give_desktop(key: u64) {
+    DESKTOP_KEYS.push(key);
+    crate::gui::desktop::stir();
+}
 /// Whether typing goes to the desktop rather than the terminal: true when
 /// another window is in front.
 static TO_DESKTOP: AtomicBool = AtomicBool::new(false);
@@ -499,7 +504,7 @@ fn deliver(stroke: Stroke) {
         // waiting for it.
         if stroke.change == Change::Release {
             if DESKTOP_RUNNING.load(Relaxed) && stroke.code != 0 {
-                DESKTOP_KEYS.push(encode(&Stroke { key: None, ..stroke }));
+                give_desktop(encode(&Stroke { key: None, ..stroke }));
             }
             return;
         }
@@ -525,14 +530,14 @@ fn deliver(stroke: Stroke) {
         && let Some(text) = stroke.key.and_then(typed_text)
     {
         for c in text.chars() {
-            DESKTOP_KEYS.push(TEXT_ENTRY | c as u64);
+            give_desktop(TEXT_ENTRY | c as u64);
         }
         if stroke.code != 0 {
-            DESKTOP_KEYS.push(encode(&Stroke { key: None, ..stroke }));
+            give_desktop(encode(&Stroke { key: None, ..stroke }));
         }
         return;
     }
-    DESKTOP_KEYS.push(encode(&stroke));
+    give_desktop(encode(&stroke));
 }
 
 /// Sends typing to the desktop (another window is in front) or to the

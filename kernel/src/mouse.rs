@@ -145,6 +145,7 @@ fn push(event: Event) {
         | (event.wheel.clamp(-127, 127) as i8 as u8 as u64) << 40;
     QUEUE[head].store(packed, Relaxed);
     QUEUE_HEAD.store(next, Release);
+    crate::gui::desktop::stir();
 }
 
 /// The next mouse event, if there is one.

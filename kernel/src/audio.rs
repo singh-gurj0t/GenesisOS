@@ -15,15 +15,19 @@ use core::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 
 use spin::Once;
 
+use crate::bell::Bell;
 use crate::hda::{Hda, RING_BYTES};
 use crate::sync::Mutex;
-use crate::{memory, pci, scheduler};
+use crate::{interrupts, memory, pci, scheduler};
 
 pub const RATE: usize = 48_000;
 /// How far ahead of the card the mixer writes, at least: 48 ms.
 const AHEAD: usize = 9 * CHUNK;
 /// The mixer works in pieces of 256 stereo samples.
 const CHUNK: usize = 1024;
+/// How often the mixer thread looks while the card's stopped (it's rung for
+/// when there's sound).
+const REST_MS: u64 = 1000;
 /// How much a program may queue before writing more waits: half a second.
 pub const MAX_QUEUED: usize = RATE;
 
@@ -41,6 +45,8 @@ struct Mixer {
     /// it can be told how much of what it queued is still to be heard.
     played: u64,
     written: u64,
+    /// The card's stopped, there being nothing to play.
+    resting: bool,
 }
 
 /// One program's sound (or the system's, owner 0): samples still to mix,
@@ -57,6 +63,13 @@ static MIXER: Once<Mutex<Mixer>> = Once::new();
 static QUEUES: Mutex<Vec<Queue>> = Mutex::new(Vec::new());
 static DESCRIPTION: Once<String> = Once::new();
 static VOLUME: AtomicU8 = AtomicU8::new(70);
+/// Rung for the mixer thread when there's sound to play, or the volume
+/// changed.
+static BELL: Bell = Bell::new();
+/// How long after the last sound the card goes on playing (silence): then
+/// it's stopped, until there's sound again. (A running card keeps the
+/// processor and memory from resting.)
+const SILENT_MS: u64 = 2000;
 /// Whether the mute key's light was last set to muted (1) or not (0); 2
 /// before it's been set.
 static LIGHT_SHOWS: AtomicU8 = AtomicU8::new(2);
@@ -88,7 +101,7 @@ pub fn init(devices: &[pci::Device]) -> Option<&'static str> {
         _ => "",
     };
     DESCRIPTION.call_once(|| format!("{maker} HD Audio, {}", hda.description).trim_start().into());
-    MIXER.call_once(|| Mutex::new(Mixer { hda, write: 0, last_position: 0, biggest_step: 0, played: 0, written: 0 }));
+    MIXER.call_once(|| Mutex::new(Mixer { hda, write: 0, last_position: 0, biggest_step: 0, played: 0, written: 0, resting: false }));
     let thread = scheduler::spawn("audio", run, 0)?;
     scheduler::detach(thread);
     DESCRIPTION.get().map(String::as_str)
@@ -102,6 +115,7 @@ pub fn description() -> Option<&'static str> {
 /// 0 to 100.
 pub fn set_volume(percent: u8) {
     VOLUME.store(percent.min(100), Relaxed);
+    BELL.ring();
 }
 
 /// Whether anything is being played (a program's sound waiting to be
@@ -122,6 +136,8 @@ pub fn queue(owner: usize, samples: &[i16]) {
         Some(queue) => queue.samples.extend(samples),
         None => queues.push(Queue { owner, samples: samples.iter().copied().collect(), in_ring: VecDeque::new() }),
     }
+    drop(queues);
+    BELL.ring();
 }
 
 /// How many samples `owner` has waiting to be mixed.
@@ -189,7 +205,15 @@ pub fn startup() {
 
 /// The mixer thread: tops the ring up every few milliseconds.
 fn run(_: usize) {
+    let mut last_sound = interrupts::ticks();
     loop {
+        BELL.answer();
+        let now = interrupts::ticks();
+        let silent = !playing();
+        if !silent {
+            last_sound = now;
+        }
+        let rest = silent && now - last_sound >= SILENT_MS * interrupts::TIMER_HZ / 1000;
         if let Some(mixer) = MIXER.get() {
             let mut mixer = mixer.lock();
             // Muted is the volume at 0: the mute key's light follows it.
@@ -197,9 +221,36 @@ fn run(_: usize) {
             if LIGHT_SHOWS.swap(muted as u8, Relaxed) != muted as u8 {
                 mixer.hda.show_muted(muted);
             }
-            fill(&mut mixer);
+            match (rest, mixer.resting) {
+                (true, false) => {
+                    mixer.hda.stop_stream();
+                    mixer.resting = true;
+                }
+                (false, true) => mixer.start_again(),
+                _ => {}
+            }
+            if !rest {
+                fill(&mut mixer);
+            }
         }
-        scheduler::sleep(4);
+        if rest {
+            BELL.wait(REST_MS);
+        } else {
+            scheduler::sleep(4);
+        }
+    }
+}
+
+impl Mixer {
+    /// Has the card play again, from the start of its ring. (Everything
+    /// it had was played long ago: it was only silence since.) As when it's
+    /// running, there's a little silence ahead of the new sound, which gives
+    /// its program that long to queue more than the first piece of it.
+    fn start_again(&mut self) {
+        self.hda.restart_stream();
+        let silence = lead(self.biggest_step);
+        (self.write, self.last_position, self.written) = (silence, 0, self.played + silence as u64);
+        self.resting = false;
     }
 }
 

@@ -2186,6 +2186,11 @@ pub fn ring_alarms(now: u64) {
     processes::ring_alarms(now);
 }
 
+/// The tick the next alarm is due at, or `u64::MAX`.
+pub fn next_alarm() -> u64 {
+    processes::next_alarm()
+}
+
 /// The running thread's number (its process's, for its first thread).
 fn tid(state: &State) -> u32 {
     match threads::current().tid.load(core::sync::atomic::Ordering::SeqCst) {

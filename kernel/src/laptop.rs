@@ -330,6 +330,7 @@ impl Laptop {
             }
             *current = state;
             NEWS.store(true, Relaxed);
+            crate::gui::desktop::stir();
         }
     }
 
@@ -639,7 +640,7 @@ fn run(_: usize) {
 
     let mut round = 0u64;
     loop {
-        scheduler::sleep(POLL_MS);
+        scheduler::sleep_in_step(POLL_MS);
         round += 1;
         if laptop.power_button_pressed() {
             note(String::from("Power button pressed"));

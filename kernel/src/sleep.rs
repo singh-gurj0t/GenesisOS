@@ -70,6 +70,7 @@ pub fn take_request() -> Option<Option<u64>> {
 /// Asks the desktop to lock the screen.
 pub fn ask_to_lock() {
     LOCK.store(true, SeqCst);
+    crate::gui::desktop::stir();
 }
 
 /// Whether the desktop was asked to lock.

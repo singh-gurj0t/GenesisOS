@@ -180,6 +180,7 @@ pub fn change(text: &str) -> Result<(), &'static str> {
         *settings
     };
     CHANGED.store(true, Relaxed);
+    super::desktop::stir();
     if !fs::is_dir(FOLDER) {
         fs::make_dir(FOLDER)?;
     }

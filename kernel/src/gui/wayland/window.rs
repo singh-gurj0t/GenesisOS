@@ -10,6 +10,7 @@ use alloc::vec::Vec;
 
 use crate::sync::Mutex;
 use super::super::apps::{Action, App, Button, Placed, Request, edge};
+use super::super::desktop;
 use super::super::surface::{self, Surface};
 use super::super::theme::palette;
 use crate::{interrupts, keyboard};
@@ -121,6 +122,7 @@ impl Window {
         let last = core::mem::replace(&mut inner.shown, picture);
         (inner.spare, inner.size, inner.presented, inner.current) = (last, (width, height), true, current);
         drop(inner);
+        desktop::look();
         // (When a program's window first shows: how long programs take to
         // start is timed by it, see docs/testing.md.)
         if first {
@@ -130,6 +132,7 @@ impl Window {
 
     pub fn set_title(&self, title: &str) {
         self.inner.lock().new_title = Some(title.chars().take(64).collect());
+        desktop::look();
     }
 
     pub fn set_min_size(&self, width: usize, height: usize) {
@@ -142,6 +145,7 @@ impl Window {
 
     pub fn set_decorated(&self, decorated: bool) {
         self.inner.lock().decorated = decorated;
+        desktop::stir();
     }
 
     /// Its program asks the desktop for something.
@@ -150,11 +154,14 @@ impl Window {
         if inner.requests.len() < 64 {
             inner.requests.push_back(request);
         }
+        drop(inner);
+        desktop::stir();
     }
 
     /// The program closed it (or has gone).
     pub fn close(&self) {
         self.inner.lock().closed = true;
+        desktop::stir();
     }
 
     /// What's happened to it since the server last asked.

@@ -76,12 +76,26 @@ pub struct Traffic {
     /// the like), and key updates.
     pub other: u32,
     pub keys: u32,
-    /// Handed to the network stack.
+    /// Handed to the network stack, and how many of those were for this
+    /// computer only (not for everyone, as networks' chatter is).
     pub delivered: u32,
+    pub ours: u32,
     /// Frames from the network stack: given to the card, and refused (its
     /// queue full, say).
     pub sent: u32,
     pub refused: u32,
+}
+
+impl Traffic {
+    fn deliver(&mut self, link: &net::Link, ethernet: Vec<u8>) {
+        /// The first byte of an address for several computers has this bit.
+        const FOR_SEVERAL: u8 = 1;
+        self.delivered = self.delivered.saturating_add(1);
+        if ethernet.first().is_some_and(|first| first & FOR_SEVERAL == 0) {
+            self.ours = self.ours.saturating_add(1);
+        }
+        link.deliver(ethernet);
+    }
 }
 
 impl Joined {
@@ -248,8 +262,7 @@ impl Running {
             // Several packets in one frame (an A-MSDU).
             if let Some(packets) = ieee80211::amsdu(frame, header) {
                 for ethernet in packets {
-                    joined.traffic.delivered = joined.traffic.delivered.saturating_add(1);
-                    joined.link.deliver(ethernet);
+                    joined.traffic.deliver(&joined.link, ethernet);
                 }
                 continue;
             }
@@ -280,8 +293,7 @@ impl Running {
                 }
                 continue;
             }
-            joined.traffic.delivered = joined.traffic.delivered.saturating_add(1);
-            joined.link.deliver(ethernet);
+            joined.traffic.deliver(&joined.link, ethernet);
         }
         // Out: what the network stack sent.
         loop {

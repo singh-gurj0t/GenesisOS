@@ -467,11 +467,6 @@ impl Hda {
         }
         let sd = self.base + STREAMS + inputs * STREAM_SIZE;
         self.stream = sd;
-        // Reset the stream.
-        write8(sd + SD_CTL, read8(sd + SD_CTL) | 1);
-        wait(10, || read8(sd + SD_CTL) & 1 == 1);
-        write8(sd + SD_CTL, read8(sd + SD_CTL) & !1);
-        wait(10, || read8(sd + SD_CTL) & 1 == 0);
 
         // The ring, page by page, described by a buffer descriptor list.
         let bdl = memory::allocate_zeroed_frame()?;
@@ -486,6 +481,28 @@ impl Hda {
                 ((entry + 12) as *mut u32).write_volatile(0);
             }
         }
+        self.restart_stream();
+        Some(())
+    }
+
+    /// Has the card stop playing: it reads the ring no more.
+    pub fn stop_stream(&mut self) {
+        let sd = self.stream;
+        write8(sd + SD_CTL, read8(sd + SD_CTL) & !2);
+        wait(10, || read8(sd + SD_CTL) & 2 == 0);
+    }
+
+    /// Has the card play the ring from its start, all silence by now.
+    pub fn restart_stream(&mut self) {
+        let (sd, bdl) = (self.stream, self.bdl);
+        for &page in &self.ring {
+            unsafe { (memory::phys_to_virt(page) as *mut u8).write_bytes(0, 4096) };
+        }
+        // Reset the stream.
+        write8(sd + SD_CTL, read8(sd + SD_CTL) | 1);
+        wait(10, || read8(sd + SD_CTL) & 1 == 1);
+        write8(sd + SD_CTL, read8(sd + SD_CTL) & !1);
+        wait(10, || read8(sd + SD_CTL) & 1 == 0);
         write32(sd + SD_BDPL, bdl as u32);
         write32(sd + SD_BDPU, (bdl >> 32) as u32);
         write32(sd + SD_CBL, RING_BYTES as u32);
@@ -495,7 +512,6 @@ impl Hda {
         write32(sd + SD_CTL, (control & !(0xF << 20)) | STREAM_TAG << 20);
         fence(Ordering::SeqCst);
         write8(sd + SD_CTL, read8(sd + SD_CTL) | 2);
-        Some(())
     }
 
     /// Where in the ring the hardware is playing now, in bytes.

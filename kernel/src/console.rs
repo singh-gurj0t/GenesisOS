@@ -571,7 +571,8 @@ pub fn move_to_window(width: usize, height: usize) {
     }
     moved.render();
     *console = Some(moved);
-    CHANGED.store(true, Relaxed);
+    drop(console);
+    changed();
 }
 
 /// Gives the console a new picture size, and redraws it there.
@@ -666,10 +667,17 @@ pub fn take_changed() -> bool {
     CHANGED.swap(false, Relaxed)
 }
 
+/// The picture changed: the desktop shows it in the terminal's window.
+/// (Not with the console locked: this wakes the desktop.)
+fn changed() {
+    CHANGED.store(true, Relaxed);
+    crate::gui::desktop::look();
+}
+
 fn with_console(f: impl FnOnce(&mut Console)) {
-    if let Some(console) = CONSOLE.lock().as_mut() {
-        f(console);
-        CHANGED.store(true, Relaxed);
+    let there = CONSOLE.lock().as_mut().map(f).is_some();
+    if there {
+        changed();
     }
 }
 
