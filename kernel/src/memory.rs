@@ -11,7 +11,7 @@ pub use common::layout::{DIRECT_MAP, HEAP_START, PAGE_SIZE, SCRATCH_PAGE};
 use common::paging::{self, FrameSource, PRESENT, WRITABLE};
 
 use crate::sync::Mutex;
-use crate::{apic, cpu, interrupts, smp};
+use crate::{apic, cpu, interrupts, scheduler, smp};
 
 /// RAM below 1 MiB stays reserved: starting more CPU cores will need it.
 const LOW_MEMORY_END: u64 = 0x10_0000;
@@ -20,6 +20,11 @@ static NO_EXECUTE_ENABLED: AtomicBool = AtomicBool::new(false);
 /// Two free pages below 1 MiB, for starting other cores (0 if none found).
 static LOW_PAGES: Mutex<[u64; 2]> = Mutex::new([0; 2]);
 static FRAMES: Mutex<FrameAllocator> = Mutex::new(FrameAllocator::EMPTY);
+/// How many frames there are, and how many are free but for those the cores
+/// keep, for whoever only asks (every page a program touches does): written
+/// with `FRAMES` locked.
+static TOTAL: AtomicU64 = AtomicU64::new(0);
+static FREE: AtomicU64 = AtomicU64::new(0);
 /// Physical address of the kernel's top-level page table.
 static KERNEL_TABLES: Mutex<u64> = Mutex::new(0);
 
@@ -64,6 +69,7 @@ struct FrameAllocator {
     frames: u64,
     free: u64,
     total: u64,
+    /// No frame before this word of the bitmap is free.
     next_word: usize,
 }
 
@@ -82,7 +88,12 @@ impl FrameAllocator {
             return;
         }
         words[word] ^= bit;
-        if free { self.free += 1 } else { self.free -= 1 }
+        if free {
+            self.free += 1;
+            self.next_word = self.next_word.min(word);
+        } else {
+            self.free -= 1;
+        }
     }
 
     /// Frees the whole frames inside `range`, except below 1 MiB.
@@ -129,10 +140,13 @@ impl FrameAllocator {
         None
     }
 
+    /// The lowest free frame. (So one that was in use a moment ago, which
+    /// the processor's caches still have, rather than going through all of
+    /// memory; in a virtual machine, each one never used before is one the
+    /// host has to find first.)
     fn allocate(&mut self) -> Option<u64> {
         let len = self.frames.div_ceil(64) as usize;
-        for i in 0..len {
-            let word = (self.next_word + i) % len;
+        for word in self.next_word..len {
             let bits = self.words()[word];
             if bits != u64::MAX {
                 let frame = word as u64 * 64 + (!bits).trailing_zeros() as u64;
@@ -143,6 +157,108 @@ impl FrameAllocator {
         }
         None
     }
+}
+
+/// Does `change` with the frames locked.
+fn with_frames<R>(change: impl FnOnce(&mut FrameAllocator) -> R) -> R {
+    let mut frames = FRAMES.lock();
+    let done = change(&mut frames);
+    FREE.store(frames.free, Relaxed);
+    done
+}
+
+/// The free frames a core keeps, those it freed last on top: so a program
+/// that starts, or a page that's touched, takes no lock that another core
+/// wants, and gets memory this core's caches have. To the bitmap, they're
+/// in use. (As with the heap's small blocks, nobody waits for a core's.)
+struct KeptFrames {
+    frames: [u64; KEPT_FRAMES],
+    count: usize,
+}
+
+/// How many a core keeps at most: 256 KiB. It takes half as many at once,
+/// and gives back half.
+const KEPT_FRAMES: usize = 64;
+
+/// One core's, and how many for whoever only counts. (Each in cache lines
+/// of its own.)
+#[repr(align(128))]
+struct CoreFrames {
+    kept: Mutex<KeptFrames>,
+    count: AtomicU64,
+}
+
+static CORE_FRAMES: [CoreFrames; smp::MAX_CPUS] =
+    [const { CoreFrames { kept: Mutex::new(KeptFrames { frames: [0; KEPT_FRAMES], count: 0 }), count: AtomicU64::new(0) } }; smp::MAX_CPUS];
+
+impl CoreFrames {
+    /// Does `change` with the frames this core keeps; `None` if they can't
+    /// be had just now.
+    fn here<R>(change: impl FnOnce(&CoreFrames, &mut KeptFrames) -> R) -> Option<R> {
+        if !smp::ready() {
+            return None;
+        }
+        scheduler::stay();
+        let core = &CORE_FRAMES[smp::current().index];
+        let done = core.kept.try_lock().map(|mut kept| change(core, &mut kept));
+        scheduler::leave();
+        done
+    }
+
+    fn take(&self, kept: &mut KeptFrames) -> Option<u64> {
+        if kept.count == 0 {
+            with_frames(|frames| {
+                while kept.count < KEPT_FRAMES / 2
+                    && let Some(frame) = frames.allocate()
+                {
+                    kept.frames[kept.count] = frame;
+                    kept.count += 1;
+                }
+                // (Before they're no longer counted there: at no moment
+                // does there seem to be less than there is.)
+                self.count.store(kept.count as u64, Relaxed);
+            });
+            // (The lowest first.)
+            kept.frames[..kept.count].reverse();
+        }
+        kept.count = kept.count.checked_sub(1)?;
+        self.count.store(kept.count as u64, Relaxed);
+        Some(kept.frames[kept.count])
+    }
+
+    fn keep(&self, kept: &mut KeptFrames, frame: u64) {
+        if kept.count == KEPT_FRAMES {
+            // (Those freed longest ago.)
+            self.give_back(kept, KEPT_FRAMES / 2);
+        }
+        kept.frames[kept.count] = frame;
+        kept.count += 1;
+        self.count.store(kept.count as u64, Relaxed);
+    }
+
+    /// Gives back the `count` that were freed longest ago.
+    fn give_back(&self, kept: &mut KeptFrames, count: usize) {
+        with_frames(|frames| kept.frames[..count].iter().for_each(|frame| frames.set_free(frame / PAGE_SIZE, true)));
+        kept.frames.copy_within(count..kept.count, 0);
+        kept.count -= count;
+        self.count.store(kept.count as u64, Relaxed);
+    }
+
+    /// Gives back all that the cores keep, but those of one that's just
+    /// using them.
+    fn give_back_all() {
+        for core in &CORE_FRAMES {
+            if let Some(mut kept) = core.kept.try_lock() {
+                let count = kept.count;
+                core.give_back(&mut kept, count);
+            }
+        }
+    }
+}
+
+/// How many frames are free, those the cores keep too.
+fn free_frames() -> u64 {
+    FREE.load(Relaxed) + CORE_FRAMES.iter().map(|core| core.count.load(Relaxed)).sum::<u64>()
 }
 
 /// Starts the physical memory manager and takes over the bootloader's page
@@ -173,6 +289,8 @@ pub fn init(boot_info: &BootInfo) {
         }
         allocator.mark_used(bitmap..bitmap + bitmap_bytes + counts_bytes);
         allocator.total = allocator.free;
+        TOTAL.store(allocator.total, Relaxed);
+        FREE.store(allocator.free, Relaxed);
     }
     unsafe { core::ptr::write_bytes(phys_to_virt(bitmap + bitmap_bytes) as *mut u8, 0, counts_bytes as usize) };
     SHARE_COUNTS.store(phys_to_virt(bitmap + bitmap_bytes), SeqCst);
@@ -312,7 +430,11 @@ pub fn in_stack_guard(addr: u64) -> bool {
 }
 
 pub fn allocate_frame() -> Option<u64> {
-    FRAMES.lock().allocate()
+    CoreFrames::here(|core, kept| core.take(kept)).flatten().or_else(|| with_frames(FrameAllocator::allocate)).or_else(|| {
+        // (The last there are.)
+        CoreFrames::give_back_all();
+        with_frames(FrameAllocator::allocate)
+    })
 }
 
 pub fn allocate_zeroed_frame() -> Option<u64> {
@@ -332,18 +454,22 @@ pub fn allocate_contiguous(pages: u64) -> Option<u64> {
 /// Like [`allocate_contiguous`], without clearing the memory first (for
 /// whoever will write all of it anyway).
 pub fn allocate_contiguous_unzeroed(pages: u64) -> Option<u64> {
-    FRAMES.lock().allocate_run(pages.max(1))
+    let run = || with_frames(|frames| frames.allocate_run(pages.max(1)));
+    run().or_else(|| {
+        CoreFrames::give_back_all();
+        run()
+    })
 }
 
 /// Gives back what [`allocate_contiguous`] gave.
 pub fn free_contiguous(start: u64, pages: u64) {
-    for page in 0..pages.max(1) {
-        free_frame(start + page * PAGE_SIZE);
-    }
+    with_frames(|frames| (0..pages.max(1)).for_each(|page| frames.set_free(start / PAGE_SIZE + page, true)));
 }
 
 pub fn free_frame(frame: u64) {
-    FRAMES.lock().set_free(frame / PAGE_SIZE, true);
+    if CoreFrames::here(|core, kept| core.keep(kept, frame)).is_none() {
+        with_frames(|frames| frames.set_free(frame / PAGE_SIZE, true));
+    }
 }
 
 /// Frames more than one holder has (a Linux program and its copy, made by
@@ -501,8 +627,12 @@ pub fn top_of_ram() -> u64 {
 }
 
 pub fn stats() -> Stats {
-    let allocator = FRAMES.lock();
-    Stats { total: allocator.total * PAGE_SIZE, free: allocator.free * PAGE_SIZE }
+    Stats { total: total_frames() * PAGE_SIZE, free: free_frames() * PAGE_SIZE }
+}
+
+/// How many frames the allocator manages.
+pub fn total_frames() -> u64 {
+    TOTAL.load(Relaxed)
 }
 
 /// Maps `count` newly allocated pages at `virt` in the kernel's address
@@ -662,16 +792,17 @@ pub fn room_for_linux(pages: u64) -> bool {
 /// Whether there's room for `pages` pages beside `reserves` times the
 /// kernel's reserve.
 fn room_beside(pages: u64, reserves: u64) -> bool {
-    let (free, total) = {
-        let frames = FRAMES.lock();
-        (frames.free, frames.total)
-    };
-    let wanted = pages.saturating_add(reserve_of(total) * reserves);
+    let wanted = pages.saturating_add(reserve_of(total_frames()) * reserves);
+    // (Without what the cores keep, if that's enough: it's quicker.)
+    if FREE.load(Relaxed) >= wanted {
+        return true;
+    }
+    let free = free_frames();
     if free >= wanted {
         return true;
     }
     shrink_caches(wanted - free);
-    FRAMES.lock().free >= wanted
+    free_frames() >= wanted
 }
 
 /// Frees pages that are only kept in case they're of use: those that were

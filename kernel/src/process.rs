@@ -315,7 +315,7 @@ impl Process {
     /// Checks the program may have `pages` more pages of memory: no more
     /// than three quarters of the computer's, leaving the kernel its own.
     fn may_have(&self, pages: u64) -> Result<(), &'static str> {
-        if self.memory() / PAGE_SIZE + pages > memory::stats().total / PAGE_SIZE / 4 * 3 {
+        if self.memory() / PAGE_SIZE + pages > memory::total_frames() / 4 * 3 {
             return Err("a program can have at most three quarters of the computer's memory");
         }
         let room = if self.linux.is_some() { memory::room_for_linux(pages) } else { memory::room_for_program(pages) };
@@ -324,7 +324,7 @@ impl Process {
 
     /// Whether it has all the memory that one program may.
     pub fn has_its_share(&self) -> bool {
-        self.memory() / PAGE_SIZE + 1 > memory::stats().total / PAGE_SIZE / 4 * 3
+        self.memory() / PAGE_SIZE + 1 > memory::total_frames() / 4 * 3
     }
 
     /// Whether a page that a Linux program touched may be given to it: also
