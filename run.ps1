@@ -271,7 +271,11 @@ try {
 
     Remove-Item serial.log, screen.png, audio.wav, monitor.log -ErrorAction SilentlyContinue
     # -no-reboot makes QEMU exit when the OS restarts, so `reboot` ends the run.
-    $qemuArgs += '-display', 'none', '-no-reboot', '-serial', 'file:serial.log', '-monitor', 'tcp:127.0.0.1:55555,server=on,wait=off'
+    # QEMU's monitor, for typing and screenshots: port 55555, or the next free
+    # one while another run (from another worktree, say) has it.
+    $monitorPort = 55555
+    while (Get-NetTCPConnection -LocalPort $monitorPort -ErrorAction SilentlyContinue) { $monitorPort++ }
+    $qemuArgs += '-display', 'none', '-no-reboot', '-serial', 'file:serial.log', '-monitor', "tcp:127.0.0.1:$monitorPort,server=on,wait=off"
     $qemu = Start-Process "$qemuDir\qemu-system-x86_64.exe" -ArgumentList $qemuArgs -PassThru -NoNewWindow
 
     # Wait for the shell prompt (or a crash), type the commands, then take a
@@ -286,7 +290,7 @@ try {
         Write-Host "QEMU exited early with code $($qemu.ExitCode)"
     } else {
         Start-Sleep -Milliseconds 500
-        $monitor = [System.Net.Sockets.TcpClient]::new('127.0.0.1', 55555)
+        $monitor = [System.Net.Sockets.TcpClient]::new('127.0.0.1', $monitorPort)
         $writer = [System.IO.StreamWriter]::new($monitor.GetStream())
         $writer.NewLine = "`n"
         $writer.AutoFlush = $true
