@@ -105,6 +105,22 @@ pub use gui::{Color, Event, Key, Window};
 #[global_allocator]
 static HEAP: heap::Allocator = heap::Allocator::new();
 
+/// An ELF note named "Genesis" that marks a program as Genesis's own: the
+/// kernel runs a program without it as a Linux program, with Linux's system
+/// calls (see kernel/src/linux.rs).
+#[repr(C, align(4))]
+struct Note {
+    name_size: u32,
+    desc_size: u32,
+    kind: u32,
+    name: [u8; 8],
+    desc: [u8; 4],
+}
+
+#[used]
+#[unsafe(link_section = ".note.genesis")]
+static GENESIS_NOTE: Note = Note { name_size: 8, desc_size: 4, kind: 1, name: *b"Genesis\0", desc: [1, 0, 0, 0] };
+
 // Open modes; they must match kernel/src/files.rs.
 const READ: u64 = 0;
 const WRITE: u64 = 1;

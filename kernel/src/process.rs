@@ -33,7 +33,10 @@ pub struct Process {
     /// The program's memory, freed along with the process.
     memory: Mutex<AddressSpace>,
     /// The folder relative paths start from.
-    pub cwd: String,
+    cwd: Mutex<String>,
+    /// A Linux program's own state (`None` for Genesis's programs): it
+    /// makes Linux's system calls (see `linux`).
+    pub linux: Option<crate::linux::State>,
     /// Everything typed after the program's name.
     pub args: String,
     pub files: Mutex<FileTable>,
@@ -67,6 +70,15 @@ pub struct Process {
 }
 
 impl Process {
+    /// The folder relative paths start from.
+    pub fn cwd(&self) -> String {
+        self.cwd.lock().clone()
+    }
+
+    pub fn set_cwd(&self, folder: String) {
+        *self.cwd.lock() = folder;
+    }
+
     /// Records why a system call failed (the first 200 characters), and
     /// returns the failure value.
     pub fn fail(&self, problem: &str) -> u64 {
@@ -397,6 +409,14 @@ impl Process {
         Ok(address)
     }
 
+    /// The block of the program's own that `address` is in: where it
+    /// starts, and its size in bytes.
+    pub fn block_at(&self, address: u64) -> Option<(u64, u64)> {
+        let blocks = self.blocks.lock();
+        let (&start, block) = blocks.range(..=address).next_back()?;
+        (address < start + block.pages * PAGE_SIZE && !block.going).then_some((start, block.pages * PAGE_SIZE))
+    }
+
     /// Takes the pages of the block at `address` (of `pages`) from `keep`
     /// on out of the program and gives them back: once every core has
     /// forgotten them, so no thread of the program can reach them after.
@@ -443,7 +463,7 @@ pub static HOLES_FILLED: AtomicU64 = AtomicU64::new(0);
 const PROGRAM_BASE: u64 = 0x40_0000;
 /// The program's heap grows upward from here, up to `MAX_HEAP`; the program
 /// itself must fit below.
-const HEAP_AREA: u64 = 0x1000_0000_0000;
+pub(crate) const HEAP_AREA: u64 = 0x1000_0000_0000;
 const MAX_HEAP: u64 = 1 << 30;
 /// The most memory a program's own segments may take.
 const MAX_PROGRAM: u64 = 256 << 20;
@@ -468,7 +488,7 @@ const MAX_THREAD_STACK: u64 = 8 << 20;
 const MAX_STARTED_THREADS: usize = 32;
 /// 1 MiB: room for deep calls (the JavaScript engine runs a script's
 /// calls on it, one Rust call nested in another).
-const STACK_SIZE: u64 = 1024 * 1024;
+pub(crate) const STACK_SIZE: u64 = 1024 * 1024;
 /// Flags a program starts with: interrupts on.
 const USER_FLAGS: u64 = 0x202;
 
@@ -579,10 +599,20 @@ impl AddressSpace {
     /// already be mapped there. Only the program's own memory: never the
     /// kernel's (whose tables the upper half shares).
     fn write(&self, address: u64, data: &[u8]) -> Option<()> {
+        self.write_below(address, data, HEAP_AREA)
+    }
+
+    /// The same, for the top of the stack (a Linux program's arguments).
+    fn write_stack(&self, address: u64, data: &[u8]) -> Option<()> {
+        (address >= STACK_TOP - STACK_SIZE).then_some(())?;
+        self.write_below(address, data, STACK_TOP)
+    }
+
+    fn write_below(&self, address: u64, data: &[u8], limit: u64) -> Option<()> {
         let mut done = 0;
         while done < data.len() {
             let at = address.checked_add(done as u64)?;
-            if at >= HEAP_AREA {
+            if at >= limit {
                 return None;
             }
             let (phys, flags) = paging::lookup(&KernelFrames, self.tables, at)?;
@@ -623,9 +653,15 @@ fn free_tables(entries: &[u64], level: u32) {
 }
 
 /// Copies a program into a new address space. Returns the space, the
-/// program's entry point and its initial stack pointer.
-fn load(file: &[u8]) -> Result<(AddressSpace, u64, u64), &'static str> {
+/// program's entry point and its initial stack pointer. A Linux program
+/// (`linux`: its name and arguments) isn't relocated (one built to run
+/// anywhere relocates itself) and finds its arguments, environment and
+/// what it's told about itself on its stack, as Linux leaves them.
+fn load(file: &[u8], linux: Option<(&str, &str)>) -> Result<(AddressSpace, u64, u64), &'static str> {
     let elf = Elf::parse(file)?;
+    if linux.is_some() && elf.interpreter().is_some() {
+        return Err("it's a Linux program that uses shared libraries, which Genesis can't run yet (only Linux programs built as one file, statically, run)");
+    }
     let bias = if elf.is_position_independent() { PROGRAM_BASE } else { 0 };
     let mut space = AddressSpace::new().ok_or(OUT_OF_MEMORY)?;
 
@@ -661,13 +697,15 @@ fn load(file: &[u8]) -> Result<(AddressSpace, u64, u64), &'static str> {
         space.write(start, data).ok_or("the program is malformed")?;
     }
 
-    let mut relocated = true;
-    elf.relocate(bias, |address, value| {
-        let inside = segments.iter().any(|&(start, end, _)| address >= start && address.checked_add(8).is_some_and(|last| last <= end));
-        relocated &= inside && space.write(address, &value.to_le_bytes()).is_some();
-    })?;
-    if !relocated {
-        return Err("the program has a relocation outside its memory");
+    if linux.is_none() {
+        let mut relocated = true;
+        elf.relocate(bias, |address, value| {
+            let inside = segments.iter().any(|&(start, end, _)| address >= start && address.checked_add(8).is_some_and(|last| last <= end));
+            relocated &= inside && space.write(address, &value.to_le_bytes()).is_some();
+        })?;
+        if !relocated {
+            return Err("the program has a relocation outside its memory");
+        }
     }
 
     // The stack, with an unmapped guard page below it.
@@ -678,6 +716,11 @@ fn load(file: &[u8]) -> Result<(AddressSpace, u64, u64), &'static str> {
     let entry = bias.checked_add(elf.entry()).ok_or("the program is malformed")?;
     if !segments.iter().any(|&(start, end, code)| code && (start..end).contains(&entry)) {
         return Err("the program's starting point isn't in its code");
+    }
+    if let Some((name, args)) = linux {
+        let (image, stack) = crate::linux::initial_stack(&elf, bias, entry, name, args, STACK_TOP)?;
+        space.write_stack(STACK_TOP - image.len() as u64, &image).ok_or("the program's arguments don't fit on its stack")?;
+        return Ok((space, entry, stack));
     }
     // As if the entry point had been called: the ABI wants RSP + 8 to be
     // 16-byte aligned at the start of a function.
@@ -700,13 +743,18 @@ pub fn spawn(name: &str, file: &[u8], args: &str, cwd: &str) -> Result<ThreadId,
 
 /// The same, with `files` as its open files (for a program in a pipe: see
 /// `FileTable::piped`).
+///
+/// A program without Genesis's note (see user/src/lib.rs) is a Linux
+/// program: it makes Linux's system calls, and starts as Linux starts one.
 pub fn spawn_with(name: &str, file: &[u8], args: &str, cwd: &str, files: FileTable) -> Result<ThreadId, &'static str> {
-    let (memory, entry, stack) = load(file)?;
+    let linux = !Elf::parse(file)?.has_note(b"Genesis");
+    let (memory, entry, stack) = load(file, linux.then_some((name, args)))?;
     let (tables, pages) = (memory.tables, memory.pages);
     let process = Arc::new(Process {
         name: String::from(name),
         memory: Mutex::new(memory),
-        cwd: String::from(cwd),
+        cwd: Mutex::new(String::from(cwd)),
+        linux: linux.then(|| crate::linux::State::new(name)),
         args: String::from(args),
         files: Mutex::new(files),
         windows: Mutex::new(Vec::new()),

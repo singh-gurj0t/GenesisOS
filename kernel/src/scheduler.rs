@@ -90,6 +90,10 @@ pub struct Thread {
     /// The word it waits on in `futex_wait`: its address space and address.
     /// Cleared by `futex_wake`, which is how the thread knows it was woken.
     futex: Option<(u64, u64)>,
+    /// Its FS segment's base: a Linux program's thread-local storage.
+    fs_base: u64,
+    /// It runs a Linux program, whose system calls are Linux's.
+    linux: bool,
 }
 
 impl Thread {
@@ -152,6 +156,8 @@ struct Switch {
     /// one's from (null for none).
     save_vectors: *mut u8,
     load_vectors: *mut u8,
+    fs_base: u64,
+    linux: bool,
 }
 
 static SCHEDULER: Mutex<Scheduler> = Mutex::new(Scheduler { threads: [const { None }; MAX_THREADS] });
@@ -221,6 +227,8 @@ impl Scheduler {
             kernel_stack_top: new.kernel_stack_top,
             save_vectors,
             load_vectors: new.vectors.as_ref().map_or(null_mut(), VectorState::as_ptr),
+            fs_base: new.fs_base,
+            linux: new.linux,
         })
     }
 
@@ -280,6 +288,8 @@ pub fn init() {
         vectors: None,
         worker: false,
         futex: None,
+        fs_base: 0,
+        linux: false,
     });
     let idle = add(idle).expect("no slot for the idle thread");
     let shell = add(shell).expect("no slot for the shell thread");
@@ -314,6 +324,8 @@ pub fn add_idle(cpu_index: usize, stack: KernelStack) -> Option<ThreadId> {
         vectors: None,
         worker: false,
         futex: None,
+        fs_base: 0,
+        linux: false,
     }))
 }
 
@@ -336,6 +348,7 @@ fn new_thread(
         Some(_) => Some(VectorState::new()?),
         None => None,
     };
+    let linux = process.as_ref().is_some_and(|p| p.linux.is_some());
     let stack = KernelStack::new()?;
     let top = stack.top();
     // The registers `switch_context` pops when it first switches here:
@@ -363,6 +376,8 @@ fn new_thread(
         vectors,
         worker: false,
         futex: None,
+        fs_base: 0,
+        linux,
     }))
 }
 
@@ -432,6 +447,29 @@ fn reschedule() {
     }
 }
 
+/// The FS segment base's register.
+const FS_BASE: u32 = 0xC000_0100;
+
+/// Sets the running thread's FS base (a Linux program's `arch_prctl`).
+pub fn set_fs_base(base: u64) {
+    cpu::without_interrupts(|| {
+        let here = smp::current();
+        SCHEDULER.lock().thread(here.current.load(Relaxed)).fs_base = base;
+        unsafe { cpu::write_msr(FS_BASE, base) };
+        here.fs_base.store(base, Relaxed);
+    });
+}
+
+/// The running thread's FS base.
+pub fn fs_base() -> u64 {
+    cpu::without_interrupts(|| smp::current().fs_base.load(Relaxed))
+}
+
+/// Whether the running thread runs a Linux program.
+pub fn is_linux() -> bool {
+    cpu::without_interrupts(|| smp::current().linux.load(Relaxed))
+}
+
 /// Switches threads. Call with interrupts off and the scheduler unlocked;
 /// returns when the current thread is switched back to, possibly on
 /// another core.
@@ -447,7 +485,13 @@ unsafe fn perform(switch: Switch) {
     if !switch.load_vectors.is_null() {
         unsafe { vectors::restore(switch.load_vectors) };
     }
-    smp::current().vector_state.store(switch.load_vectors, Relaxed);
+    let here = smp::current();
+    here.vector_state.store(switch.load_vectors, Relaxed);
+    here.linux.store(switch.linux, Relaxed);
+    if here.fs_base.load(Relaxed) != switch.fs_base {
+        unsafe { cpu::write_msr(FS_BASE, switch.fs_base) };
+        here.fs_base.store(switch.fs_base, Relaxed);
+    }
     if cpu::read_cr3() != switch.address_space {
         // Said before it's done: see `memory::flush_program`.
         smp::current().address_space.store(switch.address_space, SeqCst);

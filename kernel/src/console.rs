@@ -404,6 +404,11 @@ pub fn visible_rows() -> usize {
     CONSOLE.lock().as_ref().map_or(1, Console::visible_rows)
 }
 
+/// How many characters fit across a row.
+pub fn columns() -> usize {
+    CONSOLE.lock().as_ref().map_or(80, |console| ((console.surface.width - 2 * console.margin) / CHAR_WIDTH).max(1))
+}
+
 /// Copies the console's picture onto `target`.
 pub fn copy_into(target: &mut Surface) {
     if let Some(console) = CONSOLE.lock().as_ref() {

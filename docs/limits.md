@@ -183,9 +183,9 @@ picture.
 - **Pipes are simple.** The commands in a pipe run one after another, not
   at once, so each one's output is held (up to 16 MiB) until the next
   starts. Only the filters (`grep`, `head`, `tail`, `sort`, `wc`) and
-  programs started with `run` read a pipe. Errors still show on the screen
-  instead of going down the pipe, there's no `<` to read a file as input,
-  and with no quoting, `|` and `>` always mean a pipe or a file.
+  programs read a pipe. Errors still show on the screen instead of going
+  down the pipe, there's no `<` to read a file as input, and with no
+  quoting, `|` and `>` always mean a pipe or a file.
 - **Only one app at a time can wait for the keyboard.**
 - **Debug builds of apps are large (about 775 KiB)** because they carry debug
   info. Release builds are much smaller.
@@ -219,6 +219,27 @@ picture.
   seconds, free stretches of 256 KiB and up give their pages back; the
   heap's addresses stay its own, and memory broken up by small blocks
   stays as it is.
+
+## Linux programs
+
+- **Only static ones, one process each.** A Linux program built to use
+  shared libraries (most of a Linux distribution's) is refused: Genesis
+  has no loader for them yet. A program can't start another (no `fork`,
+  `exec` or `clone`), so shells run only their own commands, and there
+  are no threads, pipes between Linux programs' own processes, signals or
+  network sockets yet.
+- **The terminal gives lines.** A program reads what's typed a line at a
+  time (shown as it's typed, Backspace taking back a character), as a
+  terminal usually does; one that asks for single keys (an editor, a
+  shell's line editing) still gets lines, and escape sequences it prints
+  (colours, moving the cursor) aren't understood by Genesis's terminal.
+- **Files are Genesis's.** A file opened for reading and writing at once
+  is opened to write, a file is written from its start or its end (not in
+  the middle), and FAT has no owners, permissions or links: every file is
+  the user's, `chmod` changes nothing, `ln` fails. Times are the PC's
+  clock, taken as UTC.
+- **Only a little of /proc**: `meminfo`, `uptime`, `version`, `loadavg`
+  and `cpuinfo`, so `free` and `uptime` work but `ps` and `df` don't.
 
 ## Security
 

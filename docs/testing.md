@@ -79,6 +79,15 @@ against test vectors at every boot.
   can't be undone, so try that on a copy of the test disk). Each ends with
   `bigtest: PASS`.
   (The shell's own `memtest` checks the kernel's heap.)
+- `programs/linuxtest` is a Linux program (no Genesis library, no Genesis
+  note, Linux's system calls made directly): `linuxtest a "b c"` checks
+  what Linux programs find on their stack at the start, that system calls
+  keep their registers, thread-local storage, memory, files, folders,
+  time, the terminal and futexes, and ends with `linuxtest: PASS`. For a
+  real one, BusyBox's static x86-64 build (from busybox.net; kept outside
+  the repository, in `%LOCALAPPDATA%\genesis-os\linux`) can be served
+  to QEMU and fetched onto the test disk (`fetch http://10.0.2.2:8077/busybox
+  /data/busybox`).
 
 ## Headless runs
 

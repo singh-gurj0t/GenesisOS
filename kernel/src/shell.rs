@@ -117,7 +117,7 @@ fn run_line(line: &str, cwd: &mut String) {
     if stages.iter().any(|s| s.is_empty()) {
         return error(format_args!("A pipe needs a command on each side of it, e.g. 'help | grep wifi'."));
     }
-    let mut input: Option<String> = None;
+    let mut input: Option<Vec<u8>> = None;
     for (i, stage) in stages.iter().enumerate() {
         let shown = i + 1 == stages.len() && target.is_none();
         match run_stage(stage, input.take(), shown, cwd) {
@@ -128,10 +128,10 @@ fn run_line(line: &str, cwd: &mut String) {
     if let (Some((path, append)), Some(output)) = (target, input) {
         let contents = if append {
             let mut old = fs::read(&path).unwrap_or_default();
-            old.extend_from_slice(output.as_bytes());
+            old.extend_from_slice(&output);
             old
         } else {
-            output.into_bytes()
+            output
         };
         if let Err(problem) = fs::write(&path, &contents) {
             error(format_args!("Couldn't save to {path}: {problem}."));
@@ -141,9 +141,15 @@ fn run_line(line: &str, cwd: &mut String) {
 
 /// One stage of a pipe, given what the one before printed (`input`):
 /// shown on the screen if it's the last (`shown`), else returned to be
-/// the next one's input. None if it couldn't run.
-fn run_stage(stage: &str, input: Option<String>, shown: bool, cwd: &mut String) -> Option<String> {
+/// the next one's input. None if it couldn't run. What goes along a pipe
+/// is bytes (a program's output can be anything: a gzip file, say); the
+/// filters read it as text.
+fn run_stage(stage: &str, input: Option<Vec<u8>>, shown: bool, cwd: &mut String) -> Option<Vec<u8>> {
     let (command, rest) = stage.split_once(' ').unwrap_or((stage, ""));
+    // A program (by name or path, or with 'run'), not one of the shell's
+    // own commands: what it reads is the input, and what it prints is
+    // caught.
+    let program = command == "run" || (!COMMANDS.iter().any(|(name, _)| *name == command) && program_exists(cwd, command));
     let output = if FILTERS.contains(&command) {
         // (Reading a file, its name isn't part of what the filter's told.)
         let told = match (&input, filter_file(command, rest)) {
@@ -151,7 +157,7 @@ fn run_stage(stage: &str, input: Option<String>, shown: bool, cwd: &mut String) 
             _ => rest,
         };
         let text = match input {
-            Some(text) => text,
+            Some(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
             // A filter with no pipe reads a file: 'grep wifi notes.txt'.
             None => match filter_file(command, rest).map(|path| fs::read(&fs::absolute(cwd, path))) {
                 Some(Ok(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
@@ -165,23 +171,21 @@ fn run_stage(stage: &str, input: Option<String>, shown: bool, cwd: &mut String) 
                 }
             },
         };
-        filter(command, told, &text)?
-    } else if command == "run" && input.is_some() {
-        run_piped(cwd, rest.trim(), input.unwrap_or_default())?
+        filter(command, told, &text)?.into_bytes()
+    } else if program {
+        let line = if command == "run" { rest.trim() } else { stage };
+        run_piped(cwd, line, input.unwrap_or_default())?
     } else if input.is_some() {
-        error(format_args!("'{command}' doesn't read a pipe: try grep, head, tail, sort, wc, or a program with 'run'."));
+        error(format_args!("'{command}' doesn't read a pipe: try grep, head, tail, sort, wc, or a program."));
         return None;
-    } else if command == "run" {
-        // A program first in a pipe: its output caught.
-        run_piped(cwd, rest.trim(), String::new())?
     } else {
         console::catch_start();
         execute(stage, cwd);
-        console::catch_end()
+        console::catch_end().into_bytes()
     };
     if shown {
-        print!("{output}");
-        if !output.is_empty() && !output.ends_with('\n') {
+        print!("{}", crate::syscall::LossyText(&output));
+        if !output.is_empty() && !output.ends_with(b"\n") {
             println!();
         }
     }
@@ -250,7 +254,7 @@ fn filter(command: &str, rest: &str, text: &str) -> Option<String> {
 
 /// A program in a pipe ('run name args'): `input` is what it reads (its
 /// standard input; none if empty), and what it prints is returned.
-fn run_piped(cwd: &str, command_line: &str, input: String) -> Option<String> {
+fn run_piped(cwd: &str, command_line: &str, input: Vec<u8>) -> Option<Vec<u8>> {
     let (target, args) = command_line.split_once(' ').unwrap_or((command_line, ""));
     let (name, file) = match load_program(cwd, target) {
         Ok(program) => program,
@@ -260,7 +264,7 @@ fn run_piped(cwd: &str, command_line: &str, input: String) -> Option<String> {
         }
     };
     let caught = alloc::sync::Arc::new(spin::Mutex::new(Vec::new()));
-    let piped = (!input.is_empty()).then(|| input.into_bytes());
+    let piped = (!input.is_empty()).then_some(input);
     let files = crate::files::FileTable::piped(piped, Some(caught.clone()));
     match process::spawn_with(&name, file.bytes(), args.trim(), cwd, files) {
         Err(problem) => {
@@ -273,8 +277,7 @@ fn run_piped(cwd: &str, command_line: &str, input: String) -> Option<String> {
             {
                 error(format_args!("{name} exited with code {code}."));
             }
-            let bytes = core::mem::take(&mut *caught.lock());
-            Some(String::from_utf8_lossy(&bytes).into_owned())
+            Some(core::mem::take(&mut *caught.lock()))
         }
     }
 }

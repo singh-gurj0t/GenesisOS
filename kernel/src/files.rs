@@ -39,11 +39,16 @@ pub enum OpenFile {
     Caught(Arc<Mutex<Vec<u8>>>),
     /// Closed by another of the program's threads while this one used it.
     Closed,
+    /// A folder, opened to list it (a Linux program's `getdents64`): its
+    /// path, and the entries not handed out yet.
+    Folder { path: alloc::string::String, entries: Vec<fs::Listed>, next: usize },
+    /// Linux's /dev/null: reads nothing, writes go nowhere.
+    Nothing,
 }
 
 /// An open file, shared with whichever of its program's threads is using
 /// it: the table is held only long enough to find it.
-pub type Shared = Arc<Mutex<OpenFile>>;
+pub type Shared = Arc<Cell>;
 
 impl OpenFile {
     /// Opens the file at the absolute `path`.
@@ -72,6 +77,8 @@ impl OpenFile {
                 Ok(count)
             }
             OpenFile::Writing(_) => Err("the file was opened for writing only"),
+            OpenFile::Nothing => Ok(0),
+            OpenFile::Folder { .. } => Err("that's a folder"),
             OpenFile::Screen | OpenFile::Caught(_) => Err("the screen can't be read"),
             OpenFile::Keyboard => Err("the keyboard is read with is_keyboard and read_key"),
             OpenFile::Closed => Err("that file isn't open"),
@@ -89,6 +96,8 @@ impl OpenFile {
                 Ok(data.len())
             }
             OpenFile::Reading { .. } => Err("the file was opened for reading only"),
+            OpenFile::Nothing => Ok(data.len()),
+            OpenFile::Folder { .. } => Err("that's a folder"),
             OpenFile::Caught(caught) => {
                 let mut caught = caught.lock();
                 if caught.len() + data.len() > MAX_CAUGHT {
@@ -109,6 +118,17 @@ impl OpenFile {
             OpenFile::Writing(file) => Ok(file.size()),
             OpenFile::Piped { data, .. } => Ok(data.len() as u64),
             _ => Err("only files have a size"),
+        }
+    }
+
+    /// Where the next read starts (or, being written, its size so far).
+    pub fn position(&self) -> Result<u64> {
+        match self {
+            OpenFile::Reading { position, .. } => Ok(*position),
+            OpenFile::Writing(file) => Ok(file.size()),
+            OpenFile::Piped { position, .. } => Ok(*position as u64),
+            OpenFile::Nothing => Ok(0),
+            _ => Err("only files can be moved around in"),
         }
     }
 
@@ -137,12 +157,31 @@ impl OpenFile {
     }
 }
 
+/// An open file, which descriptors may share (Linux's `dup`).
+pub struct Cell(Mutex<OpenFile>);
+
+impl core::ops::Deref for Cell {
+    type Target = Mutex<OpenFile>;
+
+    fn deref(&self) -> &Mutex<OpenFile> {
+        &self.0
+    }
+}
+
+impl Drop for Cell {
+    /// A file being written that's let go of (the last descriptor for it
+    /// closed) becomes its new contents, as if closed.
+    fn drop(&mut self) {
+        let _ = self.0.get_mut().close();
+    }
+}
+
 pub struct FileTable {
     files: Vec<Option<Shared>>,
 }
 
 fn shared(file: OpenFile) -> Option<Shared> {
-    Some(Arc::new(Mutex::new(file)))
+    Some(Arc::new(Cell(Mutex::new(file))))
 }
 
 impl FileTable {
@@ -185,6 +224,34 @@ impl FileTable {
 
     pub fn get(&self, descriptor: u64) -> Result<Shared> {
         self.files.get(descriptor as usize).and_then(Option::clone).ok_or("that file isn't open")
+    }
+
+    /// Adds an open file another descriptor has too (Linux's `dup`), at the
+    /// first free descriptor from `from` on.
+    pub fn add_shared(&mut self, file: Shared, from: usize) -> Result<u64> {
+        let descriptor = match self.files.iter().skip(from).position(Option::is_none) {
+            Some(free) => free + from,
+            None if self.files.len().max(from) < MAX_OPEN => {
+                self.files.resize(self.files.len().max(from) + 1, None);
+                self.files.len() - 1
+            }
+            None => return Err("too many open files"),
+        };
+        self.files[descriptor] = Some(file);
+        Ok(descriptor as u64)
+    }
+
+    /// Puts an open file at `descriptor` (Linux's `dup2`), returning
+    /// whatever was there before, for closing.
+    pub fn put(&mut self, descriptor: u64, file: Shared) -> Result<Option<Shared>> {
+        let at = descriptor as usize;
+        if at >= MAX_OPEN {
+            return Err("too many open files");
+        }
+        if self.files.len() <= at {
+            self.files.resize(at + 1, None);
+        }
+        Ok(self.files[at].replace(file))
     }
 
     /// Takes a file out of the table, for closing.

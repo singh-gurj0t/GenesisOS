@@ -66,6 +66,10 @@ pub struct Cpu {
     /// memory a program gives back is forgotten only by the cores that may
     /// remember it: loading other tables forgets a program's pages.
     pub address_space: AtomicU64,
+    /// The running thread's FS base (as last loaded), and whether it runs
+    /// a Linux program.
+    pub fs_base: AtomicU64,
+    pub linux: AtomicBool,
 }
 
 impl Cpu {
@@ -91,6 +95,8 @@ impl Cpu {
             busy_ticks: AtomicU64::new(0),
             vector_state: AtomicPtr::new(null_mut()),
             address_space: AtomicU64::new(0),
+            fs_base: AtomicU64::new(0),
+            linux: AtomicBool::new(false),
         }
     }
 }

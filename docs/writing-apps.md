@@ -87,6 +87,10 @@ writeln!(file, "Started at {} ms", genesis::uptime_ms());
 file.close()?; // saves it
 ```
 
+Every app built on `genesis` carries an ELF note named "Genesis", which is
+how the kernel tells it from a Linux program (which makes Linux's system
+calls instead: see [Linux programs](architecture.md#linux-programs)).
+
 `programs/wc`, `programs/journal` and `programs/tree` are short examples;
 `programs/bigtest` checks big files and memory going back (see
 [Testing](testing.md)).

@@ -36,6 +36,7 @@ mod interrupts;
 mod keyboard;
 mod keychain;
 mod laptop;
+mod linux;
 // The same memcpy/memmove/memset every program gets: compiler_builtins'
 // cost tens of cycles per call even for a few bytes.
 #[path = "../../user/src/mem.rs"]

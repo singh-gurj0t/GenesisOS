@@ -552,12 +552,40 @@ commands:
   - `grep -i todo notes.txt`, `wc notes.txt`
   - `help > help.txt`, then `uptime >> help.txt`
 
-  A program started with `run` reads a pipe as its input: `cat notes.txt |
-  run wc`.
+  A program reads a pipe as its input, and its output goes down the pipe
+  or to the file: `cat notes.txt | run wc`, `tree /boot | head 4`. What
+  goes along a pipe is bytes, so a program's binary output survives
+  (`/data/busybox gzip -c paper.pdf > paper.gz`).
 - Type an app's name to run it, with arguments after it:
   - `journal Bought milk` adds an entry to `journal.txt`, which stays on
     disk between restarts.
   - `tree` draws the current folder (or `tree /boot`) as a tree.
+
+### Linux programs
+
+Genesis runs Linux programs too: ones built as a single file (statically
+linked), which is how many small Linux tools come. Put the file on the
+data drive and run it by its path, with arguments after it, as any
+program; quotes keep words together (`"two words"`). BusyBox, the set of
+Unix commands in one program, is a good first one (its static build for
+x86-64 is on busybox.net):
+
+- `/data/busybox ls -l /data`, `/data/busybox sha256sum photo.jpg`
+- `/data/busybox awk "{ s += $1 } END { print s }" numbers.txt`
+- `/data/busybox seq 1 20 > n.txt`, then `/data/busybox sort -rn n.txt |
+  /data/busybox head -n 3`
+- `/data/busybox gzip -c paper.pdf > paper.gz`, `/data/busybox tar cf
+  files.tar a.txt b.txt`
+- `/data/busybox sh -c "for i in 1 2 3; do echo $i; done"` runs a little
+  shell script (made of the shell's own commands: it can't start other
+  programs yet)
+
+A Linux program sees Linux: `uname` says Linux, files and folders are
+where Genesis has them (`/data`, `/boot`), your files belong to it, and
+`free` and `uptime` work. When one asks for something Genesis doesn't do
+yet (starting other programs, say), the terminal says so once and the
+program carries on as it would on a Linux without it. See
+[Known limits](limits.md#linux-programs) for what doesn't work yet.
 
 `frames` and `gfxbench` measure the desktop's drawing: see
 [Smooth drawing](architecture.md#smooth-drawing). `diskbench /data 32` times

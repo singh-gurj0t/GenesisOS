@@ -171,6 +171,37 @@ pub fn list(path: &str) -> Result<Vec<Entry>> {
     mount.volume.list(&inner)
 }
 
+/// A file or folder in a listing: its name, whether it's a folder, its
+/// size, and when it was last changed (FAT's date and time).
+#[derive(Clone)]
+pub struct Listed {
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified: (u16, u16),
+}
+
+impl From<&Entry> for Listed {
+    fn from(entry: &Entry) -> Listed {
+        Listed { name: entry.name.clone(), is_dir: entry.is_dir, size: entry.size as u64, modified: entry.modified }
+    }
+}
+
+/// The file or folder at `path`.
+pub fn stat(path: &str) -> Result<Listed> {
+    if is_root(path) {
+        return Ok(Listed { name: String::new(), is_dir: true, size: 0, modified: (0, 0) });
+    }
+    let (mount, inner) = resolve(path)?;
+    let entry = mount.volume.stat(&inner)?;
+    let mut listed = Listed::from(&entry);
+    // A sealed file's size is what it holds, opened.
+    if !listed.is_dir && vault::applies(&mount.name, &inner) && let Ok(reader) = reader_on(&mount, &inner) {
+        listed.size = reader.size();
+    }
+    Ok(listed)
+}
+
 pub fn is_dir(path: &str) -> bool {
     is_root(path) || resolve(path).and_then(|(mount, inner)| mount.volume.stat(&inner)).is_ok_and(|e| e.is_dir)
 }

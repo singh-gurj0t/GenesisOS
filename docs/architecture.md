@@ -178,7 +178,8 @@ Inside `kernel/src/`:
 | `scheduler.rs` | Threads and preemptive multitasking; apps' own threads (joining, futexes) |
 | `vectors.rs` | Each app thread's vector registers (x87, SSE, AVX), saved and loaded on every switch with XSAVE (or FXSAVE) |
 | `process.rs` | Apps: address spaces, the program loader, entering user mode, apps' blocks of memory of their own (given back to the computer when freed, forgotten only by the cores running the app), and how much memory an app may have |
-| `syscall.rs` | System calls, the only way apps can reach the kernel |
+| `syscall.rs` | System calls, the only way apps can reach the kernel (a Linux program's go to `linux.rs`) |
+| `linux.rs` | Linux programs: starting one as Linux does (its arguments, environment and auxiliary vector on its stack) and answering Linux's system calls with Genesis's files, memory, time and futexes (see [Linux programs](#linux-programs)) |
 | `shell.rs` | The `genesis>` command line |
 
 ## How it boots
@@ -276,6 +277,40 @@ System calls (`syscall.rs`) are the only way apps can reach the kernel.
 Apps make them through the `genesis` library (`user/`), where every call
 that can fail returns a `Result`: [Writing an app](writing-apps.md) lists
 what it offers.
+
+## Linux programs
+
+Since part 70, a program file without Genesis's ELF note (the `genesis`
+library puts one named "Genesis" in every Genesis program) runs as a
+Linux program:
+
+- **Started as Linux starts one.** It isn't relocated (one built to run
+  anywhere relocates itself), and its stack holds the number of
+  arguments, pointers to them and to the environment's variables, then
+  the auxiliary vector: where its program headers are, the page size, its
+  entry point, 16 random bytes, its name. A program that names a loader
+  for shared libraries (`PT_INTERP`) is refused, for now.
+- **Linux's system calls.** Each thread says whether it runs a Linux
+  program (each core keeps that for the thread it runs), and their calls
+  go to `linux.rs`, which answers over 100 of Linux's x86-64 calls with
+  Genesis's own: files and folders (with `getdents64`, `stat` and `ioctl`
+  for the terminal), memory (`mmap` of memory or of a file, `munmap`,
+  `mremap`, `brk`), time, futexes, `uname`, `getrandom`. Errors are
+  Linux's numbers. One Genesis doesn't have answers ENOSYS, and the
+  terminal says so once.
+- **What Linux keeps that Genesis didn't.** A system call now leaves the
+  program's registers as they were, but for RAX (the result), RCX and R11,
+  as Linux does (Genesis used to clear them), and passes a sixth argument.
+  Each thread has its FS base (`arch_prctl`), its thread-local storage,
+  loaded on every switch.
+
+Tried in QEMU: `programs/linuxtest` (a Linux program of Genesis's own, made
+with no library and Linux's calls only) passes 28 checks, and BusyBox
+1.35's static build runs `ls`, `cat`, `cp`, `mv`, `rm`, `find`, `du`, `wc`,
+`sort`, `head`, `tail`, `grep`, `sed`, `awk`, `tr`, `seq`, `expr`,
+`md5sum`, `sha256sum` (the same as on the build machine), `gzip` and
+`gunzip` (the round trip gives the same file), `tar`, `hexdump`, `stat`,
+`touch`, `date`, `id`, `free`, `uptime` and `sh -c` scripts with loops.
 
 ## Floating point in apps
 
