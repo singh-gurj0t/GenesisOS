@@ -228,7 +228,35 @@ against test vectors at every boot.
   thread on every core, and 30 with two on each, and how long sleeps of
   10 ms took meanwhile; then what asking for the time costs. QEMU hides how
   fast the counter goes, so the build machine's clock is what it's held
-  against: note when each line reaches `serial.log`.
+  against: note when each line reaches `serial.log`. In QEMU (512 MB, four
+  processors, the laptop plugged in), while the first core's interrupts
+  were what counted the time, 28 to 30% of it was lost, idle or busy. Since
+  it goes by the cycle counter, in two runs of `linuxtest clock 20` (5, 20
+  and 10 seconds: the full minute hasn't been measured since) it was within
+  0.2% idle and with every core busy, and up to 0.7% ahead with two threads
+  on each (over 10 seconds, as much as one line reaching the log 70 ms late
+  makes); against the counter itself, 2 or 3 millionths off. Sleeps of 10 ms
+  took on average:
+
+  | | Idle | Every core busy | Two threads on each |
+  |---|---|---|---|
+  | Interrupts counted (one run) | 14.3 ms | 19.0 ms | 45.0 ms |
+  | Cycle counter (two runs) | 11.3, 11.4 ms | 16.2, 15.1 ms | 48.3, 41.5 ms |
+
+  Reading CLOCK_MONOTONIC took 265 and 264 ns on average (247 before),
+  CLOCK_REALTIME 293 and 275 (268); `getpid`, to compare, 216 and 257 (256).
+- How long starting programs takes: `ls /bin | wc -l` in BusyBox's shell, a
+  loop of 60, then four loops of 30 at once, three times over, timed by
+  when lines reach `serial.log`. One run of each kernel, no other VM
+  running, in milliseconds a round:
+
+  | | One loop | Four at once |
+  |---|---|---|
+  | Before the clock, saving and inotify changed | 59.3, 49.6, 58.7 | 65.2, 53.1, 59.4 |
+  | After | 41.0, 49.4, 38.7 | 54.1, 49.2, 42.0 |
+
+  So nothing shows it slower. One run of each is too few to call it faster,
+  or to see a difference of a few hundredths.
 - What `fsync` promised, after the power goes: `linuxtest saved make` writes
   eleven files in as many ways (streamed, added to, changed in place, grown,
   cut short, through shared memory, with O_SYNC, moved over another), saves
@@ -243,7 +271,9 @@ against test vectors at every boot.
 - What saving costs: `linuxtest saving 200` writes 200 small files, each
   closed and moved over another, without and with `fsync`, then changes a
   database of 256 KiB, 4 MiB and 32 MiB 200 times, as SQLite does (a
-  journal, a page, `fsync` after each).
+  journal, a page, `fsync` after each). **Not measured yet** since `fsync`
+  writes: neither this, nor `apk add` or unpacking a folder, nor anything on
+  a real drive.
 - What Genesis's own programs do to files, heard by a Linux one:
   `linuxtest watch &`, then in the shell a folder and a file whose names
   start with `told` are made, written, moved and deleted, `told-last` last;
