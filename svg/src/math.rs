@@ -8,7 +8,21 @@ pub fn sqrt(x: f32) -> f32 {
     if !(x > 0.0) || x == f32::INFINITY {
         return if x == f32::INFINITY { x } else { 0.0 };
     }
-    // An estimate from halving the exponent, then Newton's method.
+    // Programs have SSE: one instruction, exactly rounded.
+    #[cfg(target_feature = "sse")]
+    {
+        use core::arch::x86_64::{_mm_cvtss_f32, _mm_set_ss, _mm_sqrt_ss};
+        // SAFETY: the target has SSE.
+        unsafe { _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(x))) }
+    }
+    // The kernel doesn't: an estimate from halving the exponent, then
+    // Newton's method.
+    #[cfg(not(target_feature = "sse"))]
+    sqrt_soft(x)
+}
+
+#[cfg(not(target_feature = "sse"))]
+fn sqrt_soft(x: f32) -> f32 {
     let mut y = f32::from_bits((x.to_bits() >> 1) + 0x1FC0_0000);
     y = 0.5 * (y + x / y);
     y = 0.5 * (y + x / y);

@@ -179,11 +179,17 @@ let doubled: Vec<usize> = workers.into_iter().map(|w| w.join()).collect();
 `genesis::sync` also has `Condvar`, and the futexes they're built on
 (`futex_wait`, `futex_wake`). An app may start 32 threads of its own.
 
-Vector code (SSE, AVX2) has to be assembly: apps are built for
-`x86_64-unknown-none`, where the compiler has no vector registers, so
-`core::arch` intrinsics compile into plain scalar code. Write it as an
-`extern "sysv64"` function with `#[unsafe(naked)]` and `naked_asm!`
-(which may use every vector register freely), and call it only when
-`genesis::cpu::has_avx2()` (or `has_sse41()`...) says so. `programs/simdtest`
-does both: AVX2 on several threads, checked against plain code, and every
-YMM register checked to survive the thread being switched away.
+Apps use the processor's floating point and vector registers: they're
+built for `x86_64-unknown-linux-gnu` (for its SSE2 code and its prebuilt
+`core` and `alloc` only: they're `no_std` and nothing of Linux is in
+them; see `.cargo/config.toml` and `run.ps1`), and the kernel keeps each
+thread's registers. So `f32` and `f64` maths is the processor's own, the
+compiler vectorises loops with SSE2, and `core::arch` intrinsics give real
+vector code: wider ones (AVX2, SSE4.1) in `#[target_feature(enable =
+"avx2")]` functions, called only when `genesis::cpu::has_avx2()` (or
+`has_sse41()`...) says so. Assembly works too: an `extern "sysv64"`
+function with `#[unsafe(naked)]` and `naked_asm!` may use every vector
+register (all are caller-saved), and one that uses YMM registers should
+end with `vzeroupper`, or the SSE code after it slows down.
+`programs/simdtest` checks AVX2 on several threads against plain code, and
+every YMM register surviving the thread being switched away.

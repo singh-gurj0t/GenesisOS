@@ -233,6 +233,34 @@ Apps make them through the `genesis` library (`user/`), where every call
 that can fail returns a `Result`: [Writing an app](writing-apps.md) lists
 what it offers.
 
+## Floating point in apps
+
+The kernel is built for `x86_64-unknown-none`, without SSE: it never has
+vector registers of its own to save, and the few routines that use them
+(the desktop's pixel code, SHA) save the program's first. Apps are built
+for `x86_64-unknown-linux-gnu` instead, only for its hardware floating
+point (SSE2) and its prebuilt `core` and `alloc`: they're `no_std`, linked
+by Rust's own lld with no C library or dynamic loader, into the same
+position-independent ELF files as before (`.cargo/config.toml`,
+`run.ps1`). The kernel keeps each app thread's x87, SSE and AVX registers
+(`vectors.rs`), new threads start with every floating-point exception
+masked, and stacks start aligned as the ABI wants, so the compiler's SSE
+code just works. Code shared with the kernel picks hardware instructions
+with `#[cfg(target_feature = "sse")]` (genesis-svg's square root).
+
+In QEMU on the i7-12650H (release builds, the same steps run back to back
+twice, QEMU on the performance cores), against the soft-float builds
+before part 67:
+
+| | Soft float | Hardware |
+|---|---|---|
+| JavaScript number loop (`js/bench/loops.js`) | 1232 ms | 523 ms |
+| JavaScript calls, closures, arrays, properties | 201-737 ms | 158-612 ms (1.2-1.3x) |
+| JavaScript JSON, regex, strings | 169-574 ms | about the same |
+| A LaTeX paper's pages 1-3 in PDF | 103, 63, 85 ms | 58, 42, 48 ms |
+| A spec's page 2 in PDF | 188 ms | 108 ms |
+| Release notes' pages 1-2 in PDF | 125, 58 ms | 102, 42 ms |
+
 ## Smooth drawing
 
 The heaviest drawing (frosted glass, fading popups in and out, dimming the

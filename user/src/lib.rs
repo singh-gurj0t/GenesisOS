@@ -813,3 +813,17 @@ fn panic(info: &PanicInfo) -> ! {
     println!("panic: {info}");
     exit(101)
 }
+
+// Programs are built for x86_64-unknown-linux-gnu (for its floating point),
+// whose ready-made `alloc` was compiled to unwind on panic and so names
+// these two. A panic here ends the program instead, so nothing unwinds and
+// neither is ever called.
+#[cfg(target_os = "linux")]
+#[unsafe(no_mangle)]
+extern "C" fn _Unwind_Resume() -> ! {
+    exit(101)
+}
+
+#[cfg(target_os = "linux")]
+#[unsafe(no_mangle)]
+extern "C" fn rust_eh_personality() {}

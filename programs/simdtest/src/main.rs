@@ -11,13 +11,12 @@
 //! `simdtest crash` crashes one of several threads on purpose, which
 //! should end the whole program (the shell then says it exited with -9).
 //!
-//! The vector code is in assembly, in naked functions. Programs are built
-//! for `x86_64-unknown-none`, a soft-float target on which the compiler has
-//! no vector registers at all: `core::arch` intrinsics there compile into
-//! plain scalar code (even in `#[target_feature(enable = "avx2")]`
-//! functions), and `asm!` can't name vector registers. A function called
-//! through the System V convention may change every vector register (they
-//! are all caller-saved), so assembly functions are free to use them.
+//! The vector code is in assembly, in naked functions, so it controls
+//! every register it checks. A function called through the System V
+//! convention may change every vector register (they are all
+//! caller-saved), so assembly functions are free to use them. (Programs
+//! are built with hardware floating point, so the compiler's own code
+//! uses the XMM registers too.)
 
 #![no_std]
 #![no_main]
