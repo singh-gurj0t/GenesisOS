@@ -47,6 +47,17 @@ impl<T> Slots<T> {
         unsafe { *self.0[i].get() = Some(v) };
     }
 
+    /// Slots holding `v`'s values (job i takes value i).
+    pub fn from_vec(v: alloc::vec::Vec<T>) -> Slots<T> {
+        Slots(v.into_iter().map(|x| UnsafeCell::new(Some(x))).collect())
+    }
+
+    /// # Safety
+    /// Only job `i` may call this, before it sets slot i.
+    pub unsafe fn take(&self, i: usize) -> Option<T> {
+        unsafe { (*self.0[i].get()).take() }
+    }
+
     pub fn into_vec(self) -> alloc::vec::Vec<Option<T>> {
         self.0.into_iter().map(|c| c.into_inner()).collect()
     }
