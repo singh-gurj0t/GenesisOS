@@ -97,6 +97,14 @@ name and password there.
 If the OS shuts down or restarts during a test, QEMU closes and the test
 ends there.
 
+## Trying a site's scripts on the build machine
+
+`cargo run -p genesis-web --release --example sitecheck -- <folder> <address>` runs
+a saved page (`index.html`, with its scripts and modules under the same
+paths as on the site) through Browser's script engine and DOM, and prints
+what the scripts logged and the body they left: quicker than QEMU for
+finding what a site needs, and a panic comes with a backtrace.
+
 ## Measuring the desktop's speed
 
 `.\tests\frames-bench.ps1` measures four everyday situations headless, and

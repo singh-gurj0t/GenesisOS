@@ -88,6 +88,11 @@ picture.
 - Pages' scripts run on Genesis's own bytecode engine, which has no JIT and
   still misses some of the language (it passes 91% of test262), so sites
   built as big JavaScript apps (most big ones) are slow or don't work yet.
+  ES modules run (`<script type="module">`, `import`, `import()`: a React
+  site built with Vite does), each file fetched as it's imported, so a
+  site of many modules starts slowly; `crypto` has random values and
+  UUIDs but no `crypto.subtle`, and observers (`MutationObserver`,
+  `PerformanceObserver`) exist but never call back.
 - Requests' bodies can only be text, and `FormData` is sent as a plain
   form (not multipart, so no file uploads). Downloads can be up to 64 MiB,
   as Genesis's files can.
