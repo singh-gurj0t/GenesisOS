@@ -110,6 +110,36 @@ struct DirData {
     sectors: Vec<u64>,
 }
 
+/// A directory kept, and where the names in it are.
+struct Kept {
+    data: DirData,
+    /// A number made of each name (`name_number`) and where its slots
+    /// start, in order: made once names have been looked for in it a few
+    /// times (`LOOKS`) as it is.
+    names: Vec<(u32, u32)>,
+    looks: u32,
+}
+
+/// Finding a name in a directory goes through half of it, or all, if it
+/// isn't there; numbering all its names takes about as long as this many.
+const LOOKS: u32 = 4;
+
+impl Kept {
+    /// What `find_entry` says of it.
+    fn find(&mut self, name: &str) -> Option<Entry> {
+        let bytes = &self.data.bytes;
+        if self.looks < LOOKS {
+            self.looks += 1;
+            return find_in(bytes, name);
+        }
+        if self.looks == LOOKS {
+            self.looks += 1;
+            self.names = numbered(bytes);
+        }
+        find_numbered(bytes, &self.names, name)
+    }
+}
+
 pub struct Volume {
     device: Arc<dyn BlockDevice>,
     pub kind: Kind,
@@ -151,7 +181,7 @@ struct State {
     /// as they're written), the latest last: a path's folders are read
     /// from here rather than the disk each time (installing a program's
     /// thousands of files reads the same few folders over and over).
-    dirs: Vec<DirData>,
+    dirs: Vec<Kept>,
     /// What files start with (see `Start`), by their first cluster: of those
     /// asked for last, till the cluster's free again or written over.
     starts: BTreeMap<u32, Start>,
@@ -501,9 +531,9 @@ impl Volume {
         }
         // A directory kept that started at one of them is gone.
         if !state.dirs.is_empty() {
-            let kept: alloc::collections::BTreeSet<u32> = state.dirs.iter().filter_map(|d| if let Dir::Chain(first) = d.dir { Some(first) } else { None }).collect();
+            let kept: alloc::collections::BTreeSet<u32> = state.dirs.iter().filter_map(|d| if let Dir::Chain(first) = d.data.dir { Some(first) } else { None }).collect();
             if clusters.iter().any(|cluster| kept.contains(cluster)) {
-                state.dirs.retain(|d| !matches!(d.dir, Dir::Chain(first) if clusters.contains(&first)));
+                state.dirs.retain(|d| !matches!(d.data.dir, Dir::Chain(first) if clusters.contains(&first)));
             }
         }
         if let Some(&first) = clusters.iter().min() {
@@ -584,11 +614,21 @@ impl Volume {
     // Directories.
 
     fn load_dir(&self, state: &mut State, dir: Dir) -> Result<DirData> {
-        if let Some(at) = state.dirs.iter().position(|kept| kept.dir == dir) {
-            let data = state.dirs.remove(at);
-            state.dirs.push(data.clone());
-            return Ok(data);
+        Ok(self.kept_dir(state, dir)?.data.clone())
+    }
+
+    /// The same, where it's kept, to look in.
+    fn kept_dir<'a>(&self, state: &'a mut State, dir: Dir) -> Result<&'a mut Kept> {
+        if let Some(at) = state.dirs.iter().position(|kept| kept.data.dir == dir) {
+            state.dirs[at..].rotate_left(1);
+        } else {
+            let data = self.read_dir(state, dir)?;
+            Self::keep_dir(state, data);
         }
+        state.dirs.last_mut().ok_or("the filesystem is damaged")
+    }
+
+    fn read_dir(&self, state: &mut State, dir: Dir) -> Result<DirData> {
         let sectors: Vec<u64> = match dir {
             Dir::FixedRoot => {
                 let (start, count) = self.fixed_root.ok_or("the filesystem is damaged")?;
@@ -611,16 +651,14 @@ impl Volume {
             self.device.read(sectors[i], &mut bytes[i * SECTOR_SIZE..(i + run) * SECTOR_SIZE])?;
             i += run;
         }
-        let data = DirData { dir, bytes, sectors };
-        Self::keep_dir(state, data.clone());
-        Ok(data)
+        Ok(DirData { dir, bytes, sectors })
     }
 
     /// Keeps a directory as it is on the disk now.
     fn keep_dir(state: &mut State, data: DirData) {
-        state.dirs.retain(|kept| kept.dir != data.dir);
-        state.dirs.push(data);
-        while state.dirs.len() > MAX_DIRS || (state.dirs.len() > 1 && state.dirs.iter().map(|d| d.bytes.len()).sum::<usize>() > MAX_DIR_BYTES) {
+        Self::forget_dir(state, data.dir);
+        state.dirs.push(Kept { data, names: Vec::new(), looks: 0 });
+        while state.dirs.len() > MAX_DIRS || (state.dirs.len() > 1 && state.dirs.iter().map(|d| d.data.bytes.len()).sum::<usize>() > MAX_DIR_BYTES) {
             state.dirs.remove(0);
         }
     }
@@ -628,7 +666,7 @@ impl Volume {
     /// Forgets a directory kept (it's about to change other than by
     /// `save_dir`).
     fn forget_dir(state: &mut State, dir: Dir) {
-        state.dirs.retain(|kept| kept.dir != dir);
+        state.dirs.retain(|kept| kept.data.dir != dir);
     }
 
     /// Writes back the sectors of a directory that cover `range`; the
@@ -654,8 +692,7 @@ impl Volume {
     fn dirs_on_path(&self, state: &mut State, path: &str) -> Result<Vec<Dir>> {
         let mut dirs = vec![self.root()];
         for name in path.split('/').filter(|part| !part.is_empty()) {
-            let data = self.load_dir(state, *dirs.last().unwrap())?;
-            let entry = find_entry(&data, name).ok_or("no such folder")?;
+            let entry = self.kept_dir(state, *dirs.last().unwrap())?.find(name).ok_or("no such folder")?;
             if !entry.is_dir {
                 return Err("not a folder");
             }
@@ -768,7 +805,7 @@ impl Volume {
     pub fn list(&self, path: &str) -> Result<Vec<Entry>> {
         let mut state = self.state.lock();
         let dir = self.find_dir(&mut state, path)?;
-        let mut found = entries(&self.load_dir(&mut state, dir)?);
+        let mut found = entries(&self.kept_dir(&mut state, dir)?.data);
         if dir == self.root() {
             found.retain(|e| !e.name.eq_ignore_ascii_case(NOTES));
         }
@@ -793,7 +830,7 @@ impl Volume {
             return Ok(Entry::folder(""));
         }
         let dir = self.find_dir(state, parent)?;
-        find_entry(&self.load_dir(state, dir)?, name).ok_or("no such file or folder")
+        self.kept_dir(state, dir)?.find(name).ok_or("no such file or folder")
     }
 
     /// Creates the file at `path` holding `contents`, replacing any file
@@ -1199,6 +1236,14 @@ impl RawName<'_> {
         }
     }
 
+    /// A number made of it, the same for names `is` says are the same.
+    fn number(&self) -> u32 {
+        match self {
+            RawName::Long(units) => name_number(char::decode_utf16(units.iter().copied()).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))),
+            RawName::Short(slot) => name_number(short_display_name(slot).chars()),
+        }
+    }
+
     /// Whether it's `name`, case aside (as `str::eq_ignore_ascii_case`
     /// would say of `to_string`), without making it.
     fn is(&self, name: &str) -> bool {
@@ -1226,6 +1271,10 @@ impl RawName<'_> {
             },
         }
     }
+}
+
+fn name_number(name: impl Iterator<Item = char>) -> u32 {
+    name.fold(0x811C_9DC5, |number: u32, c| (number ^ c.to_ascii_lowercase() as u32).wrapping_mul(0x0100_0193))
 }
 
 /// A short entry's base and extension, without the spaces after them, if
@@ -1380,6 +1429,36 @@ pub(crate) fn find_in(bytes: &[u8], name: &str) -> Option<Entry> {
         found.is_some()
     });
     found
+}
+
+/// The number (`name_number`) of each name in a directory's slots, and where
+/// its own start, in order.
+pub(crate) fn numbered(bytes: &[u8]) -> Vec<(u32, u32)> {
+    let mut names = Vec::new();
+    each_entry(bytes, |raw, _, slots| {
+        names.push((raw.number(), slots.start as u32));
+        false
+    });
+    names.sort_unstable();
+    names
+}
+
+/// What `find_in` says, with what `numbered` says of the same slots.
+pub(crate) fn find_numbered(bytes: &[u8], names: &[(u32, u32)], name: &str) -> Option<Entry> {
+    let number = name_number(name.chars());
+    let first = names.partition_point(|&(other, _)| other < number);
+    names[first..].iter().take_while(|&&(other, _)| other == number).find_map(|&(_, start)| {
+        let start = start as usize;
+        let mut found = None;
+        // (Its own slots alone: the next entry's aren't looked at.)
+        each_entry(&bytes[start..], |raw, slot, slots| {
+            if raw.is(name) {
+                found = make_entry(raw.to_string(), slot, start + slots.start..start + slots.end);
+            }
+            true
+        });
+        found
+    })
 }
 
 /// "README  TXT" becomes "README.TXT" (or "readme.txt" if flagged lowercase).

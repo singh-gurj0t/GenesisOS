@@ -1,6 +1,6 @@
 //! Looks names up with the kernel's own FAT code (kernel/src/fat.rs:
 //! `find_in` and `entries_in`, which compare a name where it is in its
-//! folder) and with the code from before (before.rs, which made every entry
+//! folder, and `find_numbered`, which looks only at those with its number) and with the code from before (before.rs, which made every entry
 //! of the folder, then took the first that matched), in many made-up
 //! folders, and checks they always answer the same: the same entry or none,
 //! with the same name, size, dates, first cluster and slots (where deleting,
@@ -398,18 +398,21 @@ fn check(kind: &str, number: usize, folder: &Folder, random: &mut Random, failur
         eprintln!("{kind} folder {number}: its entries differ ({} before, {} now)", old_all.len(), new_all.len());
     }
     let asked = questions(&old_all, random);
+    let numbers = fat::numbered(bytes);
     for name in &asked {
         let old = before::find_entry(bytes, name);
-        let new = fat::find_in(bytes, name);
-        let agree = match (&new, &old) {
-            (None, None) => true,
-            (Some(n), Some(o)) => same(n, o),
-            _ => false,
-        };
-        if !agree {
-            *failures += 1;
-            if *failures <= 20 {
-                eprintln!("{kind} folder {number}, asked {name:?}: before {:?}, now {}", old, describe(new.as_ref()));
+        // (Gone through, and by the names' numbers.)
+        for (how, new) in [("now", fat::find_in(bytes, name)), ("by its number", fat::find_numbered(bytes, &numbers, name))] {
+            let agree = match (&new, &old) {
+                (None, None) => true,
+                (Some(n), Some(o)) => same(n, o),
+                _ => false,
+            };
+            if !agree {
+                *failures += 1;
+                if *failures <= 20 {
+                    eprintln!("{kind} folder {number}, asked {name:?}: before {:?}, {how} {}", old, describe(new.as_ref()));
+                }
             }
         }
     }
