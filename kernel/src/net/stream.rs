@@ -15,6 +15,12 @@
 //! connection turns out to have been closed by the server meanwhile, a
 //! request that may be sent twice goes again on a fresh one.
 //!
+//! A request may also ask to switch to a WebSocket (an `Upgrade:
+//! websocket` line): if the server agrees, the stream becomes a raw
+//! two-way one. Reading it gives the server's bytes as they come, and
+//! `write` sends the program's; the program does the WebSocket framing.
+//! Such a connection is never kept for another request.
+//!
 //! Each program's streams and kept connections live in its `Process`
 //! (`Streams`), and close when it ends.
 
@@ -30,9 +36,13 @@ use spin::Mutex;
 use super::{resolve, tcp};
 use crate::interrupts;
 
-/// Streams a program may have open at once, and connections kept for it.
-const MAX_STREAMS: usize = 16;
-const MAX_KEPT: usize = 4;
+/// Streams a program may have open at once, and connections kept for it
+/// (in all, and to one server: a browser opens up to 6 at a time to each).
+const MAX_STREAMS: usize = 64;
+const MAX_KEPT: usize = 24;
+const MAX_KEPT_PER_SERVER: usize = 6;
+/// The most a program may send on an upgraded stream in one call.
+pub const MAX_WRITE: usize = 1 << 20;
 /// How long a kept connection waits for the next request.
 const KEEP_SECONDS: u64 = 30;
 /// How much of a stream's connection the kernel holds before the program
@@ -187,6 +197,8 @@ struct HttpStream {
     pending: VecDeque<u8>,
     /// What went wrong, once something did: every read after says so.
     failed: Option<String>,
+    /// Switched to a WebSocket: a two-way stream of raw bytes.
+    upgraded: bool,
 }
 
 /// What a read found.
@@ -282,11 +294,19 @@ impl Streams {
     }
 
     /// Keeps `link` open for the next request; returns one to close if
-    /// that's too many.
+    /// that's too many (the one kept longest, to that server if it has too
+    /// many, else to any).
     fn keep(&mut self, mut link: Link) -> Option<Link> {
         link.kept_since = interrupts::ticks();
+        let same = |other: &Link| other.secure == link.secure && other.port == link.port && other.host == link.host;
+        let to_server = self.kept.iter().filter(|other| same(other)).count();
+        let surplus = if to_server >= MAX_KEPT_PER_SERVER {
+            self.kept.iter().position(|other| same(other)).map(|at| self.kept.remove(at))
+        } else {
+            None
+        };
         self.kept.push(link);
-        (self.kept.len() > MAX_KEPT).then(|| self.kept.remove(0))
+        surplus.or_else(|| (self.kept.len() > MAX_KEPT).then(|| self.kept.remove(0)))
     }
 }
 
@@ -299,10 +319,10 @@ enum Failure {
 }
 
 /// Sends the request on `link` and reads until the answer's head is in.
-fn begin(link: &mut Link, request: &[u8], head_request: bool, kept: bool) -> Result<(Reader, Vec<u8>), Failure> {
+fn begin(link: &mut Link, request: &[u8], head_request: bool, upgrade: bool, kept: bool) -> Result<(Reader, Vec<u8>), Failure> {
     let again = |why: String| if kept { Failure::Again(why) } else { Failure::Final(why) };
     link.send(request).map_err(again)?;
-    let mut reader = Reader::new(head_request);
+    let mut reader = if upgrade { Reader::upgrading() } else { Reader::new(head_request) };
     let mut body = Vec::new();
     let mut anything = false;
     let deadline = interrupts::ticks() + HEAD_MS * interrupts::TIMER_HZ / 1000;
@@ -347,7 +367,8 @@ pub fn open(streams: &Mutex<Streams>, text: &str) -> Result<u64, String> {
     let mut tries = 0;
     let result = loop {
         tries += 1;
-        let (kept, stale) = if request.idempotent() && tries == 1 { streams.lock().take_kept(&request) } else { (None, Vec::new()) };
+        // (A WebSocket gets a connection of its own.)
+        let (kept, stale) = if request.idempotent() && request.upgrade.is_none() && tries == 1 { streams.lock().take_kept(&request) } else { (None, Vec::new()) };
         drop(stale);
         let reused = kept.as_ref().is_some_and(Link::usable);
         let mut link = match kept.filter(|_| reused) {
@@ -357,7 +378,7 @@ pub fn open(streams: &Mutex<Streams>, text: &str) -> Result<u64, String> {
                 Err(why) => break Err(why),
             },
         };
-        match begin(&mut link, &bytes, request.method == "HEAD", reused) {
+        match begin(&mut link, &bytes, request.method == "HEAD", request.upgrade.is_some(), reused) {
             Ok((reader, body)) => break Ok((link, reader, body)),
             Err(Failure::Again(_)) if tries == 1 => continue,
             Err(Failure::Again(why) | Failure::Final(why)) => break Err(why),
@@ -367,7 +388,8 @@ pub fn open(streams: &Mutex<Streams>, text: &str) -> Result<u64, String> {
     match result {
         Ok((link, reader, body)) => {
             let head = reader.head().map(|head| head.text.clone()).unwrap_or_default();
-            let mut stream = Box::new(HttpStream { link: Some(link), reader, pending: body.into(), failed: None });
+            let upgraded = reader.upgraded();
+            let mut stream = Box::new(HttpStream { link: Some(link), reader, pending: body.into(), failed: None, upgraded });
             // A short answer may be all here already: the connection waits
             // for the next request.
             let surplus = stream.reusable_link().and_then(|link| streams_now.keep(link));
@@ -398,6 +420,23 @@ pub fn read(streams: &Mutex<Streams>, handle: u64, max: usize, timeout: Option<u
     streams_now.put_back(handle, stream);
     drop(streams_now);
     drop(surplus);
+    result
+}
+
+/// Sends `data` on a stream that switched to a WebSocket.
+pub fn write(streams: &Mutex<Streams>, handle: u64, data: &[u8]) -> Result<(), String> {
+    let mut stream = streams.lock().take(handle)?;
+    let result = if !stream.upgraded {
+        Err(String::from("only a stream that switched to a WebSocket can be written to"))
+    } else if let Some(why) = &stream.failed {
+        Err(why.clone())
+    } else {
+        match &mut stream.link {
+            Some(link) => link.send(data),
+            None => Err(String::from("the connection has closed")),
+        }
+    };
+    streams.lock().put_back(handle, stream);
     result
 }
 

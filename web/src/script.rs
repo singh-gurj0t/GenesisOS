@@ -37,7 +37,7 @@ use crate::url::Url;
 const STEPS_PER_RUN: u64 = 3_000_000;
 const STEPS_PER_PAGE: u64 = 12_000_000;
 /// The most scripts fetched for a page, and the biggest.
-const MAX_FETCHED_SCRIPTS: usize = 8;
+pub const MAX_FETCHED_SCRIPTS: usize = 32;
 pub const MAX_SCRIPT_SIZE: usize = 1 << 20;
 /// The most console lines kept.
 const MAX_CONSOLE: usize = 200;
@@ -67,9 +67,10 @@ pub struct Page {
     protos: Option<Protos>,
     /// localStorage's and sessionStorage's keys and values.
     storage: [Vec<(String, String)>; 2],
-    /// How the browser sends scripts' requests, and its cookies; and
-    /// whether a script set one meant to last (for the browser to save).
-    pub(crate) fetcher: Option<Fetcher>,
+    /// The scripts' requests in flight, and how the browser sends them
+    /// (see `crate::network`); the browser's cookies, and whether a script
+    /// set one meant to last (for the browser to save).
+    pub(crate) net: crate::network::Net,
     pub(crate) jar: Option<Rc<RefCell<Jar>>>,
     pub(crate) cookies_changed: bool,
 }
@@ -143,7 +144,7 @@ impl Scripts {
             wrappers: Vec::new(),
             protos: None,
             storage: [Vec::new(), Vec::new()],
-            fetcher: None,
+            net: crate::network::Net::default(),
             jar: None,
             cookies_changed: false,
         }));
@@ -162,10 +163,23 @@ impl Scripts {
         Scripts { interp, page }
     }
 
+    /// The addresses of the scripts `run_page` will ask `fetch` for, in
+    /// the order it will (so a browser can fetch them all at once
+    /// beforehand).
+    pub fn sources(tree: &Tree, url: &str) -> Vec<String> {
+        tree.by_name(DOCUMENT, "script")
+            .into_iter()
+            .filter(|&s| runs(tree, s))
+            .filter_map(|s| tree.attribute(s, "src").and_then(|src| resolve(url, src)))
+            .take(MAX_FETCHED_SCRIPTS)
+            .collect()
+    }
+
     /// Runs the page's scripts, in order (fetching those it gives an
     /// address for with `fetch`, which returns their text); then tells it
     /// it's loaded.
     pub fn run_page(&mut self, fetch: &mut dyn FnMut(&str) -> Option<String>) {
+        crate::network::page_scripts_started(&self.page);
         let scripts: Vec<NodeId> = {
             let page = self.page.borrow();
             page.tree.by_name(DOCUMENT, "script").into_iter().filter(|&s| runs(&page.tree, s)).collect()
@@ -236,16 +250,41 @@ impl Scripts {
         self.settle();
     }
 
-    /// Runs promise jobs, and the timers already due.
+    /// Runs promise jobs, and the timers already due (and scripts the
+    /// scripts added).
     fn settle(&mut self) {
         let now = self.interp.queue.time;
         self.interp.run_ready(now);
+        crate::network::find_new_scripts(&mut self.interp, &self.page);
     }
 
     /// Runs the timers due by `now` (milliseconds since the page opened).
     /// Returns when the next is due, if one is waiting.
     pub fn tick(&mut self, now: f64) -> Option<f64> {
-        self.interp.run_ready(now)
+        let next = self.interp.run_ready(now);
+        crate::network::find_new_scripts(&mut self.interp, &self.page);
+        next.or_else(|| self.next_timer())
+    }
+
+    /// Hands the browser the scripts' requests, and delivers what has come
+    /// for them (running what waits on it). Returns whether anything came.
+    pub fn pump_network(&mut self) -> bool {
+        self.interp.reset_steps();
+        let arrived = crate::network::pump(&mut self.interp, &self.page);
+        if arrived {
+            self.settle();
+        }
+        arrived
+    }
+
+    /// Whether the scripts have requests (or WebSockets) in flight.
+    pub fn network_busy(&self) -> bool {
+        self.page.borrow().net.busy()
+    }
+
+    /// How the page's scripts' requests are sent (see `crate::network`).
+    pub fn set_network(&mut self, driver: crate::network::Driver) {
+        self.page.borrow_mut().net.driver = Some(driver);
     }
 
     /// Runs some code on the page (a `javascript:` link's).
@@ -292,9 +331,11 @@ impl Scripts {
         self.page.borrow_mut().log(line);
     }
 
-    /// How the page's scripts' requests are to be sent.
+    /// Sends the page's scripts' requests through `fetcher`, which waits
+    /// for each answer (for tests, and hosts without a network of their
+    /// own).
     pub fn set_fetcher(&mut self, fetcher: Fetcher) {
-        self.page.borrow_mut().fetcher = Some(fetcher);
+        self.set_network(crate::network::waiting_driver(fetcher));
     }
 
     /// The browser's cookies, for `document.cookie`.
@@ -311,6 +352,16 @@ impl Scripts {
 
 /// Whether a `<script>` is JavaScript Genesis runs (not data, a template,
 /// or a module, which needs `import`).
+pub(crate) fn script_runs(tree: &Tree, script: NodeId) -> bool {
+    runs(tree, script)
+}
+
+/// Fires a simple event (`load`, `error`) at a node.
+pub(crate) fn fire_node(i: &mut Interp, page: &Shared, node: NodeId, kind: &str) {
+    let event = new_event(page, kind, false, false);
+    dispatch(i, page, Target::Node(node), &event);
+}
+
 fn runs(tree: &Tree, script: NodeId) -> bool {
     let kind = tree.attribute(script, "type").unwrap_or("").trim().to_ascii_lowercase();
     matches!(kind.as_str(), "" | "text/javascript" | "application/javascript" | "text/ecmascript" | "application/ecmascript" | "application/x-javascript")
@@ -1802,6 +1853,9 @@ fn install_document(i: &mut Interp, document: &Obj) {
         let page = shared(i)?;
         let name = text_arg(i, a, 0)?;
         let made = page.borrow_mut().tree.create_element(&name).ok_or_else(|| too_many(i))?;
+        if name.eq_ignore_ascii_case("script") {
+            page.borrow_mut().net.created_script(made);
+        }
         Ok(wrap(&page, made))
     });
     method(i, document, "createElementNS", 2, |i, _, a| {
