@@ -68,6 +68,37 @@ pub fn enable_interrupts_and_wait() {
     unsafe { asm!("sti; hlt", options(nostack)) };
 }
 
+/// The MWAIT hint for a core in tickless idle, or None to use HLT: C6
+/// (0x20) where CPUID leaf 5 lists it, else C1E (0x01), as Linux's idle
+/// driver asks for on Alder Lake. (Its tick is stopped while it sleeps,
+/// so it doesn't matter that some processors stop the APIC timer in C6.)
+pub fn idle_hint() -> Option<u32> {
+    static HINT: spin::Once<Option<u32>> = spin::Once::new();
+    *HINT.call_once(|| {
+        if cpuid(0).0 < 5 || cpuid(1).2 & (1 << 3) == 0 {
+            return None;
+        }
+        let (_, _, ecx, edx) = cpuid(5);
+        // MWAIT's extensions listed, and interrupts end it.
+        if ecx & 3 != 3 {
+            return None;
+        }
+        let listed = |hint: u32| (edx >> (((hint >> 4) + 1) * 4)) & 0xF > (hint & 0xF);
+        [0x20, 0x01].into_iter().find(|&hint| listed(hint))
+    })
+}
+
+/// Sleeps with MWAIT (`hint`) until an interrupt or a write to `watched`,
+/// interrupts on. (STI's one-instruction delay covers MWAIT, so an
+/// interrupt arriving between them isn't missed.)
+pub fn wait_with_mwait(watched: &core::sync::atomic::AtomicU64, hint: u32) {
+    let address = watched as *const _ as u64;
+    unsafe {
+        asm!("monitor", in("rax") address, in("ecx") 0u32, in("edx") 0u32, options(nostack));
+        asm!("sti; mwait", in("eax") hint, in("ecx") 1u32, options(nostack));
+    }
+}
+
 pub fn halt_forever() -> ! {
     loop {
         unsafe { asm!("cli; hlt", options(nostack)) };

@@ -220,6 +220,14 @@ extern "sysv64" fn _start(raw: *const BootInfo) -> ! {
 
     let started = smp::start_other_cpus();
     ok(format_args!("{} CPU cores running", 1 + started));
+    if started > 0 {
+        let how = match cpu::idle_hint() {
+            Some(0x20) => "deeply (C6, with MWAIT)",
+            Some(_) => "in C1E (with MWAIT)",
+            None => "with HLT",
+        };
+        ok(format_args!("Idle cores but the first stop their tick and sleep {how}"));
+    }
     if started + 1 < madt.cpus.len() {
         console::warn(format_args!("{} CPU cores didn't start", madt.cpus.len() - 1 - started));
     }
