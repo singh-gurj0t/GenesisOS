@@ -113,22 +113,19 @@ picture.
 
 ## Desktop and apps
 
-- **Photos doesn't read EXIF**, so a phone photo taken sideways shows
-  sideways.
+- **Photos reads only EXIF's orientation**, to show a phone photo the
+  right way up; the date, place and camera aren't shown yet.
 - **Paint's window stays one size**, since its picture lives in the
   window's pixels. Resizing would need a canvas of its own.
-- **Rename stays in the same folder.** Moving a file to another folder is
-  a copy and a delete for now.
 - **An app can have at most 16 windows open at once.** A closed window's
   memory is freed straight away, so it can open new ones as it goes.
 - **The terminal stays dark in light mode**, and Bounce keeps its own night
   sky.
 - **Settings can't change the screen size.** The bootloader reads it from
   the boot drive, which Genesis keeps read-only; use `run.ps1 -Resolution`.
-- **Notes is a first version.** The scrollbar can't be dragged (the wheel
-  and keys scroll), find ignores case for English letters only, and a very
-  long note gets slow to edit, because it's laid out again after every
-  change. (**Ctrl+F** finds, **Ctrl+H** replaces.)
+- **Notes is a first version.** Find ignores case for English letters
+  only, and a very long note gets slow to edit, because it's laid out
+  again after every change. (**Ctrl+F** finds, **Ctrl+H** replaces.)
 - **Start shows as many programs as fit.** Past that it says how many more
   there are, and typing finds them; it will need to scroll.
 - **There are no pipes yet.** An app's output can't be sent into another

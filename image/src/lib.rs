@@ -1,8 +1,8 @@
 //! Reading pictures: PNG, JPEG (baseline and progressive), GIF (its first
 //! frame), BMP and WebP (lossy, lossless, with alpha, and animated), into
-//! 32-bit pixels; and writing PNGs (screenshots). Each decoder and encoder
-//! is our own; PNG's compression (DEFLATE) is in [`inflate`] and
-//! [`deflate`].
+//! 32-bit pixels, turned the right way up as their EXIF says ([`exif`]);
+//! and writing PNGs (screenshots). Each decoder and encoder is our own;
+//! PNG's compression (DEFLATE) is in [`inflate`] and [`deflate`].
 
 #![cfg_attr(not(test), no_std)]
 
@@ -10,6 +10,7 @@ extern crate alloc;
 
 pub mod bmp;
 pub mod deflate;
+pub mod exif;
 pub mod gif;
 pub mod inflate;
 pub mod jpeg;
@@ -50,8 +51,15 @@ pub fn format(data: &[u8]) -> Option<&'static str> {
     })
 }
 
-/// Reads a picture of any kind Genesis knows.
+/// Reads a picture of any kind Genesis knows, the right way up: a phone
+/// photo taken sideways is turned as its EXIF says, as browsers and photo
+/// viewers do.
 pub fn decode(data: &[u8]) -> Result<Image> {
+    Ok(decode_as_stored(data)?.oriented(exif::orientation(data)))
+}
+
+/// Reads a picture as it's stored, ignoring EXIF's orientation.
+pub fn decode_as_stored(data: &[u8]) -> Result<Image> {
     match format(data) {
         Some("PNG") => png::decode(data),
         Some("JPEG") => jpeg::decode(data),
