@@ -94,8 +94,8 @@ picture.
   UUIDs but no `crypto.subtle`, and observers (`MutationObserver`,
   `PerformanceObserver`) exist but never call back.
 - Requests' bodies can only be text, and `FormData` is sent as a plain
-  form (not multipart, so no file uploads). Downloads can be up to 64 MiB,
-  as Genesis's files can.
+  form (not multipart, so no file uploads). Downloads can be up to 4 GiB,
+  as FAT's files can.
 - Layout doesn't draw `rotate()`, box shadows, outlines or background
   images; gradients are drawn as a mix of their end colours, partial
   opacity blends only backgrounds and borders, transitions and animations
@@ -201,13 +201,24 @@ picture.
   awake the package as a whole can't reach its deepest states.
 - **One lock for all scheduling.** That's fine for a handful of cores; many
   cores would want a run queue per core.
-- **Open files live in memory.** A file is read whole when opened and
-  written back when closed, which suits small files only (up to 64 MiB).
-- **Apps never give memory back while they run.** Their heap only grows;
-  it all returns when the app ends.
-- **The kernel heap grows but never shrinks.** The pages it maps for small
-  allocations stay with it; only big allocations (128 KiB and up) get pages
-  of their own, which go straight back when freed.
+- **Files are read and written a piece at a time, but simply.** A file
+  being written goes into new clusters that become its contents when it's
+  closed; if the computer stops first, the file is as it was, but the
+  clusters written are lost to every file until the disk is checked (on
+  Windows), as Genesis has no disk check of its own. A file open in a
+  program can't be deleted, replaced or moved by another until it's closed,
+  as on Windows. There's no cache of what was read: reading a file twice
+  reads the disk twice. Adding to the end of an encrypted file writes it
+  all again (a piece at a time), so no nonce is used twice. Files sealed
+  whole by part 68 and before are still opened whole, up to 128 MiB.
+- **Apps give back only their big blocks.** Blocks of 256 KiB and up go
+  back to the computer when freed; small ones are kept for the app's next
+  small blocks, so an app that once had many small ones keeps that memory
+  until it ends.
+- **The kernel heap gives back long free stretches only.** Every few
+  seconds, free stretches of 256 KiB and up give their pages back; the
+  heap's addresses stay its own, and memory broken up by small blocks
+  stays as it is.
 
 ## Security
 

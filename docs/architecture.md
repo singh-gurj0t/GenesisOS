@@ -159,10 +159,10 @@ Inside `kernel/src/`:
 | `usb.rs` | USB through xHCI: finding devices (and noticing them come and go), boot-protocol keyboards and mice, USB sticks and drives (SCSI over bulk-only transport, up to 256 KiB a command), hubs (up to five deep), and phones sharing their connection (RNDIS and CDC Ethernet) |
 | `block.rs` | Block devices: disks and slices of them (partitions) |
 | `storage.rs` | The disks found, and their partitions (MBR and GPT) |
-| `fat.rs` | The FAT16/FAT32 filesystem: read, write, folders, long names, formatting. Runs of neighbouring clusters are read and written in one go, and the FAT is written a sector at a time (each sector once per change), before what depends on it |
-| `fs.rs` | Mount points: `/boot` (read-only), `/data` (volumes labelled GENESIS), `/disk1`... (anything else, read-only) |
+| `fat.rs` | The FAT16/FAT32 filesystem: read, write, folders, long names, formatting. Runs of neighbouring clusters are read and written in one go, and the FAT is written a sector at a time (each sector once per change), before what depends on it. `fat/stream.rs` reads a file a piece at a time (finding its clusters as reading reaches them) and writes one into new clusters that become its contents when it's finished, so the old contents stay until then |
+| `fs.rs` | Mount points: `/boot` (read-only), `/data` (volumes labelled GENESIS), `/disk1`... (anything else, read-only); files read and written a piece at a time (opened or sealed as they go); which files are open or being changed, so none is deleted, replaced or moved under a program reading or writing it |
 | `accounts.rs` | The user's account: name, and a check value made from the password's salted PBKDF2 |
-| `vault.rs` | Encrypted files: the file key (sealed with a key from the password, opened at sign-in), sealing files as they're written and opening them as they're read, and sealing the files already there |
+| `vault.rs` | Encrypted files: the file key (sealed with a key from the password, opened at sign-in), sealing files in pieces of 64 KiB as they're written and opening them a piece at a time as they're read (each piece's nonce says its number and whether it's the last), and sealing the files already there |
 | `crypto.rs` | SHA-256, HMAC and PBKDF2 (from `tls/`, with the processor's SHA instructions if it has them), checked against test vectors at boot |
 | `random.rs` | Random numbers (RDRAND where there is one, mixed with the clock) |
 | `hda.rs` | HD Audio driver: codec commands, finding the output path (to speakers and headphones before HDMI), the playback stream; Intel's own controller first, its "Smart Sound" DSP included |
@@ -172,12 +172,12 @@ Inside `kernel/src/`:
 | `report.rs` | The hardware report saved to the GENESIS drive |
 | `net/` | TCP/IP: Ethernet, ARP, IPv4, ICMP, UDP (`mod.rs`, which also switches between a cable and a phone), DHCP, DNS (answers kept for their lifetime, up to 5 minutes) and TCP with HTTP (GET and POST, and unpacking gzip); apps' streaming downloads and the connections kept open for them, up to 6 per server (`stream.rs`), which can also switch to a WebSocket and then carry bytes both ways |
 | `gui/lock.rs` | The lock screen (checking the password on a thread of its own), and making the account the first time |
-| `files.rs` | Each app's open files: keyboard, screen and files on disk |
+| `files.rs` | Each app's open files: keyboard, screen and files on disk, each with a lock of its own so a slow disk doesn't hold up the app's other files |
 | `memory.rs` | Physical memory manager, kernel page tables, kernel stacks |
-| `heap.rs` | Kernel heap, so kernel code can use `Box`, `Vec` and `String`. Big allocations (128 KiB and up: whole-screen pictures, photos, window snapshots) get pages of their own, which go straight back when freed, so the heap doesn't stay grown |
+| `heap.rs` | Kernel heap, so kernel code can use `Box`, `Vec` and `String`. Big allocations (128 KiB and up: whole-screen pictures, photos, window snapshots) get pages of their own, which go straight back when freed; every few seconds long free stretches give their pages back too, so the heap doesn't stay grown |
 | `scheduler.rs` | Threads and preemptive multitasking; apps' own threads (joining, futexes) |
 | `vectors.rs` | Each app thread's vector registers (x87, SSE, AVX), saved and loaded on every switch with XSAVE (or FXSAVE) |
-| `process.rs` | Apps: address spaces, the program loader, entering user mode |
+| `process.rs` | Apps: address spaces, the program loader, entering user mode, apps' blocks of memory of their own (given back to the computer when freed, forgotten only by the cores running the app), and how much memory an app may have |
 | `syscall.rs` | System calls, the only way apps can reach the kernel |
 | `shell.rs` | The `genesis>` command line |
 
@@ -214,8 +214,10 @@ start): see [Security](security.md#secure-boot).
 | Virtual address | Contents |
 |---|---|
 | `0x0000_0000_0040_0000` | the running app's code and data (each app has its own) |
-| `0x0000_1000_0000_0000` | the app's heap, growing upward as it asks for memory (up to 1 GiB) |
+| `0x0000_1000_0000_0000` | the app's heap of small blocks, growing upward as it asks for memory (up to 1 GiB) |
+| `0x0000_2000_0000_0000` | the app's big blocks (256 KiB and up), each with pages of its own and an unmapped page after it, given back when freed |
 | `0x0000_5000_0000_0000` | the app's windows' pixels, which the desktop reads too (32 MiB per window) |
+| `0x0000_6000_0000_0000` | the stacks of the threads the app starts (16 MiB apart) |
 | `0x0000_7FFF_FFFF_0000` | top of the running app's stack |
 | `0xFFFF_8000_0000_0000` | all physical memory (the "direct map") |
 | `0xFFFF_C000_0000_0000` | the kernel heap |
@@ -225,6 +227,48 @@ start): see [Security](security.md#secure-boot).
 The kernel half is the same in every address space, but apps can't touch it.
 Anything not listed, including address 0, is unmapped, so a bad pointer
 faults instead of quietly corrupting memory.
+
+### Memory that goes back
+
+Since part 69, memory an app is done with goes back to the computer
+while the app runs, and files don't sit in memory while they're open:
+
+- **Big blocks of their own.** The `genesis` heap asks the kernel for a
+  block of its own (MEMORY_MAP) for anything of 256 KiB and up: just the
+  pages it needs (it used to be the next power of two, so a 36 MB photo
+  took 64 MiB), freed with MEMORY_UNMAP. Up to 16 MiB of freed blocks are
+  kept for the next ones of the same size (a video's frames), and
+  MEMORY_RESIZE grows a block where it is when nothing is after it, so a
+  `Vec` that keeps growing seldom moves.
+- **Forgotten by the right cores.** Before an unmapped page's frame is
+  reused, every core that may still have it in its TLB must forget it.
+  Each core says which page tables it has loaded (set before it loads
+  them), and only the cores with the app's tables loaded are asked: an
+  app with one thread asks none.
+- **A system call can't be pulled out from under.** If one of an app's
+  threads gives back memory another's system call is reading a file into,
+  the kernel's write faults: the fault handler puts a zero-filled page
+  there and the call finishes (`Process::fill_hole`), rather than the
+  kernel crashing. (The app's own code touching freed memory still
+  crashes the app, as it should.)
+- **A share for each app, and the kernel's own.** An app can have up to
+  three quarters of the computer's memory, and 1/32 of it (16 to 256 MiB)
+  is the kernel's alone, so an app that asks for everything gets a failed
+  allocation and the kernel goes on.
+- **Files a piece at a time.** Reading a file reads the disk as it's
+  asked for, straight into the app's buffer; writing one goes to new
+  clusters a megabyte at a time, which become the file's when it's
+  closed. Encrypted files are sealed in 64 KiB pieces for this. A file
+  open in one app can't be deleted or replaced by another meanwhile.
+- **The kernel heap shrinks back.** Every few seconds, free stretches of
+  256 KiB and up give their pages back.
+
+In QEMU (512 MiB of RAM), `bigtest`: 96 MiB freed took the computer's
+memory in use from 138 MiB back to 42; a 100 MiB file (bigger than files
+could be before) was written in 2.0 s and read back in 0.2 s, using a few
+megabytes of memory; a `Vec` grown a byte at a time to 40 MiB never
+moved; 150 buffers given back under reads into them left the kernel
+running.
 
 ## System calls
 

@@ -62,6 +62,10 @@ pub struct Cpu {
     /// Where the program thread this core runs keeps its vector registers
     /// while it isn't running, or null for a kernel thread (see `vectors`).
     pub vector_state: AtomicPtr<u8>,
+    /// The page tables this core has loaded (set before loading them), so
+    /// memory a program gives back is forgotten only by the cores that may
+    /// remember it: loading other tables forgets a program's pages.
+    pub address_space: AtomicU64,
 }
 
 impl Cpu {
@@ -86,6 +90,7 @@ impl Cpu {
             ticks: AtomicU64::new(0),
             busy_ticks: AtomicU64::new(0),
             vector_state: AtomicPtr::new(null_mut()),
+            address_space: AtomicU64::new(0),
         }
     }
 }

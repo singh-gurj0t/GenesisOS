@@ -557,6 +557,10 @@ fn mem() {
         ram.free / MIB
     );
     println!("Heap: {} KiB in use, {} KiB mapped", heap.used / KIB, heap.mapped / KIB);
+    let holes = crate::process::HOLES_FILLED.load(core::sync::atomic::Ordering::Relaxed);
+    if holes > 0 {
+        println!("Pages put back for system calls into memory their program gave back: {holes}");
+    }
 }
 
 fn programs() {

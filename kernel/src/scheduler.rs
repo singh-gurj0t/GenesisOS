@@ -449,6 +449,8 @@ unsafe fn perform(switch: Switch) {
     }
     smp::current().vector_state.store(switch.load_vectors, Relaxed);
     if cpu::read_cr3() != switch.address_space {
+        // Said before it's done: see `memory::flush_program`.
+        smp::current().address_space.store(switch.address_space, SeqCst);
         unsafe { cpu::write_cr3(switch.address_space) };
     }
     unsafe { switch_context(switch.from, switch.to) };

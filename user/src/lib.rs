@@ -85,6 +85,11 @@ mod call {
     pub const INPUT_PIPED: u64 = 51;
     pub const WINDOW_TAKE_FILES: u64 = 52;
     pub const WINDOW_DROPPED: u64 = 53;
+    pub const FILE_SIZE: u64 = 54;
+    pub const FILE_SEEK: u64 = 55;
+    pub const MEMORY_MAP: u64 = 56;
+    pub const MEMORY_UNMAP: u64 = 57;
+    pub const MEMORY_RESIZE: u64 = 58;
 }
 
 pub mod cpu;
@@ -272,8 +277,10 @@ pub fn args() -> &'static str {
 }
 
 /// A file on disk. Paths may be absolute ("/data/notes.txt") or relative
-/// to the folder the program was started in. Changes are saved when the
-/// file is closed, or dropped.
+/// to the folder the program was started in. It's read from the disk as
+/// it's read, so a file can be bigger than memory; one being written
+/// becomes the file's contents when it's closed (or dropped), and until
+/// then the file is as it was.
 pub struct File {
     descriptor: u64,
 }
@@ -284,7 +291,7 @@ impl File {
         File::open_with(path, READ)
     }
 
-    /// Creates a file for writing, emptying it if it already exists.
+    /// Creates a file for writing, replacing what's in it if it exists.
     pub fn create(path: &str) -> Result<File> {
         File::open_with(path, WRITE)
     }
@@ -304,6 +311,30 @@ impl File {
     pub fn read(&mut self, buffer: &mut [u8]) -> Result<usize> {
         let call = unsafe { syscall(call::READ, self.descriptor, buffer.as_mut_ptr() as u64, buffer.len() as u64, 0) };
         Ok(check(call)? as usize)
+    }
+
+    /// The file's size: on the disk, or (being written) so far.
+    pub fn size(&self) -> Result<u64> {
+        check(unsafe { syscall(call::FILE_SIZE, self.descriptor, 0, 0, 0) })
+    }
+
+    /// Makes the next read start at byte `position` (a file opened for
+    /// reading).
+    pub fn seek(&mut self, position: u64) -> Result<()> {
+        check(unsafe { syscall(call::FILE_SEEK, self.descriptor, position, 0, 0) }).map(|_| ())
+    }
+
+    /// Reads until `buffer` is full or the file ends; returns how many
+    /// bytes it read.
+    pub fn read_full(&mut self, buffer: &mut [u8]) -> Result<usize> {
+        let mut done = 0;
+        while done < buffer.len() {
+            match self.read(&mut buffer[done..])? {
+                0 => break,
+                count => done += count,
+            }
+        }
+        Ok(done)
     }
 
     pub fn write_bytes(&mut self, mut data: &[u8]) -> Result<()> {
@@ -335,18 +366,16 @@ impl Drop for File {
     }
 }
 
-/// Reads a whole file.
+/// Reads a whole file, into memory of just its size.
 pub fn read_file(path: &str) -> Result<Vec<u8>> {
     let mut file = File::open(path)?;
+    let size = usize::try_from(file.size()?).map_err(|_| Error::new("that file is too big"))?;
     let mut contents = Vec::new();
-    let mut chunk = vec![0u8; 64 * 1024];
-    loop {
-        let count = file.read(&mut chunk)?;
-        if count == 0 {
-            return Ok(contents);
-        }
-        contents.extend_from_slice(&chunk[..count]);
-    }
+    contents.try_reserve_exact(size).map_err(|_| Error::new("there isn't enough memory for that file"))?;
+    contents.resize(size, 0);
+    let got = file.read_full(&mut contents)?;
+    contents.truncate(got);
+    Ok(contents)
 }
 
 /// Puts `text` on the clipboard, for this or another program to paste.
@@ -371,16 +400,21 @@ pub fn clipboard() -> String {
 /// Text the kernel hands out with a call that takes (buffer, capacity) and
 /// returns the full length: asks for the length first, then the text.
 fn fetch_text(number: u64) -> String {
-    let length = unsafe { syscall(number, 0, 0, 0, 0) };
-    if length == FAILED || length == 0 {
-        return String::new();
+    let mut length = unsafe { syscall(number, 0, 0, 0, 0) };
+    // (If the text changes length in between, as a progress count can, it's
+    // asked for again at its new length.)
+    for _ in 0..4 {
+        if length == FAILED || length == 0 {
+            return String::new();
+        }
+        let mut buffer = vec![0u8; length as usize];
+        let full = unsafe { syscall(number, buffer.as_mut_ptr() as u64, length, 0, 0) };
+        if full == length {
+            return String::from_utf8_lossy(&buffer).into_owned();
+        }
+        length = full;
     }
-    let mut buffer = vec![0u8; length as usize];
-    let copied = unsafe { syscall(number, buffer.as_mut_ptr() as u64, length, 0, 0) };
-    if copied != length {
-        return String::new();
-    }
-    String::from_utf8_lossy(&buffer).into_owned()
+    String::new()
 }
 
 /// The user's settings, as "name=value" lines: `appearance` (dark, light),

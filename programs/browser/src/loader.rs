@@ -50,10 +50,9 @@ const CACHE_DIR: &str = "/data/Browser/cache";
 const DISK_LIMIT: u64 = 64 << 20;
 const MEMORY_LIMIT: usize = 32 << 20;
 const MAX_KEPT: usize = 8 << 20;
-/// The biggest answer also kept on disk. (Writing a file holds the
-/// program's files in the kernel until it's on the disk, and reading a big
-/// one back is slower than asking again; a page's own HTML is mostly asked
-/// about every time anyway.)
+/// The biggest answer also kept on disk. (Reading a big one back is slower
+/// than asking again; a page's own HTML is mostly asked about every time
+/// anyway.)
 const MAX_ON_DISK: usize = 512 * 1024;
 /// How long a read waits before looking whether the job was stopped, and
 /// how long nothing may arrive before the server is given up on.

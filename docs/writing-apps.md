@@ -34,11 +34,24 @@ The `genesis` library offers:
 - `print!`, `println!`, `read_key`, `sleep`, `uptime_ms`, `yield_now`, `exit`
 - `args()`: everything typed after the app's name
 - `File::open`, `File::create` and `File::append`, with `read`,
-  `write_bytes`, `write!` and `close`. Relative paths start from the folder
-  the app was started in.
+  `read_full`, `size`, `seek` (a file opened for reading), `write_bytes`,
+  `write!` and `close`; `read_file(path)` reads one whole. Relative paths
+  start from the folder the app was started in. Files are read from the
+  disk as they're read and written to it a megabyte or so at a time, so
+  they can be bigger than memory (up to FAT's 4 GiB). A file being written
+  becomes its new contents when it's closed (or dropped); until then
+  anyone reading it sees it as it was. A file open in one app can't be
+  deleted, replaced or moved by another meanwhile, and one being written
+  can't be opened ("that file is open in a program").
 - `list(path, buffer)`, `make_dir` and `delete`
 - memory: apps can use `alloc`'s `Box`, `Vec` and `String` (add
-  `extern crate alloc;`)
+  `extern crate alloc;`). Blocks of 256 KiB and up get pages of their own,
+  which go back to the computer when they're freed (a few are kept for
+  reuse, up to 16 MiB), and a big `Vec` that grows usually grows where it
+  is. An app can have up to three quarters of the computer's memory, and
+  the kernel keeps some for itself (1/32 of it, between 16 and 256 MiB),
+  so an app that runs out gets an allocation failure rather than taking
+  everything down
 - `set_clipboard(text)` and `clipboard()`, shared by all apps
 - `settings()` and `change_settings("accent=blue")`: the user's settings
   as `name=value` lines; `system_info()`: cores, memory, screen, sound
@@ -74,7 +87,9 @@ writeln!(file, "Started at {} ms", genesis::uptime_ms());
 file.close()?; // saves it
 ```
 
-`programs/wc`, `programs/journal` and `programs/tree` are short examples.
+`programs/wc`, `programs/journal` and `programs/tree` are short examples;
+`programs/bigtest` checks big files and memory going back (see
+[Testing](testing.md)).
 
 ## Apps with windows
 

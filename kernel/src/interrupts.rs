@@ -188,6 +188,9 @@ extern "sysv64" fn dispatch(frame: &mut InterruptFrame) {
         BREAKPOINT => {
             BREAKPOINTS.fetch_add(1, Ordering::Relaxed);
         }
+        // The kernel reaching a program's memory the program gave back
+        // during the system call (see `Process::fill_hole`): go on.
+        PAGE_FAULT if frame.cs & 3 == 0 && kernel_fault_is_hole() => {}
         0..32 => exception(frame),
         TIMER => {
             // Every core has a timer; only the first one keeps the time.
@@ -221,6 +224,13 @@ extern "sysv64" fn dispatch(frame: &mut InterruptFrame) {
         // switched-off legacy PIC, and must not be acknowledged.
         _ => {}
     }
+}
+
+/// Whether a page fault in the kernel was at a program's memory the
+/// program gave back while a system call used it, now filled again.
+fn kernel_fault_is_hole() -> bool {
+    let address = cpu::read_cr2();
+    address < common::layout::USER_END && scheduler::current_process().is_some_and(|process| process.fill_hole(address))
 }
 
 /// A program that was ended ("End task") stops when an interrupt catches it

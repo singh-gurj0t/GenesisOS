@@ -18,7 +18,7 @@ use crate::gdt::{KERNEL_CODE, KERNEL_DATA};
 use crate::gui::client::{self, Event};
 use crate::gui::settings;
 use crate::process::Process;
-use crate::{accounts, audio, clipboard, console, cpu, fs, interrupts, keyboard, memory, rtc, scheduler, smp};
+use crate::{accounts, audio, clipboard, console, cpu, files, fs, interrupts, keyboard, memory, rtc, scheduler, smp};
 
 // System call numbers; they must match user/src/lib.rs.
 const EXIT: u64 = 0;
@@ -74,6 +74,11 @@ const NET_STREAM_WRITE: u64 = 50;
 const INPUT_PIPED: u64 = 51;
 const WINDOW_TAKE_FILES: u64 = 52;
 const WINDOW_DROPPED: u64 = 53;
+const FILE_SIZE: u64 = 54;
+const FILE_SEEK: u64 = 55;
+const MEMORY_MAP: u64 = 56;
+const MEMORY_UNMAP: u64 = 57;
+const MEMORY_RESIZE: u64 = 58;
 
 /// Returned for calls that fail; LAST_ERROR then says why.
 const ERROR: u64 = u64::MAX;
@@ -81,7 +86,8 @@ const ERROR: u64 = u64::MAX;
 const WAITING: u64 = u64::MAX - 1;
 /// The most NET_STREAM_READ hands over at once.
 const MAX_STREAM_READ: u64 = 1 << 20;
-const MAX_TRANSFER: u64 = 64 * 1024;
+/// The most READ and WRITE move at once.
+const MAX_TRANSFER: u64 = 1 << 20;
 
 type Result<T> = core::result::Result<T, &'static str>;
 
@@ -242,9 +248,18 @@ fn process_call(process: &Arc<Process>, number: u64, [a1, a2, a3, a4, a5]: [u64;
     match number {
         WRITE => {
             let data = user_bytes(a2, a3.min(MAX_TRANSFER))?;
-            Ok(process.files.lock().write(a1, data)? as u64)
+            // (The table is held only to find the file: writing to the
+            // disk mustn't hold up the program's other files.)
+            let file = process.files.lock().get(a1)?;
+            Ok(file.lock().write(data)? as u64)
         }
-        OPEN => Ok(process.files.lock().open(&path(a1, a2)?, a3)?),
+        OPEN => {
+            if !process.files.lock().has_room() {
+                return Err("too many open files");
+            }
+            let file = files::OpenFile::open(&path(a1, a2)?, a3)?;
+            process.files.lock().add(file)
+        }
         READ => {
             let buffer = user_bytes_mut(a2, a3.min(MAX_TRANSFER))?;
             // Waiting for a key mustn't hold the file table.
@@ -255,9 +270,21 @@ fn process_call(process: &Arc<Process>, number: u64, [a1, a2, a3, a4, a5]: [u64;
                 }
                 return Ok(0);
             }
-            Ok(process.files.lock().read(a1, buffer)? as u64)
+            let file = process.files.lock().get(a1)?;
+            Ok(file.lock().read(buffer)? as u64)
         }
-        CLOSE => process.files.lock().close(a1).map(|()| 0),
+        CLOSE => {
+            let file = process.files.lock().take(a1)?;
+            file.lock().close().map(|()| 0)
+        }
+        FILE_SIZE => {
+            let file = process.files.lock().get(a1)?;
+            file.lock().size()
+        }
+        FILE_SEEK => {
+            let file = process.files.lock().get(a1)?;
+            file.lock().seek(a2).map(|()| 0)
+        }
         INPUT_PIPED => Ok(process.files.lock().input_is_piped() as u64),
         DELETE => fs::remove(&path(a1, a2)?).map(|()| 0),
         MAKE_DIR => fs::make_dir(&path(a1, a2)?).map(|()| 0),
@@ -313,6 +340,12 @@ fn process_call(process: &Arc<Process>, number: u64, [a1, a2, a3, a4, a5]: [u64;
         THREAD_DETACH => scheduler::detach_worker(a1 as usize).map(|()| 0),
         // (bytes): where the new memory starts
         MEMORY_GROW => process.grow_heap(a1),
+        // (bytes): where the block starts
+        MEMORY_MAP => process.map(a1),
+        // (block, bytes)
+        MEMORY_UNMAP => process.unmap(a1, a2).map(|()| 0),
+        // (block, bytes, new bytes): where it is, if it could stay there
+        MEMORY_RESIZE => process.resize(a1, a2, a3),
         // (window, title, title length)
         WINDOW_SET_TITLE => {
             let title = format!("{}", LossyText(user_bytes(a2, a3.min(256))?));

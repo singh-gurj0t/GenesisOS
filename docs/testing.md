@@ -67,6 +67,18 @@ against test vectors at every boot.
 - `programs/simdtest` checks AVX2 on several threads, and that every YMM
   register survives the thread being switched away: see [Threads and
   SIMD](writing-apps.md#threads-and-simd).
+- `programs/bigtest`, in Genesis, checks files a piece at a time and memory
+  going back: `bigtest write /data/big.bin 100` writes 100 MiB of a known
+  pattern a mebibyte at a time and reads it back whole and at scattered
+  places (`verify` and `append` too); `bigtest busy FILE` checks a file
+  open in a program can't be deleted or replaced; `bigtest memory` checks
+  big blocks go back to the computer, come back zero-filled and grow where
+  they are; `bigtest race FILE` gives buffers back while another thread's
+  system call reads into them, 150 times; `bigtest sealed FILE BYTES`
+  checks an encrypted file is kept in 64 KiB pieces (turning encryption on
+  can't be undone, so try that on a copy of the test disk). Each ends with
+  `bigtest: PASS`.
+  (The shell's own `memtest` checks the kernel's heap.)
 
 ## Headless runs
 

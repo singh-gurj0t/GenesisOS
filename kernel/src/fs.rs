@@ -4,11 +4,12 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec;
 use alloc::vec::Vec;
 
 use spin::Mutex;
 
-use crate::fat::{Entry, Kind, Volume};
+use crate::fat::{self, Entry, Kind, Volume};
 use crate::{storage, vault};
 
 pub type Result<T> = core::result::Result<T, &'static str>;
@@ -174,51 +175,344 @@ pub fn is_dir(path: &str) -> bool {
     is_root(path) || resolve(path).and_then(|(mount, inner)| mount.volume.stat(&inner)).is_ok_and(|e| e.is_dir)
 }
 
-/// A file's contents (opened, if it's sealed: see `vault`).
-pub fn read(path: &str) -> Result<Vec<u8>> {
-    let (mount, inner) = resolve(path)?;
-    vault::open(mount.volume.read(&inner)?)
+// Files open for reading or writing, and changes under way, so a file
+// isn't deleted, replaced or moved while something reads or writes it a
+// piece at a time (its clusters could go to another file meanwhile).
+
+/// What's being done to a file or folder.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Use {
+    Reading,
+    /// Writing it, or changing it (deleting, moving, replacing): one at a
+    /// time, and nothing reads it meanwhile. For a folder, that's everything
+    /// in it too.
+    Changing,
 }
 
-/// The first `most` bytes of a file (all of it, if it's shorter). Only
-/// those are read from the disk, unless the file is sealed (encrypted),
-/// which can only be opened whole.
-pub fn read_prefix(path: &str, most: usize) -> Result<Vec<u8>> {
-    let (mount, inner) = resolve(path)?;
-    let start = mount.volume.read_prefix(&inner, most.max(vault::OVERHEAD))?;
-    if vault::is_sealed(&start) {
-        let mut whole = vault::open(mount.volume.read(&inner)?)?;
-        whole.truncate(most);
-        return Ok(whole);
+struct InUse {
+    id: u64,
+    /// The volume and the path on it, in lowercase (FAT ignores case).
+    key: String,
+    how: Use,
+}
+
+static IN_USE: Mutex<Vec<InUse>> = Mutex::new(Vec::new());
+static NEXT_USE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+/// A file or folder in use, until dropped.
+pub struct Claim {
+    id: u64,
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        IN_USE.lock().retain(|u| u.id != self.id);
     }
-    let mut start = start;
-    start.truncate(most);
-    Ok(start)
+}
+
+fn use_key(mount: &Mount, inner: &str) -> String {
+    format!("{}/{}", mount.source, inner.trim_matches('/').to_ascii_lowercase())
+}
+
+/// Whether `a` is `b`, or one is in the other (a folder).
+fn overlaps(a: &str, b: &str) -> bool {
+    let within = |inner: &str, outer: &str| inner.len() > outer.len() && inner.starts_with(outer) && inner.as_bytes()[outer.len()] == b'/';
+    a == b || within(a, b) || within(b, a)
+}
+
+/// Marks the file or folder at `inner` on `mount` as in use `how`, if
+/// nothing else in use clashes with that.
+fn claim(mount: &Mount, inner: &str, how: Use) -> Result<Claim> {
+    let key = use_key(mount, inner);
+    let mut in_use = IN_USE.lock();
+    if let Some(other) = in_use.iter().find(|u| overlaps(&u.key, &key) && (how == Use::Changing || u.how == Use::Changing)) {
+        return Err(match (other.how, how) {
+            (Use::Reading, _) => "that file is open in a program",
+            (Use::Changing, Use::Reading) => "that file is being written or changed",
+            (Use::Changing, Use::Changing) => "that's being written or changed already",
+        });
+    }
+    let id = NEXT_USE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    in_use.push(InUse { id, key, how });
+    Ok(Claim { id })
+}
+
+/// The most a file read whole (`read`) may hold.
+const MAX_WHOLE: u64 = 128 << 20;
+/// How much a copy moves at a time.
+const COPY_PIECE: usize = 1 << 20;
+
+/// A file being read a piece at a time: opened as it's read, if it's
+/// sealed (see `vault`).
+pub struct FileReader {
+    kind: ReadKind,
+    size: u64,
+    _claim: Option<Claim>,
+}
+
+enum ReadKind {
+    Plain(fat::Reader),
+    /// Sealed whole: opened whole, when the file is opened.
+    Whole(Vec<u8>),
+    Pieces { raw: fat::Reader, pieces: vault::Pieces, cached: Option<(u64, Vec<u8>)> },
+}
+
+/// Opens the file at `path` to read a piece at a time.
+pub fn open_read(path: &str) -> Result<FileReader> {
+    let (mount, inner) = resolve(path)?;
+    let claim = claim(&mount, &inner, Use::Reading)?;
+    let mut reader = reader_on(&mount, &inner)?;
+    reader._claim = Some(claim);
+    Ok(reader)
+}
+
+fn reader_on(mount: &Mount, inner: &str) -> Result<FileReader> {
+    let mut raw = mount.volume.reader(inner)?;
+    let mut start = [0u8; vault::HEADER];
+    let got = raw.read_at(0, &mut start)?;
+    let (kind, size) = match vault::format(&start[..got], raw.size()) {
+        vault::Format::Plain => {
+            let size = raw.size();
+            (ReadKind::Plain(raw), size)
+        }
+        vault::Format::Whole => {
+            if raw.size() > MAX_WHOLE {
+                return Err("that file is too big to open (at most 128 MiB)");
+            }
+            // (Asked for so it can be refused, rather than run the kernel
+            // out of memory.)
+            let mut sealed = Vec::new();
+            sealed.try_reserve_exact(raw.size() as usize).map_err(|_| "there isn't enough memory to open that file")?;
+            sealed.resize(raw.size() as usize, 0);
+            raw.read_at(0, &mut sealed)?;
+            let opened = vault::open_whole(&sealed)?;
+            let size = opened.len() as u64;
+            (ReadKind::Whole(opened), size)
+        }
+        vault::Format::Pieces => {
+            let pieces = vault::Pieces::new(&start, raw.size())?;
+            let size = pieces.size();
+            (ReadKind::Pieces { raw, pieces, cached: None }, size)
+        }
+    };
+    Ok(FileReader { kind, size, _claim: None })
+}
+
+impl FileReader {
+    /// The file's size (opened, if it's sealed).
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Reads from `offset` into `buffer`; returns how many bytes it read,
+    /// which is 0 at the end of the file.
+    pub fn read_at(&mut self, offset: u64, buffer: &mut [u8]) -> Result<usize> {
+        match &mut self.kind {
+            ReadKind::Plain(raw) => raw.read_at(offset, buffer),
+            ReadKind::Whole(data) => {
+                let available = data.get(offset.min(data.len() as u64) as usize..).unwrap_or(&[]);
+                let count = available.len().min(buffer.len());
+                buffer[..count].copy_from_slice(&available[..count]);
+                Ok(count)
+            }
+            ReadKind::Pieces { raw, pieces, cached } => {
+                let len = (buffer.len() as u64).min(self.size.saturating_sub(offset)) as usize;
+                let mut done = 0;
+                while done < len {
+                    let at = offset + done as u64;
+                    let index = at / vault::PIECE as u64;
+                    if cached.as_ref().is_none_or(|(i, _)| *i != index) {
+                        let (start, stored) = pieces.place(index);
+                        let mut sealed = vec![0; stored];
+                        if raw.read_at(start, &mut sealed)? != stored {
+                            return Err("that file is damaged, or was changed outside Genesis");
+                        }
+                        *cached = Some((index, pieces.open(index, &sealed)?));
+                    }
+                    let piece = &cached.as_ref().unwrap().1;
+                    let within = (at % vault::PIECE as u64) as usize;
+                    let count = (piece.len() - within).min(len - done);
+                    buffer[done..done + count].copy_from_slice(&piece[within..within + count]);
+                    done += count;
+                }
+                Ok(len)
+            }
+        }
+    }
+
+    /// The first `most` bytes (all of them, if the file is shorter).
+    fn read_start(&mut self, most: u64) -> Result<Vec<u8>> {
+        let wanted = self.size.min(most);
+        if wanted > MAX_WHOLE {
+            return Err("that file is too big to open whole (at most 128 MiB)");
+        }
+        let mut data = Vec::new();
+        data.try_reserve_exact(wanted as usize).map_err(|_| "there isn't enough memory to open that file")?;
+        data.resize(wanted as usize, 0);
+        let mut done = 0;
+        while done < data.len() {
+            match self.read_at(done as u64, &mut data[done..])? {
+                0 => return Err("the filesystem is damaged (a file is shorter than it says)"),
+                count => done += count,
+            }
+        }
+        Ok(data)
+    }
+}
+
+/// A file being written a piece at a time (sealed as it goes, if it's on
+/// the data drive and encryption is on). It's the file's new contents once
+/// `finish`ed; until then the file is as it was.
+pub struct FileWriter {
+    raw: fat::Writer,
+    sealer: Option<vault::Sealer>,
+    size: u64,
+    _claim: Option<Claim>,
+}
+
+/// Opens the file at `path` to write a piece at a time, creating it if
+/// it's not there: to replace what's in it, or (`append`) to add to its end.
+pub fn open_write(path: &str, append: bool) -> Result<FileWriter> {
+    let (mount, inner) = resolve_for_change(path)?;
+    let claim = claim(&mount, &inner, Use::Changing)?;
+    let mut writer = writer_on(&mount, &inner, append)?;
+    writer._claim = Some(claim);
+    Ok(writer)
+}
+
+fn writer_on(mount: &Mount, inner: &str, append: bool) -> Result<FileWriter> {
+    match mount.volume.stat(inner) {
+        Ok(entry) if entry.is_dir => return Err("there's a folder with that name"),
+        Ok(_) => {}
+        Err(_) => mount.volume.write(inner, &[])?,
+    }
+    let seal = vault::applies(&mount.name, inner) && vault::enabled();
+    let fresh = |mount: &Mount| -> Result<FileWriter> {
+        let mut raw = mount.volume.writer(inner, 0)?;
+        let sealer = match seal {
+            true => {
+                let (sealer, header) = vault::Sealer::new().ok_or("your files are encrypted, and locked: sign in first")?;
+                raw.write(&header)?;
+                Some(sealer)
+            }
+            false => None,
+        };
+        Ok(FileWriter { raw, sealer, size: 0, _claim: None })
+    };
+    if !append {
+        return fresh(mount);
+    }
+    let mut old = reader_on(mount, inner)?;
+    match (&mut old.kind, seal) {
+        // On its end, as it is.
+        (ReadKind::Plain(_), false) => {
+            let size = old.size;
+            Ok(FileWriter { raw: mount.volume.writer(inner, size)?, sealer: None, size, _claim: None })
+        }
+        // Sealed (its last piece can't be sealed again with more in it
+        // under the same nonce: the old one stays in the freed clusters),
+        // or kept another way than it's to be written: written again
+        // whole, a piece at a time.
+        _ => {
+            let mut writer = fresh(mount)?;
+            let mut piece = vec![0; COPY_PIECE];
+            let mut at = 0;
+            loop {
+                let count = old.read_at(at, &mut piece)?;
+                if count == 0 {
+                    break;
+                }
+                writer.write(&piece[..count])?;
+                at += count as u64;
+            }
+            Ok(writer)
+        }
+    }
+}
+
+impl FileWriter {
+    /// The file's size so far (as written, not as stored).
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    pub fn write(&mut self, data: &[u8]) -> Result<()> {
+        match &mut self.sealer {
+            Some(sealer) => {
+                let mut sealed = Vec::new();
+                sealer.push(data, &mut sealed)?;
+                self.raw.write(&sealed)?;
+            }
+            None => self.raw.write(data)?,
+        }
+        self.size += data.len() as u64;
+        Ok(())
+    }
+
+    /// Writes the rest and makes it the file's contents.
+    pub fn finish(mut self) -> Result<()> {
+        if let Some(sealer) = self.sealer.take() {
+            let mut sealed = Vec::new();
+            sealer.finish(&mut sealed)?;
+            self.raw.write(&sealed)?;
+        }
+        self.raw.finish()
+    }
+}
+
+/// A file's contents (opened, if it's sealed: see `vault`).
+pub fn read(path: &str) -> Result<Vec<u8>> {
+    open_read(path)?.read_start(u64::MAX)
+}
+
+/// The first `most` bytes of a file (all of it, if it's shorter): only
+/// those are read from the disk (if it's sealed whole, all of it).
+pub fn read_prefix(path: &str, most: usize) -> Result<Vec<u8>> {
+    open_read(path)?.read_start(most as u64)
 }
 
 /// Writes a file: sealed, if it's on the data drive and encryption is on.
 pub fn write(path: &str, contents: &[u8]) -> Result<()> {
     let (mount, inner) = resolve_for_change(path)?;
+    let _changing = claim(&mount, &inner, Use::Changing)?;
     if vault::applies(&mount.name, &inner) && vault::enabled() {
         let sealed = vault::seal(contents).ok_or("your files are encrypted, and locked: sign in first")?;
-        let _one_at_a_time = vault::WRITES.lock();
         return mount.volume.write(&inner, &sealed);
     }
     mount.volume.write(&inner, contents)
 }
 
 /// Seals a file that's on the drive as it is, if it isn't sealed already:
-/// for turning encryption on. Returns whether it sealed it.
+/// for turning encryption on. Returns whether it sealed it. It's read and
+/// sealed a piece at a time, so a file of any size can be.
 pub fn seal_in_place(path: &str) -> Result<bool> {
     let (mount, inner) = resolve_for_change(path)?;
-    let _one_at_a_time = vault::WRITES.lock();
-    let raw = mount.volume.read(&inner)?;
-    if vault::is_sealed(&raw) {
+    let _changing = claim(&mount, &inner, Use::Changing)?;
+    let mut old = reader_on(&mount, &inner)?;
+    if !matches!(old.kind, ReadKind::Plain(_)) {
         return Ok(false);
     }
-    let sealed = vault::seal(&raw).ok_or("your files are locked")?;
-    mount.volume.write(&inner, &sealed)?;
+    let mut writer = writer_on(&mount, &inner, false)?;
+    if writer.sealer.is_none() {
+        return Ok(false);
+    }
+    copy_into(&mut old, &mut writer)?;
+    writer.finish()?;
     Ok(true)
+}
+
+/// Everything `reader` reads, written to `writer`, a piece at a time.
+fn copy_into(reader: &mut FileReader, writer: &mut FileWriter) -> Result<()> {
+    let mut piece = vec![0; COPY_PIECE];
+    let mut at = 0;
+    loop {
+        let count = reader.read_at(at, &mut piece)?;
+        if count == 0 {
+            return Ok(());
+        }
+        writer.write(&piece[..count])?;
+        at += count as u64;
+    }
 }
 
 /// The account file, the key to the files and the keychain
@@ -256,6 +550,7 @@ pub fn make_dir(path: &str) -> Result<()> {
 
 pub fn remove(path: &str) -> Result<()> {
     let (mount, inner) = resolve_for_change(path)?;
+    let _changing = claim(&mount, &inner, Use::Changing)?;
     mount.volume.remove(&inner)
 }
 
@@ -263,6 +558,7 @@ pub fn remove(path: &str) -> Result<()> {
 pub fn rename(path: &str, new_name: &str) -> Result<()> {
     let (mount, inner) = resolve_for_change(path)?;
     refuse_moving_account(&inner)?;
+    let _changing = claim(&mount, &inner, Use::Changing)?;
     mount.volume.rename(&inner, new_name)
 }
 
@@ -273,6 +569,7 @@ pub fn move_to(from: &str, to: &str) -> Result<()> {
     let (from_mount, from_inner) = resolve_for_change(from)?;
     let (to_mount, to_inner) = resolve_for_change(to)?;
     refuse_moving_account(&from_inner)?;
+    let _changing = (claim(&from_mount, &from_inner, Use::Changing)?, claim(&to_mount, &to_inner, Use::Changing)?);
     if !exists(from) {
         return Err("no such file or folder");
     }
@@ -285,8 +582,8 @@ pub fn move_to(from: &str, to: &str) -> Result<()> {
     if from_mount.name == to_mount.name && vault::applies(&from_mount.name, &from_inner) == vault::applies(&to_mount.name, &to_inner) {
         return from_mount.volume.move_entry(&from_inner, &to_inner);
     }
-    copy(from, to)?;
-    remove_all(from)
+    copy_within(from, to, 0)?;
+    remove_all_within(from, 0)
 }
 
 /// The data drive's `genesis` folder holds the account and the key to your
@@ -315,6 +612,8 @@ fn child(folder: &str, name: &str) -> Result<String> {
 
 /// Deletes a file, or a folder and everything in it.
 pub fn remove_all(path: &str) -> Result<()> {
+    let (mount, inner) = resolve_for_change(path)?;
+    let _changing = claim(&mount, &inner, Use::Changing)?;
     remove_all_within(path, 0)
 }
 
@@ -327,12 +626,16 @@ fn remove_all_within(path: &str, depth: usize) -> Result<()> {
             remove_all_within(&child(path, &entry.name)?, depth + 1)?;
         }
     }
-    remove(path)
+    let (mount, inner) = resolve_for_change(path)?;
+    mount.volume.remove(&inner)
 }
 
 /// Copies a file, or a folder and everything in it, to `to` (which
 /// mustn't exist yet, and mustn't be inside `from`).
 pub fn copy(from: &str, to: &str) -> Result<()> {
+    let (from_mount, from_inner) = resolve(from)?;
+    let (to_mount, to_inner) = resolve_for_change(to)?;
+    let _claims = (claim(&from_mount, &from_inner, Use::Reading)?, claim(&to_mount, &to_inner, Use::Changing)?);
     copy_within(from, to, 0)
 }
 
@@ -341,12 +644,24 @@ fn copy_within(from: &str, to: &str, depth: usize) -> Result<()> {
         return Err("those folders go too deep (or loop)");
     }
     if !is_dir(from) {
-        return write(to, &read(from)?);
+        // A piece at a time, so a file of any size can be copied.
+        let (from_mount, from_inner) = resolve(from)?;
+        let (to_mount, to_inner) = resolve_for_change(to)?;
+        let mut reader = reader_on(&from_mount, &from_inner)?;
+        let existed = to_mount.volume.stat(&to_inner).is_ok();
+        let mut writer = writer_on(&to_mount, &to_inner, false)?;
+        let copied = copy_into(&mut reader, &mut writer).and_then(|()| writer.finish());
+        // (A copy that didn't finish, the disk full say, leaves nothing.)
+        if copied.is_err() && !existed {
+            let _ = to_mount.volume.remove(&to_inner);
+        }
+        return copied;
     }
     if to.starts_with(from) && to[from.len()..].starts_with('/') {
         return Err("a folder can't be copied into itself");
     }
-    make_dir(to)?;
+    let (to_mount, to_inner) = resolve_for_change(to)?;
+    to_mount.volume.make_dir(&to_inner)?;
     for entry in list(from)? {
         copy_within(&child(from, &entry.name)?, &child(to, &entry.name)?, depth + 1)?;
     }

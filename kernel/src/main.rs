@@ -268,6 +268,8 @@ extern "sysv64" fn _start(raw: *const BootInfo) -> ! {
     // The battery, the charger, the power button and the keys the firmware
     // looks after: found in the background, from the ACPI tables' AML.
     laptop::start();
+    // The heap gives long free stretches' pages back now and then.
+    heap::start_trimming();
     match audio::init(&devices) {
         Some(sound) => ok(format_args!("Sound: {sound}")),
         None => console::warn(format_args!("No sound card found (Genesis knows Intel HD Audio)")),
