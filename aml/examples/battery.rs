@@ -134,12 +134,29 @@ fn main() {
         let method = if extended { "_BIX" } else { "_BIF" };
         let info = show(&mut aml, &mut hw, &format!("{path}.{method}"), &[]).and_then(|v| battery::info(&v, extended));
         println!("  {info:?}");
-        let status = show(&mut aml, &mut hw, &format!("{path}._BST"), &[]).and_then(|v| battery::status(&v));
+        let mut status = show(&mut aml, &mut hw, &format!("{path}._BST"), &[]).and_then(|v| battery::status(&v));
+        // (What Genesis does when the firmware keeps the rate to itself.)
+        if let Some(status) = status.as_mut().filter(|s| s.rate.is_none()) {
+            status.rate = rate_from_current(&mut aml, &mut hw, &path);
+            println!("  rate from the controller's current: {:?}", status.rate);
+        }
         println!("  {status:?}");
         if let (Some(info), Some(status)) = (info, status) {
             println!("  {:?}% , {:?} minutes", battery::percent(&info, &status), battery::minutes_left(&info, &status));
         }
     }
+}
+
+/// The battery's rate from its embedded controller's current (`MCUR`),
+/// converted by the firmware's own `ATOW`, as HP's `UPBS` does when its
+/// `BRTM` is on (see `battery::current_size`).
+fn rate_from_current(aml: &mut Interpreter, hw: &mut Pretend, battery: &str) -> Option<u64> {
+    let ec = aml.devices_with_id("PNP0C09", hw).into_iter().next()?;
+    let raw = aml.evaluate(&format!("{ec}.MCUR"), &[], hw).ok()?.integer()?;
+    let current = battery::current_size(raw)?;
+    let atow = aml.find_up(battery, "ATOW").or_else(|| aml.find_up(&ec, "ATOW"))?;
+    println!("  {ec}.MCUR = {raw:#x}: {current} mA; {atow}");
+    aml.evaluate(&atow, &[Value::Integer(current)], hw).ok()?.integer()
 }
 
 fn show(aml: &mut Interpreter, hw: &mut Pretend, path: &str, args: &[Value]) -> Option<Value> {

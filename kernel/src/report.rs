@@ -113,7 +113,8 @@ pub fn text() -> String {
     let network = net::with(|net| {
         let (card, errors) = net.card();
         let mut text = format!("Card: {card}, address {}\n", net::mac_text(&net.mac));
-        let _ = writeln!(text, "Cable: {}", match (net.link_up(), net.speed()) {
+        let link = if net.through_wifi() { "Wi-Fi link" } else if net.through_phone() { "Phone link" } else { "Cable" };
+        let _ = writeln!(text, "{link}: {}", match (net.link_up(), net.speed()) {
             (true, Some(speed)) => format!("connected, {speed}"),
             (true, None) => String::from("connected"),
             (false, _) => String::from("unplugged"),

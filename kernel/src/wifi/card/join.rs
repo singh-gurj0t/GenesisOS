@@ -11,10 +11,10 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering::Relaxed;
 
-use genesis_wifi::ieee80211::{self, Address, Network, PROTECTED, Security};
+use genesis_wifi::ieee80211::{self, Address, Cipher, Network, PROTECTED, Security};
 use genesis_wifi::join::{Joiner, Phase, Step};
 use genesis_wifi::station::{self, ADD, LinkInfo, REMOVE};
-use genesis_wifi::transport::{DECRYPTED, NOTIFICATION};
+use genesis_wifi::transport::{NOTIFICATION, decrypted};
 use genesis_wifi::{scan, tx, wpa};
 
 use super::{Driver, Running};
@@ -22,8 +22,6 @@ use crate::{interrupts, net, random, scheduler};
 
 /// The router is station 0.
 const STATION: u8 = 0;
-/// The status bit saying a decrypted frame's MIC checked out.
-const MIC_OK: u32 = 1 << 6;
 /// How long to wait for each answer while authenticating and associating,
 /// and for the handshake's messages; and for all of it.
 const ANSWER_MS: u64 = 400;
@@ -48,6 +46,48 @@ pub struct Joined {
     joiner: Joiner,
     /// Keys given to the card (pairwise, and group indexes), to take back.
     group_keys: Vec<u8>,
+    /// Frames each way since joining, for the hardware report.
+    pub traffic: Traffic,
+}
+
+/// Frames each way since joining, and what became of them: what the
+/// hardware report says when no address comes.
+#[derive(Default)]
+pub struct Traffic {
+    /// Frames heard from the router, and the first few: their frame
+    /// control bytes (kind, then flags) and the card's status word.
+    pub heard: u32,
+    pub first: Vec<(u8, u8, u32)>,
+    /// Protected ones the card couldn't decrypt or check, and the status
+    /// words of the first few (which say why).
+    pub undecrypted: u32,
+    pub statuses: Vec<u32>,
+    /// Ones that weren't for the network stack (management, null data and
+    /// the like), and key updates.
+    pub other: u32,
+    pub keys: u32,
+    /// Handed to the network stack.
+    pub delivered: u32,
+    /// Frames from the network stack: given to the card, and refused (its
+    /// queue full, say).
+    pub sent: u32,
+    pub refused: u32,
+}
+
+impl Joined {
+    /// One line on the traffic since joining, with the card's reports on
+    /// what it sent (acknowledged by the router, and not).
+    pub fn traffic_line(&self, acked: u32, unacked: u32) -> String {
+        let t = &self.traffic;
+        let statuses: Vec<String> = t.statuses.iter().map(|s| format!("{s:#x}")).collect();
+        let statuses = if statuses.is_empty() { String::new() } else { format!(" (statuses {})", statuses.join(", ")) };
+        let first: Vec<String> = t.first.iter().map(|(kind, flags, status)| format!("{kind:02x}/{flags:02x} {status:#x}")).collect();
+        let first = if first.is_empty() { String::new() } else { format!(" First heard (kind/flags status): {}.", first.join(", ")) };
+        format!(
+            "   Traffic since joining: heard {} frames from the router: {} for the network stack, {} key updates, {} other, {} not decrypted{statuses}; sent {} (the card refused {}; {acked} acknowledged, {unacked} not).{first}",
+            t.heard, t.delivered, t.keys, t.other, t.undecrypted, t.sent, t.refused
+        )
+    }
 }
 
 fn now_ms() -> u64 {
@@ -88,7 +128,9 @@ impl Running {
             Ok((joiner, group_keys)) => {
                 let link = Arc::new(net::Link::new(own, format!("Wi-Fi ({name})"), true));
                 log.push(format!("11. In {name}."));
-                Ok(Joined { network: network.clone(), link, protected, joiner, group_keys })
+                self.driver.acked = 0;
+                self.driver.unacked = 0;
+                Ok(Joined { network: network.clone(), link, protected, joiner, group_keys, traffic: Traffic::default() })
             }
             Err(why) => {
                 log.push(format!("10. Couldn't join {name}: {why}."));
@@ -102,7 +144,7 @@ impl Running {
                     tally.heard,
                     tally.from_router
                 ));
-                undo(&mut self.driver, &own, &[0], protected);
+                undo(&mut self.driver, &own, &[0], protected, network.group_cipher);
                 Err(why)
             }
         }
@@ -127,13 +169,32 @@ impl Running {
             if let Some(reason) = ieee80211::goodbye_reason(frame) {
                 return Some(format!("the router let us go (reason {reason})"));
             }
-            let protected = frame[1] & PROTECTED != 0;
-            if protected && received.status & (DECRYPTED | MIC_OK) != DECRYPTED | MIC_OK {
-                continue; // not for us, or not decrypted
+            let traffic = &mut joined.traffic;
+            traffic.heard = traffic.heard.saturating_add(1);
+            if traffic.first.len() < 8 {
+                traffic.first.push((frame[0], frame[1], received.status));
             }
-            let header = if protected { 8 } else { 0 };
-            let Some(ethernet) = ieee80211::ethernet(frame, header) else { continue };
+            let protected = frame[1] & PROTECTED != 0;
+            let header = if protected {
+                match decrypted(received.status) {
+                    Some(header) => header,
+                    None => {
+                        traffic.undecrypted = traffic.undecrypted.saturating_add(1);
+                        if traffic.statuses.len() < 6 && !traffic.statuses.contains(&received.status) {
+                            traffic.statuses.push(received.status);
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                0
+            };
+            let Some(ethernet) = ieee80211::ethernet(frame, header) else {
+                traffic.other = traffic.other.saturating_add(1);
+                continue;
+            };
             if ieee80211::eapol(&ethernet).is_some() {
+                traffic.keys = traffic.keys.saturating_add(1);
                 // A new group key.
                 for step in joined.joiner.frame(frame, header) {
                     match step {
@@ -144,7 +205,8 @@ impl Running {
                             }
                         }
                         Step::Group(index, key) => {
-                            if driver.command(station::SEC_KEY, &station::sec_key(ADD, index, true, &key)).is_ok() && !joined.group_keys.contains(&index) {
+                            let command = station::sec_key(ADD, index, true, joined.network.group_cipher, &key);
+                            if driver.command(station::SEC_KEY, &command).is_ok() && !joined.group_keys.contains(&index) {
                                 joined.group_keys.push(index);
                             }
                         }
@@ -153,6 +215,7 @@ impl Running {
                 }
                 continue;
             }
+            joined.traffic.delivered = joined.traffic.delivered.saturating_add(1);
             joined.link.deliver(ethernet);
         }
         // Out: what the network stack sent.
@@ -164,7 +227,10 @@ impl Running {
                 data[1] |= PROTECTED;
             }
             // (The queue being full drops it, as a full cable card would.)
-            let _ = driver.send(tx::DATA_TID, &data, None, joined.protected);
+            match driver.send(tx::DATA_TID, &data, None, joined.protected) {
+                Ok(()) => joined.traffic.sent = joined.traffic.sent.saturating_add(1),
+                Err(_) => joined.traffic.refused = joined.traffic.refused.saturating_add(1),
+            }
         }
         // The router's beacons stopping: it's gone (Linux's limits).
         let mut lost = None;
@@ -192,8 +258,14 @@ impl Running {
         }
         let mut keys = alloc::vec![0];
         keys.extend(joined.group_keys.iter().copied());
-        undo(driver, &self.own, &keys, joined.protected);
+        undo(driver, &self.own, &keys, joined.protected, joined.network.group_cipher);
         log.push(format!("   Left {}.", joined.network.name()));
+    }
+
+    /// The traffic since joining `joined`, with the card's reports on what
+    /// it sent.
+    pub fn traffic_line(&self, joined: &Joined) -> String {
+        joined.traffic_line(self.driver.acked, self.driver.unacked)
     }
 
     /// While not in a network: what the card sent, let go (so it never
@@ -262,10 +334,11 @@ fn join_network(driver: &mut Driver, own: &Address, network: &Network, pmk: Opti
                 // (Message 4 went out first, unencrypted: the keys apply
                 // to what's sent after.)
                 Step::Pairwise(key) => {
-                    driver.command(station::SEC_KEY, &station::sec_key(ADD, 0, false, &key)).map_err(|why| format!("the pairwise key: {why}"))?;
+                    driver.command(station::SEC_KEY, &station::sec_key(ADD, 0, false, Cipher::Ccmp, &key)).map_err(|why| format!("the pairwise key: {why}"))?;
                 }
                 Step::Group(index, key) => {
-                    driver.command(station::SEC_KEY, &station::sec_key(ADD, index, true, &key)).map_err(|why| format!("the group key: {why}"))?;
+                    let command = station::sec_key(ADD, index, true, network.group_cipher, &key);
+                    driver.command(station::SEC_KEY, &command).map_err(|why| format!("the group key ({}): {why}", network.group_cipher.name()))?;
                     group_keys.push(index);
                 }
                 Step::Joined => joined = true,
@@ -308,7 +381,13 @@ fn join_network(driver: &mut Driver, own: &Address, network: &Network, pmk: Opti
     }
     let _ = driver.command(station::SESSION_PROTECTION, &station::session_protection(REMOVE));
     let acknowledged = driver.sent.iter().filter(|s| s.acknowledged()).count();
-    log.push(format!("   Sent {} frames ({acknowledged} acknowledged), heard {} ({} from the router); the keys are in.", tally.sent, tally.heard, tally.from_router));
+    log.push(format!(
+        "   Sent {} frames ({acknowledged} acknowledged), heard {} ({} from the router); the keys are in (pairwise CCMP, group {}).",
+        tally.sent,
+        tally.heard,
+        tally.from_router,
+        network.group_cipher.name()
+    ));
     Ok((joiner, group_keys))
 }
 
@@ -333,15 +412,17 @@ fn after_association(driver: &mut Driver, own: &Address, network: &Network, aid:
     Ok(())
 }
 
-/// Takes back everything joining set up (as far as it got): keys, queues,
-/// the station, the association, the link's channel, the PHY context.
-fn undo(driver: &mut Driver, own: &Address, keys: &[u8], protected: bool) {
+/// Takes back everything joining set up (as far as it got): keys (the
+/// pairwise one CCMP, group ones with `group_cipher`), queues, the
+/// station, the association, the link's channel, the PHY context.
+fn undo(driver: &mut Driver, own: &Address, keys: &[u8], protected: bool, group_cipher: Cipher) {
     driver.collecting = false;
     driver.frames.clear();
     let _ = driver.command(station::SESSION_PROTECTION, &station::session_protection(REMOVE));
     if protected {
         for &index in keys {
-            let _ = driver.command(station::SEC_KEY, &station::sec_key(REMOVE, index, index != 0, &[]));
+            let cipher = if index == 0 { Cipher::Ccmp } else { group_cipher };
+            let _ = driver.command(station::SEC_KEY, &station::sec_key(REMOVE, index, index != 0, cipher, &[]));
         }
     }
     if !driver.queues.is_empty() {

@@ -24,7 +24,7 @@ use core::sync::atomic::{Ordering::SeqCst, fence};
 use genesis_wifi::boot::{self, Layout};
 use genesis_wifi::firmware::{FRAGMENTED_PNVM, Firmware, Image, Part};
 use genesis_wifi::pnvm;
-use genesis_wifi::ieee80211::{self, Address, Network};
+use genesis_wifi::ieee80211::{self, Address, Cipher, Network, Security};
 use genesis_wifi::{scan, setup, tx};
 use genesis_wifi::transport::{self, NOTIFICATION, Received};
 use spin::Mutex;
@@ -545,6 +545,10 @@ struct Driver {
     aid: u16,
     /// How the last frames sent went (newest last).
     sent: Vec<tx::Sent>,
+    /// The card's reports on frames sent, since joining: acknowledged by
+    /// the other end, and not.
+    acked: u32,
+    unacked: u32,
 }
 
 impl Driver {
@@ -560,6 +564,11 @@ impl Driver {
                     }
                     if self.sent.len() >= 32 {
                         self.sent.remove(0);
+                    }
+                    if sent.acknowledged() {
+                        self.acked += 1;
+                    } else {
+                        self.unacked += 1;
                     }
                     self.sent.push(sent);
                 }
@@ -986,6 +995,8 @@ pub fn start(device: &pci::Device, firmware: &Firmware, settings: Option<&[u8]>,
         queues: Vec::new(),
         aid: 0,
         sent: Vec::new(),
+        acked: 0,
+        unacked: 0,
     };
     match set_up(&mut driver, subsystem, log) {
         Some(own) => Some(Running { driver, own }),
@@ -1288,7 +1299,9 @@ fn scan_for_networks(driver: &mut Driver, own: &Address, log: &mut Vec<String>) 
     for f in &found {
         let band = if f.network.channel > 14 { "5 GHz" } else { "2.4 GHz" };
         let name = if f.network.ssid.is_empty() { String::from("(hidden)") } else { f.network.name() };
-        log.push(format!("   {name}: channel {} ({band}), {}, {} dBm", f.network.channel, f.network.security.name(), f.signal));
+        // (A TKIP group cipher is a WPA/WPA2 mixed-mode router.)
+        let group = if f.network.group_cipher == Cipher::Tkip && f.network.security != Security::Open { " (group frames TKIP)" } else { "" };
+        log.push(format!("   {name}: channel {} ({band}), {}{group}, {} dBm", f.network.channel, f.network.security.name(), f.signal));
     }
     found
 }

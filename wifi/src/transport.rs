@@ -73,8 +73,21 @@ pub struct Received {
     pub status: u32,
 }
 
-/// The status bit saying the card decrypted the frame.
-pub const DECRYPTED: u32 = 1 << 11;
+/// How a protected frame the card received may be used, from its status
+/// word, deciding as Linux's iwlwifi does (`iwl_mvm_rx_crypto`): the
+/// length of the security header to skip, or `None` to drop it. For CCMP
+/// (and GCMP) only the MIC check counts; for TKIP the ICV and, on these
+/// cards, the Michael check. A frame the card found no key for (it came
+/// before the group key, say) can't be used.
+pub fn decrypted(status: u32) -> Option<usize> {
+    const ICV_OK: u32 = 1 << 5;
+    const MIC_OK: u32 = 1 << 6;
+    match status >> 8 & 0x7 {
+        2 | 5 => (status & MIC_OK != 0).then_some(8),
+        3 => (status & ICV_OK != 0 && status & MIC_OK != 0).then_some(8),
+        _ => None,
+    }
+}
 
 /// An 802.11 header's length.
 pub fn header_length(frame: &[u8]) -> usize {
@@ -184,5 +197,23 @@ mod tests {
         assert_eq!(received(&[0; 40]), None);
         assert_eq!(header_length(&[0x88, 0x02]), 26);
         assert_eq!(header_length(&[0x08, 0x03]), 30);
+    }
+
+    #[test]
+    fn decrypted_as_linux_decides() {
+        // CCMP: the MIC check alone counts (not the "decrypted" bit).
+        assert_eq!(decrypted(0x0200 | 1 << 6), Some(8));
+        assert_eq!(decrypted(0x0200 | 1 << 6 | 1 << 11), Some(8));
+        assert_eq!(decrypted(0x0200 | 1 << 11), None);
+        // GCMP, likewise.
+        assert_eq!(decrypted(0x0500 | 1 << 6), Some(8));
+        // TKIP: the ICV and the Michael check.
+        assert_eq!(decrypted(0x0300 | 1 << 5 | 1 << 6), Some(8));
+        assert_eq!(decrypted(0x0300 | 1 << 5), None);
+        assert_eq!(decrypted(0x0300 | 1 << 6), None);
+        // No key for it, WEP, or unknown.
+        assert_eq!(decrypted(0x0000 | 1 << 6), None);
+        assert_eq!(decrypted(0x0100 | 1 << 5), None);
+        assert_eq!(decrypted(0x0700 | 1 << 6), None);
     }
 }
