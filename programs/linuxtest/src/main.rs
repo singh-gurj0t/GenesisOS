@@ -16,8 +16,8 @@
 //! two sharing memory, each its own number, joined as a C library joins
 //! them; a futex between them; a signal to one thread; exit_group from a
 //! thread; a process going on after its first thread has ended; fork from
-//! a thread; exec while other threads run. It ends with `linuxtest: PASS`
-//! or `linuxtest: FAIL`.
+//! a thread; exec while other threads run; and sound, as alsa-lib plays
+//! it (see sound.rs). It ends with `linuxtest: PASS` or `linuxtest: FAIL`.
 //!
 //! `linuxtest [words...]` prints its arguments too; `linuxtest child N`
 //! (what its exec check runs) just ends with code N.
@@ -32,6 +32,7 @@ use core::fmt::{self, Write};
 // file Genesis's library and kernel use).
 #[path = "../../../user/src/mem.rs"]
 mod mem;
+mod sound;
 mod wakeups;
 
 // Linux's system call numbers (x86-64).
@@ -261,6 +262,12 @@ extern "C" fn start(stack: *const u64) -> ! {
         wakeups::run(rounds, copies);
         finish();
     }
+    // `linuxtest tone RATE FORMAT CHANNELS MS`: only a tone, through ALSA.
+    if argc >= 2 && args[1] == "tone" {
+        let number = |i: usize, default: u32| args.get(i).and_then(|n| n.parse().ok()).unwrap_or(default);
+        sound::tone(number(2, 44_100), args.get(3).copied().unwrap_or("s16"), number(4, 2), number(5, 1000));
+        finish();
+    }
     check(argc >= 1 && !args[0].is_empty(), format_args!("argc {argc}, argv[0] {:?}", args[0]));
     check(env >= 1 && !home.is_empty(), format_args!("{env} environment variables, HOME={home}"));
     check(page == 4096, format_args!("AT_PAGESZ {page}"));
@@ -287,6 +294,7 @@ extern "C" fn start(stack: *const u64) -> ! {
     waiting_and_terminals();
     threads();
     memory_taken_away();
+    sound::run();
     wakeups::run(300, 2);
     finish();
 }

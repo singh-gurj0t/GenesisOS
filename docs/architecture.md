@@ -196,6 +196,7 @@ Inside `kernel/src/`:
 | `linux/terminal.rs` | The terminal as Linux programs see it: lines or single keys, shown or not, the keys' codes, Ctrl+C as a signal, its process group |
 | `linux/procfs.rs` | `/proc`, made up as it's read: a folder for each process, how busy the processors are |
 | `linux/threads.rs` | A Linux program's threads: each one's number, the signals it blocks and those sent to it alone, the word cleared when it ends |
+| `linux/sound.rs` | Sound for Linux programs: ALSA's devices (`/dev/snd/controlC0`, `/dev/snd/pcmC0D0p`), its rules for a stream's parameters, and each stream played as a queue in Genesis's mixer |
 | `shell.rs` | The `genesis>` command line |
 
 ## How it boots
@@ -699,6 +700,46 @@ Linux program:
   meanwhile: a thread waiting in `read` while another forked (Wine
   starting a service) stopped Genesis, as the answer went to a page
   `fork` had made read-only (`interrupts.rs`).
+- **Sound** (`linux/sound.rs`, part 87). ALSA's kernel interface, the device files
+  alsa-lib opens, written from Linux's `asound.h` and its sound core's
+  behaviour. `/dev/snd/controlC0` names the card ("Genesis", a driver
+  name alsa-lib has no settings for, so its `default` is the card through
+  `plug`, which converts what the card doesn't take, not through `dmix`,
+  which mixes in the program with shared memory and semaphores) and its
+  one stream; `/dev/snd/pcmC0D0p` plays. Each open is a stream of its
+  own, its sound a queue in Genesis's mixer (`audio.rs`), so programs
+  play at once without mixing for themselves. A program narrows what it
+  wants (HW_REFINE): masks and intervals of values, narrowed by Linux's
+  rules between them (a frame's bits are a sample's times the channels,
+  a buffer's frames its periods' times a period's, a time is frames over
+  the rate...), applied in Linux's order until nothing changes; then
+  HW_PARAMS picks one of what's left as Linux picks. The card takes 16,
+  24 and 32 bits and floats, one or two channels, 8 to 192 kHz, and a
+  buffer at least twice as long as the mixer writes ahead of the card
+  and 20 ms more (48 ms ahead on the laptop, about 90 in QEMU, whose
+  card moves in big steps): less, and the mixer would run out between a
+  program's writes. What's written (WRITEI_FRAMES, copied a piece at a
+  time as room comes, or written into the buffer the program maps and
+  its pointer moved with SYNC_PTR) is made
+  16-bit stereo and resampled to 48 kHz (linearly, in fixed point: the
+  kernel has no floating point) and queued; before START (or the start
+  threshold) it's held. Where the card is (the "hardware pointer") is
+  what the mixer says hasn't been heard yet, so it moves as the card
+  plays; a stream played out stops as Linux's does: drained, or run dry
+  (XRUN, then EPIPE until PREPARE). Waiting for room (a write, `poll`,
+  DRAIN) looks again as often as the time it should take, at most every
+  10 ms, as the guest's clock can run slow next to the card's. The status
+  and control pages aren't mapped (ENXIO), so alsa-lib asks for them with
+  SYNC_PTR, as it's made to. REWIND takes back what the mixer hasn't
+  mixed yet. There's no recording, PAUSE, or mixer controls (the volume
+  is Genesis's own). Every ioctl's request is now taken as Linux takes
+  it, its low 32 bits: musl passes it as a C `int`, sign-extended, so
+  one with its top bit set (every ALSA request that reads, TIOCGPTN)
+  came with the upper half all ones, and matched nothing. And futexes
+  that pass priority on (FUTEX_LOCK_PI and its kind) say EOPNOTSUPP
+  rather than ENOSYS: musl tries one to see whether a mutex can pass
+  priority on and hands the error back, and libpulse (which Wine tries
+  before ALSA) takes only "not supported" calmly, aborting on ENOSYS.
 
 Tried in QEMU: `programs/linuxtest` (a Linux program of Genesis's own, made
 with no library and Linux's calls only) passes 86 checks, and BusyBox

@@ -26,6 +26,7 @@ mod pty;
 mod procfs;
 mod signals;
 mod sockets;
+mod sound;
 mod terminal;
 mod threads;
 pub mod unix;
@@ -37,6 +38,7 @@ pub use memory::{PROT_READ, PROT_WRITE, prot_of_segment};
 pub use paths::{find_program, program_at, seen};
 pub use pipes::{PipeReader, PipeWriter};
 pub use sockets::Socket;
+pub use sound::Pcm as SoundPcm;
 
 /// A Linux thread about to start: its number, its process's place in the
 /// table, the signals it blocks, and the word to clear when it ends.
@@ -1408,10 +1410,11 @@ fn path_at_with(process: &Process, folder: i64, address: u64, follow: bool) -> R
 /// Files Genesis makes up (/dev's, /proc's: see `procfs`), which aren't on
 /// any drive.
 fn is_special(path: &str) -> bool {
-    matches!(path, "/dev/null" | "/dev/tty" | "/dev/zero" | "/dev/urandom" | "/dev/random" | "/proc" | "/dev/shm" | "/dev/ptmx" | "/dev/pts")
+    matches!(path, "/dev/null" | "/dev/tty" | "/dev/zero" | "/dev/urandom" | "/dev/random" | "/proc" | "/dev/shm" | "/dev/ptmx" | "/dev/pts" | "/dev/snd")
         || path.starts_with("/proc/")
         || path.starts_with("/dev/shm/")
         || path.starts_with("/dev/pts/")
+        || path.starts_with("/dev/snd/")
 }
 
 /// The name of shared memory a /dev/shm path names, if it names one.
@@ -1423,6 +1426,10 @@ fn shm_name(path: &str) -> Option<&str> {
 fn special_exists(path: &str) -> bool {
     if let Some(number) = path.strip_prefix("/dev/pts/") {
         return pty::numbers().iter().any(|n| n == number);
+    }
+    // The sound card's, if there's a card.
+    if path == "/dev/snd" || path.starts_with("/dev/snd/") {
+        return sound::present() && (path == "/dev/snd" || path == sound::CONTROL || path == sound::PLAYBACK);
     }
     match shm_name(path) {
         Some(name) => memfd::named_size(name).is_some(),
@@ -1468,6 +1475,8 @@ fn described(file: &OpenFile) -> String {
         OpenFile::Epoll(_) => String::from("anon_inode:[eventpoll]"),
         OpenFile::Counter(_) => String::from("anon_inode:[eventfd]"),
         OpenFile::Timer(_) => String::from("anon_inode:[timerfd]"),
+        OpenFile::SoundControl => String::from(sound::CONTROL),
+        OpenFile::SoundPcm(_) => String::from(sound::PLAYBACK),
         _ => String::from("anon_inode:[file]"),
     }
 }
@@ -1513,6 +1522,8 @@ enum Kind {
     Timer(Arc<Timer>),
     /// A pseudo-terminal: its master end (true), or its terminal.
     Pty(Arc<pty::Pty>, bool),
+    /// A sound stream, or (none) the sound card's control device.
+    Sound(Option<Arc<SoundPcm>>),
     Other,
 }
 
@@ -1526,6 +1537,8 @@ fn kind(file: &Shared) -> Kind {
         OpenFile::Timer(timer) => Kind::Timer(timer.clone()),
         OpenFile::PtyMaster(master) => Kind::Pty(master.0.clone(), true),
         OpenFile::PtySlave(slave) => Kind::Pty(slave.0.clone(), false),
+        OpenFile::SoundControl => Kind::Sound(None),
+        OpenFile::SoundPcm(pcm) => Kind::Sound(Some(pcm.clone())),
         _ => Kind::Other,
     }
 }
@@ -1554,6 +1567,11 @@ fn read(process: &Process, state: &State, descriptor: u64, address: u64, len: u6
         Kind::Timer(timer) => timer.read(&mut buffer, nonblocking, state.slot).map(|n| n as u64),
         Kind::Pty(pty, true) => pty.master_read(&mut buffer, nonblocking, state.slot).map(|n| n as u64),
         Kind::Pty(pty, false) => pty.slave_read(&mut buffer, nonblocking, state.slot).map(|n| n as u64),
+        // A playback stream isn't read; the card's control device has no
+        // events to.
+        Kind::Sound(Some(_)) => Err(EINVAL),
+        Kind::Sound(None) if nonblocking => Err(EAGAIN),
+        Kind::Sound(None) => pipes::wait_for(state.slot, None, |_| Ok(0)),
         _ => {
             let mut opened = file.lock();
             readable(&file, &mut opened)?;
@@ -1640,6 +1658,8 @@ fn write(process: &Process, state: &State, descriptor: u64, address: u64, len: u
         Kind::Timer(_) => Err(EINVAL),
         Kind::Pty(pty, true) => pty.master_write(data).map(|n| n as u64),
         Kind::Pty(pty, false) => pty.slave_write(data, nonblocking, state.slot).map(|n| n as u64),
+        Kind::Sound(Some(pcm)) => pcm.write(data, nonblocking, state.slot),
+        Kind::Sound(None) => Err(EINVAL),
         _ => {
             let mut opened = file.lock();
             // (O_APPEND: each write goes on the end.)
@@ -2253,6 +2273,16 @@ fn open(process: &Process, folder: i64, address: u64, flags: u64) -> Result<u64,
             entries.extend(pty::numbers().into_iter().map(|name| fs::Listed { name, is_dir: false, size: 0, modified: (0, 0), marked: false }));
             OpenFile::Folder { path, entries, next: 0 }
         }
+        // The sound card (see linux/sound.rs).
+        "/dev/snd" if sound::present() => {
+            if writing {
+                return Err(EISDIR);
+            }
+            let mut entries = vec![dot(".", &path), dot("..", &path)];
+            entries.extend(sound::names().iter().map(|name| fs::Listed { name: String::from(*name), is_dir: false, size: 0, modified: (0, 0), marked: false }));
+            OpenFile::Folder { path, entries, next: 0 }
+        }
+        _ if path.starts_with("/dev/snd") => sound::open(&path)?,
         "/dev/tty" if let Some(terminal) = process.linux.as_ref().and_then(|state| pty::of_session(processes::entry(state.slot).session)) => {
             return add_opened(process, terminal, flags);
         }
@@ -2628,6 +2658,10 @@ fn stat_path(process: &Process, folder: i64, address: u64, buffer: u64, follow: 
             stat_record(0o020620, 0, 0, inode(&path), 0x8800 + number)
         }
         "/dev/shm" => stat_record(0o041777, 0, 0, inode(&path), 0),
+        _ if path.starts_with("/dev/snd") && !special_exists(&path) => return Err(ENOENT),
+        "/dev/snd" => stat_record(0o040755, 0, 0, inode(&path), 0),
+        sound::CONTROL => stat_record(0o020666, 0, 0, inode(&path), sound::CONTROL_DEVICE),
+        sound::PLAYBACK => stat_record(0o020666, 0, 0, inode(&path), sound::PLAYBACK_DEVICE),
         _ if path.starts_with("/dev/shm/") => stat_record(0o100600, memfd::named_size(shm_name(&path).ok_or(ENOENT)?).ok_or(ENOENT)?, 0, inode(&path), 0),
         _ => {
             let entry = fs::stat(&path).map_err(errno)?;
@@ -2666,6 +2700,8 @@ fn fstat(process: &Process, descriptor: u64, buffer: u64) -> Result<u64, Errno> 
         OpenFile::Timer(timer) => stat_record(0o600, 0, 0, Arc::as_ptr(timer) as u64, 0),
         OpenFile::PtyMaster(_) => stat_record(0o020666, 0, 0, 10, 0x502),
         OpenFile::PtySlave(slave) => stat_record(0o020620, 0, 0, 0x8800 + slave.0.number as u64, 0x8800 + slave.0.number as u64),
+        OpenFile::SoundControl => stat_record(0o020666, 0, 0, inode(sound::CONTROL), sound::CONTROL_DEVICE),
+        OpenFile::SoundPcm(_) => stat_record(0o020666, 0, 0, inode(sound::PLAYBACK), sound::PLAYBACK_DEVICE),
         OpenFile::Closed => return Err(EBADF),
     };
     put(buffer, &record).map(|()| 0)
@@ -2692,6 +2728,10 @@ fn ioctl(process: &Process, state: &State, descriptor: u64, request: u64, argume
     const FIONBIO: u64 = 0x5421;
     const FIONCLEX: u64 = 0x5450;
     const FIOCLEX: u64 = 0x5451;
+    // The request is a C `int` to Linux (an `unsigned int` in the kernel):
+    // musl passes it sign-extended, so one with its top bit set (ALSA's
+    // that read, TIOCGPTN) comes with the upper half all ones.
+    let request = request & 0xFFFF_FFFF;
     let file = file(process, descriptor)?;
     match request {
         FIONBIO => {
@@ -2709,6 +2749,8 @@ fn ioctl(process: &Process, state: &State, descriptor: u64, request: u64, argume
     match kind(&file) {
         Kind::Terminal => terminal::ioctl(state.slot, request, argument),
         Kind::Pty(pty, master) => pty::Pty::ioctl(&pty, process, state.slot, master, request, argument),
+        Kind::Sound(Some(pcm)) => pcm.ioctl(request, argument, file.status() & O_NONBLOCK as u32 != 0, state.slot),
+        Kind::Sound(None) => sound::control_ioctl(request, argument),
         Kind::Pipe(pipe) if request == FIONREAD => put(argument, &(pipe.available() as u32)).map(|()| 0),
         Kind::Socket(socket) if request == FIONREAD => put(argument, &(sockets::available(&socket) as u32)).map(|()| 0),
         _ => Err(ENOTTY),
@@ -2737,7 +2779,7 @@ fn fcntl(process: &Process, descriptor: u64, command: u64, argument: u64) -> Res
             let access = match &*file.lock() {
                 _ if file.status() & READS_TOO != 0 => O_RDWR,
                 OpenFile::Writing(_) | OpenFile::Screen | OpenFile::Caught(_) | OpenFile::PipeOut(_) => O_WRONLY,
-                OpenFile::Nothing | OpenFile::Editing { .. } | OpenFile::Socket(_) | OpenFile::Memory { .. } | OpenFile::Epoll(_) | OpenFile::Counter(_) | OpenFile::Timer(_) | OpenFile::PtyMaster(_) | OpenFile::PtySlave(_) => O_RDWR,
+                OpenFile::Nothing | OpenFile::Editing { .. } | OpenFile::Socket(_) | OpenFile::Memory { .. } | OpenFile::Epoll(_) | OpenFile::Counter(_) | OpenFile::Timer(_) | OpenFile::PtyMaster(_) | OpenFile::PtySlave(_) | OpenFile::SoundControl | OpenFile::SoundPcm(_) => O_RDWR,
                 _ => 0,
             };
             Ok(access | (file.status() & !READS_TOO) as u64)
@@ -2895,6 +2937,13 @@ fn futex(state: &State, address: u64, operation: u64, value: u64, timeout: u64, 
             }
             Ok(woken)
         }
+        // Priority-inheriting locks (LOCK_PI, UNLOCK_PI, TRYLOCK_PI, the
+        // requeues to them, LOCK_PI2): not here. Said as EOPNOTSUPP, which
+        // musl passes on when asked for such a mutex (it tries LOCK_PI to
+        // see), and programs take for "not supported" (glibc says ENOTSUP
+        // on a Linux without them): libpulse aborted on ENOSYS, and with
+        // it Wine's sound.
+        6..=8 | 11..=13 => Err(EOPNOTSUPP),
         _ => Err(ENOSYS),
     }
 }

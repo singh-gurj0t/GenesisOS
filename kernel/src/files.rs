@@ -70,6 +70,10 @@ pub enum OpenFile {
     /// A pseudo-terminal's master end, and its terminal (see linux/pty.rs).
     PtyMaster(crate::linux::PtyMaster),
     PtySlave(crate::linux::PtySlave),
+    /// Linux's sound devices (see linux/sound.rs): the card's control
+    /// device, and a stream to play.
+    SoundControl,
+    SoundPcm(Arc<crate::linux::SoundPcm>),
 }
 
 /// An open file, shared with whichever of its program's threads is using
@@ -153,7 +157,7 @@ impl OpenFile {
             OpenFile::Screen | OpenFile::Caught(_) => Err("the screen can't be read"),
             OpenFile::Keyboard => Err("the keyboard is read with is_keyboard and read_key"),
             OpenFile::Closed => Err("that file isn't open"),
-            OpenFile::PipeIn(_) | OpenFile::PipeOut(_) | OpenFile::Socket(_) | OpenFile::Epoll(_) | OpenFile::Counter(_) | OpenFile::Timer(_) | OpenFile::PtyMaster(_) | OpenFile::PtySlave(_) => {
+            OpenFile::PipeIn(_) | OpenFile::PipeOut(_) | OpenFile::Socket(_) | OpenFile::Epoll(_) | OpenFile::Counter(_) | OpenFile::Timer(_) | OpenFile::PtyMaster(_) | OpenFile::PtySlave(_) | OpenFile::SoundControl | OpenFile::SoundPcm(_) => {
                 Err("a pipe is read and written by Linux's calls")
             }
         }
@@ -195,7 +199,7 @@ impl OpenFile {
             }
             OpenFile::Keyboard | OpenFile::Piped { .. } => Err("the keyboard can't be written to"),
             OpenFile::Closed => Err("that file isn't open"),
-            OpenFile::PipeIn(_) | OpenFile::PipeOut(_) | OpenFile::Socket(_) | OpenFile::Epoll(_) | OpenFile::Counter(_) | OpenFile::Timer(_) | OpenFile::PtyMaster(_) | OpenFile::PtySlave(_) => {
+            OpenFile::PipeIn(_) | OpenFile::PipeOut(_) | OpenFile::Socket(_) | OpenFile::Epoll(_) | OpenFile::Counter(_) | OpenFile::Timer(_) | OpenFile::PtyMaster(_) | OpenFile::PtySlave(_) | OpenFile::SoundControl | OpenFile::SoundPcm(_) => {
                 Err("a pipe is read and written by Linux's calls")
             }
         }

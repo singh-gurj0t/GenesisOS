@@ -231,7 +231,9 @@ picture.
 - **Threads, with a few gaps.** Linux programs start threads (`clone`)
   and other programs, but only a program's first thread can run another
   program while others are running (`execve` from another says EAGAIN),
-  and a thread's name (`prctl`) isn't kept. Up to 128 threads run at once
+  a thread's name (`prctl`) isn't kept, and mutexes can't pass a
+  waiting thread's priority on (priority-inheriting futexes say they're
+  not supported). Up to 128 threads run at once
   on Genesis, its own among them.
 - **The network is IPv4, TCP and UDP.** IPv6 isn't there (programs fall
   back to IPv4), nor raw sockets (so a Linux program's `ping` doesn't
@@ -270,6 +272,19 @@ picture.
   Gecko (its HTML engine) aren't installed; and Wine says RpcSs,
   Windows' COM service, didn't start, so programs that use COM between
   processes may fail.
+- **Linux programs' sound plays, and that's all.** They play through
+  ALSA's devices (alsa-lib, and through it `aplay`, `speaker-test`,
+  Wine), but can't record (there's no capture stream: microphones wait
+  for Genesis's own), pause a stream (PAUSE says it isn't there, so
+  programs stop and start again), or change the volume through ALSA's
+  mixer (there are no controls: the volume is Genesis's, in Settings).
+  A stream's buffer is at least twice what Genesis's mixer writes ahead
+  of the card and 20 ms more (about 120 ms on the laptop, more in QEMU),
+  so sound starts that much later than a program asking for less would
+  like; REWIND takes back only what the mixer hasn't mixed yet. alsa-lib
+  has no settings for Genesis's card (`/usr/share/alsa/cards`), so
+  `default` is the card through `plug`, and `dmix` isn't used (or
+  needed: Genesis mixes).
 - **No sandboxes for Linux programs.** Genesis has no namespaces, no
   seccomp filters and no capabilities, so a sandbox (`bwrap`) can't be
   made: asked for one, Genesis says so, as a Linux built without them

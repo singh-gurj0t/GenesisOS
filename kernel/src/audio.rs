@@ -161,6 +161,16 @@ pub fn flush(owner: usize) {
     }
 }
 
+/// Takes back up to `count` of the last samples `owner` queued that haven't
+/// been mixed yet (a Linux program rewinding): how many it took.
+pub fn take_back(owner: usize, count: usize) -> usize {
+    let mut queues = QUEUES.lock();
+    let Some(queue) = queues.iter_mut().find(|q| q.owner == owner) else { return 0 };
+    let taken = count.min(queue.samples.len()) & !1;
+    queue.samples.truncate(queue.samples.len() - taken);
+    taken
+}
+
 /// Genesis's chime: two soft bell tones, rising.
 pub fn chime() {
     static CHIME: Once<Vec<i16>> = Once::new();
@@ -200,7 +210,7 @@ fn fill(mixer: &mut Mixer) {
     mixer.last_position = playing;
     mixer.played += step as u64;
     mixer.biggest_step = (mixer.biggest_step - mixer.biggest_step / 512).max(step);
-    let lead = (2 * mixer.biggest_step + CHUNK).next_multiple_of(CHUNK).clamp(AHEAD, RING_BYTES - 4 * CHUNK);
+    let lead = lead(mixer.biggest_step);
     let mut ahead = (mixer.write + RING_BYTES - playing) % RING_BYTES;
     if ahead > RING_BYTES - 2 * CHUNK {
         // The card caught up with us (we were held up): start again just
@@ -241,6 +251,21 @@ fn fill(mixer: &mut Mixer) {
         mixer.written += CHUNK as u64;
         ahead += CHUNK;
     }
+}
+
+/// How far ahead of the card to write, in bytes, for a card that's been
+/// seen to move `biggest_step` bytes at once.
+fn lead(biggest_step: usize) -> usize {
+    (2 * biggest_step + CHUNK).next_multiple_of(CHUNK).clamp(AHEAD, RING_BYTES - 4 * CHUNK)
+}
+
+/// How far ahead of the card the mixer writes, in milliseconds: a program
+/// that keeps less than this queued is heard with gaps (QEMU's card moves
+/// in big steps, so it's longer there).
+pub fn lead_ms() -> usize {
+    let Some(mixer) = MIXER.get() else { return AHEAD / 4 * 1000 / RATE };
+    let biggest_step = mixer.lock().biggest_step;
+    lead(biggest_step) / 4 * 1000 / RATE
 }
 
 /// sin(2π i / 4096) for i in 0..4096, out of 32767, from the recurrence

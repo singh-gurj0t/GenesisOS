@@ -232,6 +232,32 @@ against test vectors at every boot.
   before. The guest's clock runs slow in headless runs, and unevenly
   (slowest when idle), so check counts against `trace keys`' times, not
   real seconds.
+- Sound (Linux's, ALSA's): `linuxtest` checks the control device (the
+  card, its one stream, none to record), a stream's version and name,
+  the status page refused (ENXIO, so alsa-lib uses SYNC_PTR), parameters
+  narrowed by Linux's rules (HW_REFINE: a buffer worked out from its
+  periods, a time from a rate, three channels refused) and fixed
+  (HW_PARAMS), SW_PARAMS, PREPARE, WRITEI_FRAMES, REWIND, FORWARD,
+  START, poll, DRAIN (EAGAIN when it mustn't wait), a stream run dry
+  (XRUN, then EPIPE), one written through its mapped buffer, two at
+  once, and a request sign-extended as musl passes it; it plays silence.
+  `linuxtest tone RATE s16|s32|float CHANNELS MS` plays a 1 kHz tone at
+  half loudness; in a headless run, QEMU's `target\audio.wav` then has
+  it at 48 kHz (a scratch script finds each tone, its pitch, how much of
+  it is the tone, and steps in its phase: one of 1024 frames is QEMU
+  dropping its buffer). With alsa-utils (its download OK'd beforehand:
+  `apk add alsa-utils`, 8 packages, 2.4 MiB), in `sh`: `aplay -l` lists
+  the card, `speaker-test -t sine -l 1` plays 440 Hz for three seconds,
+  and `aplay` plays WAVs fetched from the build machine (a server on a
+  port no other session uses: 8091 was taken): 44.1 kHz 16-bit stereo,
+  and 11.025 kHz 8-bit mono, which alsa-lib's `plug` converts and writes
+  into the mapped buffer (`aplay -v` shows it). Wine (`-Memory 2G`, with
+  `WINEDEBUG=warn+alsa,warn+mmdevapi`): a 3 KB Windows program built on
+  the build machine (no C runtime, kept outside the repository) plays
+  the 44.1 kHz WAV with `PlaySoundW`, through winmm, mmdevapi and
+  winealsa (`wine /tmp/playsound.exe` says "played", and the tone is in
+  `audio.wav`); libpulse, tried first, gives up quietly. `linuxtest`
+  checks FUTEX_LOCK_PI says EOPNOTSUPP.
 - What a Linux program asks Genesis for: `trace NAME` in Genesis's shell
   sends its system calls (with how long each took) to the serial port as
   it makes them, `trace NAME 20` those taking 20 ms or more; `trace off`

@@ -268,6 +268,9 @@ pub(super) fn readiness(file: &Shared) -> (bool, bool, bool) {
         OpenFile::Epoll(epoll) => return (super::events::epoll_ready(epoll), false, false),
         OpenFile::PtyMaster(master) => return master.0.master_readiness(),
         OpenFile::PtySlave(slave) => return slave.0.slave_readiness(),
+        OpenFile::SoundPcm(pcm) => return pcm.readiness(),
+        // (A sound card's control device: no events to read.)
+        OpenFile::SoundControl => return (false, true, false),
         _ => return (true, true, false),
     };
     match pipe {
@@ -320,6 +323,10 @@ pub(super) fn watch(file: &Shared, waiting: &mut Waiting) -> bool {
         }
         OpenFile::Socket(socket) => {
             super::sockets::watch(socket);
+            None
+        }
+        OpenFile::SoundPcm(pcm) => {
+            pcm.watch(waiting);
             None
         }
         _ => None,

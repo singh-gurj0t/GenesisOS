@@ -641,6 +641,11 @@ them, take each key as it's pressed, and draw anywhere on the screen.
   Ctrl+Shift+C and Ctrl+Shift+V). GTK 3 programs run too: `apk add
   galculator`, then `galculator`, is a scientific calculator, its menus,
   dialogs and pictures and all;
+- programs that play sound, through ALSA (Linux's sound devices,
+  `/dev/snd`): `apk add alsa-utils`, then `speaker-test -t sine -l 1`
+  says "front left", "front right" in tones, and `aplay song.wav` plays
+  a WAV file. Several play at once, mixed with Genesis's own sound, at
+  Genesis's volume. They can't record yet;
 - Windows programs, through Wine: `apk add wine` (about 240 MB to
   download), then `wine notepad` opens Windows' Notepad in a window, and
   `wine cmd` gives Windows' command line in the terminal. The first time,
@@ -649,7 +654,8 @@ them, take each key as it's pressed, and draw anywhere on the screen.
   for .NET programs (Cancel is fine; `export
   WINEDLLOVERRIDES="mscoree,mshtml="` first and it doesn't ask). Their
   windows have Windows' own title bar, and no title bar of Genesis's:
-  drag it to move the window, and use its buttons;
+  drag it to move the window, and use its buttons. Their sound plays,
+  through Wine's ALSA driver;
 - full-screen programs: `vi file.txt` (`i` to type, Esc, then `:wq` to save
   and leave), `less file.txt` (Space for the next page, `q` to leave),
   `top` (`q` to leave).

@@ -267,6 +267,8 @@ pub fn mmap(process: &Process, areas: &Mutex<Areas>, hint: u64, len: u64, prot: 
                 shared = Some(memory.clone());
             }
             OpenFile::Memory { memory, .. } => (shared, private) = (Some(memory.clone()), true),
+            // A sound stream's buffer, to write into (see sound.rs).
+            OpenFile::SoundPcm(pcm) => shared = Some(pcm.mapping(offset, len)?),
             OpenFile::Writing(_) => return Err(EACCES),
             _ => return Err(ENODEV),
         }
