@@ -168,6 +168,12 @@ pub struct Names {
     pub function_shapes: Vec<(Obj, alloc::rc::Rc<crate::shape::Shape>)>,
     /// The shape of `{ value, done }`.
     pub iter_result: Option<alloc::rc::Rc<crate::shape::Shape>>,
+    /// Where the last constructor `new` used kept `prototype`: its shape,
+    /// and the slot (constructors of a kind share a shape).
+    pub prototype_slot: core::cell::Cell<(u64, u32)>,
+    /// The first shape of objects without a prototype that the engine
+    /// makes for itself (for-in's iterators...).
+    pub no_proto_shape: alloc::rc::Rc<crate::shape::Shape>,
 }
 
 /// Built-in functions the engine refers to itself.
@@ -396,6 +402,8 @@ impl Interp {
                 next: PropKey::Str(JsStr::new("next")),
                 function_shapes: Vec::new(),
                 iter_result: None,
+                prototype_slot: core::cell::Cell::new((0, 0)),
+                no_proto_shape: crate::shape::Shape::root(),
             },
         };
         crate::builtins::install(&mut interp);
