@@ -1,4 +1,5 @@
-//! Photos: shows pictures (PNG, JPEG, GIF and BMP files), fitted to the window.
+//! Photos: shows pictures (PNG, JPEG, GIF, BMP, WebP and SVG files), fitted to
+//! the window.
 //!
 //! The arrow keys (or the ← → buttons) go to the previous or next picture
 //! in the folder. The mouse wheel, or + and -, zoom; 0 fits the picture to
@@ -115,7 +116,7 @@ fn main() {
 
 fn is_picture(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
-    [".bmp", ".png", ".jpg", ".jpeg", ".gif"].iter().any(|extension| name.ends_with(extension))
+    [".bmp", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"].iter().any(|extension| name.ends_with(extension))
 }
 
 impl Photos {
@@ -261,7 +262,7 @@ impl Photos {
         let p = self.ui.palette();
         let message = match (&self.image, &self.problem) {
             (_, Some(problem)) => Some(problem.clone()),
-            (None, None) => Some(String::from("No pictures here. Open a picture (PNG, JPEG, GIF or BMP) from Files.")),
+            (None, None) => Some(String::from("No pictures here. Open a picture (PNG, JPEG, GIF, BMP, WebP or SVG) from Files.")),
             _ => None,
         };
         if let Some(message) = message {

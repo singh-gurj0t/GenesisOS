@@ -26,7 +26,8 @@
 //! Shift to select and Ctrl to jump by word), Home and End, Ctrl+A to
 //! select everything, Ctrl+C, Ctrl+X and Ctrl+V for the clipboard, and
 //! Ctrl+Z to undo. The mouse places the cursor, drags to select, and
-//! double-clicks to select a word.
+//! double-clicks to select a word. Text areas and lists scroll with the
+//! wheel, the keys, or by dragging their scrollbar.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -220,6 +221,9 @@ pub struct Ui {
     focus: Option<u32>,
     /// The control the mouse button went down on, while it's held.
     active: Option<u32>,
+    /// Dragging a scrollbar: how far below the top of its thumb it was
+    /// grabbed.
+    scroll_grab: i32,
     /// Whether controls respond (not while a dialog is over them).
     enabled: bool,
     /// The colours, as the user's settings have them.
@@ -240,6 +244,7 @@ impl Ui {
             last_click: (0, 0, 0),
             focus: None,
             active: None,
+            scroll_grab: 0,
             enabled: true,
             palette: theme::system(),
         }
@@ -372,6 +377,30 @@ impl Ui {
             return true;
         }
         false
+    }
+
+    /// Dragging the scrollbar that `scrollbar` draws at the right of
+    /// `rect` for the control `id`: pressing on its thumb grabs it, and
+    /// pressing beside the thumb brings it under the mouse; while the
+    /// button's held, the view follows. Returns the first row to show while
+    /// the scrollbar has the mouse, and whether it's under the mouse or
+    /// held (to draw it stronger).
+    fn drag_scrollbar(&mut self, id: u32, rect: Rect, first: usize, visible: usize, total: usize) -> (Option<usize>, bool) {
+        if total <= visible {
+            return (None, false);
+        }
+        let id = id | SCROLLBAR;
+        let (top, thumb, track) = thumb(rect, first, visible, total);
+        let strip = Rect::new(rect.right() - 16, rect.y + 4, 16, rect.h - 8);
+        if self.press(id, strip, false) {
+            let y = self.mouse.1;
+            self.scroll_grab = if (top..top + thumb).contains(&y) { y - top } else { thumb / 2 };
+        } else if !(self.active == Some(id) && self.held) {
+            return (None, self.hovered(strip));
+        }
+        let room = (track - thumb).max(1) as usize;
+        let offset = (self.mouse.1 - self.scroll_grab - (rect.y + 8)).clamp(0, room as i32) as usize;
+        (Some(((offset * (total - visible) + room / 2) / room).min(total - visible)), true)
     }
 
     fn has_focus(&self, id: u32) -> bool {
@@ -646,7 +675,10 @@ impl Ui {
             let (start, end) = area.rows[row];
             start + index_at(face, &area.buffer.text()[start..end], mouse_x - text.x).min(area.row_length(row))
         };
-        if self.press(id, rect, true) {
+        let (dragged, strong_scrollbar) = self.drag_scrollbar(id, rect, area.first, visible, area.rows.len());
+        if let Some(first) = dragged {
+            area.first = first;
+        } else if self.press(id, rect, true) {
             let position = position_at(area, self.mouse);
             if self.double_click {
                 area.buffer.select_word(position);
@@ -740,7 +772,8 @@ impl Ui {
             window.draw_text_in(text.x + 4, text.y + 2, &area.placeholder, face, self.palette.text_tertiary);
         }
         window.reset_clip();
-        scrollbar(window, rect, area.first, visible, area.rows.len(), self.palette.text_tertiary);
+        let color = if strong_scrollbar { self.palette.text_secondary } else { self.palette.text_tertiary };
+        scrollbar(window, rect, area.first, visible, area.rows.len(), color);
         changed
     }
 
@@ -755,7 +788,10 @@ impl Ui {
             usize::try_from(row).ok().map(|r| r + state.first).filter(|&i| i < items.len())
         };
         let mut chosen = None;
-        if self.press(id, rect, true)
+        let (dragged, strong_scrollbar) = self.drag_scrollbar(id, rect, state.first, visible, items.len());
+        if let Some(first) = dragged {
+            state.first = first;
+        } else if self.press(id, rect, true)
             && let Some(index) = row_at(state, self.mouse.1)
         {
             state.selected = Some(index);
@@ -819,7 +855,8 @@ impl Ui {
             window.draw_text_in(x + 16, y + 14, "Nothing here.", face, self.palette.text_tertiary);
         }
         window.reset_clip();
-        scrollbar(window, rect, state.first, visible, items.len(), self.palette.text_tertiary);
+        let color = if strong_scrollbar { self.palette.text_secondary } else { self.palette.text_tertiary };
+        scrollbar(window, rect, state.first, visible, items.len(), color);
         chosen
     }
 
@@ -862,15 +899,27 @@ impl Ui {
     }
 }
 
-/// A thin scrollbar at the right of `rect`, when there's more than fits.
+/// Added to a control's id for its scrollbar's (apps' ids are small).
+const SCROLLBAR: u32 = 1 << 31;
+
+/// A thin scrollbar at the right of `rect`, when there's more than fits
+/// (`Ui::drag_scrollbar` drags it).
 fn scrollbar(window: &mut Window, rect: Rect, first: usize, visible: usize, total: usize, color: Color) {
     if total <= visible {
         return;
     }
-    let track = rect.h - 16;
-    let thumb = (track as usize * visible / total).max(28) as i32;
-    let top = rect.y + 8 + ((track - thumb) as usize * first / (total - visible)) as i32;
+    let (top, thumb, _) = thumb(rect, first, visible, total);
     window.fill_round_rect(rect.right() - 9, top, 4, thumb, 2, color);
+}
+
+/// Where a scrollbar's thumb is (its top), how tall, and the track's
+/// height.
+fn thumb(rect: Rect, first: usize, visible: usize, total: usize) -> (i32, i32, i32) {
+    let track = (rect.h - 16).max(1);
+    let thumb = (track as usize * visible / total).max(28).min(track as usize) as i32;
+    let first = first.min(total - visible);
+    let top = rect.y + 8 + ((track - thumb) as usize * first / (total - visible)) as i32;
+    (top, thumb, track)
 }
 
 /// Which byte of `text` is nearest `x` pixels from its start.

@@ -397,8 +397,9 @@ impl App for Terminal {
 
 /// Browses folders, and organizes them. Click to select, double-click (or
 /// Enter) to open: a folder opens, a program runs, and text opens in Notes.
-/// The toolbar makes folders, renames, copies, pastes and deletes, as do
-/// Ctrl+N, F2, Ctrl+C, Ctrl+V and Delete. The arrow keys move the
+/// The toolbar makes folders, renames, cuts, copies, pastes and deletes, as
+/// do Ctrl+N, F2, Ctrl+X, Ctrl+C, Ctrl+V and Delete (pasting what was cut
+/// moves it). The arrow keys move the
 /// highlight, and Backspace goes up a folder.
 struct Files {
     path: String,
@@ -425,9 +426,16 @@ struct Files {
     last_width: i32,
 }
 
-/// What was copied, for pasting into another folder (or another Files
-/// window).
-static FILE_CLIPBOARD: spin::Mutex<Option<String>> = spin::Mutex::new(None);
+/// What was copied or cut, for pasting into another folder (or another
+/// Files window).
+static FILE_CLIPBOARD: spin::Mutex<Option<Clipped>> = spin::Mutex::new(None);
+
+#[derive(Clone)]
+struct Clipped {
+    path: String,
+    /// Cut, so pasting moves it.
+    cut: bool,
+}
 
 const FILES_TOOLBAR: i32 = 52;
 const FILES_HEADER: i32 = 28;
@@ -440,18 +448,20 @@ const MAX_NAME: usize = 100;
 enum FileButton {
     NewFolder,
     Rename,
+    Cut,
     Copy,
     Paste,
     Delete,
 }
 
 impl FileButton {
-    const ALL: [FileButton; 5] = [FileButton::NewFolder, FileButton::Rename, FileButton::Copy, FileButton::Paste, FileButton::Delete];
+    const ALL: [FileButton; 6] = [FileButton::NewFolder, FileButton::Rename, FileButton::Cut, FileButton::Copy, FileButton::Paste, FileButton::Delete];
 
     fn label(self, confirming: bool) -> &'static str {
         match self {
             FileButton::NewFolder => "New folder",
             FileButton::Rename => "Rename",
+            FileButton::Cut => "Cut",
             FileButton::Copy => "Copy",
             FileButton::Paste => "Paste",
             FileButton::Delete if confirming => "Delete?",
@@ -550,7 +560,7 @@ impl Files {
         let writable = fs::writable(&self.path);
         match button {
             FileButton::NewFolder => writable,
-            FileButton::Rename | FileButton::Delete => writable && self.selected_entry().is_some(),
+            FileButton::Rename | FileButton::Cut | FileButton::Delete => writable && self.selected_entry().is_some(),
             FileButton::Copy => self.selected_entry().is_some(),
             FileButton::Paste => writable && FILE_CLIPBOARD.lock().is_some(),
         }
@@ -566,7 +576,8 @@ impl Files {
         match button {
             FileButton::NewFolder => self.new_folder(),
             FileButton::Rename => self.start_rename(),
-            FileButton::Copy => self.copy(),
+            FileButton::Cut => self.copy(true),
+            FileButton::Copy => self.copy(false),
             FileButton::Paste => self.paste(),
             FileButton::Delete => self.delete(),
         }
@@ -644,18 +655,40 @@ impl Files {
         true
     }
 
-    fn copy(&mut self) {
+    /// Copies the highlighted entry, or cuts it (`cut`), for pasting.
+    fn copy(&mut self, cut: bool) {
         if let Some(entry) = self.selected_entry() {
             let name = entry.name.clone();
-            *FILE_CLIPBOARD.lock() = Some(fs::absolute(&self.path, &name));
-            self.status = Some(format!("Copied {name}. Paste it into any folder on /data."));
+            *FILE_CLIPBOARD.lock() = Some(Clipped { path: fs::absolute(&self.path, &name), cut });
+            self.status = Some(if cut {
+                format!("Cut {name}. Paste it into another folder on /data to move it there.")
+            } else {
+                format!("Copied {name}. Paste it into any folder on /data.")
+            });
         }
     }
 
-    /// Pastes what was copied, as "name (copy)" if the name's taken here.
+    /// Pastes what was copied, as "name (copy)" if the name's taken here,
+    /// or moves what was cut.
     fn paste(&mut self) {
-        let Some(source) = FILE_CLIPBOARD.lock().clone() else { return };
+        let Some(Clipped { path: source, cut }) = FILE_CLIPBOARD.lock().clone() else { return };
         let name = source.rsplit('/').next().unwrap_or(&source).to_string();
+        if cut {
+            let target = fs::absolute(&self.path, &name);
+            if target.eq_ignore_ascii_case(&source) {
+                self.status = Some(format!("{name} is in this folder already."));
+                return;
+            }
+            match fs::move_to(&source, &target) {
+                Ok(()) => {
+                    *FILE_CLIPBOARD.lock() = None;
+                    self.reload_at(&name);
+                    self.status = Some(format!("Moved {name} here."));
+                }
+                Err(problem) => self.status = Some(format!("Couldn't move {name}: {problem}.")),
+            }
+            return;
+        }
         let target_name = if self.entries.iter().any(|e| e.name.eq_ignore_ascii_case(&name)) {
             let (stem, extension) = match name.rfind('.') {
                 Some(dot) if dot > 0 && !fs::is_dir(&source) => (&name[..dot], &name[dot..]),
@@ -1017,6 +1050,7 @@ impl App for Files {
             keyboard::BACKSPACE => return self.go_up(),
             keyboard::DELETE => return self.press(FileButton::Delete),
             keyboard::F2 => return self.press(FileButton::Rename),
+            CTRL_X => return self.press(FileButton::Cut),
             CTRL_C => return self.press(FileButton::Copy),
             CTRL_V => return self.press(FileButton::Paste),
             CTRL_N => return self.press(FileButton::NewFolder),
@@ -1039,6 +1073,7 @@ impl App for Files {
 const CTRL_C: u8 = 3;
 const CTRL_N: u8 = 14;
 const CTRL_V: u8 = 22;
+const CTRL_X: u8 = 24;
 /// Two clicks this close together (in timer ticks) are a double-click.
 const DOUBLE_CLICK_TICKS: u64 = 450 * interrupts::TIMER_HZ / 1000;
 /// Shows a text file, wrapping long lines to the window's width.
@@ -1150,7 +1185,7 @@ impl App for About {
 /// Whether a file is a picture Photos opens, by its name.
 pub fn is_picture(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
-    [".bmp", ".png", ".jpg", ".jpeg", ".gif"].iter().any(|extension| name.ends_with(extension))
+    [".bmp", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"].iter().any(|extension| name.ends_with(extension))
 }
 
 /// Videos the Video app plays: WebM (and IVF, libvpx's test files).

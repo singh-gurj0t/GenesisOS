@@ -43,6 +43,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("write", "Write text to a file, e.g. 'write notes.txt Hello'"),
     ("cp", "Copy a file or folder, e.g. 'cp notes.txt backup.txt'"),
     ("rename", "Rename a file or folder, e.g. 'rename notes.txt ideas.txt'"),
+    ("mv", "Move a file or folder, e.g. 'mv notes.txt /data/old' (into that folder) or 'mv a.txt b.txt'"),
     ("mkdir", "Create a folder"),
     ("rm", "Delete a file or an empty folder; 'rm -r' deletes a folder and everything in it"),
     ("disks", "List disks, partitions and where they're mounted"),
@@ -177,6 +178,15 @@ fn execute(line: &str, cwd: &mut String) {
                 to_path = fs::absolute(&to_path, from_path.rsplit('/').next().unwrap_or(from));
             }
             report_change(fs::copy(&from_path, &to_path), format_args!("Copied {from} to {to_path}"));
+        }
+        "mv" | "move" => {
+            let (from, to) = rest.split_once(' ').unwrap_or((rest, ""));
+            let (from_path, mut to_path) = (path(from), path(to.trim()));
+            // Moving into a folder keeps the name.
+            if fs::is_dir(&to_path) && fs::exists(&from_path) {
+                to_path = fs::absolute(&to_path, from_path.rsplit('/').next().unwrap_or(from));
+            }
+            report_change(fs::move_to(&from_path, &to_path), format_args!("Moved {from} to {to_path}"));
         }
         "rename" | "ren" => {
             let (from, to) = rest.split_once(' ').unwrap_or((rest, ""));

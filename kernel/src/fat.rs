@@ -86,7 +86,7 @@ impl Entry {
 
 /// Which directory: FAT16 keeps the root directory in a fixed area; all
 /// other directories are cluster chains.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Dir {
     FixedRoot,
     Chain(u32),
@@ -453,16 +453,22 @@ impl Volume {
 
     /// The directory at `path` (relative to the volume's root).
     fn find_dir(&self, state: &mut State, path: &str) -> Result<Dir> {
-        let mut dir = self.root();
+        Ok(*self.dirs_on_path(state, path)?.last().unwrap())
+    }
+
+    /// The directories from the root down to the one at `path`, both
+    /// included.
+    fn dirs_on_path(&self, state: &mut State, path: &str) -> Result<Vec<Dir>> {
+        let mut dirs = vec![self.root()];
         for name in path.split('/').filter(|part| !part.is_empty()) {
-            let data = self.load_dir(state, dir)?;
+            let data = self.load_dir(state, *dirs.last().unwrap())?;
             let entry = find_entry(&data, name).ok_or("no such folder")?;
             if !entry.is_dir {
                 return Err("not a folder");
             }
-            dir = if entry.first_cluster == 0 { self.root() } else { Dir::Chain(entry.first_cluster) };
+            dirs.push(if entry.first_cluster == 0 { self.root() } else { Dir::Chain(entry.first_cluster) });
         }
-        Ok(dir)
+        Ok(dirs)
     }
 
     /// Adds an entry named `name` to `data`, growing the directory if
@@ -701,6 +707,58 @@ impl Volume {
             data.bytes[slot] = DELETED;
         }
         self.save_dir(&data, entry.slots.clone())?;
+        self.device.flush()
+    }
+
+    /// Moves a file or folder to `to` (in another folder, or the same one
+    /// under a new name). Its contents stay where they are on the disk:
+    /// only its entry moves, and a folder's ".." is pointed at its new
+    /// parent.
+    pub fn move_entry(&self, from: &str, to: &str) -> Result<()> {
+        let (from_parent, name) = split_parent(from);
+        let (to_parent, new_name) = split_parent(to);
+        if !valid_name(new_name) {
+            return Err("that's not a valid name");
+        }
+        let mut state = self.state.lock();
+        let source_dir = self.find_dir(&mut state, from_parent)?;
+        let target_dirs = self.dirs_on_path(&mut state, to_parent)?;
+        let target_dir = *target_dirs.last().unwrap();
+        if source_dir == target_dir {
+            drop(state);
+            return self.rename(from, new_name);
+        }
+        let mut source = self.load_dir(&mut state, source_dir)?;
+        let entry = find_entry(&source, name).ok_or("no such file or folder")?;
+        // (Found by where folders are on the disk, not by their names: a
+        // damaged disk can have two names for one folder.)
+        if entry.is_dir && target_dirs.contains(&Dir::Chain(entry.first_cluster)) {
+            return Err("a folder can't be moved into itself");
+        }
+        let mut target = self.load_dir(&mut state, target_dir)?;
+        if find_entry(&target, new_name).is_some() {
+            return Err("something with that name is already there");
+        }
+        // The new entry first, then the old one goes (as renaming does);
+        // moving doesn't change when it was last changed.
+        let attributes = source.bytes[entry.slots.end - ENTRY_SIZE + 11];
+        self.add_entry(&mut state, &mut target, new_name, attributes, entry.first_cluster, entry.size, entry.modified)?;
+        for slot in entry.slots.clone().step_by(ENTRY_SIZE) {
+            source.bytes[slot] = DELETED;
+        }
+        self.save_dir(&source, entry.slots.clone())?;
+        if entry.is_dir && entry.first_cluster != 0 {
+            let mut moved = self.load_dir(&mut state, Dir::Chain(entry.first_cluster))?;
+            let dot_dot = ENTRY_SIZE..2 * ENTRY_SIZE;
+            if moved.bytes.get(dot_dot.start..dot_dot.start + 3) == Some(b".. ") {
+                let parent_cluster = match target_dir {
+                    Dir::Chain(first) if first != self.root_cluster => first,
+                    _ => 0, // as `make_dir` does
+                };
+                set_entry_cluster(&mut moved.bytes[dot_dot.clone()], parent_cluster);
+                self.save_dir(&moved, dot_dot)?;
+            }
+        }
         self.device.flush()
     }
 }
