@@ -22,8 +22,21 @@ use super::{BAR_HEIGHT, Desktop, Drag, Launch, Rect, Snap, WORK_TOP, grow, insid
 use crate::gui::anim::{self, Spring};
 use crate::gui::icons::{self, Icon, Symbol};
 use crate::gui::surface::{BLACK, BODY_STRONG, CAPTION, Color, SUBTITLE, Surface, UI, WHITE, corners, shape};
-use crate::gui::theme::palette;
+use crate::gui::theme::{Accent, Appearance, Palette, palette};
 use crate::{backlight, fs, net, rtc};
+
+/// What a switched-on circle (a Control Center tile's, the badge of the
+/// network Wi-Fi is in) is filled with, and the ink for its icon: the
+/// accent colour and white, except Graphite in the dark look, whose mid
+/// grey is too close to an off circle's dark grey: there it's near-white
+/// with dark ink, so on and off can't be mistaken.
+fn on_circle(p: &Palette) -> (Color, Color) {
+    if p.dark && p.accent == Accent::Graphite.color(Appearance::Dark) {
+        (Color(232, 232, 236), Color(30, 30, 34))
+    } else {
+        (p.accent, WHITE)
+    }
+}
 
 const PANEL_WIDTH: i32 = 360;
 const RADIUS: i32 = 16;
@@ -932,9 +945,10 @@ impl Desktop {
             let hovered = hover == 4001 + i as u64 && (i != 0 || wifi);
             card(frame, layout.tiles[i], hovered);
             let (cx, cy) = (tx + 12 + 17, ty + th / 2);
-            let circle = if on { p.accent } else if p.dark { Color(72, 72, 80) } else { Color(206, 206, 214) };
+            let (on_fill, on_ink) = on_circle(&p);
+            let circle = if on { on_fill } else if p.dark { Color(72, 72, 80) } else { Color(206, 206, 214) };
             frame.fill_circle(cx * shape::PX, cy * shape::PX, 17 * shape::PX, circle);
-            let ink = if on || p.dark { WHITE } else { p.text };
+            let ink = if on { on_ink } else if p.dark { WHITE } else { p.text };
             icons::symbol(frame, symbol, cx - 9, cy - 9, 18, ink);
             frame.draw_text(tx + 56, ty + 13, &UI.ellipsize(title, (tw - 64) as usize), BODY_STRONG, p.text, None);
             frame.draw_text(tx + 56, ty + 35, &CAPTION.ellipsize(&detail, (tw - 64) as usize), CAPTION, p.text_secondary, None);
@@ -1146,9 +1160,10 @@ impl Desktop {
             // The badge: the signal's fan in a circle (the accent colour
             // for the network Wi-Fi is in).
             let (cx, cy) = (rx + 8 + 13, ry + WIFI_ROW / 2);
-            let badge = if joined { p.accent } else if p.dark { Color(70, 70, 78) } else { Color(224, 224, 230) };
+            let (on_fill, on_ink) = on_circle(&p);
+            let badge = if joined { on_fill } else if p.dark { Color(70, 70, 78) } else { Color(224, 224, 230) };
             frame.fill_circle(cx * shape::PX, cy * shape::PX, 13 * shape::PX, badge);
-            let ink = if joined { WHITE } else { p.text };
+            let ink = if joined { on_ink } else { p.text };
             icons::wifi_signal(frame, cx - 8, cy - 9, 16, strength(found.signal), ink);
             // Its name; opened, what it is (Windows' way).
             let name = network.name();

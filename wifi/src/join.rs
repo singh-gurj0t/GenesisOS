@@ -56,7 +56,7 @@ impl Joiner {
     /// (`snonce` fresh random bytes). Returns the first steps.
     pub fn new(own: Address, network: Network, pmk: Option<[u8; 32]>, snonce: [u8; 32]) -> (Joiner, Vec<Step>) {
         let protected = network.security != Security::Open;
-        let rsn = protected.then(wpa::rsn_element);
+        let rsn = protected.then(|| wpa::rsn_element(network.group_cipher));
         let supplicant = match (protected, pmk) {
             (true, Some(pmk)) => Some(Supplicant::new(pmk, own, network.bssid, rsn.clone().unwrap_or_default(), snonce)),
             _ => None,
@@ -197,6 +197,7 @@ mod tests {
             capability: 0x0411,
             beacon_interval: 100,
             dtim_period: 1,
+            group_cipher: crate::ieee80211::Cipher::Ccmp,
         }
     }
 

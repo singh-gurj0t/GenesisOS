@@ -20,6 +20,7 @@ use alloc::vec::Vec;
 
 use genesis_tls::aead::Aes128;
 
+use crate::ieee80211::Cipher;
 use crate::sha1::{Hmac, hmac_sha1, pbkdf2};
 
 /// The PMK for `passphrase` (8 to 63 characters) on the network `ssid`.
@@ -299,11 +300,17 @@ impl Supplicant {
 }
 
 /// The RSN element Genesis sends when joining a WPA2-Personal network:
-/// version 1, CCMP for group and pairwise traffic, PSK.
-pub fn rsn_element() -> Vec<u8> {
+/// version 1, the router's own cipher for group traffic (it must match:
+/// TKIP on a "WPA/WPA2" mixed-mode router), CCMP for pairwise traffic,
+/// PSK.
+pub fn rsn_element(group: Cipher) -> Vec<u8> {
+    let group = match group {
+        Cipher::Ccmp => 4,
+        Cipher::Tkip => 2,
+    };
     alloc::vec![
         0x30, 20, 1, 0, // RSN, version 1
-        0x00, 0x0F, 0xAC, 4, // group: CCMP
+        0x00, 0x0F, 0xAC, group, // group
         1, 0, 0x00, 0x0F, 0xAC, 4, // one pairwise: CCMP
         1, 0, 0x00, 0x0F, 0xAC, 2, // one AKM: PSK
         0, 0, // capabilities
@@ -357,7 +364,7 @@ mod tests {
     fn handshake() {
         let pmk = pmk(b"password", b"IEEE");
         let (anonce, snonce) = nonces();
-        let mut supplicant = Supplicant::new(pmk, SPA, AA, rsn_element(), snonce);
+        let mut supplicant = Supplicant::new(pmk, SPA, AA, rsn_element(Cipher::Ccmp), snonce);
         let ptk = ptk(&pmk, &AA, &SPA, &anonce, &snonce);
 
         // Message 1: no MIC.
@@ -372,7 +379,8 @@ mod tests {
         // Message 2: this side's number and RSN element, signed.
         let read = read_key_frame(message2).unwrap();
         assert_eq!(read.nonce, snonce);
-        assert_eq!(read.data, rsn_element().as_slice());
+        assert_eq!(read.data, rsn_element(Cipher::Ccmp).as_slice());
+        assert_eq!(rsn_element(Cipher::Tkip)[4..8], [0x00, 0x0F, 0xAC, 2]);
         assert_eq!(read.info, VERSION_HMAC_SHA1_AES | PAIRWISE | MIC);
         assert_eq!(read.replay, 1);
         assert!(mic_ok(message2, &ptk.kck));
