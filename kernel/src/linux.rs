@@ -3581,7 +3581,7 @@ pub fn initial_stack(elf: &Elf, bias: u64, entry: u64, loader: u64, start: &proc
     let address = |i: usize| strings_start + offsets[i] as u64;
 
     let (phdr, phnum) = elf.program_headers_in_memory().ok_or("the program's headers aren't in its memory")?;
-    let (_, _, _, features) = cpu::cpuid(1);
+    let (_, features) = cpu::features();
     let platform = argv.len() + environment.len();
     let auxv: [(u64, u64); 19] = [
         (3, bias + phdr),            // AT_PHDR

@@ -10,7 +10,7 @@ use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use genesis_tls::rng::Rng;
 
 use crate::sync::Mutex;
-use crate::{interrupts, rtc};
+use crate::{cpu, interrupts, rtc};
 
 static SECURE: Mutex<Option<Rng>> = Mutex::new(None);
 
@@ -23,11 +23,7 @@ fn timestamp() -> u64 {
 }
 
 fn has_rdrand() -> bool {
-    let ecx: u32;
-    unsafe {
-        asm!("push rbx", "cpuid", "pop rbx", inout("eax") 1u32 => _, out("ecx") ecx, out("edx") _, options(nostack));
-    }
-    ecx & (1 << 30) != 0
+    cpu::features().0 & (1 << 30) != 0
 }
 
 /// The hardware generator's last output, to notice one that repeats.

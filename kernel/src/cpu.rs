@@ -347,6 +347,16 @@ pub fn cycle_counter_mhz() -> u64 {
     }
 }
 
+/// What the processor says it can do (CPUID leaf 1's ECX and EDX). It's
+/// asked once: in a virtual machine, each question goes to the host.
+pub fn features() -> (u32, u32) {
+    static FEATURES: spin::Once<(u32, u32)> = spin::Once::new();
+    *FEATURES.call_once(|| {
+        let (_, _, ecx, edx) = cpuid(1);
+        (ecx, edx)
+    })
+}
+
 /// Asks the processor about itself: eax, ebx, ecx and edx for `leaf`.
 pub fn cpuid(leaf: u32) -> (u32, u32, u32, u32) {
     cpuid_count(leaf, 0)
