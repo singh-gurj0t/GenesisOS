@@ -8,6 +8,7 @@
 //! few sizes): each size is measured, and drawn, in the nearest face.
 
 use alloc::vec::Vec;
+use core::cell::Cell;
 
 use genesis_fonts::Face;
 
@@ -70,6 +71,10 @@ pub trait Measure {
     /// written without spaces), after hyphens and slashes in long words.
     fn breaks(&self, word: &str) -> Vec<usize> {
         let mut out = Vec::new();
+        // (Most words: plain letters, too short to break at a hyphen.)
+        if word.is_ascii() && (word.len() <= 12 || !word.bytes().any(|b| b == b'-' || b == b'/')) {
+            return out;
+        }
         let mut previous: Option<char> = None;
         for (at, c) in word.char_indices() {
             if at > 0 && (wide(c) || previous.is_some_and(wide) || previous.is_some_and(|p| matches!(p, '-' | '/' | '\u{2014}' | '\u{2013}') && word.len() > 12 && c.is_alphanumeric())) {
@@ -84,6 +89,71 @@ pub trait Measure {
 /// Ideographs, kana and the like, between which lines may break.
 fn wide(c: char) -> bool {
     matches!(c as u32, 0x2E80..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF | 0x20000..=0x2FFFF)
+}
+
+/// Spreads a hash's bits (a multiply only carries low bits upwards, so
+/// FNV's low bits miss what changed in a float's high ones): MurmurHash3's
+/// finish.
+pub(crate) fn mix(mut hash: u64) -> u64 {
+    hash ^= hash >> 33;
+    hash = hash.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    hash ^= hash >> 33;
+    hash = hash.wrapping_mul(0xC4CE_B9FE_1A85_EC53);
+    hash ^ hash >> 33
+}
+
+/// How many words' widths [`Remembered`] keeps (a power of two).
+const REMEMBERED: usize = 4096;
+
+/// Another [`Measure`] that remembers the widths it gave: a page uses most
+/// of its words many times over, and laying it out measures each word
+/// again where it's placed, measured for its box's least and most width,
+/// and laid out again beside floats.
+pub struct Remembered<'m> {
+    inner: &'m dyn Measure,
+    /// Each word's place is by a hash of it and its font: what's there is
+    /// that hash (0 for nothing yet) and the width.
+    slots: Vec<Cell<(u64, f32)>>,
+}
+
+impl<'m> Remembered<'m> {
+    pub fn new(inner: &'m dyn Measure) -> Remembered<'m> {
+        Remembered { inner, slots: alloc::vec![Cell::new((0, 0.0)); REMEMBERED] }
+    }
+}
+
+impl Measure for Remembered<'_> {
+    fn width(&self, text: &str, font: &FontSpec) -> f32 {
+        // FNV-1a over the text, then the font.
+        let mut hash: u64 = 0xCBF2_9CE4_8422_2325;
+        for &b in text.as_bytes() {
+            hash = (hash ^ b as u64).wrapping_mul(0x0100_0000_01B3);
+        }
+        for part in [font.size.to_bits() as u64, font.weight as u64, font.italic as u64 | (font.mono as u64) << 1, text.len() as u64] {
+            hash = (hash ^ part).wrapping_mul(0x0100_0000_01B3);
+        }
+        let hash = mix(hash).max(1);
+        let slot = &self.slots[hash as usize & (REMEMBERED - 1)];
+        let (kept, width) = slot.get();
+        if kept == hash {
+            return width;
+        }
+        let width = self.inner.width(text, font);
+        slot.set((hash, width));
+        width
+    }
+
+    fn metrics(&self, font: &FontSpec) -> Metrics {
+        self.inner.metrics(font)
+    }
+
+    fn face(&self, font: &FontSpec) -> Font {
+        self.inner.face(font)
+    }
+
+    fn breaks(&self, word: &str) -> Vec<usize> {
+        self.inner.breaks(word)
+    }
 }
 
 /// Text measured in the desktop's ready-made faces: each size in the
