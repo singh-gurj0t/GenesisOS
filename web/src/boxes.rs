@@ -86,7 +86,9 @@ pub fn layout(tree: &Tree, styles: &Styles, document: &Document, width: i32, sho
 
 /// [`layout`], with text measured by `measure`.
 pub fn layout_with(tree: &Tree, styles: &Styles, document: &Document, width: f32, measure: &dyn Measure, shown: &dyn Fn(usize) -> Shown) -> Page {
-    let mut engine = Engine::new(tree, styles, document, measure, shown, width);
+    // (Words are measured once each, however often layout asks.)
+    let remembered = crate::measure::Remembered::new(measure);
+    let mut engine = Engine::new(tree, styles, document, &remembered, shown, width);
     engine.run();
     engine.finish()
 }
@@ -94,6 +96,106 @@ pub fn layout_with(tree: &Tree, styles: &Styles, document: &Document, width: f32
 /// A node, or a part of an element (its `::before` or `::after`, or the
 /// text in one), which have ids past the tree's.
 type Id = usize;
+
+/// What's inside a box ([`Engine::kids`]): the tree's own list of its
+/// children, or one made for it.
+enum Kids<'a> {
+    Tree(&'a [Id]),
+    Made(Vec<Id>),
+}
+
+impl core::ops::Deref for Kids<'_> {
+    type Target = [Id];
+    fn deref(&self) -> &[Id] {
+        match self {
+            Kids::Tree(list) => list,
+            Kids::Made(list) => list,
+        }
+    }
+}
+
+impl<'a> IntoIterator for Kids<'a> {
+    type Item = Id;
+    type IntoIter = KidsIter<'a>;
+    fn into_iter(self) -> KidsIter<'a> {
+        match self {
+            Kids::Tree(list) => KidsIter::Tree(list.iter()),
+            Kids::Made(list) => KidsIter::Made(list.into_iter()),
+        }
+    }
+}
+
+enum KidsIter<'a> {
+    Tree(core::slice::Iter<'a, Id>),
+    Made(alloc::vec::IntoIter<Id>),
+}
+
+impl Iterator for KidsIter<'_> {
+    type Item = Id;
+    fn next(&mut self) -> Option<Id> {
+        match self {
+            KidsIter::Tree(list) => list.next().copied(),
+            KidsIter::Made(list) => list.next(),
+        }
+    }
+}
+
+/// Which entry of one of the document's lists (its links, pictures or
+/// fields) each node is: by node, `u32::MAX` for none (no list at all if
+/// the document has none).
+struct NodeIndex(Vec<u32>);
+
+impl NodeIndex {
+    fn new(nodes: usize, entries: impl Iterator<Item = (NodeId, usize)>) -> NodeIndex {
+        let mut of = Vec::new();
+        for (node, index) in entries {
+            if node < nodes {
+                if of.is_empty() {
+                    of = vec![u32::MAX; nodes];
+                }
+                of[node] = index as u32;
+            }
+        }
+        NodeIndex(of)
+    }
+
+    fn get(&self, id: &Id) -> Option<usize> {
+        self.0.get(*id).filter(|&&i| i != u32::MAX).map(|&i| i as usize)
+    }
+
+    fn contains_key(&self, id: &Id) -> bool {
+        self.get(id).is_some()
+    }
+}
+
+/// What's worked out once for a node or part, by id: in a list for the
+/// tree's nodes (made when first needed), in a map for parts.
+struct Memo<T: Copy> {
+    nodes: usize,
+    dense: Vec<Option<T>>,
+    parts: BTreeMap<Id, T>,
+}
+
+impl<T: Copy> Memo<T> {
+    fn new(nodes: usize) -> Memo<T> {
+        Memo { nodes, dense: Vec::new(), parts: BTreeMap::new() }
+    }
+
+    fn get(&self, id: &Id) -> Option<&T> {
+        if *id < self.nodes { self.dense.get(*id).and_then(Option::as_ref) } else { self.parts.get(id) }
+    }
+
+    fn insert(&mut self, id: Id, value: T) {
+        if id < self.nodes {
+            if self.dense.is_empty() {
+                self.dense = vec![None; self.nodes];
+            }
+            self.dense[id] = Some(value);
+        } else {
+            self.parts.insert(id, value);
+        }
+    }
+}
 
 /// Where the page's lists were, to move or measure what was added to them
 /// since.
@@ -289,14 +391,16 @@ struct Engine<'a> {
     fixed: Vec<Pending>,
     /// Sticky boxes: their mover, element and parent.
     sticky: Vec<(usize, Id, Option<Id>)>,
-    links: BTreeMap<NodeId, usize>,
-    images: BTreeMap<NodeId, usize>,
-    fields: BTreeMap<NodeId, usize>,
+    links: NodeIndex,
+    images: NodeIndex,
+    fields: NodeIndex,
     /// Widths measured already: least and most, by node.
-    measured: BTreeMap<Id, (f32, f32)>,
-    empty: BTreeMap<Id, bool>,
+    measured: Memo<(f32, f32)>,
+    empty: Memo<bool>,
     /// The link being laid out inside, if any.
     link: Option<usize>,
+    /// Lists of a line's items done with, to use again.
+    spare_items: Vec<Vec<inline::Item<'a>>>,
     depth: usize,
     /// Where parts' ids start (past the tree's).
     parts: usize,
@@ -305,9 +409,10 @@ struct Engine<'a> {
 
 impl<'a> Engine<'a> {
     fn new(tree: &'a Tree, styles: &'a Styles, document: &'a Document, measure: &'a dyn Measure, shown: &'a dyn Fn(usize) -> Shown, width: f32) -> Engine<'a> {
-        let links = document.link_nodes.iter().enumerate().filter_map(|(i, n)| n.map(|n| (n, i))).collect();
-        let images = document.images.iter().enumerate().filter_map(|(i, p)| p.node.map(|n| (n, i))).collect();
-        let fields = document.fields.iter().enumerate().filter_map(|(i, f)| f.node.map(|n| (n, i))).collect();
+        let nodes = tree.nodes.len();
+        let links = NodeIndex::new(nodes, document.link_nodes.iter().enumerate().filter_map(|(i, n)| n.map(|n| (n, i))));
+        let images = NodeIndex::new(nodes, document.images.iter().enumerate().filter_map(|(i, p)| p.node.map(|n| (n, i))));
+        let fields = NodeIndex::new(nodes, document.fields.iter().enumerate().filter_map(|(i, f)| f.node.map(|n| (n, i))));
         let root = Group { parent: None, kind: GroupKind::Root, z: 0, clip: None, mover: None, hidden: false, opacity: 1.0 };
         Engine {
             tree,
@@ -336,9 +441,10 @@ impl<'a> Engine<'a> {
             links,
             images,
             fields,
-            measured: BTreeMap::new(),
-            empty: BTreeMap::new(),
+            measured: Memo::new(nodes),
+            empty: Memo::new(nodes),
             link: None,
+            spare_items: Vec::new(),
             depth: 0,
             parts: tree.nodes.len(),
             root_height: 0.0,
@@ -404,30 +510,37 @@ impl<'a> Engine<'a> {
     }
 
     /// What's inside a node: its `::before`, its children (those of
-    /// `display: contents` ones in their place), its `::after`.
-    fn kids(&self, id: Id) -> Vec<Id> {
+    /// `display: contents` ones in their place), its `::after`. (Mostly
+    /// just its children, as the tree has them.)
+    fn kids(&self, id: Id) -> Kids<'a> {
         let mut out = Vec::new();
         match self.part_of(id) {
             Some((owner, part, false)) => {
                 if self.styles.pseudo(owner, part).and_then(|s| s.content.as_deref()).is_some_and(|c| !c.is_empty()) {
                     out.push(self.part_id(owner, part, true));
                 }
-                return out;
+                return Kids::Made(out);
             }
-            Some(_) => return out,
+            Some(_) => return Kids::Made(out),
             None => {}
         }
         if !self.tree.is_element(id) {
-            return out;
+            return Kids::Made(out);
         }
-        if self.styles.pseudo(id, PseudoElement::Before).is_some() {
+        let before = self.styles.pseudo(id, PseudoElement::Before).is_some();
+        let after = self.styles.pseudo(id, PseudoElement::After).is_some();
+        let children: &'a [Id] = self.tree.children(id);
+        if !before && !after && !children.iter().any(|&c| self.styles.get(c).is_some_and(|s| s.boxes.kind == Kind::Contents)) {
+            return Kids::Tree(children);
+        }
+        if before {
             out.push(self.part_id(id, PseudoElement::Before, false));
         }
         self.real_kids(id, &mut out, 0);
-        if self.styles.pseudo(id, PseudoElement::After).is_some() {
+        if after {
             out.push(self.part_id(id, PseudoElement::After, false));
         }
-        out
+        Kids::Made(out)
     }
 
     fn real_kids(&self, id: NodeId, out: &mut Vec<Id>, depth: usize) {
@@ -626,7 +739,7 @@ impl<'a> Engine<'a> {
         if id >= self.parts {
             return None;
         }
-        self.page.frames.push(Frame { node: id, mover: self.mover, link: self.link, ..Frame::default() });
+        self.page.frames.push(Frame { node: id, mover: self.mover.map(|m| m as u32), link: self.link.map(|l| l as u32), ..Frame::default() });
         self.frame_groups.push(self.group as u32);
         Some(self.page.frames.len() - 1)
     }
@@ -850,7 +963,7 @@ impl<'a> Engine<'a> {
         }
         self.depth += 1;
         let saved_link = self.link;
-        if let Some(&link) = self.links.get(&id) {
+        if let Some(link) = self.links.get(&id) {
             self.link = Some(link);
         }
         let b = &style.boxes;
@@ -1027,9 +1140,9 @@ impl<'a> Engine<'a> {
             (record.x, record.y, record.width, record.height) = (left, y, width, height);
             record.border = edges.border;
             record.padding = edges.padding;
-            record.scroller = scroller;
+            record.scroller = scroller.map(|m| m as u32);
             record.content = content;
-            record.mover = if b.position == Position::Sticky { self.mover } else { outer.2 };
+            record.mover = (if b.position == Position::Sticky { self.mover } else { outer.2 }).map(|m| m as u32);
         }
         let end = self.marks();
         // A relatively positioned box moves from where it would be (and
@@ -1592,7 +1705,7 @@ impl<'a> Engine<'a> {
             }
             (w, h)
         };
-        if let Some(&index) = self.images.get(&id) {
+        if let Some(index) = self.images.get(&id) {
             let picture = &self.document.images[index];
             let state = (self.shown)(index);
             let intrinsic = match state {
@@ -1657,7 +1770,7 @@ impl<'a> Engine<'a> {
             let end = self.marks();
             return Some((w, h, marks, end, h));
         }
-        if let Some(&index) = self.fields.get(&id) {
+        if let Some(index) = self.fields.get(&id) {
             let field = &self.document.fields[index];
             let (w, h) = match field.control {
                 Control::Submit | Control::Button => {
@@ -2017,8 +2130,12 @@ impl<'a> Engine<'a> {
             .collect();
         for (f, frame) in self.page.frames.iter_mut().enumerate() {
             let g = self.frame_groups.get(f).copied().unwrap_or(0) as usize;
-            frame.layer = layer_of.get(g).copied().unwrap_or(0);
+            frame.layer = layer_of.get(g).copied().unwrap_or(0) as u32;
         }
+        // (The page is kept as long as it's shown: without the room its
+        // lists grew into.)
+        self.page.frames.shrink_to_fit();
+        self.page.layers.shrink_to_fit();
         self.page.index_frames();
         // How tall the page is: the root's box, and what sticks out of it
         // (but not what's fixed, or cut off).

@@ -849,17 +849,22 @@ impl<'a> Engine<'a> {
         if let Some(text) = self.text(id) {
             let Some(style) = self.parent(id).and_then(|p| self.style(p)) else { return (0.0, 0.0) };
             let spec = self.spec(style);
-            let measure = |word: &str| self.measure.width(word, &spec) + style.letter_spacing * word.chars().count() as f32;
+            let measure = |word: &str| {
+                let width = self.measure.width(word, &spec);
+                if style.letter_spacing != 0.0 { width + style.letter_spacing * word.chars().count() as f32 } else { width }
+            };
             let space = self.measure.width(" ", &spec) + style.word_spacing + style.letter_spacing;
             if style.space.keeps_spaces() {
-                let widest = text.split('\n').map(|line| measure(&line.replace('\t', "        "))).fold(0.0, f32::max);
+                let widest = text.split('\n').map(|line| if line.contains('\t') { measure(&line.replace('\t', "        ")) } else { measure(line) }).fold(0.0, f32::max);
                 let least = if style.space.wraps() { text.split([' ', '\n']).map(measure).fold(0.0, f32::max) } else { widest };
                 return (least, widest);
             }
-            let words: Vec<&str> = text.split([' ', '\t', '\n', '\r', '\x0C']).filter(|w| !w.is_empty()).collect();
+            let words = text.split([' ', '\t', '\n', '\r', '\x0C']).filter(|w| !w.is_empty());
             let mut least = 0.0f32;
             let mut most = 0.0f32;
-            for word in &words {
+            let mut any = false;
+            for word in words {
+                any = true;
                 let w = measure(word);
                 let breaks = self.measure.breaks(word);
                 let part = if breaks.is_empty() || !style.space.wraps() {
@@ -878,7 +883,7 @@ impl<'a> Engine<'a> {
             }
             let most = (most - space).max(0.0);
             // A space before or after joins the words around it.
-            let edges_space = if text.starts_with(|c: char| c.is_ascii_whitespace()) { space } else { 0.0 } + if text.ends_with(|c: char| c.is_ascii_whitespace()) && !words.is_empty() { space } else { 0.0 };
+            let edges_space = if text.starts_with(|c: char| c.is_ascii_whitespace()) { space } else { 0.0 } + if text.ends_with(|c: char| c.is_ascii_whitespace()) && any { space } else { 0.0 };
             if !style.space.wraps() {
                 return (most, most + edges_space);
             }
@@ -896,7 +901,7 @@ impl<'a> Engine<'a> {
         if self.replaced_block(id) {
             let marks = self.marks();
             let w = match self.images.get(&id) {
-                Some(&index) => {
+                Some(index) => {
                     let intrinsic = match (self.shown)(index) {
                         Shown::Loaded(w, h) => Some((w as f32, h as f32)),
                         _ => self.document.images[index].width.zip(self.document.images[index].height).map(|(w, h)| (w as f32, h as f32)),
@@ -913,7 +918,7 @@ impl<'a> Engine<'a> {
                     }
                 }
                 None => match self.fields.get(&id) {
-                    Some(&index) => {
+                    Some(index) => {
                         let field = &self.document.fields[index];
                         match field.control {
                             Control::Submit | Control::Button => Font::Bold.face().width(layout::button_label(field)) as f32 + 36.0 - edges.horizontal(),
@@ -937,7 +942,7 @@ impl<'a> Engine<'a> {
             let least = if matches!(style.boxes.max_width, Length::Percent(_)) || matches!(style.boxes.width, Length::Percent(_)) { 0.0 } else { w };
             return (least, w);
         }
-        let kids: Vec<Id> = self.kids(id);
+        let kids: Vec<Id> = self.kids(id).to_vec();
         let (mut least, mut most) = (0.0f32, 0.0f32);
         match style.boxes.kind {
             Kind::Flex | Kind::InlineFlex if style.boxes.row => {

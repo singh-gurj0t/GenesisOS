@@ -45,20 +45,29 @@ struct Rule {
     /// Its selector asks about `:hover` and the like.
     stateful: bool,
     selector: Selector,
-    /// What the element's ancestors must have, for it to match.
-    needs: Vec<Need>,
+    /// What the element's ancestors must have, for it to match: where each
+    /// counts in `compute`'s filter of them (see `feature_slot`).
+    needs: Vec<u16>,
     specificity: (u32, u32, u32),
     declarations: Rc<Vec<Declaration>>,
     /// The `@media` conditions it's inside (all must hold).
     media: Rc<Vec<String>>,
 }
 
-/// A style sheet, read.
+/// A style sheet, read. (Its rules are shared by its copies: the page's
+/// scripts measure with the same sheets the browser draws with.)
 #[derive(Default, Clone)]
 pub struct Sheet {
-    rules: Vec<Rule>,
+    rules: Rc<Vec<Rule>>,
     /// Sheets it brings in (`@import`), and their media conditions.
     pub imports: Vec<(String, String)>,
+}
+
+/// A style sheet being read.
+#[derive(Default)]
+struct Reading {
+    rules: Vec<Rule>,
+    imports: Vec<(String, String)>,
 }
 
 impl Sheet {
@@ -108,7 +117,7 @@ pub enum Transform {
 }
 
 /// An element's computed style (what Browser draws of it).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Style {
     pub display: Display,
     /// It isn't drawn, nor anything in it (`display: none`, hidden, or
@@ -156,7 +165,38 @@ pub struct Style {
     /// What `::before` and `::after` put in (their `content`), if this is
     /// the style of one.
     pub content: Option<String>,
-    vars: Rc<Vars>,
+    vars: VarsRef,
+}
+
+/// The custom properties a style has: shared down the page, and the same
+/// for two styles only when they share them.
+#[derive(Clone, Debug)]
+struct VarsRef(Rc<Vars>);
+
+impl PartialEq for VarsRef {
+    /// The same scope, or scopes setting the same properties over the same
+    /// inherited ones (as cousins on a page that sets them per element
+    /// do: they can then share a style, and what's in them too).
+    fn eq(&self, other: &VarsRef) -> bool {
+        let (a, b) = (&*self.0, &*other.0);
+        Rc::ptr_eq(&self.0, &other.0)
+            || a.depth == b.depth
+                && a.own == b.own
+                && match (&a.parent, &b.parent) {
+                    (Some(p), Some(q)) => Rc::ptr_eq(p, q),
+                    (None, None) => true,
+                    _ => false,
+                }
+    }
+}
+
+impl VarsRef {
+    /// A hash agreeing with `==` (kept with the scope: working it out
+    /// for each element would read all of `:root`'s properties, hundreds
+    /// on some sites, for each).
+    fn hash(&self) -> u64 {
+        self.0.hash
+    }
 }
 
 /// `white-space`.
@@ -578,7 +618,7 @@ impl Style {
             boxes: Boxes { kind: Kind::Block, ..Boxes::initial() },
             visible: true,
             content: None,
-            vars: Rc::new(Vars::default()),
+            vars: VarsRef(Rc::new(Vars::default())),
         }
     }
 
@@ -602,9 +642,9 @@ impl Style {
 /// Every element's style, by node.
 #[derive(Default)]
 pub struct Styles {
-    /// (Each on its own: text nodes have none, and many small blocks are
-    /// reused page after page where one big one might not be.)
-    by_node: Vec<Option<alloc::boxed::Box<Style>>>,
+    /// (Text nodes have none; elements whose styles came out the same
+    /// share one, as siblings and cousins mostly do.)
+    by_node: Vec<Option<Rc<Style>>>,
     /// The styles of elements' `::before` and `::after` (those with
     /// content).
     pseudo: BTreeMap<(NodeId, PseudoElement), Style>,
@@ -742,12 +782,12 @@ fn find_top(bytes: &[u8], from: usize, stops: &[u8]) -> Option<usize> {
 /// Reads a style sheet.
 pub fn parse(text: &str) -> Sheet {
     let text = strip_comments(text);
-    let mut sheet = Sheet::default();
+    let mut sheet = Reading::default();
     read_rules(&text, &mut sheet, &Rc::new(Vec::new()), 0);
-    sheet
+    Sheet { rules: Rc::new(sheet.rules), imports: sheet.imports }
 }
 
-fn read_rules(text: &str, sheet: &mut Sheet, media: &Rc<Vec<String>>, depth: usize) {
+fn read_rules(text: &str, sheet: &mut Reading, media: &Rc<Vec<String>>, depth: usize) {
     let bytes = text.as_bytes();
     let mut at = 0;
     while at < bytes.len() && sheet.rules.len() < MAX_RULES {
@@ -805,7 +845,15 @@ fn read_rules(text: &str, sheet: &mut Sheet, media: &Rc<Vec<String>>, depth: usi
         if let Some(selector) = Selector::parse_css(prelude) {
             for one in selector.split() {
                 let specificity = one.specificity();
-                let needs = one.ancestor_needs();
+                // (Where each need counts in `compute`'s filter, worked out
+                // once here: not again for each element it's tried on.)
+                let needs = (one.ancestor_needs().iter())
+                    .map(|need| match need {
+                        Need::Id(id) => feature_slot(0, id),
+                        Need::Class(class) => feature_slot(1, class),
+                        Need::Name(name) => feature_slot(2, name),
+                    } as u16)
+                    .collect();
                 let (part, stateful) = (one.pseudo_element(), one.stateful());
                 sheet.rules.push(Rule { part, stateful, selector: one, needs, specificity, declarations: declarations.clone(), media: media.clone() });
             }
@@ -1255,6 +1303,18 @@ pub struct Vars {
     parent: Option<Rc<Vars>>,
     own: Vec<(String, String)>,
     depth: u16,
+    /// A hash of the parent (which one) and what this sets, kept up as
+    /// it's set (styles are told apart by it: see `VarsRef`).
+    hash: u64,
+}
+
+/// `hash` with a custom property set after it.
+fn vars_hash(hash: u64, name: &str, value: &str) -> u64 {
+    let mut hash = hash;
+    for &b in name.as_bytes().iter().chain([0xFF].iter()).chain(value.as_bytes()) {
+        hash = (hash ^ b as u64).wrapping_mul(0x0100_0000_01B3);
+    }
+    (hash ^ 0xFE).wrapping_mul(0x0100_0000_01B3)
 }
 
 impl Vars {
@@ -1274,10 +1334,13 @@ impl Vars {
     fn set(vars: &mut Rc<Vars>, name: &str, value: &str) {
         if let Some(own) = Rc::get_mut(vars) {
             own.own.push((name.to_string(), value.to_string()));
+            own.hash = vars_hash(own.hash, name, value);
             return;
         }
         let inherited = vars.clone();
-        let mut scope = Vars { parent: Some(inherited.clone()), own: vec![(name.to_string(), value.to_string())], depth: inherited.depth + 1 };
+        let depth = inherited.depth + 1;
+        let start = Rc::as_ptr(&inherited) as u64 ^ (depth as u64) << 48;
+        let mut scope = Vars { parent: Some(inherited.clone()), own: vec![(name.to_string(), value.to_string())], depth, hash: vars_hash(start, name, value) };
         // A long chain is put together into one (so looking up stays
         // quick).
         if scope.depth > 24 {
@@ -1293,7 +1356,8 @@ impl Vars {
             }
             all.reverse();
             all.push((name.to_string(), value.to_string()));
-            scope = Vars { parent: None, own: all, depth: 0 };
+            let hash = all.iter().fold(0, |hash, (n, v)| vars_hash(hash, n, v));
+            scope = Vars { parent: None, own: all, depth: 0, hash };
         }
         *vars = Rc::new(scope);
     }
@@ -2419,11 +2483,11 @@ struct Hiding {
 fn apply(style: &mut Style, hiding: &mut Hiding, declaration: &Declaration, context: &Context) {
     let name = declaration.name.as_str();
     if name.starts_with("--") {
-        Vars::set(&mut style.vars, &declaration.name, &declaration.value);
+        Vars::set(&mut style.vars.0, &declaration.name, &declaration.value);
         return;
     }
     let value = if declaration.value.contains("var(") {
-        match substitute(&declaration.value, &style.vars, 0) {
+        match substitute(&declaration.value, &style.vars.0, 0) {
             Some(value) => value,
             None => return,
         }
@@ -2796,18 +2860,70 @@ pub fn links(tree: &Tree, env: &Env) -> Vec<(NodeId, String)> {
         .collect()
 }
 
-/// An element's id and classes, as the cascade counts them (0 for an id,
-/// 1 for a class).
-fn features(attributes: &[(String, String)]) -> Vec<(u8, &str)> {
-    let mut list = Vec::new();
+/// How many counters the filter of what's open around an element has (a
+/// power of two).
+const FILTER: usize = 8192;
+
+/// Where an id (0), class (1) or element name (2) counts in that filter.
+/// (Two may share a counter: the filter only rules rules out, and a rule
+/// it lets through is still matched in full.)
+fn feature_slot(kind: u8, text: &str) -> usize {
+    let mut hash: u32 = 0x811C_9DC5 ^ kind as u32;
+    for &b in text.as_bytes() {
+        hash = (hash ^ b as u32).wrapping_mul(0x0100_0193);
+    }
+    hash as usize & (FILTER - 1)
+}
+
+/// How many styles `compute` keeps at hand to share (a power of two).
+const SHARED: usize = 1024;
+
+/// A hash of what most often tells styles apart: equal styles have the
+/// same one (and are kept at hand to share by it); different ones mostly
+/// don't, so they're seldom compared in full (two that do are told apart
+/// by comparing them).
+fn share_hash(style: &Style) -> u64 {
+    let length = |l: Length| -> u64 {
+        match l {
+            Length::Auto => 1,
+            Length::Px(px) => 2 ^ (px.to_bits() as u64) << 2,
+            Length::Percent(p) => 3 ^ (p.to_bits() as u64) << 2,
+            Length::Calc(c) => 4 ^ (c.px.to_bits() as u64) << 2 ^ (c.percent.to_bits() as u64) << 34,
+        }
+    };
+    let b = &style.boxes;
+    let mut hash: u64 = 0xCBF2_9CE4_8422_2325;
+    let mut add = |v: u64| hash = (hash ^ v).wrapping_mul(0x0100_0000_01B3);
+    add(style.display as u64);
+    add(b.kind as u64);
+    add(style.size.to_bits() as u64);
+    add(style.weight as u64);
+    add(style.color.map_or(u64::MAX, u64::from));
+    add(style.background.map_or(u64::MAX, u64::from));
+    add(b.fill.map_or(u64::MAX, |(rgb, a)| (rgb as u64) << 8 | a as u64));
+    for l in b.margin.iter().chain(&b.padding) {
+        add(length(*l));
+    }
+    add(length(b.width));
+    add(length(b.height));
+    for w in b.border {
+        add(w.to_bits() as u64);
+    }
+    add(b.position as u64 | (b.float as u64) << 8 | (style.hidden as u64) << 16 | (style.content.is_some() as u64) << 17);
+    add(style.vars.hash());
+    crate::measure::mix(hash)
+}
+
+/// An element's name, id and classes, as the cascade counts them.
+fn each_feature(name: &str, attributes: &[(String, String)], mut f: impl FnMut(usize)) {
+    f(feature_slot(2, name));
     for (key, value) in attributes {
         match key.as_str() {
-            "id" => list.push((0, value.as_str())),
-            "class" => list.extend(value.split_whitespace().map(|c| (1u8, c))),
+            "id" => f(feature_slot(0, value)),
+            "class" => value.split_whitespace().for_each(|c| f(feature_slot(1, c))),
             _ => {}
         }
     }
-    list
 }
 
 /// Works out every element's style, from the browser's defaults, the
@@ -2821,7 +2937,7 @@ pub fn compute(tree: &Tree, linked: &[(NodeId, Sheet)], env: &Env) -> Styles {
     let mut rules: Vec<&Rule> = Vec::new();
     let mut media_cache: BTreeMap<&str, bool> = BTreeMap::new();
     for sheet in &sheets {
-        for rule in &sheet.sheet().rules {
+        for rule in sheet.sheet().rules.iter() {
             let holds = rule.media.iter().all(|condition| *media_cache.entry(condition.as_str()).or_insert_with(|| media_matches(condition, env)));
             if holds && rules.len() < MAX_RULES {
                 rules.push(rule);
@@ -2863,22 +2979,25 @@ pub fn compute(tree: &Tree, linked: &[(NodeId, Sheet)], env: &Env) -> Styles {
     // classes and names of the elements open around it.
     let mut stack: Vec<(NodeId, bool)> = tree.children(DOCUMENT).iter().rev().map(|&c| (c, true)).collect();
     let mut candidates: Vec<usize> = Vec::new();
-    let mut around: BTreeMap<(u8, &str), u32> = BTreeMap::new();
+    // How many of the elements open around this one have each name, id
+    // and class (a counting filter: see `feature_slot`).
+    let mut around = vec![0u32; FILTER];
+    // Styles that came out the same are kept once: the last kept at each
+    // depth (siblings', cousins') and the last few kept are tried.
+    let mut depth = 0usize;
+    // (Each with its `share_hash`, which is compared first: comparing whole
+    // styles is slow where floats are done in software, as on Genesis.)
+    let mut last_at: Vec<Option<(u64, Rc<Style>)>> = Vec::new();
+    let mut recent: Vec<Option<(u64, Rc<Style>)>> = vec![None; SHARED];
     while let Some((node, entering)) = stack.pop() {
         let Data::Element { name, attributes } = &tree.nodes[node].data else { continue };
         if !entering {
-            for feature in features(attributes).into_iter().chain([(2u8, name.as_str())]) {
-                if let Some(count) = around.get_mut(&feature) {
-                    *count -= 1;
-                    if *count == 0 {
-                        around.remove(&feature);
-                    }
-                }
-            }
+            each_feature(name, attributes, |slot| around[slot] = around[slot].saturating_sub(1));
+            depth = depth.saturating_sub(1);
             continue;
         }
-        let parent = tree.parent(node).and_then(|p| styles.get(p)).unwrap_or(&root).clone();
-        let mut style = Style::inherit(&parent);
+        let parent: &Style = tree.parent(node).and_then(|p| styles.by_node.get(p)).and_then(|s| s.as_deref()).unwrap_or(&root);
+        let mut style = Style::inherit(parent);
         defaults(&mut style, tree, node, name);
         candidates.clear();
         candidates.extend_from_slice(&anywhere);
@@ -2911,12 +3030,7 @@ pub fn compute(tree: &Tree, linked: &[(NodeId, Sheet)], env: &Env) -> Styles {
         let mut parts: [Winners; 2] = [Vec::new(), Vec::new()];
         for &index in &candidates {
             let rule = rules[index];
-            let present = |need: &Need| match need {
-                Need::Id(id) => around.contains_key(&(0, id.as_str())),
-                Need::Class(class) => around.contains_key(&(1, class.as_str())),
-                Need::Name(name) => around.contains_key(&(2, name.as_str())),
-            };
-            if rule.needs.iter().all(present) && tree.matches(node, &rule.selector) {
+            if rule.needs.iter().all(|&slot| around[slot as usize] > 0) && tree.matches(node, &rule.selector) {
                 let list = match rule.part {
                     None => &mut winners,
                     Some(PseudoElement::Before) => &mut parts[0],
@@ -2931,7 +3045,7 @@ pub fn compute(tree: &Tree, linked: &[(NodeId, Sheet)], env: &Env) -> Styles {
         for declaration in &inline {
             winners.push(((declaration.important, true, (0, 0, 0), usize::MAX), declaration));
         }
-        let context = Context { parent: &parent, root_size, env, tree, node };
+        let context = Context { parent, root_size, env, tree, node };
         let mut hiding = Hiding::default();
         cascade(&mut style, &mut hiding, &mut winners, &context);
         let screen_reader_only = hiding.positioned && (hiding.tiny || hiding.clipped || hiding.far);
@@ -2955,11 +3069,23 @@ pub fn compute(tree: &Tree, linked: &[(NodeId, Sheet)], env: &Env) -> Styles {
                 styles.pseudo.insert((node, part), own);
             }
         }
-        styles.by_node[node] = Some(alloc::boxed::Box::new(style));
-        for feature in features(attributes).into_iter().chain([(2u8, name.as_str())]) {
-            *around.entry(feature).or_insert(0) += 1;
+        if last_at.len() <= depth {
+            last_at.resize(depth + 1, None);
         }
+        let hash = share_hash(&style);
+        let slot = hash as usize & (SHARED - 1);
+        let same = |kept: &&(u64, Rc<Style>)| kept.0 == hash && *kept.1 == style;
+        let same = last_at[depth].as_ref().filter(same).or_else(|| recent[slot].as_ref().filter(same)).map(|(_, kept)| kept.clone());
+        let kept = match same {
+            Some(kept) => kept,
+            None => Rc::new(style),
+        };
+        recent[slot] = Some((hash, kept.clone()));
+        last_at[depth] = Some((hash, kept.clone()));
+        styles.by_node[node] = Some(kept);
+        each_feature(name, attributes, |slot| around[slot] += 1);
         stack.push((node, false));
+        depth += 1;
         stack.extend(tree.children(node).iter().rev().map(|&c| (c, true)));
     }
     styles
