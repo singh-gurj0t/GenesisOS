@@ -1,0 +1,16 @@
+<!doctype html><html id=root><head><meta name="window" content="1200x700"><style>body{margin:0;font:16px/20px sans-serif} div{background:#ccc;box-sizing:border-box}
+.page{display:grid;grid-template-areas:"notice notice" "side main" "foot foot";grid-template-columns:minmax(0,15.5rem) minmax(0,1fr);column-gap:24px;width:1000px}
+.notice{grid-area:notice;height:30px} .side{grid-area:side;height:200px} .main{grid-area:main;height:300px} .foot{grid-area:foot;height:40px}
+.mdn{display:grid;grid-template-areas:"sidebar main toc";grid-template-columns:minmax(0,1fr) minmax(0,2.5fr) minmax(0,1fr);gap:16px;width:1100px;margin-top:20px}
+.mdn .s{grid-area:sidebar;height:100px} .mdn .m{grid-area:main;height:150px} .mdn .t{grid-area:toc;height:50px}
+.rows{display:grid;grid-template-columns:100px 100px 100px;grid-template-rows:50px 80px;gap:10px;margin-top:20px}
+.tpl{display:grid;grid-template:"a a" 40px "b c" 60px / 200px 1fr;width:500px;margin-top:20px}
+.tpl .a{grid-area:a} .tpl .b{grid-area:b} .tpl .c{grid-area:c}
+.span{display:grid;grid-template-columns:repeat(3,100px);grid-auto-rows:minmax(30px,auto);margin-top:20px}
+</style></head><body>
+<div id=page class=page><div id=notice class=notice></div><div id=main class=main></div><div id=side class=side></div><div id=foot class=foot></div></div>
+<div id=mdn class=mdn><div id=mt class=t></div><div id=ms class=s></div><div id=mm class=m></div></div>
+<div id=rows class=rows><div id=r1></div><div id=r2 style="grid-row:span 2"></div><div id=r3></div><div id=r4></div><div id=r5 style="grid-column:3;grid-row:2"></div></div>
+<div id=tpl class=tpl><div id=ta class=a></div><div id=tb class=b></div><div id=tc class=c></div></div>
+<div id=span class=span><div id=s1 style="grid-row:1 / 3;height:20px"></div><div id=s2 style="height:10px"></div><div id=s3 style="height:50px"></div><div id=s4 style="grid-column:2 / 4"></div></div>
+</body></html>

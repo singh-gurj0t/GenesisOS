@@ -4,12 +4,15 @@
 //! it is easy, and so is finding which link is under the pointer.
 
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use genesis_fonts::{self as fonts, Face};
 
 use crate::css::Align;
 use crate::html::{Control, Document, Kind};
+use crate::measure::FontSpec;
 
 /// Which face a piece is drawn in.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -19,6 +22,8 @@ pub enum Font {
     Small,
     Subtitle,
     Title,
+    /// 14 pixels.
+    Ui,
 }
 
 impl Font {
@@ -29,7 +34,34 @@ impl Font {
             Font::Small => &fonts::CAPTION,
             Font::Subtitle => &fonts::SUBTITLE,
             Font::Title => &fonts::TITLE,
+            Font::Ui => &fonts::UI,
         }
+    }
+
+    /// The face nearest a font CSS asks for: 13, 14 and 15 pixels, 15
+    /// bold, 20 bold and 30 bold.
+    pub fn nearest(spec: &FontSpec) -> Font {
+        match spec.size {
+            size if size >= 25.0 => Font::Title,
+            size if size >= 18.5 => Font::Subtitle,
+            size if size < 13.5 => Font::Small,
+            size if size < 14.5 && !spec.bold() => Font::Ui,
+            _ if spec.bold() => Font::Bold,
+            _ => Font::Body,
+        }
+    }
+
+    /// The font CSS would ask for to get this face.
+    pub fn spec(self) -> FontSpec {
+        let (size, weight) = match self {
+            Font::Body => (15.0, 400),
+            Font::Bold => (15.0, 700),
+            Font::Small => (13.0, 400),
+            Font::Subtitle => (20.0, 700),
+            Font::Title => (30.0, 700),
+            Font::Ui => (14.0, 400),
+        };
+        FontSpec { size, weight, ..FontSpec::default() }
     }
 }
 
@@ -60,6 +92,9 @@ pub struct Piece {
     pub color: Option<u32>,
     pub underline: bool,
     pub strike: bool,
+    /// The font the page asked for (size, weight, italic), which `font`
+    /// is the nearest face to.
+    pub spec: FontSpec,
 }
 
 /// Lines and boxes drawn besides the text.
@@ -72,8 +107,9 @@ pub enum Decoration {
     /// The background of a preformatted block.
     Panel { x: i32, y: i32, width: i32, height: i32 },
     /// A block's background colour (0xRRGGBB), from the page's style
-    /// sheets, with its corners rounded by `radius`.
-    Fill { x: i32, y: i32, width: i32, height: i32, color: u32, radius: i32 },
+    /// sheets, with its corners rounded by `radius`, and how opaque it is
+    /// (255: wholly; less is blended over what's behind).
+    Fill { x: i32, y: i32, width: i32, height: i32, color: u32, radius: i32, alpha: u8 },
 }
 
 /// How far a picture has got: fetched (and its size), still coming, or not
@@ -108,6 +144,8 @@ pub struct PlacedField {
     pub y: i32,
     pub width: i32,
     pub height: i32,
+    /// Its element, in the page's tree.
+    pub node: Option<usize>,
 }
 
 #[derive(Default)]
@@ -118,6 +156,384 @@ pub struct Page {
     pub fields: Vec<PlacedField>,
     /// How tall it all is.
     pub height: i32,
+    /// What's drawn together, in the order it's drawn (later ones over
+    /// earlier ones): each layer's decorations, then its pictures, then
+    /// its text, inside its clip. Every piece, decoration, picture and
+    /// field is in one.
+    pub layers: Vec<Layer>,
+    /// Each element's box (for scripts, and for clicks), in the order the
+    /// elements were laid out.
+    pub frames: Vec<Frame>,
+    /// Boxes that cut off what's in them (`overflow`); and what moves
+    /// things after layout: the page's scrolling (fixed and sticky boxes)
+    /// and boxes that scroll.
+    pub clips: Vec<ClipBox>,
+    pub movers: Vec<Mover>,
+    /// The page's scroll that fixed and sticky boxes are placed for.
+    pub scrolled: i32,
+    /// The size of the window the page was laid out for (its viewport).
+    pub viewport: (i32, i32),
+    /// Each element's frame (by element), and the frames in layer order
+    /// (for finding them quickly). See [`Page::index_frames`].
+    frame_of: alloc::collections::BTreeMap<usize, usize>,
+    by_layer: Vec<usize>,
+}
+
+/// A rectangle on the page.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Area {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl Area {
+    pub fn contains(&self, x: i32, y: i32) -> bool {
+        x >= self.x && x < self.x + self.width && y >= self.y && y < self.y + self.height
+    }
+
+    pub fn intersect(&self, other: &Area) -> Area {
+        let (x, y) = (self.x.max(other.x), self.y.max(other.y));
+        let right = (self.x + self.width).min(other.x + other.width);
+        let bottom = (self.y + self.height).min(other.y + other.height);
+        Area { x, y, width: (right - x).max(0), height: (bottom - y).max(0) }
+    }
+}
+
+/// Part of the page drawn together: the pieces, decorations, pictures and
+/// fields in these ranges of the page's lists.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Layer {
+    pub pieces: Range<usize>,
+    pub decorations: Range<usize>,
+    pub images: Range<usize>,
+    pub fields: Range<usize>,
+    /// Only what's inside this is drawn, and takes clicks.
+    pub clip: Option<Area>,
+    /// The innermost box cutting it off, and what moves it.
+    pub clip_box: Option<usize>,
+    pub mover: Option<usize>,
+}
+
+/// An element's box, where it is now (its border box, in CSS pixels).
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct Frame {
+    pub node: usize,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    /// Its borders' widths: top, right, bottom, left; and its padding.
+    pub border: [f32; 4],
+    pub padding: [f32; 4],
+    /// It's an inline element's (its lines' boxes, put together).
+    pub inline: bool,
+    /// The layer it's drawn in (for clicks), and what moves it.
+    pub layer: usize,
+    pub mover: Option<usize>,
+    /// If it scrolls what's in it: that mover.
+    pub scroller: Option<usize>,
+    /// The link it's in (or is), if any.
+    pub link: Option<usize>,
+    /// How big what's inside its padding box is, laid out (at least the
+    /// padding box: `scrollWidth` and `scrollHeight`).
+    pub content: (f32, f32),
+}
+
+/// A box that cuts off what's in it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClipBox {
+    /// Its padding box, where it is now.
+    pub area: Area,
+    pub parent: Option<usize>,
+    pub mover: Option<usize>,
+}
+
+/// What moves part of the page after it's laid out.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Mover {
+    pub parent: Option<usize>,
+    pub kind: Moving,
+    /// How far it's moved what's in it so far.
+    pub moved: (i32, i32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Moving {
+    /// `position: fixed`: stays in the window as the page scrolls.
+    Fixed,
+    /// A box that scrolls (`overflow`): its element, the clip box it
+    /// scrolls in, how big what's in it is, and whether the wheel scrolls
+    /// it (not for `overflow: hidden`, which only scripts scroll).
+    Scroll { node: usize, clip: usize, content: (i32, i32), wheel: bool },
+    /// `position: sticky`: its box as laid out (moved by what it's in, not
+    /// by itself), the box it must stay in, and how far from the top and
+    /// bottom of what scrolls it it keeps (if set).
+    Sticky { area: Area, within: Area, top: Option<i32>, bottom: Option<i32> },
+}
+
+impl Page {
+    /// A layer of everything, for pages laid out without any.
+    pub fn one_layer(&mut self) {
+        self.layers = vec![Layer {
+            pieces: 0..self.pieces.len(),
+            decorations: 0..self.decorations.len(),
+            images: 0..self.images.len(),
+            fields: 0..self.fields.len(),
+            clip: None,
+            clip_box: None,
+            mover: None,
+        }];
+    }
+
+    /// Whether mover chain `inner` reaches `outer`.
+    fn within(&self, mut inner: Option<usize>, outer: usize) -> bool {
+        let mut steps = 0;
+        while let Some(m) = inner {
+            if m == outer {
+                return true;
+            }
+            inner = self.movers.get(m).and_then(|m| m.parent);
+            steps += 1;
+            if steps > 64 {
+                break;
+            }
+        }
+        false
+    }
+
+    /// Moves everything mover `index` moves by (dx, dy).
+    fn apply(&mut self, index: usize, dx: i32, dy: i32) {
+        if dx == 0 && dy == 0 {
+            return;
+        }
+        self.movers[index].moved.0 += dx;
+        self.movers[index].moved.1 += dy;
+        for l in 0..self.layers.len() {
+            if !self.within(self.layers[l].mover, index) {
+                continue;
+            }
+            let layer = self.layers[l].clone();
+            for piece in &mut self.pieces[layer.pieces] {
+                piece.x += dx;
+                piece.y += dy;
+            }
+            for image in &mut self.images[layer.images] {
+                image.x += dx;
+                image.y += dy;
+            }
+            for field in &mut self.fields[layer.fields] {
+                field.x += dx;
+                field.y += dy;
+            }
+            for decoration in &mut self.decorations[layer.decorations] {
+                decoration.shift(dx, dy);
+            }
+        }
+        for f in 0..self.frames.len() {
+            if self.within(self.frames[f].mover, index) {
+                self.frames[f].x += dx as f32;
+                self.frames[f].y += dy as f32;
+            }
+        }
+        for c in 0..self.clips.len() {
+            if self.within(self.clips[c].mover, index) {
+                self.clips[c].area.x += dx;
+                self.clips[c].area.y += dy;
+            }
+        }
+        for m in 0..self.movers.len() {
+            if m != index
+                && self.within(self.movers[m].parent, index)
+                && let Moving::Sticky { area, within, .. } = &mut self.movers[m].kind
+            {
+                area.x += dx;
+                area.y += dy;
+                within.x += dx;
+                within.y += dy;
+            }
+        }
+        self.update_clips();
+    }
+
+    /// Works out each layer's clip again, from the boxes cutting it off.
+    pub fn update_clips(&mut self) {
+        for l in 0..self.layers.len() {
+            let mut clip: Option<Area> = None;
+            let mut next = self.layers[l].clip_box;
+            let mut steps = 0;
+            while let Some(c) = next {
+                let area = self.clips[c].area;
+                clip = Some(match clip {
+                    Some(inner) => inner.intersect(&area),
+                    None => area,
+                });
+                next = self.clips[c].parent;
+                steps += 1;
+                if steps > 64 {
+                    break;
+                }
+            }
+            self.layers[l].clip = clip;
+        }
+    }
+
+    /// Places fixed and sticky boxes for the page scrolled `scroll` pixels
+    /// down. (Call it before drawing, and before finding what's clicked.)
+    pub fn set_scroll(&mut self, scroll: i32) {
+        self.scrolled = scroll;
+        for m in 0..self.movers.len() {
+            let wanted = match self.movers[m].kind {
+                Moving::Fixed => (0, scroll),
+                Moving::Sticky { area, within, top, bottom } => {
+                    // Kept in the window (or the box scrolling it), but
+                    // never out of the box it's in.
+                    let view = match self.scrolling_box(self.movers[m].parent) {
+                        Some(clip) => self.clips[clip].area,
+                        None => Area { x: 0, y: scroll, width: self.viewport.0, height: self.viewport.1 },
+                    };
+                    let mut dy = 0;
+                    if let Some(top) = top {
+                        let room = (within.y + within.height - (area.y + area.height)).max(0);
+                        dy = (view.y + top - area.y).clamp(0, room);
+                    }
+                    if let Some(bottom) = bottom
+                        && dy == 0
+                    {
+                        let room = (within.y - area.y).min(0);
+                        dy = (view.y + view.height - bottom - (area.y + area.height)).clamp(room, 0);
+                    }
+                    (0, dy)
+                }
+                Moving::Scroll { .. } => continue,
+            };
+            let moved = self.movers[m].moved;
+            self.apply(m, wanted.0 - moved.0, wanted.1 - moved.1);
+        }
+    }
+
+    /// The clip box of the innermost scrolling box a mover chain is in.
+    fn scrolling_box(&self, mut mover: Option<usize>) -> Option<usize> {
+        while let Some(m) = mover {
+            if let Moving::Scroll { clip, .. } = self.movers[m].kind {
+                return Some(clip);
+            }
+            mover = self.movers[m].parent;
+        }
+        None
+    }
+
+    /// Scrolls the box mover `index` scrolls to (x, y) from its start (kept
+    /// within what's in it). Returns whether it moved.
+    pub fn scroll_box_to(&mut self, index: usize, x: i32, y: i32) -> bool {
+        let Some(Mover { kind: Moving::Scroll { clip, content, .. }, moved, .. }) = self.movers.get(index).copied() else { return false };
+        let area = self.clips[clip].area;
+        let x = x.clamp(0, (content.0 - area.width).max(0));
+        let y = y.clamp(0, (content.1 - area.height).max(0));
+        if (-moved.0, -moved.1) == (x, y) {
+            return false;
+        }
+        self.apply(index, -x - moved.0, -y - moved.1);
+        // Sticky boxes inside it stay where they should.
+        let scroll = self.scrolled;
+        self.set_scroll(scroll);
+        true
+    }
+
+    /// How far the box mover `index` scrolls is scrolled.
+    pub fn box_scroll(&self, index: usize) -> (i32, i32) {
+        self.movers.get(index).map_or((0, 0), |m| (-m.moved.0, -m.moved.1))
+    }
+
+    /// The mover scrolling element `node`'s box, if it's a box that
+    /// scrolls.
+    pub fn scroller_of(&self, node: usize) -> Option<usize> {
+        self.movers.iter().position(|m| matches!(m.kind, Moving::Scroll { node: n, .. } if n == node))
+    }
+
+    /// Scrolls the innermost box under (x, y) that the wheel scrolls and
+    /// that can go further that way, by (dx, dy). Returns whether one did
+    /// (if not, the page should scroll).
+    pub fn scroll_at(&mut self, x: i32, y: i32, dx: i32, dy: i32) -> bool {
+        for l in (0..self.layers.len()).rev() {
+            if self.layers[l].clip.is_some_and(|clip| !clip.contains(x, y)) {
+                continue;
+            }
+            let mut mover = self.layers[l].mover;
+            while let Some(m) = mover {
+                if let Moving::Scroll { clip, wheel: true, .. } = self.movers[m].kind
+                    && self.clips[clip].area.contains(x, y)
+                {
+                    let (sx, sy) = self.box_scroll(m);
+                    if self.scroll_box_to(m, sx + dx, sy + dy) {
+                        return true;
+                    }
+                }
+                mover = self.movers[m].parent;
+            }
+        }
+        false
+    }
+
+    /// Takes each box's scroll from the page this one replaces (laid out
+    /// again, after a change), by element.
+    pub fn keep_scrolls(&mut self, old: &Page) {
+        for m in 0..old.movers.len() {
+            if let Moving::Scroll { node, .. } = old.movers[m].kind
+                && let Some(new) = self.scroller_of(node)
+            {
+                let (x, y) = old.box_scroll(m);
+                self.scroll_box_to(new, x, y);
+            }
+        }
+    }
+
+    /// The layers under (x, y), topmost first.
+    fn layers_at(&self, x: i32, y: i32) -> impl Iterator<Item = (usize, &Layer)> {
+        self.layers.iter().enumerate().rev().filter(move |(_, layer)| layer.clip.is_none_or(|clip| clip.contains(x, y)))
+    }
+
+    /// The frame of an element, if it has a box.
+    pub fn frame(&self, node: usize) -> Option<&Frame> {
+        if self.frame_of.is_empty() {
+            return self.frames.iter().find(|f| f.node == node);
+        }
+        self.frame_of.get(&node).map(|&i| &self.frames[i])
+    }
+
+    /// Indexes the frames, once they're all laid out (they may move after,
+    /// but not change order).
+    pub fn index_frames(&mut self) {
+        self.frame_of = self.frames.iter().enumerate().rev().map(|(i, f)| (f.node, i)).collect();
+        let mut order: Vec<usize> = (0..self.frames.len()).filter(|&i| self.frames[i].width > 0.0 && self.frames[i].height > 0.0).collect();
+        order.sort_by_key(|&i| (self.frames[i].layer, i));
+        self.by_layer = order;
+    }
+
+    /// The frames in layer `layer` (with a size), in the order their
+    /// elements come.
+    fn frames_in(&self, layer: usize) -> &[usize] {
+        let start = self.by_layer.partition_point(|&i| self.frames[i].layer < layer);
+        let end = self.by_layer.partition_point(|&i| self.frames[i].layer <= layer);
+        &self.by_layer[start..end]
+    }
+
+    /// Where field `index` (of the page's list) is cut off, if it is.
+    pub fn field_clip(&self, index: usize) -> Option<Area> {
+        self.layers.iter().find(|l| l.fields.contains(&index)).and_then(|l| l.clip)
+    }
+}
+
+impl Decoration {
+    pub fn shift(&mut self, dx: i32, dy: i32) {
+        match self {
+            Decoration::Rule { x, y, .. } | Decoration::Bar { x, y, .. } | Decoration::Panel { x, y, .. } | Decoration::Fill { x, y, .. } => {
+                *x += dx;
+                *y += dy;
+            }
+        }
+    }
 }
 
 /// The widest a box to type in is, and how tall boxes and buttons are.
@@ -178,7 +594,7 @@ pub fn layout(document: &Document, width: i32, shown: &dyn Fn(usize) -> Shown) -
             Kind::Item(marker) => {
                 let marker_width = Font::Body.face().width(marker) as i32;
                 let node = block.runs.first().and_then(|r| r.node);
-                page.pieces.push(Piece { x: left - 8 - marker_width, y, width: marker_width, height: line_height, text: marker.clone(), font: Font::Body, role: Role::Faint, node, color: None, underline: false, strike: false });
+                page.pieces.push(Piece { x: left - 8 - marker_width, y, width: marker_width, height: line_height, text: marker.clone(), font: Font::Body, role: Role::Faint, node, color: None, underline: false, strike: false, spec: Font::Body.spec() });
             }
             Kind::Image(index) => {
                 let picture = &document.images[*index];
@@ -216,7 +632,7 @@ pub fn layout(document: &Document, width: i32, shown: &dyn Fn(usize) -> Shown) -
                         if !text.is_empty() {
                             let width = Font::Small.face().width(&text) as i32;
                             let role = picture.link.map_or(Role::Faint, Role::Link);
-                            page.pieces.push(Piece { x: left, y, width, height: line_height, text, font: Font::Small, role, node: picture.node, color: None, underline: false, strike: false });
+                            page.pieces.push(Piece { x: left, y, width, height: line_height, text, font: Font::Small, role, node: picture.node, color: None, underline: false, strike: false, spec: Font::Small.spec() });
                             y += line_height + after;
                         }
                     }
@@ -238,11 +654,11 @@ pub fn layout(document: &Document, width: i32, shown: &dyn Fn(usize) -> Shown) -
                     && document.fields[last.field].form == field.form
                     && last.x + last.width + 8 + width <= right
                 {
-                    page.fields.push(PlacedField { field: *index, x: last.x + last.width + 8, y: last.y, width, height: FIELD_HEIGHT });
+                    page.fields.push(PlacedField { field: *index, x: last.x + last.width + 8, y: last.y, width, height: FIELD_HEIGHT, node: field.node });
                     y -= before;
                     continue;
                 }
-                page.fields.push(PlacedField { field: *index, x: left, y, width, height: FIELD_HEIGHT });
+                page.fields.push(PlacedField { field: *index, x: left, y, width, height: FIELD_HEIGHT, node: field.node });
                 y += FIELD_HEIGHT + after;
                 continue;
             }
@@ -261,7 +677,7 @@ pub fn layout(document: &Document, width: i32, shown: &dyn Fn(usize) -> Shown) -
                     let tabbed = line.replace('\t', "    ");
                     let width = Font::Body.face().width(&tabbed) as i32;
                     let node = block.runs.first().and_then(|r| r.node);
-                    page.pieces.push(Piece { x: inner, y, width, height: line_height, text: tabbed, font: Font::Body, role: Role::Code, node, color: None, underline: false, strike: false });
+                    page.pieces.push(Piece { x: inner, y, width, height: line_height, text: tabbed, font: Font::Body, role: Role::Code, node, color: None, underline: false, strike: false, spec: Font::Body.spec() });
                 }
                 y += line_height;
             }
@@ -346,6 +762,7 @@ pub fn layout(document: &Document, width: i32, shown: &dyn Fn(usize) -> Shown) -
                             color: run.color,
                             underline: run.underline,
                             strike: run.strike,
+                            spec: run_font.spec(),
                         }),
                     }
                     x += word_width;
@@ -364,10 +781,12 @@ pub fn layout(document: &Document, width: i32, shown: &dyn Fn(usize) -> Shown) -
         }
         y += after;
         if let Some(color) = block.background {
-            page.decorations.insert(fill_index, Decoration::Fill { x: left - 12, y: fill_from, width: right - left + 24, height: y - fill_from, color, radius: 0 });
+            page.decorations.insert(fill_index, Decoration::Fill { x: left - 12, y: fill_from, width: right - left + 24, height: y - fill_from, color, radius: 0, alpha: 255 });
         }
     }
     page.height = y + 24;
+    page.viewport = (width, 0);
+    page.one_layer();
     page
 }
 
@@ -375,7 +794,7 @@ pub fn layout(document: &Document, width: i32, shown: &dyn Fn(usize) -> Shown) -
 fn align(line: &mut [Piece], right: i32, align: Align) {
     let Some(end) = line.iter().map(|p| p.x + p.width).max() else { return };
     let shift = match align {
-        Align::Start => return,
+        Align::Start | Align::Justify => return,
         Align::Center => (right - end) / 2,
         Align::End => right - end,
     };
@@ -384,25 +803,108 @@ fn align(line: &mut [Piece], right: i32, align: Align) {
     }
 }
 
-/// The form field (box or button) at (x, y) on the page, if any.
+/// What's at (x, y) on the page, topmost first: the field, piece of text
+/// or picture there, or else the box (the innermost) in the topmost layer
+/// that has one there.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Hit {
+    Field(usize),
+    Piece(usize),
+    Image(usize),
+    Frame(usize),
+}
+
+fn inside(x: i32, y: i32, left: i32, top: i32, width: i32, height: i32) -> bool {
+    (left..left + width).contains(&x) && (top..top + height).contains(&y)
+}
+
+/// What's at (x, y), topmost first (see [`Hit`]).
+pub fn hit(page: &Page, x: i32, y: i32) -> Option<Hit> {
+    if page.layers.is_empty() {
+        // Laid out without layers: everything in one.
+        if let Some(i) = page.fields.iter().position(|f| inside(x, y, f.x, f.y, f.width, f.height)) {
+            return Some(Hit::Field(i));
+        }
+        if let Some(i) = page.pieces.iter().position(|p| inside(x, y, p.x, p.y, p.width.max(4), p.height)) {
+            return Some(Hit::Piece(i));
+        }
+        return page.images.iter().position(|i| inside(x, y, i.x, i.y, i.width, i.height)).map(Hit::Image);
+    }
+    for (index, layer) in page.layers_at(x, y) {
+        if let Some(i) = layer.fields.clone().rev().find(|&i| {
+            let f = &page.fields[i];
+            inside(x, y, f.x, f.y, f.width, f.height)
+        }) {
+            return Some(Hit::Field(i));
+        }
+        if let Some(i) = layer.pieces.clone().rev().find(|&i| {
+            let p = &page.pieces[i];
+            inside(x, y, p.x, p.y, p.width.max(4), p.height)
+        }) {
+            return Some(Hit::Piece(i));
+        }
+        if let Some(i) = layer.images.clone().rev().find(|&i| {
+            let p = &page.images[i];
+            inside(x, y, p.x, p.y, p.width, p.height)
+        }) {
+            return Some(Hit::Image(i));
+        }
+        let (fx, fy) = (x as f32, y as f32);
+        let inside_frame = |f: &Frame| fx >= f.x && fx < f.x + f.width && fy >= f.y && fy < f.y + f.height;
+        let found = if page.by_layer.is_empty() {
+            page.frames.iter().rposition(|f| f.layer == index && inside_frame(f))
+        } else {
+            page.frames_in(index).iter().rev().copied().find(|&i| inside_frame(&page.frames[i]))
+        };
+        if let Some(i) = found {
+            return Some(Hit::Frame(i));
+        }
+    }
+    None
+}
+
+/// The form field (box or button) at (x, y) on the page, if any (and
+/// nothing's drawn over it).
 pub fn field_at(page: &Page, x: i32, y: i32) -> Option<usize> {
-    page.fields.iter().find(|f| (f.x..f.x + f.width).contains(&x) && (f.y..f.y + f.height).contains(&y)).map(|f| f.field)
-}
-
-/// The element at (x, y) on the page, if any: some text's, or a
-/// picture's.
-pub fn node_at(page: &Page, x: i32, y: i32) -> Option<usize> {
-    let text = page.pieces.iter().find(|p| (p.x..p.x + p.width.max(4)).contains(&x) && (p.y..p.y + p.height).contains(&y)).and_then(|p| p.node);
-    text.or_else(|| page.images.iter().find(|i| (i.x..i.x + i.width).contains(&x) && (i.y..i.y + i.height).contains(&y)).and_then(|i| i.node))
-}
-
-/// The link at (x, y) on the page, if any: on some text, or a picture.
-pub fn link_at(page: &Page, x: i32, y: i32) -> Option<usize> {
-    let text = page.pieces.iter().find(|p| (p.x..p.x + p.width.max(4)).contains(&x) && (p.y..p.y + p.height).contains(&y)).and_then(|p| match p.role {
-        Role::Link(link) => Some(link),
+    match hit(page, x, y) {
+        Some(Hit::Field(i)) => Some(page.fields[i].field),
         _ => None,
-    });
-    text.or_else(|| page.images.iter().find(|i| (i.x..i.x + i.width).contains(&x) && (i.y..i.y + i.height).contains(&y)).and_then(|i| i.link))
+    }
+}
+
+/// The element at (x, y) on the page, if any: some text's, a picture's,
+/// a field's, or the box's there.
+pub fn node_at(page: &Page, x: i32, y: i32) -> Option<usize> {
+    match hit(page, x, y)? {
+        Hit::Piece(i) => page.pieces[i].node,
+        Hit::Image(i) => page.images[i].node,
+        Hit::Frame(i) => Some(page.frames[i].node),
+        Hit::Field(i) => page.fields[i].node,
+    }
+}
+
+/// The link at (x, y) on the page, if any: on some text, a picture, or a
+/// link's box.
+pub fn link_at(page: &Page, x: i32, y: i32) -> Option<usize> {
+    match hit(page, x, y)? {
+        Hit::Piece(i) => match page.pieces[i].role {
+            Role::Link(link) => Some(link),
+            _ => page.frames.iter().rev().find(|f| f.link.is_some() && f.contains(x, y)).and_then(|f| f.link),
+        },
+        Hit::Image(i) => page.images[i].link,
+        Hit::Frame(i) => {
+            let layer = page.frames[i].layer;
+            page.frames.iter().rev().find(|f| f.layer == layer && f.link.is_some() && f.contains(x, y)).and_then(|f| f.link)
+        }
+        Hit::Field(_) => None,
+    }
+}
+
+impl Frame {
+    pub fn contains(&self, x: i32, y: i32) -> bool {
+        let (x, y) = (x as f32, y as f32);
+        x >= self.x && x < self.x + self.width && y >= self.y && y < self.y + self.height
+    }
 }
 
 #[cfg(test)]
