@@ -40,6 +40,10 @@ const MAX_WATCHED: usize = 4096;
 /// What an epoll set watches.
 pub struct Epoll {
     watched: Mutex<BTreeMap<u64, Watched>>,
+    /// The threads waiting in it: what's added or changed is looked at
+    /// again (a file armed again while another thread waits, as an async
+    /// runtime does, may be ready already).
+    sleepers: Mutex<Vec<ThreadId>>,
 }
 
 struct Watched {
@@ -60,7 +64,7 @@ pub fn create(process: &Process, flags: u64) -> Result<u64, Errno> {
     if flags & !EPOLL_CLOEXEC != 0 {
         return Err(EINVAL);
     }
-    let epoll = Arc::new(Epoll { watched: Mutex::new(BTreeMap::new()) });
+    let epoll = Arc::new(Epoll { watched: Mutex::new(BTreeMap::new()), sleepers: Mutex::new(Vec::new()) });
     let mut files = process.files.lock();
     let fd = files.add(OpenFile::Epoll(epoll)).map_err(super::errno)?;
     files.set_close_on_exec(fd, flags & EPOLL_CLOEXEC != 0);
@@ -83,7 +87,7 @@ pub fn control(process: &Process, epfd: u64, op: u64, fd: u64, event: u64) -> Re
     let file = process.files.lock().get(fd).map_err(|_| EBADF)?;
     let pollable = match &*file.lock() {
         // Files on a drive are always ready: Linux won't watch them.
-        OpenFile::Reading { .. } | OpenFile::Writing(_) | OpenFile::Folder { .. } => false,
+        OpenFile::Reading { .. } | OpenFile::Writing(_) | OpenFile::Editing { .. } | OpenFile::Folder { .. } => false,
         OpenFile::Epoll(other) => !Arc::ptr_eq(other, &epoll),
         _ => true,
     };
@@ -120,6 +124,13 @@ pub fn control(process: &Process, epfd: u64, op: u64, fd: u64, event: u64) -> Re
         }
         _ => return Err(EINVAL),
     }
+    drop(watched);
+    // Those waiting look again (at what's added, or armed again).
+    if op != 2 {
+        for &thread in epoll.sleepers.lock().iter() {
+            scheduler::wake(thread);
+        }
+    }
     Ok(0)
 }
 
@@ -133,7 +144,14 @@ pub fn wait(process: &Process, slot: usize, epfd: u64, address: u64, most: u64, 
     let epoll = epoll_of(process, epfd)?;
     let until = pipes::deadline(ms);
     let mut found: Vec<(u32, u64)> = Vec::new();
-    pipes::wait_for(slot, until, |mut waiting| {
+    let me = scheduler::current();
+    let waited = pipes::wait_for(slot, until, |mut waiting| {
+        if waiting.is_some() {
+            let mut sleepers = epoll.sleepers.lock();
+            if !sleepers.contains(&me) {
+                sleepers.push(me);
+            }
+        }
         let mut watched = epoll.watched.lock();
         watched.retain(|_, w| w.file.strong_count() > 0);
         let mut terminal = 0;
@@ -168,7 +186,9 @@ pub fn wait(process: &Process, slot: usize, epfd: u64, address: u64, most: u64, 
             }
         }
         Ok(if waiting.is_some() { terminal } else { found.len() as u64 })
-    })?;
+    });
+    epoll.sleepers.lock().retain(|&thread| thread != me);
+    waited?;
     for (i, &(events, data)) in found.iter().enumerate() {
         let mut raw = [0u8; 12];
         raw[0..4].copy_from_slice(&events.to_le_bytes());

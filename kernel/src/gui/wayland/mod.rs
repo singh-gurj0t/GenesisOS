@@ -25,8 +25,9 @@
 //! alpha is ignored), wl_shm_pool, wl_buffer, wl_output, wl_seat,
 //! wl_keyboard, wl_pointer, xdg-shell's xdg_wm_base, xdg_surface,
 //! xdg_toplevel (a title, a name, a smallest size, and the user resizing
-//! and closing it) and xdg_positioner, and xdg-decoration (Genesis draws
-//! the title bar), wl_subcompositor (a surface's subsurfaces are drawn onto
+//! and closing it) and xdg_positioner, and xdg-decoration and KDE's older
+//! server-decoration, which GTK 3 knows (Genesis draws the title bar),
+//! wl_subcompositor (a surface's subsurfaces are drawn onto
 //! its window, blended by their alpha), and wl_data_device_manager's
 //! clipboard: Genesis's own, text, which a program copying fills (read
 //! from it through a pipe) and every program is offered (written into the
@@ -74,7 +75,7 @@ const MAX_SIDE: u32 = 4096;
 
 /// What the server offers (wl_registry's globals): its number, interface
 /// and highest version.
-const GLOBALS: [(u32, &str, u32); 8] = [
+const GLOBALS: [(u32, &str, u32); 9] = [
     (1, "wl_compositor", 5),
     (2, "wl_shm", 1),
     (3, "xdg_wm_base", 5),
@@ -83,6 +84,7 @@ const GLOBALS: [(u32, &str, u32); 8] = [
     (6, "zxdg_decoration_manager_v1", 1),
     (7, "wl_data_device_manager", 3),
     (8, "wl_subcompositor", 1),
+    (9, "org_kde_kwin_server_decoration_manager", 1),
 ];
 
 // wl_display's errors.
@@ -279,6 +281,10 @@ enum Object {
     Touch,
     DecorationManager,
     Decoration,
+    /// KDE's server-decoration (org_kde_kwin_server_decoration_manager)
+    /// and one surface's.
+    KdeDecorationManager,
+    KdeDecoration,
     DataDeviceManager,
     /// A program's offer of what it copied: the kinds it has it as.
     DataSource { types: Vec<String> },
@@ -454,6 +460,9 @@ struct Client {
     /// What it copied, being read from it: the pipe, what's come, and
     /// its source (told it's done with, after).
     fetching: Option<(KernelPipe, Vec<u8>, u32)>,
+    /// Copies asked for before the last, read to their ends and let be
+    /// (closing them early would leave the program writing into nothing).
+    draining: Vec<KernelPipe>,
     /// The clipboard, being written to it to paste: each pipe it gave,
     /// the text, how far it's got.
     pastes: Vec<(Shared, Arc<Vec<u8>>, usize)>,
@@ -516,6 +525,7 @@ impl Client {
             next_id: SERVER_IDS,
             offered: None,
             fetching: None,
+            draining: Vec::new(),
             pastes: Vec::new(),
             popups: Vec::new(),
         }
@@ -779,6 +789,18 @@ impl Client {
                 self.add(decoration, Object::Decoration)?;
                 self.send(Event::new(decoration, 0).uint(SERVER_SIDE));
             }
+            // org_kde_kwin_server_decoration_manager: create (one for a
+            // surface): Genesis draws its title bar.
+            (Object::KdeDecorationManager, 0) => {
+                let (decoration, _surface) = (args.object()?, args.object()?);
+                self.add(decoration, Object::KdeDecoration)?;
+                self.send(Event::new(decoration, 0).uint(SERVER_SIDE));
+            }
+            // org_kde_kwin_server_decoration: release; request_mode: it's
+            // Genesis's, whatever's asked.
+            (Object::KdeDecoration, 0) => self.delete(id),
+            (Object::KdeDecoration, 1) => self.send(Event::new(id, 0).uint(SERVER_SIDE)),
+            (Object::KdeDecorationManager | Object::KdeDecoration, _) => return Err(bad_opcode),
             // zxdg_toplevel_decoration_v1: set_mode, unset_mode: Genesis
             // draws it, whatever the program would like.
             (Object::Decoration, 1 | 2) => self.send(Event::new(id, 0).uint(SERVER_SIDE)),
@@ -888,6 +910,12 @@ impl Client {
             6 => self.add(new, Object::DecorationManager)?,
             7 => self.add(new, Object::DataDeviceManager)?,
             8 => self.add(new, Object::Subcompositor)?,
+            9 => {
+                // Its default: Genesis draws title bars (KDE's numbers
+                // are xdg-decoration's).
+                self.add(new, Object::KdeDecorationManager)?;
+                self.send(Event::new(new, 0).uint(SERVER_SIDE));
+            }
             _ => {
                 self.add(new, Object::Output)?;
                 let screen = console::screen_surface();
@@ -1502,16 +1530,25 @@ impl Client {
     fn copy_from(&mut self, source: u32) {
         let Some(Object::DataSource { types }) = self.objects.get(&source) else { return };
         let Some(kind) = TEXT_TYPES.iter().find(|kind| types.iter().any(|t| t == *kind)) else { return };
+        // (Asked again by the source it's reading: that's under way.)
+        if self.fetching.as_ref().is_some_and(|(_, _, fetching)| *fetching == source) {
+            return;
+        }
         let (end, pipe) = crate::linux::kernel_pipe();
         self.out_files.push(end);
         self.send(Event::new(source, 1).string(kind));
-        self.fetching = Some((pipe, Vec::new(), source));
+        if let Some((older, _, _)) = self.fetching.replace((pipe, Vec::new(), source)) {
+            self.draining.push(older);
+        }
     }
 
     /// Notes the server's thread as waiting on what it's reading from it
     /// and writing to it.
     fn watch_transfers(&self) {
         if let Some((pipe, _, _)) = &self.fetching {
+            pipe.watch();
+        }
+        for pipe in &self.draining {
             pipe.watch();
         }
         for (file, _, _) in &self.pastes {
@@ -1522,6 +1559,16 @@ impl Client {
     /// Goes on reading what it copied, and writing what it pastes, as far
     /// as each goes now.
     fn transfer(&mut self) {
+        self.draining.retain(|pipe| {
+            let mut buffer = [0u8; 4096];
+            loop {
+                match pipe.read(&mut buffer) {
+                    Arrived::Bytes(_) => {}
+                    Arrived::Nothing => return true,
+                    Arrived::End => return false,
+                }
+            }
+        });
         if let Some((pipe, text, source)) = &mut self.fetching {
             let mut buffer = [0u8; 4096];
             loop {

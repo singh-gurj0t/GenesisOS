@@ -148,6 +148,15 @@ against test vectors at every boot.
   screenshot shows it drawn). `waylandtest keys` opens one where the
   mouse is, holding the keyboard; the keyboard must go to it, and a click
   in the window outside it (`@move -30 -30`, `@click`) must close it.
+- A GTK 3 program (its download OK'd beforehand: `apk add galculator`,
+  48 packages): `galculator`, then `6*7` and Enter (42), Ctrl+C, a click
+  on View (its menu, a screenshot), Esc, Help and About (a dialog with
+  its icon: glycin decoding it), Esc, Alt+F4; then `foot` and
+  Ctrl+Shift+V pastes the 42 into its shell. `gdk-pixbuf-pixdata` on a
+  small PNG checks image loading alone. `linuxtest` checks files opened
+  to change, written into again, and replaced while open; /proc/self/fd;
+  close_range; and PR_SET_PDEATHSIG. `trace` shows the paths calls name,
+  and takes a program's whole name (it matches the first 15 letters).
 - Real Wayland programs (their downloads OK'd beforehand): `apk add wev`,
   then `wev` in `sh`, with `Hi` typed in its window, the mouse, the wheel
   and Alt+F4 (its log shows each key as libxkbcommon read it). `apk add

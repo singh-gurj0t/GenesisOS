@@ -82,6 +82,10 @@ const RECVMSG: u64 = 47;
 const GETPEERNAME: u64 = 52;
 const ACCEPT4: u64 = 288;
 const PREAD64: u64 = 17;
+const PWRITE64: u64 = 18;
+const RENAME: u64 = 82;
+const PRCTL: u64 = 157;
+const CLOSE_RANGE: u64 = 436;
 const SCHED_YIELD: u64 = 24;
 const MREMAP: u64 = 25;
 const MADVISE: u64 = 28;
@@ -237,6 +241,8 @@ extern "C" fn start(stack: *const u64) -> ! {
     memory();
     more_memory();
     files();
+    editing();
+    descriptors_and_parents();
     folders();
     the_rest();
     processes();
@@ -434,6 +440,165 @@ fn files() {
     // (Links to the file, before it goes.)
     links();
     check(sys(UNLINK, &[PATH.as_ptr() as u64]) == 0 && sys(STAT, &[PATH.as_ptr() as u64, stat.as_mut_ptr() as u64]) == -ENOENT, format_args!("unlink, and it's gone (ENOENT)"));
+}
+
+/// What's in the file at `path` (its first 64 bytes).
+fn contents(path: &core::ffi::CStr) -> ([u8; 64], usize) {
+    let mut data = [0u8; 64];
+    let fd = sys(OPEN, &[path.as_ptr() as u64, 0, 0]);
+    let got = sys(READ, &[fd as u64, data.as_mut_ptr() as u64, 64]);
+    sys(CLOSE, &[fd as u64]);
+    (data, got.max(0) as usize)
+}
+
+/// Whether a folder lists a name starting with `prefix`.
+fn lists(folder: &core::ffi::CStr, prefix: &[u8]) -> bool {
+    let fd = sys(OPEN, &[folder.as_ptr() as u64, 0o200000, 0]);
+    let mut buffer = [0u8; 4096];
+    let mut found = false;
+    loop {
+        let got = sys(GETDENTS64, &[fd as u64, buffer.as_mut_ptr() as u64, buffer.len() as u64]);
+        if got <= 0 {
+            break;
+        }
+        let mut at = 0;
+        while at < got as usize {
+            let length = u16::from_le_bytes([buffer[at + 16], buffer[at + 17]]) as usize;
+            found |= buffer[at + 19..at + length].starts_with(prefix);
+            at += length;
+        }
+    }
+    sys(CLOSE, &[fd as u64]);
+    found
+}
+
+/// Files opened to read and write (O_RDWR), or to write into as they are:
+/// nothing's lost that isn't written over; and a file replaced (`rename`)
+/// while it's open.
+fn editing() {
+    let (path, new) = (c"/data/linuxtest-edit.txt", c"/data/linuxtest-edit.new");
+    let write_new = |path: &core::ffi::CStr, text: &[u8]| {
+        let fd = sys(OPEN, &[path.as_ptr() as u64, 0o1 | 0o100 | 0o1000, 0o644]);
+        sys(WRITE, &[fd as u64, text.as_ptr() as u64, text.len() as u64]);
+        sys(CLOSE, &[fd as u64]);
+    };
+    write_new(path, b"abcdefgh");
+    let fd = sys(OPEN, &[path.as_ptr() as u64, 0o2, 0]);
+    let closed = sys(CLOSE, &[fd as u64]);
+    let (data, len) = contents(path);
+    check(fd >= 0 && closed == 0 && &data[..len] == b"abcdefgh", format_args!("open read-write, close without writing: the file is as it was ({:?})", core::str::from_utf8(&data[..len]).unwrap_or("?")));
+
+    let fd = sys(OPEN, &[path.as_ptr() as u64, 0o2, 0]);
+    let wrote = sys(PWRITE64, &[fd as u64, b"XY".as_ptr() as u64, 2, 2]);
+    let mut read = [0u8; 16];
+    sys(LSEEK, &[fd as u64, 0, 0]);
+    let got = sys(READ, &[fd as u64, read.as_mut_ptr() as u64, 16]);
+    let cut = sys(FTRUNCATE, &[fd as u64, 6]);
+    let mut stat = [0u64; 18];
+    sys(FSTAT, &[fd as u64, stat.as_mut_ptr() as u64]);
+    sys(CLOSE, &[fd as u64]);
+    let (data, len) = contents(path);
+    let ok = wrote == 2 && &read[..got.max(0) as usize] == b"abXYefgh" && cut == 0 && stat[6] == 6 && &data[..len] == b"abXYef";
+    check(ok, format_args!("read-write: pwrite64 in the middle, read back, ftruncate, kept when closed ({:?})", core::str::from_utf8(&data[..len]).unwrap_or("?")));
+
+    let fd = sys(OPEN, &[path.as_ptr() as u64, 0o1, 0]);
+    sys(WRITE, &[fd as u64, b"Z".as_ptr() as u64, 1]);
+    sys(CLOSE, &[fd as u64]);
+    let (data, len) = contents(path);
+    check(&data[..len] == b"ZbXYef", format_args!("write-only without O_TRUNC writes over its start, keeping the rest ({:?})", core::str::from_utf8(&data[..len]).unwrap_or("?")));
+
+    // Written from the start (O_TRUNC), then gone back into to fill in
+    // what was left blank (as a database's maker does), then added to.
+    let fd = sys(OPEN, &[path.as_ptr() as u64, 0o1 | 0o100 | 0o1000, 0o644]);
+    sys(WRITE, &[fd as u64, b"....body".as_ptr() as u64, 8]);
+    let back = sys(LSEEK, &[fd as u64, 0, 0]);
+    sys(WRITE, &[fd as u64, b"HEAD".as_ptr() as u64, 4]);
+    let end = sys(LSEEK, &[fd as u64, 0, 2]);
+    sys(WRITE, &[fd as u64, b"!".as_ptr() as u64, 1]);
+    sys(CLOSE, &[fd as u64]);
+    let (data, len) = contents(path);
+    check(back == 0 && end == 8 && &data[..len] == b"HEADbody!", format_args!("a file being written, gone back into and filled in, then added to ({:?})", core::str::from_utf8(&data[..len]).unwrap_or("?")));
+
+    // Replaced while open: the name is the new file's; the open one reads
+    // the old, which goes once it's closed.
+    write_new(path, b"ZbXYef");
+    let old = sys(OPEN, &[path.as_ptr() as u64, 0, 0]);
+    write_new(new, b"new");
+    let renamed = sys(RENAME, &[new.as_ptr() as u64, path.as_ptr() as u64]);
+    let mut kept = [0u8; 16];
+    let got = sys(READ, &[old as u64, kept.as_mut_ptr() as u64, 16]);
+    let (data, len) = contents(path);
+    let aside = lists(c"/data", b".genesis-replaced-");
+    sys(CLOSE, &[old as u64]);
+    let gone = !lists(c"/data", b".genesis-replaced-");
+    let ok = renamed == 0 && &kept[..got.max(0) as usize] == b"ZbXYef" && &data[..len] == b"new" && aside && gone;
+    check(ok, format_args!("rename onto an open file ({renamed}): the name's the new file's, the open one still reads the old, gone once closed"));
+    sys(UNLINK, &[path.as_ptr() as u64]);
+}
+
+fn now_ms() -> u64 {
+    let mut time = [0u64; 2];
+    sys(CLOCK_GETTIME, &[1, time.as_mut_ptr() as u64]);
+    time[0] * 1000 + time[1] / 1_000_000
+}
+
+/// What /proc/self/fd says a descriptor is open on; close_range marking
+/// descriptors to close when another program runs; and a signal for when
+/// a process's parent ends (prctl's PR_SET_PDEATHSIG), as an image
+/// loader's is set to end it with the program that started it.
+fn descriptors_and_parents() {
+    let path = c"/data/linuxtest-fd.txt";
+    let fd = sys(OPEN, &[path.as_ptr() as u64, 0o1 | 0o100 | 0o1000, 0o644]);
+    let mut link = [0u8; 32];
+    let prefix = b"/proc/self/fd/";
+    link[..prefix.len()].copy_from_slice(prefix);
+    let digits = [b'0' + (fd / 10) as u8, b'0' + (fd % 10) as u8];
+    let at = prefix.len();
+    if fd >= 10 {
+        link[at..at + 2].copy_from_slice(&digits);
+    } else {
+        link[at] = digits[1];
+    }
+    let mut target = [0u8; 64];
+    let got = sys(READLINK, &[link.as_ptr() as u64, target.as_mut_ptr() as u64, 64]);
+    let named = core::str::from_utf8(&target[..got.max(0) as usize]).unwrap_or("?");
+    check(named == "/data/linuxtest-fd.txt", format_args!("readlink /proc/self/fd/{fd}: {named:?}"));
+    let marked = sys(CLOSE_RANGE, &[fd as u64, fd as u64, 4]);
+    let flags = sys(FCNTL, &[fd as u64, 1, 0]);
+    check(marked == 0 && flags == 1, format_args!("close_range with CLOSE_RANGE_CLOEXEC marks it (FD_CLOEXEC: {flags})"));
+    sys(CLOSE, &[fd as u64]);
+    sys(UNLINK, &[path.as_ptr() as u64]);
+
+    // A grandchild asks to be killed when its parent ends; its parent
+    // ends. The grandchild's end of a pipe closes when it's gone: at once,
+    // not when its ten seconds of napping are up.
+    let mut ends = [0i32; 2];
+    sys(PIPE, &[ends.as_mut_ptr() as u64]);
+    let started = now_ms();
+    let child = fork_with(|| {
+        fork_with(|| {
+            sys(CLOSE, &[ends[0] as u64]);
+            let set = sys(PRCTL, &[1, 9, 0, 0, 0]);
+            let mut asked = 0i32;
+            sys(PRCTL, &[2, &raw mut asked as u64, 0, 0, 0]);
+            if set != 0 || asked != 9 {
+                return 2;
+            }
+            for _ in 0..20 {
+                nap(500);
+            }
+            0
+        });
+        nap(300);
+        0
+    });
+    sys(CLOSE, &[ends[1] as u64]);
+    wait(child);
+    let mut byte = [0u8; 1];
+    let read = sys(READ, &[ends[0] as u64, byte.as_mut_ptr() as u64, 1]);
+    let took = now_ms() - started;
+    sys(CLOSE, &[ends[0] as u64]);
+    check(read == 0 && took < 5000, format_args!("PR_SET_PDEATHSIG: SIGKILL when its parent ends (its pipe closed after {took} ms)"));
 }
 
 /// Symbolic links, and the Linux folder.

@@ -594,10 +594,16 @@ pub fn linux_key(key: u8) -> Option<(u32, bool)> {
         let letter = key + b'`';
         return NORMAL.iter().position(|&k| k == letter).map(|code| (code as u32, false));
     }
-    match NORMAL.iter().position(|&k| k == key) {
-        Some(code) => Some((code as u32, false)),
-        None => SHIFTED.iter().position(|&k| k == key).map(|code| (code as u32, true)),
-    }
+    // The main keyboard's key first, where both have it (* is Shift+8
+    // and the keypad's): the keypad's codes start at its *.
+    const KEYPAD: usize = 55;
+    let find = |table: &[u8], keys: core::ops::Range<usize>, shift: bool| {
+        table.get(keys.clone())?.iter().position(|&k| k == key).map(|at| ((keys.start + at) as u32, shift))
+    };
+    find(NORMAL, 0..KEYPAD, false)
+        .or_else(|| find(SHIFTED, 0..KEYPAD, true))
+        .or_else(|| find(NORMAL, KEYPAD..NORMAL.len(), false))
+        .or_else(|| find(SHIFTED, KEYPAD..SHIFTED.len(), true))
 }
 
 /// The last few extended keys that meant nothing to Genesis (their codes

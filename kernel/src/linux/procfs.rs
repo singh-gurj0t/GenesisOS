@@ -1,8 +1,8 @@
 //! Linux's /proc, made up as it's read: a folder for each process (its
 //! number, state, parent, group, time on a processor and memory, as `ps`
 //! and `top` read them; "self" is the reader's own), how busy the
-//! processors are, the memory, the time since Genesis started, and a few
-//! more.
+//! processors are, the memory, the time since Genesis started, a few
+//! more, and the kernel settings a sandbox reads (`sys/kernel`).
 
 use alloc::format;
 use alloc::string::String;
@@ -38,10 +38,21 @@ pub fn lookup(state: &State, path: &str, follow: bool) -> Option<Node> {
     if rest.is_empty() {
         let mut entries: Vec<fs::Listed> = processes::all().iter().map(|e| listed(&format!("{}", e.pid), true, false)).collect();
         entries.push(listed("self", false, true));
+        entries.push(listed("sys", true, false));
         entries.extend(FILES.iter().map(|name| listed(name, false, false)));
         return Some(Node::Folder(entries));
     }
     let (first, inner) = rest.split_once('/').unwrap_or((rest, ""));
+    // The kernel's settings: the number of someone with no number here
+    // (bwrap reads it before it finds it can't make namespaces).
+    if first == "sys" {
+        return match inner.trim_end_matches('/') {
+            "" => Some(Node::Folder(alloc::vec![listed("kernel", true, false)])),
+            "kernel" => Some(Node::Folder(alloc::vec![listed("overflowuid", false, false), listed("overflowgid", false, false)])),
+            "kernel/overflowuid" | "kernel/overflowgid" => Some(Node::File(String::from("65534\n"))),
+            _ => None,
+        };
+    }
     let own = processes::entry(state.slot).pid;
     let pid = match first {
         "self" if inner.is_empty() && !follow => return Some(Node::Link(format!("{own}"))),

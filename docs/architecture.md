@@ -482,6 +482,35 @@ Linux program:
   over a popup is the popup's; one that grabs takes the keyboard, and a
   click elsewhere in the window, another window taking focus, or a
   resize, closes the window's popups (`popup_done`, topmost first).
+  Since part 81, KDE's older server-decoration protocol is offered too
+  (GTK 3 knows it, not xdg-decoration), so a GTK window has Genesis's
+  title bar rather than its own. A clipboard copy asked for again while
+  one is being read is let run to its end and dropped (a program writing
+  it into a closed pipe complains).
+- **Files to change, and files replaced while open** (since part 81;
+  `fs.rs`, `files.rs`). A Linux program's file opened to read and write
+  (O_RDWR), or to write into as it is, is a `FileEditor`: read whole
+  (under an editing claim, which nothing else shares), changed in memory,
+  and written back whole when it's closed if it was changed (sealed, if
+  it's on the encrypted part). One written from its start streams to the
+  drive, as before, until the program seeks back, writes behind its end
+  or truncates it: then what it's written is made the file, and it's
+  opened as an editor (`update-mime-database` goes back to fill in its
+  database's header). `rename` onto a file that's open (fontconfig locks
+  the cache it replaces) moves the old one aside, to a hidden
+  `.genesis-replaced-N` in its folder, its users' claims following it,
+  and deletes it when the last closes it, as Linux's unnamed files go.
+- **Sandboxes, honestly refused** (since part 81). `clone` and `unshare`
+  asking for namespaces answer EINVAL, as a Linux built without them
+  does; `capget` says no capabilities, `capset` sets only none; and
+  /proc/sys/kernel/overflowuid is there: so `bwrap` says "Creating new
+  namespace failed", and glycin (GTK's image loading) runs its loader
+  without one. `prctl(PR_SET_PDEATHSIG)` is kept per process and sent to
+  a process when its parent ends; `close_range` closes or marks
+  descriptors; /proc/self/fd links say what each is open on. An epoll
+  set knows the threads waiting in it, and adding or re-arming an entry
+  wakes them to look again (an async runtime re-arms from one thread
+  while another waits).
 - **Waiting, Linux's newer ways** (since part 78; `linux/events.rs`). An
   epoll set notes which descriptors to watch and for what, without
   keeping them open; waiting on it looks at each as `poll` does

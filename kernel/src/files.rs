@@ -36,6 +36,9 @@ pub enum OpenFile {
     /// A file opened to read, from `path`.
     Reading { file: fs::FileReader, position: u64, path: alloc::string::String },
     Writing(fs::FileWriter),
+    /// A file opened to read and change anywhere in (Linux's O_RDWR; see
+    /// `fs::FileEditor`), from `path`.
+    Editing { file: alloc::boxed::Box<fs::FileEditor>, position: u64, path: alloc::string::String },
     /// What the terminal piped in (`a | b`), read from the start.
     Piped { data: Vec<u8>, position: usize },
     /// Output caught for a pipe or a file (`a | b`, `a > file`).
@@ -83,6 +86,33 @@ impl OpenFile {
         }
     }
 
+    /// Opens the file at the absolute `path` to read and change anywhere
+    /// in, creating it if it's not there.
+    pub fn edit(path: &str) -> Result<OpenFile> {
+        Ok(OpenFile::Editing { file: alloc::boxed::Box::new(fs::open_edit(path)?), position: 0, path: alloc::string::String::from(path) })
+    }
+
+    /// A file being written a piece at a time that's to be changed where
+    /// it's been written already (a program going back to fill in what it
+    /// left blank, as a database's maker does): what's written is made
+    /// the file, which is opened to change (`edit`), where it ends.
+    pub fn make_editable(&mut self) -> Result<()> {
+        if !matches!(self, OpenFile::Writing(_)) {
+            return Ok(());
+        }
+        let OpenFile::Writing(writer) = core::mem::replace(self, OpenFile::Closed) else { unreachable!() };
+        let path = alloc::string::String::from(writer.path());
+        if path.is_empty() {
+            return Err("a file being written can only be added to");
+        }
+        writer.finish()?;
+        *self = OpenFile::edit(&path)?;
+        if let OpenFile::Editing { file, position, .. } = self {
+            *position = file.size();
+        }
+        Ok(())
+    }
+
     /// Reads into `buffer`; returns the number of bytes read, which is 0 at
     /// the end of the file.
     pub fn read(&mut self, buffer: &mut [u8]) -> Result<usize> {
@@ -100,6 +130,11 @@ impl OpenFile {
                 Ok(count)
             }
             OpenFile::Writing(_) => Err("the file was opened for writing only"),
+            OpenFile::Editing { file, position, .. } => {
+                let count = file.read_at(*position, buffer);
+                *position += count as u64;
+                Ok(count)
+            }
             OpenFile::Nothing => Ok(0),
             OpenFile::Zero => {
                 buffer.fill(0);
@@ -134,6 +169,11 @@ impl OpenFile {
                 file.write(data)?;
                 Ok(data.len())
             }
+            OpenFile::Editing { file, position, .. } => {
+                let count = file.write_at(*position, data)?;
+                *position += count as u64;
+                Ok(count)
+            }
             OpenFile::Reading { .. } => Err("the file was opened for reading only"),
             OpenFile::Nothing | OpenFile::Zero | OpenFile::Random => Ok(data.len()),
             OpenFile::Memory { memory, position } => {
@@ -166,6 +206,7 @@ impl OpenFile {
         match self {
             OpenFile::Reading { file, .. } => Ok(file.size()),
             OpenFile::Writing(file) => Ok(file.size()),
+            OpenFile::Editing { file, .. } => Ok(file.size()),
             OpenFile::Piped { data, .. } => Ok(data.len() as u64),
             OpenFile::Memory { memory, .. } => Ok(memory.size()),
             _ => Err("only files have a size"),
@@ -177,6 +218,7 @@ impl OpenFile {
         match self {
             OpenFile::Reading { position, .. } => Ok(*position),
             OpenFile::Writing(file) => Ok(file.size()),
+            OpenFile::Editing { position, .. } => Ok(*position),
             OpenFile::Piped { position, .. } => Ok(*position as u64),
             OpenFile::Memory { position, .. } => Ok(*position),
             OpenFile::Nothing => Ok(0),
@@ -195,19 +237,26 @@ impl OpenFile {
                 *position = (to as usize).min(data.len());
                 Ok(())
             }
-            OpenFile::Memory { position, .. } => {
+            OpenFile::Memory { position, .. } | OpenFile::Editing { position, .. } => {
                 *position = to;
                 Ok(())
             }
-            OpenFile::Writing(_) => Err("a file being written can only be added to"),
+            // (Anywhere but its end: it's changed where it's written.)
+            OpenFile::Writing(file) if file.size() == to => Ok(()),
+            OpenFile::Writing(_) => {
+                self.make_editable()?;
+                self.seek(to)
+            }
             _ => Err("only files can be moved around in"),
         }
     }
 
-    /// Closes the file: one being written becomes its new contents.
+    /// Closes the file: one being written becomes its new contents; one
+    /// changed is written back.
     pub fn close(&mut self) -> Result<()> {
         match core::mem::replace(self, OpenFile::Closed) {
             OpenFile::Writing(file) => file.finish(),
+            OpenFile::Editing { mut file, .. } => file.save(),
             _ => Ok(()),
         }
     }
@@ -330,6 +379,11 @@ impl FileTable {
     }
 
     /// Whether another file can be opened.
+    /// How many descriptors there's room for now (the highest, plus one).
+    pub fn slots(&self) -> u64 {
+        self.files.len() as u64
+    }
+
     pub fn has_room(&self) -> bool {
         self.files.len() < MAX_OPEN || self.files.iter().any(Option::is_none)
     }

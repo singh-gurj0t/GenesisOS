@@ -234,6 +234,16 @@ enum Use {
     /// time, and nothing reads it meanwhile. For a folder, that's everything
     /// in it too.
     Changing,
+    /// Open to change anywhere in (a `FileEditor`): as `Changing`, but it
+    /// may be moved aside while open (see `replace`), and goes with it.
+    Editing,
+}
+
+impl Use {
+    /// Whether nothing else may use it meanwhile.
+    fn alone(self) -> bool {
+        self != Use::Reading
+    }
 }
 
 struct InUse {
@@ -241,6 +251,9 @@ struct InUse {
     /// The volume and the path on it, in lowercase (FAT ignores case).
     key: String,
     how: Use,
+    /// The path on the volume, as it is (it changes if the file's moved
+    /// aside while open).
+    inner: String,
 }
 
 static IN_USE: Mutex<Vec<InUse>> = Mutex::new(Vec::new());
@@ -314,15 +327,15 @@ fn overlaps(a: &str, b: &str) -> bool {
 fn claim(mount: &Mount, inner: &str, how: Use) -> Result<Claim> {
     let key = use_key(mount, inner);
     let mut in_use = IN_USE.lock();
-    if let Some(other) = in_use.iter().find(|u| overlaps(&u.key, &key) && (how == Use::Changing || u.how == Use::Changing)) {
-        return Err(match (other.how, how) {
-            (Use::Reading, _) => "that file is open in a program",
-            (Use::Changing, Use::Reading) => "that file is being written or changed",
-            (Use::Changing, Use::Changing) => "that's being written or changed already",
+    if let Some(other) = in_use.iter().find(|u| overlaps(&u.key, &key) && (how.alone() || u.how.alone())) {
+        return Err(match (other.how.alone(), how.alone()) {
+            (false, _) => "that file is open in a program",
+            (true, false) => "that file is being written or changed",
+            (true, true) => "that's being written or changed already",
         });
     }
     let id = NEXT_USE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    in_use.push(InUse { id, key, how });
+    in_use.push(InUse { id, key, how, inner: String::from(inner) });
     Ok(Claim { id })
 }
 
@@ -457,6 +470,8 @@ pub struct FileWriter {
     sealer: Option<vault::Sealer>,
     size: u64,
     _claim: Option<Claim>,
+    /// Where it is (opened to write a piece at a time: `open_write`).
+    path: String,
 }
 
 /// Opens the file at `path` to write a piece at a time, creating it if
@@ -466,6 +481,7 @@ pub fn open_write(path: &str, append: bool) -> Result<FileWriter> {
     let claim = claim(&mount, &inner, Use::Changing)?;
     let mut writer = writer_on(&mount, &inner, append)?;
     writer._claim = Some(claim);
+    writer.path = String::from(path);
     Ok(writer)
 }
 
@@ -486,7 +502,7 @@ fn writer_on(mount: &Mount, inner: &str, append: bool) -> Result<FileWriter> {
             }
             false => None,
         };
-        Ok(FileWriter { raw, sealer, size: 0, _claim: None })
+        Ok(FileWriter { raw, sealer, size: 0, _claim: None, path: String::new() })
     };
     if !append {
         return fresh(mount);
@@ -496,7 +512,7 @@ fn writer_on(mount: &Mount, inner: &str, append: bool) -> Result<FileWriter> {
         // On its end, as it is.
         (ReadKind::Plain(_), false) => {
             let size = old.size;
-            Ok(FileWriter { raw: mount.volume.writer(inner, size)?, sealer: None, size, _claim: None })
+            Ok(FileWriter { raw: mount.volume.writer(inner, size)?, sealer: None, size, _claim: None, path: String::new() })
         }
         // Sealed (its last piece can't be sealed again with more in it
         // under the same nonce: the old one stays in the freed clusters),
@@ -525,6 +541,11 @@ impl FileWriter {
         self.size
     }
 
+    /// Where the file is (if it was opened with `open_write`).
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
     pub fn write(&mut self, data: &[u8]) -> Result<()> {
         match &mut self.sealer {
             Some(sealer) => {
@@ -547,6 +568,131 @@ impl FileWriter {
         }
         self.raw.finish()
     }
+}
+
+/// A file opened to read and change anywhere in (Linux's O_RDWR, and
+/// O_WRONLY without O_TRUNC): read whole when it's opened (so at most 128
+/// MiB), changed in memory, and written back whole when it's closed
+/// (`save`), if it was changed: sealed, if it's on the data drive and
+/// encryption is on. Until then the file on the drive is as it was.
+pub struct FileEditor {
+    mount: Arc<Mount>,
+    data: Vec<u8>,
+    changed: bool,
+    claim: Claim,
+}
+
+/// Opens the file at `path` to change, creating it (empty) if it's not
+/// there.
+pub fn open_edit(path: &str) -> Result<FileEditor> {
+    let (mount, inner) = resolve_for_change(path)?;
+    let claim = claim(&mount, &inner, Use::Editing)?;
+    let data = match mount.volume.stat(&inner) {
+        Ok(entry) if entry.is_dir => return Err("there's a folder with that name"),
+        Ok(_) => reader_on(&mount, &inner)?.read_start(u64::MAX)?,
+        Err(_) => {
+            mount.volume.write(&inner, &[])?;
+            Vec::new()
+        }
+    };
+    Ok(FileEditor { mount, data, changed: false, claim })
+}
+
+impl FileEditor {
+    pub fn size(&self) -> u64 {
+        self.data.len() as u64
+    }
+
+    /// Reads from `offset` into `buffer`: how much (0 at the end).
+    pub fn read_at(&self, offset: u64, buffer: &mut [u8]) -> usize {
+        let start = offset.min(self.data.len() as u64) as usize;
+        let count = (self.data.len() - start).min(buffer.len());
+        buffer[..count].copy_from_slice(&self.data[start..start + count]);
+        count
+    }
+
+    /// Writes `data` at `offset` (past the end: zeros between).
+    pub fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<usize> {
+        let end = offset.checked_add(data.len() as u64).ok_or("that file is too big to open whole (at most 128 MiB)")?;
+        if end > self.size() {
+            self.set_size(end)?;
+        }
+        self.data[offset as usize..end as usize].copy_from_slice(data);
+        self.changed = true;
+        Ok(data.len())
+    }
+
+    /// Makes it `size` long: cut, or zeros added.
+    pub fn set_size(&mut self, size: u64) -> Result<()> {
+        if size > MAX_WHOLE {
+            return Err("that file is too big to open whole (at most 128 MiB)");
+        }
+        let size = size as usize;
+        self.data.try_reserve(size.saturating_sub(self.data.len())).map_err(|_| "there isn't enough memory to open that file")?;
+        self.data.resize(size, 0);
+        self.changed = true;
+        Ok(())
+    }
+
+    /// Writes it back to the drive, if it was changed: where it is now
+    /// (moved aside, if it was replaced while open).
+    pub fn save(&mut self) -> Result<()> {
+        if !self.changed {
+            return Ok(());
+        }
+        let inner = IN_USE.lock().iter().find(|u| u.id == self.claim.id).map(|u| u.inner.clone()).ok_or("that file isn't open")?;
+        let mut writer = writer_on(&self.mount, &inner, false)?;
+        for piece in self.data.chunks(COPY_PIECE) {
+            writer.write(piece)?;
+        }
+        writer.finish()?;
+        self.changed = false;
+        Ok(())
+    }
+}
+
+/// Moves `from` to `to`, replacing the file there, as Linux's `rename`
+/// does even if programs have it open: then it's first moved aside, to a
+/// hidden name in its folder, for them to go on using (as Linux's do a
+/// file without a name), and deleted when the last closes it. One being
+/// written a piece at a time (a `FileWriter`, which becomes the file at
+/// its path when it's done) can't be.
+pub fn replace(from: &str, to: &str) -> Result<()> {
+    let (mount, inner) = resolve_for_change(to)?;
+    let key = use_key(&mount, &inner);
+    let open = {
+        let in_use = IN_USE.lock();
+        let users: Vec<Use> = in_use.iter().filter(|u| overlaps(&u.key, &key)).map(|u| u.how).collect();
+        if users.contains(&Use::Changing) {
+            return Err("that file is being written or changed");
+        }
+        !users.is_empty()
+    };
+    if !open {
+        remove(to)?;
+        return move_to(from, to);
+    }
+    if mount.volume.stat(&inner)?.is_dir {
+        return Err("that's a folder");
+    }
+    // Aside: a name of its own in the same folder.
+    let (folder, _) = inner.rsplit_once('/').unwrap_or(("", &inner));
+    let id = NEXT_USE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let aside_name = format!(".genesis-replaced-{id}");
+    let aside = if folder.is_empty() { aside_name.clone() } else { format!("{folder}/{aside_name}") };
+    mount.volume.rename(&inner, &aside_name)?;
+    let aside_key = use_key(&mount, &aside);
+    // Its users go with it, and it goes when they're done.
+    for user in IN_USE.lock().iter_mut().filter(|u| u.key == key) {
+        user.key = aside_key.clone();
+        user.inner = aside.clone();
+    }
+    {
+        let mut going = GOING.lock();
+        going.retain(|(k, _, _)| *k != key);
+        going.push((aside_key, mount.clone(), aside));
+    }
+    move_to(from, to)
 }
 
 /// A file's contents (opened, if it's sealed: see `vault`).

@@ -250,8 +250,21 @@ picture.
   drawn past the window's edge. The window itself is drawn without
   transparency (its own alpha is ignored; its subsurfaces'
   counts), and there's no scaling. Programs made only for X11 don't run
-  (there's no Xwayland). Holes can't be punched in
-  shared memory (`fallocate`), which `foot` notes and does without.
+  (there's no Xwayland), nor, yet, GTK 4 or Qt ones that want a graphics
+  card (there's no GPU driver); GTK 3 ones do (`galculator`). Holes can't
+  be punched in shared memory (`fallocate`), which `foot` notes and does
+  without.
+- **No sandboxes for Linux programs.** Genesis has no namespaces, no
+  seccomp filters and no capabilities, so a sandbox (`bwrap`) can't be
+  made: asked for one, Genesis says so, as a Linux built without them
+  does. GTK's image loaders (glycin) then decode pictures in a program of
+  their own, unsandboxed (they print a warning that says so).
+- **A GTK app's pictures sometimes stall it.** Now and then, as a GTK
+  program first shows a picture (a menu's radio button, a dialog's icon),
+  it and glycin's loader wait on each other until glycin gives up 30
+  seconds later; meanwhile the program doesn't answer, and closing it
+  twice ends it. Other times the same thing works at once: it's a race,
+  in how Genesis wakes the loader's threads, not yet found.
 - **Pseudo-terminals, mostly.** Terminal apps (`foot`) run shells on
   them, with Linux's line editing and Ctrl+C; but `/proc/self/fd` isn't
   there, so `ttyname` and `tty` can't say which terminal is theirs, and
@@ -269,8 +282,12 @@ picture.
   pasting, or characters two columns wide; Page Up and Page Down scroll
   Genesis's terminal rather than reaching the program.
 - **Files are Genesis's.** A file opened for reading and writing at once
-  is opened to write, a file is written from its start or its end (not in
-  the middle), and FAT has no owners or permissions: every file is the
+  (or to write into as it is) is read whole when it's opened, so at most
+  128 MiB, and written back whole when it's closed, if it was changed;
+  until then other programs see it as it was, and only one program at a
+  time may have it open so. A file written from its start is written as
+  it goes, until a program goes back into it (then it's handled as one
+  opened to change). FAT has no owners or permissions: every file is the
   user's, and `chmod` changes nothing. Symbolic links are kept as small
   marked files (Linux programs follow them; to Genesis's own apps they're
   files), and hard links (`ln` without `-s`) fail. A file deleted while

@@ -42,9 +42,12 @@ pub struct Entry {
     vfork_parent: usize,
     /// It has run another program since its parent made it.
     execed: bool,
+    /// The signal it's sent when its parent ends (prctl's
+    /// PR_SET_PDEATHSIG), if any (0: none); not a fork's.
+    pub death_signal: u8,
 }
 
-const FREE: Entry = Entry { pid: 0, parent: 0, group: 0, session: 0, thread: 0, ended: None, reaps: false, vfork_parent: 0, execed: false };
+const FREE: Entry = Entry { pid: 0, parent: 0, group: 0, session: 0, thread: 0, ended: None, reaps: false, vfork_parent: 0, execed: false, death_signal: 0 };
 
 static TABLE: Mutex<[Entry; MAX_PROCESSES]> = Mutex::new([FREE; MAX_PROCESSES]);
 static NEXT_PID: AtomicU32 = AtomicU32::new(2);
@@ -229,6 +232,11 @@ pub fn group_exists(group: u32) -> bool {
 }
 
 /// Notes whether the process at `slot` forgets its children as they end.
+/// The signal the process at `slot` is sent when its parent ends (0: none).
+pub fn set_death_signal(slot: usize, signal: u8) {
+    with(|table| table[slot].death_signal = signal);
+}
+
 pub fn set_reaps(slot: usize, reaps: bool) {
     with(|table| table[slot].reaps = reaps);
 }
@@ -263,16 +271,33 @@ pub fn execed(slot: usize) {
 pub fn end(slot: usize, status: u32) {
     let mut woken = [0usize; MAX_THREADS];
     let mut count = 0;
+    // Children that asked to be told: their threads, to look.
+    let mut nudged = [0usize; MAX_THREADS];
+    let mut nudges = 0;
     with(|table| {
         let me = table[slot];
         if me.pid == 0 || me.ended.is_some() {
             return;
         }
-        for entry in table.iter_mut().filter(|entry| entry.pid != 0 && entry.parent == me.pid) {
+        for (child, entry) in table.iter_mut().enumerate() {
+            if entry.pid == 0 || entry.parent != me.pid {
+                continue;
+            }
             if entry.ended.is_some() {
                 *entry = FREE;
-            } else {
-                entry.parent = INIT;
+                continue;
+            }
+            entry.parent = INIT;
+            let signal = entry.death_signal as u32;
+            if signal != 0 && post(child, signal) {
+                let mut add = |thread: ThreadId| {
+                    if nudges < MAX_THREADS && !nudged[..nudges].contains(&thread) {
+                        nudged[nudges] = thread;
+                        nudges += 1;
+                    }
+                };
+                add(entry.thread);
+                threads::each_of(child, add);
             }
         }
         if let Some(thread) = me.vfork_parent.checked_sub(1) {
@@ -304,6 +329,9 @@ pub fn end(slot: usize, status: u32) {
     });
     for &thread in &woken[..count] {
         scheduler::wake(thread);
+    }
+    for &thread in &nudged[..nudges] {
+        scheduler::nudge(thread);
     }
 }
 

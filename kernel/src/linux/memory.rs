@@ -225,8 +225,8 @@ pub fn mmap(process: &Process, areas: &Mutex<Areas>, hint: u64, len: u64, prot: 
         let file = super::file(process, u64::try_from(descriptor).map_err(|_| EBADF)?)?;
         match &*file.lock() {
             // Changes to a file's memory can't go back to the file (yet).
-            OpenFile::Reading { .. } if flags & MAP_TYPE != MAP_PRIVATE && prot & PROT_WRITE != 0 => return Err(EACCES),
-            OpenFile::Reading { .. } => {}
+            OpenFile::Reading { .. } | OpenFile::Editing { .. } if flags & MAP_TYPE != MAP_PRIVATE && prot & PROT_WRITE != 0 => return Err(EACCES),
+            OpenFile::Reading { .. } | OpenFile::Editing { .. } => {}
             OpenFile::Memory { memory, .. } if flags & MAP_TYPE != MAP_PRIVATE => {
                 if prot & PROT_WRITE != 0 && !memory.writable() {
                     return Err(EPERM);
@@ -301,6 +301,15 @@ fn read_in(process: &Process, file: &Shared, start: u64, size: u64, offset: u64,
         copy.try_reserve_exact(length).map_err(|_| ENOMEM)?;
         copy.resize(length, 0);
         memory.read_at(offset, &mut copy);
+        return process.linux_install(start, &copy, flags).map_err(|_| ENOMEM);
+    }
+    if let OpenFile::Editing { file: editor, .. } = &*file {
+        // (A copy of it as it is now, changes and all.)
+        let length = editor.size().saturating_sub(offset).min(size) as usize;
+        let mut copy = Vec::new();
+        copy.try_reserve_exact(length).map_err(|_| ENOMEM)?;
+        copy.resize(length, 0);
+        editor.read_at(offset, &mut copy);
         return process.linux_install(start, &copy, flags).map_err(|_| ENOMEM);
     }
     let OpenFile::Reading { file: reader, .. } = &mut *file else {
