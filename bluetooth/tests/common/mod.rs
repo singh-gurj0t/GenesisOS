@@ -73,6 +73,7 @@ impl World {
                 quiet = false;
                 match output {
                     Output::Command(packet) => self.sim.command(&packet),
+                    Output::Data(packet) => self.sim.data(&packet),
                     Output::Log(line) => self.log.push(line),
                 }
             }
@@ -80,6 +81,7 @@ impl World {
                 quiet = false;
                 match packet {
                     Packet::Event(event) => self.host.event(&event),
+                    Packet::Data(data) => self.host.data(&data),
                 }
             }
             if quiet {

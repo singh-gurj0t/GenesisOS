@@ -34,16 +34,18 @@ use crate::{fs, interrupts, random, scheduler, usb};
 /// Where firmware files go on the boot drive.
 const FOLDER: &str = "/boot/genesis/firmware";
 
-/// What came from the controller (whole packets), oldest first.
-static EVENTS: Mutex<VecDeque<Vec<u8>>> = Mutex::new(VecDeque::new());
+/// What came from the controller (whole packets), oldest first: events and
+/// data in one queue, so data from before a connection was encrypted isn't
+/// taken for data from after.
+static RECEIVED: Mutex<VecDeque<Packet>> = Mutex::new(VecDeque::new());
 /// Pieces of events from the interrupt endpoint, and (in Intel's
 /// bootloader) the bulk one; and of data.
-static PIECES: Mutex<(Assembler, Assembler)> = Mutex::new((Assembler::new(), Assembler::new()));
+static PIECES: Mutex<[Assembler; 3]> = Mutex::new([Assembler::new(), Assembler::new(), Assembler::for_data()]);
 /// Whether the bulk endpoint brings events (Intel's bootloader) rather
 /// than data.
 static BULK_EVENTS: AtomicBool = AtomicBool::new(true);
-/// The most events waiting; advertisements, which others nearby can send
-/// any number of, only get half of it.
+/// The most packets waiting; advertisements and data, which others nearby
+/// can send any number of, only get half of it.
 const MOST_WAITING: usize = 1024;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -93,19 +95,17 @@ pub fn received(bulk: bool, data: &[u8]) {
     if !RUNNING.load(SeqCst) {
         return;
     }
-    if bulk && !BULK_EVENTS.load(SeqCst) {
-        // Data, for connections: there are none yet.
-        return;
-    }
-    let events = {
-        let mut pieces = PIECES.lock();
-        if bulk { pieces.1.add(data) } else { pieces.0.add(data) }
+    let which = match (bulk, BULK_EVENTS.load(SeqCst)) {
+        (false, _) => 0,
+        (true, true) => 1,
+        (true, false) => 2,
     };
-    let mut queue = EVENTS.lock();
-    for event in events {
-        let advertisement = matches!(event.as_slice(), [hci::LE_META, _, hci::LE_ADVERTISING_REPORT, ..]);
-        if queue.len() < if advertisement { MOST_WAITING / 2 } else { MOST_WAITING } {
-            queue.push_back(event);
+    let packets = PIECES.lock()[which].add(data);
+    let mut queue = RECEIVED.lock();
+    for packet in packets {
+        let often = which == 2 || matches!(packet.as_slice(), [hci::LE_META, _, hci::LE_ADVERTISING_REPORT, ..]);
+        if queue.len() < if often { MOST_WAITING / 2 } else { MOST_WAITING } {
+            queue.push_back(if which == 2 { Packet::Data(packet) } else { Packet::Event(packet) });
         }
     }
 }
@@ -193,7 +193,7 @@ fn run(simulated: usize) {
         let mut view = VIEW.lock();
         *view = View { state: end, finding: false, around: Vec::new(), simulated: view.simulated && matches!(view.state, State::Failed(_)) };
     }
-    EVENTS.lock().clear();
+    RECEIVED.lock().clear();
     RUNNING.store(false, SeqCst);
     save_report();
 }
@@ -206,7 +206,7 @@ fn save_report() {
 
 fn run_steps(sim: &mut Option<Sim>) -> Result<(), String> {
     GONE.store(false, SeqCst);
-    EVENTS.lock().clear();
+    RECEIVED.lock().clear();
     if sim.is_none() {
         start_controller()?;
     } else {
@@ -236,12 +236,15 @@ fn run_steps(sim: &mut Option<Sim>) -> Result<(), String> {
             sim.tick(now);
         }
         loop {
-            let event = match sim {
-                Some(sim) => sim.take().map(|Packet::Event(event)| event),
-                None => EVENTS.lock().pop_front(),
+            let packet = match sim {
+                Some(sim) => sim.take(),
+                None => RECEIVED.lock().pop_front(),
             };
-            let Some(event) = event else { break };
-            host.event(&event);
+            match packet {
+                Some(Packet::Event(event)) => host.event(&event),
+                Some(Packet::Data(data)) => host.data(&data),
+                None => break,
+            }
             carry(&mut host, sim)?;
         }
         host.tick(now);
@@ -274,6 +277,10 @@ fn carry(host: &mut Host, sim: &mut Option<Sim>) -> Result<(), String> {
                 Some(sim) => sim.command(&packet),
                 None => usb::bluetooth_command(&packet).map_err(|why| format!("sending a command: {why}"))?,
             },
+            Output::Data(packet) => match sim {
+                Some(sim) => sim.data(&packet),
+                None => usb::bluetooth_bulk(&packet).map_err(|why| format!("sending data: {why}"))?,
+            },
             Output::Log(line) => log(line),
         }
     }
@@ -285,7 +292,8 @@ fn carry(host: &mut Host, sim: &mut Option<Sim>) -> Result<(), String> {
 fn wait_for<T>(ms: u64, vendor: &mut Vec<VendorEvent>, mut wanted: impl FnMut(&Event) -> Option<T>) -> Option<T> {
     let until = now_ms() + ms;
     loop {
-        while let Some(packet) = EVENTS.lock().pop_front() {
+        while let Some(packet) = RECEIVED.lock().pop_front() {
+            let Packet::Event(packet) = packet else { continue };
             let Some(event) = hci::event(&packet) else { continue };
             if let Event::Vendor(parameters) = &event
                 && let Some(seen) = intel::vendor_event(parameters)
@@ -403,12 +411,8 @@ fn start_controller() -> Result<(), String> {
     if vendor_id != 0x8087 {
         return Err(String::from("it isn't Intel's, and Genesis only knows how to start Intel's so far"));
     }
-    EVENTS.lock().clear();
-    {
-        let mut pieces = PIECES.lock();
-        pieces.0.clear();
-        pieces.1.clear();
-    }
+    RECEIVED.lock().clear();
+    PIECES.lock().iter_mut().for_each(Assembler::clear);
     BULK_EVENTS.store(true, SeqCst);
     let mut vendor = Vec::new();
 

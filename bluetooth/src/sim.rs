@@ -9,6 +9,9 @@
 //! [`Sim::violations`], and the tests want none. It sends only the events
 //! that were asked for.
 
+mod links;
+mod peer;
+
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
@@ -17,10 +20,14 @@ use alloc::vec::Vec;
 use crate::bytes::Address;
 use crate::devices::Transport;
 
+use links::{Connection, Paging};
+pub use peer::Peer;
+
 /// What the controller sends.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Packet {
     Event(Vec<u8>),
+    Data(Vec<u8>),
 }
 
 /// A simulated device.
@@ -36,8 +43,14 @@ pub struct Device {
     /// It says its name in its inquiry response (or scan response); if
     /// not, it must be asked.
     pub says_name: bool,
-    /// It can be found.
+    /// It can be found, and connected to.
     pub visible: bool,
+    pub answers: bool,
+    /// The services it has channels for (classic), the most it takes in a
+    /// packet on one, and how big the pieces are its packets come in.
+    pub services: Vec<u16>,
+    pub mtu: usize,
+    pub piece: usize,
 }
 
 impl Device {
@@ -51,6 +64,10 @@ impl Device {
             signal,
             says_name: true,
             visible: true,
+            answers: true,
+            services: alloc::vec![0x0001, 0x0011, 0x0013],
+            mtu: 185,
+            piece: 27,
         }
     }
 
@@ -136,6 +153,12 @@ pub struct Sim {
     /// Devices reported since the scan began (when it filters repeats).
     reported: Vec<Address>,
     next_advertisement: u64,
+    connections: Vec<Connection>,
+    paging: Option<Paging>,
+    /// Devices asking to connect.
+    knocking: Vec<Address>,
+    /// How many connections there have been: their handles.
+    handles: u16,
 }
 
 impl Sim {
@@ -161,6 +184,10 @@ impl Sim {
             random_address: None,
             reported: Vec::new(),
             next_advertisement: 0,
+            connections: Vec::new(),
+            paging: None,
+            knocking: Vec::new(),
+            handles: 0,
         }
     }
 
@@ -406,7 +433,7 @@ impl Sim {
                 self.next_advertisement = self.now + 20;
                 self.complete(opcode, &[0]);
             }
-            _ => self.status(opcode, 0x01),
+            _ => self.link_command(opcode, p),
         }
     }
 
@@ -462,10 +489,12 @@ impl Sim {
             self.next_advertisement = self.now + ADVERTISE_MS;
             self.advertise();
         }
+        self.links_tick();
     }
 
     fn advertise(&mut self) {
-        let around: Vec<Device> = self.devices.iter().filter(|d| d.transport == Transport::LowEnergy && d.visible).cloned().collect();
+        // (One that's connected to doesn't advertise.)
+        let around: Vec<Device> = self.devices.iter().filter(|d| d.transport == Transport::LowEnergy && d.visible && !self.connected(d.address)).cloned().collect();
         for device in around {
             if self.scan.filter {
                 if self.reported.contains(&device.address) {
@@ -494,15 +523,18 @@ impl Sim {
 /// How long each command's parameters are (volume 4, part E, 7).
 fn parameter_length(opcode: u16) -> Option<usize> {
     Some(match opcode {
-        0x0C03 | 0x1001 | 0x1003 | 0x1005 | 0x1009 | 0x2002 | 0x0402 => 0,
+        0x0C03 | 0x1001 | 0x1003 | 0x1005 | 0x1009 | 0x2002 | 0x0402 | 0x200E => 0,
         0x1004 | 0x0C1A | 0x0C45 | 0x0C56 | 0x0C7A => 1,
         0x080F | 0x0C6D | 0x200C => 2,
-        0x0C24 => 3,
+        0x0406 | 0x0C24 => 3,
         0x0401 => 5,
-        0x041A | 0x2005 => 6,
-        0x200B => 7,
+        0x0408 | 0x041A | 0x2005 => 6,
+        0x0409 | 0x040A | 0x200B => 7,
         0x0C01 | 0x2001 => 8,
         0x0419 => 10,
+        0x0405 => 13,
+        0x2013 => 14,
+        0x200D => 25,
         0x0C13 => 248,
         _ => return None,
     })

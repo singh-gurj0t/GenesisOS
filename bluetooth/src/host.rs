@@ -11,6 +11,7 @@
 //! ([`State::Failed`]).
 
 mod discovery;
+mod links;
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -19,15 +20,21 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::bytes::{Address, Reader};
-use crate::devices::{Around, Found};
+use crate::devices::{Around, Found, Transport};
 use crate::hci::{self, Event};
+use crate::l2cap;
 
 use discovery::{Discovery, Scan};
+use links::{Connecting, Link, Pool};
 
 /// How long the controller has to answer a command.
 const ANSWER_MS: u64 = 4000;
 /// How many commands may wait their turn (far more than ever do).
 const MOST_COMMANDS: usize = 256;
+
+/// The services a device may ask for a channel to: HID's, which keyboards
+/// and mice open when they come back by themselves.
+const SERVICES: &[u16] = &[l2cap::HID_CONTROL, l2cap::HID_INTERRUPT];
 
 /// The name devices see when they're connected to (nothing can find this
 /// PC: it's never discoverable).
@@ -49,6 +56,8 @@ pub enum State {
 pub enum Output {
     /// A command packet for the controller.
     Command(Vec<u8>),
+    /// A data packet for the controller.
+    Data(Vec<u8>),
     /// A line for the log (no names or addresses in it: people share it).
     Log(String),
 }
@@ -95,6 +104,14 @@ pub struct Host {
     scan: Scan,
     /// The controller refused to scan: not asked again until then.
     scan_again: u64,
+    connecting: Option<Connecting>,
+    links: Vec<Link>,
+    /// Data for connections the controller hasn't said are made yet: its
+    /// events and data come separate ways, and data may be first.
+    early: Vec<(u64, Vec<u8>)>,
+    /// The controller's room for data; Low Energy may have its own.
+    classic_pool: Pool,
+    le_pool: Pool,
 }
 
 impl Host {
@@ -115,6 +132,11 @@ impl Host {
             discovery: None,
             scan: Scan::Off,
             scan_again: 0,
+            connecting: None,
+            links: Vec::new(),
+            early: Vec::new(),
+            classic_pool: Pool::default(),
+            le_pool: Pool::default(),
         }
     }
 
@@ -127,8 +149,7 @@ impl Host {
         self.commands.clear();
         self.asked = None;
         self.allowed = true;
-        self.discovery = None;
-        self.scan = Scan::Off;
+        self.drop_everything();
         for opcode in [hci::RESET, hci::READ_LOCAL_VERSION, hci::READ_BD_ADDR, hci::READ_LOCAL_FEATURES, hci::READ_BUFFER_SIZE] {
             self.command(opcode, &[]);
         }
@@ -164,6 +185,7 @@ impl Host {
         }
         if self.state == State::Ready {
             self.discovery_tick();
+            self.links_tick();
         }
     }
 
@@ -172,8 +194,16 @@ impl Host {
         self.state = State::Failed(why);
         self.commands.clear();
         self.asked = None;
+        self.drop_everything();
+    }
+
+    /// The controller starts anew, or stopped: nothing's going on in it.
+    fn drop_everything(&mut self) {
         self.discovery = None;
         self.scan = Scan::Off;
+        self.connecting = None;
+        self.links.clear();
+        self.early.clear();
     }
 
     fn log(&mut self, line: String) {
@@ -234,6 +264,7 @@ impl Host {
             hci::INQUIRY if status != 0 => self.inquiry_over(status),
             hci::REMOTE_NAME_REQUEST if status != 0 => self.name_over(None),
             hci::LE_SET_SCAN_ENABLE if status != 0 => self.scan_refused(status),
+            hci::CREATE_CONNECTION | hci::LE_CREATE_CONNECTION if status != 0 => self.connect_failed(status),
             _ => {}
         }
     }
@@ -260,6 +291,14 @@ impl Host {
                 self.local.inquiry_signal = has(30);
                 self.local.extended_inquiry = has(48);
                 self.local.extended_features = has(63);
+            }
+            hci::READ_BUFFER_SIZE => {
+                let (size, _, total) = (r.u16().unwrap_or(0), r.u8(), r.u16().unwrap_or(0));
+                self.classic_pool = Pool::new(size, total);
+            }
+            hci::LE_READ_BUFFER_SIZE => {
+                let (size, total) = (r.u16().unwrap_or(0), r.u8().unwrap_or(0));
+                self.le_pool = if size == 0 { Pool::default() } else { Pool::new(size, total as u16) };
             }
             // Page 2: Secure Connections is bit 8.
             hci::READ_LOCAL_EXTENDED_FEATURES if status == 0 => {
@@ -360,6 +399,17 @@ impl Host {
             Event::Inquired(results) => self.inquired(&results),
             Event::Named { status, address, name } => self.name_over((status == 0).then_some((address, name.as_slice()))),
             Event::Advertised(reports) => self.advertised(&reports),
+            // (Kind 1 is a data link; the others, for calls, aren't used.)
+            Event::Connected { status, handle, address, kind: 1 } => self.connection_made(status, handle, address, Transport::Classic, true),
+            Event::LeConnected { status, handle, role, address, .. } => self.connection_made(status, handle, address, Transport::LowEnergy, role == 0),
+            // Nothing may connect by itself: "unacceptable address".
+            Event::ConnectionRequest { address, .. } => {
+                let mut parameters = address.0.to_vec();
+                parameters.push(0x0F);
+                self.command(hci::REJECT_CONNECTION, &parameters);
+            }
+            Event::Disconnected { status: 0, handle, reason } => self.disconnected(handle, reason),
+            Event::Sent(counts) => self.sent(&counts),
             _ => {}
         }
     }

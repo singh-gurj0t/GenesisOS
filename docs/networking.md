@@ -151,8 +151,8 @@ Each stage needs the laptop to try it on, so each is a part of its own.
 2. **Finding devices** (written): the controller reset and set up (its event mask,
    its name), then scanning: classic inquiry and Bluetooth Low Energy
    advertisements, listing what's around (name, kind, signal).
-3. **Connections and L2CAP**: ACL links, and L2CAP's channels over them
-   (its signalling, and putting packets back together).
+3. **Connections and L2CAP** (written): ACL links, and L2CAP's channels
+   over them (its signalling, and putting packets back together).
 4. **Pairing**: classic Secure Simple Pairing and LE Secure Connections
    (both ECDH on P-256, which `tls/` has), with the keys kept in the
    keychain, so paired devices come back by themselves.
@@ -174,11 +174,21 @@ that between them (Wi-Fi's is told Bluetooth is there, `BT_CONFIG`).
   Intel's controllers are started: their version records, the firmware
   file's name and how it's sent, the reset into it, and the device
   configuration (`intel`, from Linux's `btintel.c`); what devices say
-  about themselves (`devices`); and everything above the controller as one
-  state machine that does no I/O (`host`).
+  about themselves (`devices`); one connection's channels (`l2cap`); and
+  everything above the controller as one state machine that does no I/O
+  (`host`).
 - **`bluetooth/src/sim.rs`** is a simulated controller, written from the
   specification rather than from `host`: it checks each command's length
-  and values, that it comes when it's allowed, and notes what isn't.
+  and values, that it comes when it's allowed, and notes what isn't. Its
+  devices have their own side of L2CAP, which checks what it's sent too.
+- **Connections** (`host/links.rs`, `l2cap.rs`): one is made at a time,
+  seven at most, and only by this PC. The controller has room for so many
+  data packets of so many bytes, and says when some are sent; no more are
+  given to it. Data can come before the news that its connection is made
+  (USB brings them on different endpoints): a few packets wait for that.
+  A device can have up to eight channels, up to 1024 bytes a packet
+  (600 on Low Energy), and only so many answers waiting; asking to open
+  one before it's paired gets "security block".
 - **The kernel's `usb.rs`** finds Bluetooth controllers (class E0/01/01)
   and carries their commands (class requests on endpoint 0), events (the
   interrupt endpoint) and data (the bulk ones, which in Intel's

@@ -152,7 +152,7 @@ impl Host {
 
     /// What the Low Energy scan should be doing now.
     fn wanted_scan(&self) -> Scan {
-        if !self.local.low_energy || self.now < self.scan_again {
+        if !self.local.low_energy || self.now < self.scan_again || self.connecting.is_some() {
             return Scan::Off;
         }
         match &self.discovery {

@@ -13,8 +13,10 @@
 //!   that means, sending it, starting it, and its device configuration.
 //! - [`devices`]: what devices say about themselves (name, kind, signal),
 //!   and the list of what's around.
+//! - [`l2cap`]: channels over a connection.
 //! - [`host`]: everything above the controller, as one state machine:
-//!   setting the controller up, finding devices.
+//!   setting the controller up, finding devices, connections and the data
+//!   on them.
 //! - [`sim`]: a simulated controller with simulated devices, for the tests
 //!   and for trying Bluetooth where there's none (QEMU).
 //!
@@ -30,6 +32,7 @@ pub mod devices;
 pub mod hci;
 pub mod host;
 pub mod intel;
+pub mod l2cap;
 pub mod sim;
 
 pub use bytes::Address;
