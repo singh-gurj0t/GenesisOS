@@ -576,16 +576,15 @@ commands:
   PCI bus.
 - `js` runs JavaScript, on Genesis's own engine: on its own it's a console
   (type some, press Enter, see the result; `.exit` leaves), and
-  `js script.js` runs a file. It has `let`/`const`, arrow functions,
-  classes (with `extends`, `super`, getters, setters and fields),
-  destructuring, spread, template literals, `?.` and `??`, exceptions,
-  closures, regular expressions (with lookarounds and named groups),
-  promises, `async`/`await`, `setTimeout` and `setInterval`, and Object,
-  Array, String, Number, Math, JSON, RegExp, Map, Set and Date. `await`
-  runs other waiting work until its promise settles, so code after an
-  async call runs once the call has finished (same results; the order of
-  what happens meanwhile can differ from a browser's). Not yet: generators
-  and modules. Browser runs pages' scripts with the same engine.
+  `js script.js` runs a file. It runs modern JavaScript: classes (fields,
+  private names, static blocks), generators, `async`/`await` (which
+  suspends, as in browsers), async generators and `for await`,
+  destructuring, spread, `?.` and `??`, tagged templates, labels,
+  getters and setters, BigInt, Proxy and Reflect, Symbol and iterators,
+  Map, Set, WeakMap and WeakRef, typed arrays, ArrayBuffer and DataView,
+  regular expressions (lookarounds, named groups, `\p{...}` Unicode
+  properties), Date, JSON, Intl basics, promises and
+  timers. Browser runs pages' scripts with the same engine.
 - `net`, `ping`, `dns` and `fetch` use the network (see above). `wifi`
   says which Wi-Fi card the PC has, which firmware file it would run,
   whether that's on the boot drive, and what it and its radio settings
@@ -687,7 +686,7 @@ tools fail on very long paths.
 | `http/` | HTTP/1.1 for streaming downloads, hardware-free: a program's request checked (nothing in it can add headers) and written out, and an answer read as it arrives (its head, then its body framed by a length, by chunks or by the connection closing), and whether the connection may carry another request. Tested on the build machine with `cargo test -p genesis-http` |
 | `tls/` | TLS 1.3 and 1.2 and their cryptography, all our own: SHA-2, HMAC, HKDF and the TLS 1.2 PRF, PBKDF2 (for Genesis's passwords, with the processor's SHA instructions where it has them), AES-GCM, ChaCha20-Poly1305, key exchange on X25519, P-256 and P-384, RSA and ECDSA (P-256, P-384) signature checks, X.509 certificates and chains, and the trusted roots (`tls/roots`, exported by `tools/export-roots.ps1`). Tested on the build machine with `cargo test -p genesis-tls` against published test vectors, signatures made by Windows, and values from OpenSSL (`tls/src/testdata/tls12.py`); `cargo run -p genesis-tls --example get -- xkcd.com` tries the client against a real server |
 | `user/` | `genesis`, the library every app uses: system calls, `println!`, files, memory, the clipboard, windows, the app toolkit, threads (`thread`), locks (`sync`: futexes, `Mutex`, `Condvar`), what the processor can do (`cpu`), entry point |
-| `js/` | Genesis's JavaScript engine: reading scripts (tokens, then a syntax tree), running them (scopes, closures, classes, exceptions), and the built-in objects. A tree-walking interpreter: each call is a step down the program's stack, so calls may nest 150 deep and a script may run 50 million statements. Tested on the build machine with `cargo test -p genesis-js` |
+| `js/` | Genesis's JavaScript engine: scripts and modules are read into a syntax tree (with the language's early errors), their names resolved, compiled to bytecode and run by a register machine, with objects kept by shape and inline caches, and the built-in objects. JavaScript calls don't use the program's stack, so recursion can go 10,000 deep; reference counting plus a cycle collector frees memory. About 90 times faster than the tree-walking interpreter it replaced (`js/bench/RESULTS.md`), and it passes 91% of test262's language and built-in tests that it runs (`cargo run -p genesis-js --release --example test262`, driven by `js/tools/test262.py`). Tested on the build machine with `cargo test -p genesis-js`; lodash, Preact and React give the same output as Node (`js/tests/libs`) |
 | `programs/` | Apps. Every folder here is built and put on the boot drive |
 
 Inside `kernel/src/`:
