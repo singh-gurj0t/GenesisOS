@@ -34,6 +34,7 @@ use core::fmt::{self, Write};
 // file Genesis's library and kernel use).
 #[path = "../../../user/src/mem.rs"]
 mod mem;
+mod segments;
 mod sharing;
 mod sound;
 mod wakeups;
@@ -315,6 +316,7 @@ extern "C" fn start(stack: *const u64) -> ! {
     processes();
     signals();
     faults();
+    segments::run();
     sockets();
     unix_sockets();
     shared_memory();

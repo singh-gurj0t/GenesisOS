@@ -675,8 +675,11 @@ them, take each key as it's pressed, and draw anywhere on the screen.
   WINEDLLOVERRIDES="mscoree,mshtml="` first and it doesn't ask). Their
   windows have Windows' own title bar, and no title bar of Genesis's:
   drag it to move the window, and use its buttons. Their sound plays,
-  through Wine's ALSA driver. Real 64-bit programs run too (32-bit
-  ones don't yet):
+  through Wine's ALSA driver. Real programs run too, 64-bit and 32-bit
+  ones; Wine's own 32-bit ones are in `C:\windows\syswow64` (`wine
+  'C:\windows\syswow64\notepad.exe'`). A Wine folder made before
+  32-bit programs ran has its 32-bit half made once with
+  `WINEBOOTSTRAPMODE=1 wine wineboot -u` (a few minutes):
   - 7-Zip: its installer, `wine 7z2606-x64.exe /S`, puts it in
     `C:\Program Files\7-Zip` without asking anything; then `wine
     "/data/.wine/drive_c/Program Files/7-Zip/7z.exe" a files.7z folder`
@@ -687,6 +690,11 @@ them, take each key as it's pressed, and draw anywhere on the screen.
     npp.8.9.9.1.portable.x64.7z -onpp`): `wine npp/notepad++.exe file.txt`
     opens a file to change, with its menus, toolbar and tabs, and Ctrl+S
     (or File, Save) saves it;
+  - Notepad++'s own installer (`npp.8.9.9.1.Installer.exe`, a 32-bit
+    one made with NSIS, as most Windows installers are): `wine
+    npp.8.9.9.1.Installer.exe` asks for a language, steps through its
+    pages, puts the 32-bit Notepad++ in `C:\Program Files
+    (x86)\Notepad++`, and starts it;
   - PuTTY (`putty.exe`, one file): `wine putty.exe -raw host -P port`
     connects in a window of its own (closed when the other end closes
     it), and `-sessionlog file` keeps what came back; for now what's

@@ -30,6 +30,7 @@ mod sockets;
 mod sound;
 mod terminal;
 mod threads;
+mod tls;
 pub mod unix;
 
 pub use events::{Counter, Epoll, Timer};
@@ -253,10 +254,30 @@ pub use signals::{UserRegisters, take_full_return};
 /// A fault of the running Linux program's own (CPU exception `vector`):
 /// its handler for the signal runs, if it has one (see `signals::fault`);
 /// `registers` are made the handler's. False if not (it crashes).
-pub fn fault_to_handler(vector: u64, error: u64, cr2: u64, registers: &mut UserRegisters) -> bool {
+pub fn fault_to_handler(vector: u64, error: u64, cr2: u64, cs: u16, registers: &mut UserRegisters) -> bool {
     let Some(process) = scheduler::current_process() else { return false };
     let Some(state) = &process.linux else { return false };
-    signals::fault(state, vector, error, cr2, registers)
+    signals::fault(state, vector, error, cr2, cs, registers)
+}
+
+/// Linux's 32-bit system calls (`int 0x80`), as a 64-bit program may make
+/// them too: Wine does, for its 32-bit code's thread-local segment (see
+/// `tls`). Arguments as 32-bit code passes them (EBX, ECX, EDX, ESI, EDI,
+/// EBP: pointers are 32-bit). Genesis has no 32-bit programs, so only
+/// those calls: any other is ENOSYS.
+pub fn call_32bit(number: u32, arguments: [u32; 6]) -> u64 {
+    const MODIFY_LDT: u32 = 123;
+    const SET_THREAD_AREA: u32 = 243;
+    const GET_THREAD_AREA: u32 = 244;
+    let result = match number {
+        SET_THREAD_AREA => tls::set_thread_area(arguments[0] as u64),
+        GET_THREAD_AREA => tls::get_thread_area(arguments[0] as u64),
+        // (Segments of a process's own table: not here. Wine wants them
+        // only if `set_thread_area` fails.)
+        MODIFY_LDT => Err(ENOSYS),
+        _ => Err(ENOSYS),
+    };
+    result.unwrap_or_else(negated)
 }
 
 /// The running Linux program crashed (CPU exception `vector`): its parent
@@ -776,6 +797,8 @@ mod nr {
     pub const FSTATFS: u64 = 138;
     pub const PRCTL: u64 = 157;
     pub const ARCH_PRCTL: u64 = 158;
+    pub const SET_THREAD_AREA: u64 = 205;
+    pub const GET_THREAD_AREA: u64 = 211;
     pub const GETTID: u64 = 186;
     pub const TKILL: u64 = 200;
     pub const TIME: u64 = 201;
@@ -1135,6 +1158,8 @@ fn answer(process: &Arc<Process>, state: &State, number: u64, [a1, a2, a3, a4, a
         // them answers (a sandbox like bwrap then knows it can't make one).
         nr::UNSHARE if a1 & CLONE_NAMESPACES != 0 => Err(EINVAL),
         nr::UNSHARE => Err(EPERM),
+        nr::SET_THREAD_AREA => tls::set_thread_area(a1),
+        nr::GET_THREAD_AREA => tls::get_thread_area(a1),
         nr::ARCH_PRCTL => match a1 {
             0x1002 => {
                 scheduler::set_fs_base(a2);

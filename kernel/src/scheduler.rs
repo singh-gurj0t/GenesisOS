@@ -95,6 +95,14 @@ pub struct Thread {
     /// Its GS segment's base, in user mode (Wine keeps a Windows thread's
     /// TEB there, where Windows code looks for it).
     gs_base: u64,
+    /// Its thread-local segments (`set_thread_area`), for its core's table.
+    tls: [u64; gdt::TLS_ENTRIES],
+    /// The selector its own code left in FS, as it left its core: 0, or one
+    /// of its segments (32-bit code reaches Wine's 32-bit TEB through FS).
+    fs_selector: u16,
+    /// What it left in DS and ES, which 32-bit code uses (Wine loads its
+    /// data segment there): a thread's own, as on Linux, not its core's.
+    data_selectors: [u16; 2],
     /// It runs a Linux program, whose system calls are Linux's.
     linux: bool,
     /// Waiting in `block_for`: `wake` ends the wait even if it has a time
@@ -170,6 +178,9 @@ struct Switch {
     load_vectors: *mut u8,
     fs_base: u64,
     gs_base: u64,
+    /// For a program's thread: its thread-local segments, FS selector, and
+    /// DS and ES.
+    user: Option<([u64; gdt::TLS_ENTRIES], u16, [u16; 2])>,
     linux: bool,
 }
 
@@ -221,6 +232,12 @@ impl Scheduler {
         if old.state == State::Running {
             old.state = State::Ready;
         }
+        // (FS still holds what a program's thread left there: the kernel
+        // never loads it.)
+        if old.process.is_some() {
+            old.fs_selector = cpu::read_fs();
+            old.data_selectors = cpu::read_data_selectors();
+        }
         let from = &raw mut old.saved_rsp;
         // (A thread that has exited won't need its registers again.)
         let save_vectors = match (&old.vectors, old.state) {
@@ -243,6 +260,7 @@ impl Scheduler {
             load_vectors: new.vectors.as_ref().map_or(null_mut(), VectorState::as_ptr),
             fs_base: new.fs_base,
             gs_base: new.gs_base,
+            user: new.process.is_some().then_some((new.tls, new.fs_selector, new.data_selectors)),
             linux: new.linux,
         })
     }
@@ -305,6 +323,9 @@ pub fn init() {
         futex: None,
         fs_base: 0,
         gs_base: 0,
+        tls: [0; gdt::TLS_ENTRIES],
+        fs_selector: 0,
+        data_selectors: [0; 2],
         linux: false,
         interruptible: false,
     });
@@ -343,6 +364,9 @@ pub fn add_idle(cpu_index: usize, stack: KernelStack) -> Option<ThreadId> {
         futex: None,
         fs_base: 0,
         gs_base: 0,
+        tls: [0; gdt::TLS_ENTRIES],
+        fs_selector: 0,
+        data_selectors: [0; 2],
         linux: false,
         interruptible: false,
     }))
@@ -397,6 +421,9 @@ fn new_thread(
         futex: None,
         fs_base: 0,
         gs_base: 0,
+        tls: [0; gdt::TLS_ENTRIES],
+        fs_selector: 0,
+        data_selectors: [0; 2],
         linux,
         interruptible: false,
     }))
@@ -499,13 +526,60 @@ fn reschedule() {
 /// The FS segment base's register.
 const FS_BASE: u32 = 0xC000_0100;
 
-/// Sets the running thread's FS base (a Linux program's `arch_prctl`).
+/// Sets the running thread's FS base (a Linux program's `arch_prctl`). A
+/// segment its 32-bit code loaded in FS gives way to it, as on Linux.
 pub fn set_fs_base(base: u64) {
     cpu::without_interrupts(|| {
         let here = smp::current();
-        SCHEDULER.lock().thread(here.current.load(Relaxed)).fs_base = base;
-        unsafe { cpu::write_msr(FS_BASE, base) };
+        let mut scheduler = SCHEDULER.lock();
+        let thread = scheduler.thread(here.current.load(Relaxed));
+        (thread.fs_base, thread.fs_selector) = (base, 0);
+        unsafe {
+            cpu::load_fs(0);
+            cpu::write_msr(FS_BASE, base);
+        }
         here.fs_base.store(base, Relaxed);
+    });
+}
+
+/// The running thread's thread-local segments.
+pub fn tls() -> [u64; gdt::TLS_ENTRIES] {
+    cpu::without_interrupts(|| SCHEDULER.lock().thread(smp::current().current.load(Relaxed)).tls)
+}
+
+/// Sets the running thread's thread-local segments (a new thread's, as
+/// its creator's; none, for a new program), in its core's table too.
+pub fn set_all_tls(tls: [u64; gdt::TLS_ENTRIES]) {
+    cpu::without_interrupts(|| {
+        SCHEDULER.lock().thread(smp::current().current.load(Relaxed)).tls = tls;
+        gdt::set_tls(&tls);
+    });
+}
+
+/// Sets the running thread's thread-local segment `index` (`set_thread_area`):
+/// in its core's table at once, and FS loaded again if it holds it, as on
+/// Linux (else FS keeps the old segment's base until it's loaded).
+pub fn set_tls(index: usize, descriptor: u64) {
+    cpu::without_interrupts(|| {
+        let mut scheduler = SCHEDULER.lock();
+        let thread = scheduler.thread(smp::current().current.load(Relaxed));
+        thread.tls[index] = descriptor;
+        gdt::set_tls(&thread.tls);
+        let selector = ((gdt::TLS_FIRST + index) << 3 | 3) as u16;
+        if cpu::read_fs() == selector {
+            unsafe { cpu::load_fs(if gdt::loadable(selector) { selector } else { 0 }) };
+            smp::current().fs_base.store(u64::MAX, Relaxed);
+        }
+    });
+}
+
+/// Sets the running thread's DS and ES (a new thread's, as its creator's;
+/// none, for a new program).
+pub fn set_data_selectors(selectors: [u16; 2]) {
+    cpu::without_interrupts(|| {
+        let selectors = selectors.map(|selector| if gdt::loadable(selector) { selector } else { 0 });
+        SCHEDULER.lock().thread(smp::current().current.load(Relaxed)).data_selectors = selectors;
+        unsafe { cpu::load_data_selectors(selectors) };
     });
 }
 
@@ -554,7 +628,26 @@ unsafe fn perform(switch: Switch) {
     let here = smp::current();
     here.vector_state.store(switch.load_vectors, Relaxed);
     here.linux.store(switch.linux, Relaxed);
-    if here.fs_base.load(Relaxed) != switch.fs_base {
+    // A program's thread-local segments go in this core's table, and FS
+    // gets what its code left there: a segment loaded again (its base the
+    // segment's), or none, with the base `arch_prctl` set. (u64::MAX: the
+    // base isn't known to be anyone's.)
+    if let Some((tls, fs_selector, data_selectors)) = switch.user {
+        gdt::set_tls(&tls);
+        // (A thread-local segment it left in one may have gone since.)
+        let data_selectors = data_selectors.map(|selector| if gdt::loadable(selector) { selector } else { 0 });
+        if cpu::read_data_selectors() != data_selectors {
+            unsafe { cpu::load_data_selectors(data_selectors) };
+        }
+        if fs_selector != 0 && gdt::loadable(fs_selector) {
+            unsafe { cpu::load_fs(fs_selector) };
+            here.fs_base.store(u64::MAX, Relaxed);
+        } else if cpu::read_fs() != 0 {
+            unsafe { cpu::load_fs(0) };
+            here.fs_base.store(u64::MAX, Relaxed);
+        }
+    }
+    if switch.user.is_none_or(|(_, selector, _)| selector == 0 || !gdt::loadable(selector)) && here.fs_base.load(Relaxed) != switch.fs_base {
         unsafe { cpu::write_msr(FS_BASE, switch.fs_base) };
         here.fs_base.store(switch.fs_base, Relaxed);
     }

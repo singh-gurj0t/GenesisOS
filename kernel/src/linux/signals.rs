@@ -314,6 +314,8 @@ pub struct Fault {
     pub trap: u64,
     pub error: u64,
     pub cr2: u64,
+    /// The code segment it came in: 32-bit code's, or 0 for 64-bit code.
+    pub cs: u16,
 }
 
 /// The FPU and SSE state's size, as `fxsave` keeps it.
@@ -361,11 +363,12 @@ fn push_frame(state: &State, registers: &mut UserRegisters, signal: u32, action:
     for (i, value) in r.iter().enumerate() {
         at(MCONTEXT + i * 8, *value);
     }
-    // CS and SS (Genesis's, which the program's are), then the fault's
-    // error code, exception and address, oldmask, and the FPU state's
-    // place.
-    at(MCONTEXT + 144, crate::gdt::USER_CODE as u64 | (crate::gdt::USER_DATA as u64) << 48);
+    // CS (64-bit code's, or the 32-bit code's that faulted) and SS, then
+    // the fault's error code, exception and address, oldmask, and the FPU
+    // state's place.
     let fault = fault.unwrap_or_default();
+    let cs = if fault.cs == crate::gdt::USER32_CODE { fault.cs } else { crate::gdt::USER_CODE };
+    at(MCONTEXT + 144, cs as u64 | (crate::gdt::USER_DATA as u64) << 48);
     at(MCONTEXT + 152, fault.error);
     at(MCONTEXT + 160, fault.trap);
     at(MCONTEXT + 168, mask);
@@ -430,7 +433,7 @@ fn run_handler(state: &State, registers: &mut Registers, signal: u32, action: Ac
 /// with its error code, at `cr2`, its registers as they were): its handler
 /// for the signal runs at once, as on Linux, if it has one and doesn't
 /// block it; `registers` are made the handler's. False if not (it ends).
-pub fn fault(state: &State, vector: u64, error: u64, cr2: u64, registers: &mut UserRegisters) -> bool {
+pub fn fault(state: &State, vector: u64, error: u64, cr2: u64, cs: u16, registers: &mut UserRegisters) -> bool {
     const SI_KERNEL: i32 = 0x80;
     let rip = registers.0[UserRegisters::RIP];
     let (signal, code, address) = match vector {
@@ -456,7 +459,7 @@ pub fn fault(state: &State, vector: u64, error: u64, cr2: u64, registers: &mut U
     if blocked || action.handler == SIG_DFL || action.handler == SIG_IGN {
         return false;
     }
-    let fault = Fault { code, address, trap: vector, error, cr2: if vector == 14 { cr2 } else { 0 } };
+    let fault = Fault { code, address, trap: vector, error, cr2: if vector == 14 { cr2 } else { 0 }, cs };
     push_frame(state, registers, signal, action, Some(fault))
 }
 
@@ -488,11 +491,20 @@ pub fn sigreturn(_state: &State, registers: &mut Registers) -> Outcome {
     }
     let rax = m(13);
     let flags = (m(17) & USER_FLAGS_KEPT) | 0x202;
+    // Its code segment: 64-bit code's, or 32-bit code's (a fault there, or
+    // Wine going back to it) at an address below 4 GiB, which `iretq` can
+    // take it to (from any other, `iretq` would fault in the kernel). No
+    // other segment: anything else is 64-bit code's.
+    let cs = match m(18) as u16 {
+        crate::gdt::USER32_CODE if rip >> 32 == 0 => crate::gdt::USER32_CODE,
+        crate::gdt::USER32_CODE => return Outcome::Die(SIGSEGV),
+        _ => crate::gdt::USER_CODE,
+    };
     // Every register as the frame says, RCX and R11 too: `iretq` takes it
     // back (see `crate::process::drop_to_user`).
     let full = [
         m(7), m(6), m(5), m(4), m(10), m(11), m(3), m(2), m(1), m(0), rax, m(14), m(12), m(9), m(8),
-        rip, crate::gdt::USER_CODE as u64, flags, rsp, crate::gdt::USER_DATA as u64,
+        rip, cs as u64, flags, rsp, crate::gdt::USER_DATA as u64,
     ];
     *threads::current().full_return.lock() = Some(full);
     *registers = Registers {

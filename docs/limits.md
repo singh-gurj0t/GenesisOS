@@ -287,13 +287,18 @@ picture.
   GTK 3 ones do (`galculator`). Holes can't
   be punched in shared memory (`fallocate`), which `foot` notes and does
   without.
-- **Windows programs, 64-bit ones.** Wine runs 64-bit Windows programs
-  (`cmd`, Notepad, 7-Zip and the rest: see
+- **Windows programs, with gaps.** Wine runs Windows programs, 64-bit
+  and 32-bit ones (`cmd`, Notepad, 7-Zip and the rest: see
   [Using Genesis](using-genesis.md)), but:
-  - 32-bit ones don't run (nor most installers made with NSIS, which
-    are): Wine runs their code in a 32-bit code segment it expects at
-    Linux's place (selector 0x23, which is Genesis's 64-bit one), and
-    Genesis has neither `set_thread_area` nor `modify_ldt`;
+  - a Wine folder made before 32-bit programs ran has an empty
+    `C:\windows\syswow64` (making its 32-bit half failed then), and
+    updating it doesn't fill it, as Wine takes 32-bit programs that
+    aren't there from its own copies only while it makes a folder:
+    `WINEBOOTSTRAPMODE=1 wine wineboot -u` does (five minutes in QEMU);
+  - 16-bit ones (Windows 3.1's, DOS's) haven't been tried, and would
+    need segments of their own in a table Genesis doesn't make
+    (`modify_ldt`); and 32-bit Linux programs don't run (`int 0x80`
+    answers only the two calls Wine's 32-bit side makes);
   - making a new Wine folder takes minutes, not seconds (five in QEMU),
     and every Windows program takes seconds to start; a program's first
     window can fail when the computer is busy, as Wine gives its desktop

@@ -134,6 +134,34 @@ pub unsafe fn write_msr(msr: u32, value: u64) {
     unsafe { asm!("wrmsr", in("ecx") msr, in("eax") value as u32, in("edx") (value >> 32) as u32, options(nostack, preserves_flags)) };
 }
 
+/// The selector in FS: a program's own, as it left it (the kernel never
+/// loads one), 0 unless its 32-bit code loaded one.
+pub fn read_fs() -> u16 {
+    let selector: u16;
+    unsafe { asm!("mov {0:x}, fs", out(reg) selector, options(nomem, nostack, preserves_flags)) };
+    selector
+}
+
+/// Loads `selector` into FS (and its segment's base, unless it's 0). The
+/// segment must be present and the program's (see `gdt::loadable`).
+pub unsafe fn load_fs(selector: u16) {
+    unsafe { asm!("mov fs, {0:x}", in(reg) selector, options(nostack, preserves_flags)) };
+}
+
+/// The selectors in DS and ES: a program's own, as it left them (64-bit
+/// code doesn't use them; 32-bit code does, and Wine loads them for it).
+pub fn read_data_selectors() -> [u16; 2] {
+    let (ds, es): (u16, u16);
+    unsafe { asm!("mov {0:x}, ds", "mov {1:x}, es", out(reg) ds, out(reg) es, options(nomem, nostack, preserves_flags)) };
+    [ds, es]
+}
+
+/// Loads DS and ES. Each must be 0 or a present segment of the program's
+/// (see `gdt::loadable`).
+pub unsafe fn load_data_selectors([ds, es]: [u16; 2]) {
+    unsafe { asm!("mov ds, {0:x}", "mov es, {1:x}", in(reg) ds, in(reg) es, options(nostack, preserves_flags)) };
+}
+
 /// The page attribute table: the memory types a page's PWT, PCD and PAT
 /// bits choose between.
 const IA32_PAT: u32 = 0x277;

@@ -15,7 +15,7 @@ use alloc::vec;
 use common::layout::USER_END;
 use common::paging::{PRESENT, USER, WRITABLE};
 
-use crate::gdt::{KERNEL_CODE, KERNEL_DATA};
+use crate::gdt::{KERNEL_CODE, USER32_CODE};
 use crate::gui::client::{self, Event};
 use crate::gui::settings;
 use crate::process::Process;
@@ -97,7 +97,15 @@ const EFER: u32 = 0xC000_0080;
 const EFER_SYSCALL_ENABLE: u64 = 1 << 0;
 const STAR: u32 = 0xC000_0081;
 const LSTAR: u32 = 0xC000_0082;
+/// Where `syscall` from 32-bit code goes, on processors that allow it
+/// (AMD's; Intel's say it's an undefined instruction).
+const CSTAR: u32 = 0xC000_0083;
 const SFMASK: u32 = 0xC000_0084;
+/// `sysenter`'s code segment, stack and entry (Intel's 32-bit fast system
+/// call, which its processors take in 64-bit code too).
+const SYSENTER_CS: u32 = 0x174;
+const SYSENTER_ESP: u32 = 0x175;
+const SYSENTER_EIP: u32 = 0x176;
 /// Flags cleared on entry: interrupts, single-step, direction, alignment check.
 /// Interrupts, trap, direction, nested task and alignment check.
 const ENTRY_FLAGS_CLEARED: u64 = (1 << 9) | (1 << 8) | (1 << 10) | (1 << 14) | (1 << 18);
@@ -107,10 +115,21 @@ pub fn init_this_cpu() {
     unsafe {
         cpu::write_msr(EFER, cpu::read_msr(EFER) | EFER_SYSCALL_ENABLE);
         // `syscall` loads kernel code and data selectors from bits 32-47;
-        // `sysret` builds the user ones from bits 48-63 (+8 data, +16 code).
-        cpu::write_msr(STAR, (KERNEL_DATA as u64) << 48 | (KERNEL_CODE as u64) << 32);
+        // `sysret` builds the user ones from bits 48-63 (+8 data, +16
+        // 64-bit code), and returns to 32-bit code with that one itself.
+        cpu::write_msr(STAR, (USER32_CODE as u64) << 48 | (KERNEL_CODE as u64) << 32);
         cpu::write_msr(LSTAR, syscall_entry as *const () as u64);
+        // (32-bit code's own `syscall`: refused, ENOSYS, as Linux does
+        // when it has no 32-bit calls. It must go somewhere: CSTAR's 0
+        // would be ring 0 at address 0.)
+        cpu::write_msr(CSTAR, compat_syscall_refused as *const () as u64);
         cpu::write_msr(SFMASK, ENTRY_FLAGS_CLEARED);
+        // `sysenter` goes nowhere: with no code segment for it, it's a
+        // general protection fault (the program's), whatever the firmware
+        // left here. (AMD's processors refuse it in 64-bit mode anyway.)
+        cpu::write_msr(SYSENTER_CS, 0);
+        cpu::write_msr(SYSENTER_ESP, 0);
+        cpu::write_msr(SYSENTER_EIP, 0);
     }
 }
 
@@ -122,7 +141,19 @@ pub fn set_kernel_stack(top: u64) {
 
 unsafe extern "C" {
     fn syscall_entry();
+    fn compat_syscall_refused();
 }
+
+// `syscall` from 32-bit code (see `init_this_cpu`): back at once with
+// ENOSYS (`sysret` without REX.W returns to 32-bit code, RIP from ECX and
+// RFLAGS from R11). It touches no memory: RSP and GS are still the
+// program's.
+core::arch::global_asm!(
+    ".global compat_syscall_refused",
+    "compat_syscall_refused:",
+    "mov eax, -38",
+    ".byte 0x0f, 0x07",
+);
 
 /// A program's registers as it made a system call, saved at the top of
 /// its thread's kernel stack (`syscall_entry` pushes them, in the reverse

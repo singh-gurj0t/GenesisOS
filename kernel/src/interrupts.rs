@@ -30,6 +30,8 @@ const NON_MASKABLE: u64 = 2;
 const BREAKPOINT: u64 = 3;
 const DOUBLE_FAULT: usize = 8;
 const PAGE_FAULT: u64 = 14;
+/// `int 0x80`: Linux's 32-bit system calls (see `linux::call_32bit`).
+const LINUX_32BIT_CALL: u64 = 0x80;
 const TIMER: u64 = TIMER_VECTOR as u64;
 const KEYBOARD: u64 = KEYBOARD_VECTOR as u64;
 const MOUSE: u64 = MOUSE_VECTOR as u64;
@@ -166,8 +168,8 @@ pub fn init() {
             (*idt)[vector] = IdtEntry::new(stubs + 16 * vector as u64, ist);
         }
         // int3 and into may be used by programs (ring 3), as on Linux:
-        // else they'd be general protection faults.
-        for vector in [BREAKPOINT as usize, 4] {
+        // else they'd be general protection faults. So may `int 0x80`.
+        for vector in [BREAKPOINT as usize, 4, LINUX_32BIT_CALL as usize] {
             (*idt)[vector].flags = 0xEE;
         }
     }
@@ -199,6 +201,19 @@ extern "sysv64" fn dispatch(frame: &mut InterruptFrame) {
         }
         BREAKPOINT => {
             BREAKPOINTS.fetch_add(1, Ordering::Relaxed);
+        }
+        // A Linux program's 32-bit system call (Wine makes some from 64-bit
+        // code too). Genesis's own programs have none: as before, it ends.
+        LINUX_32BIT_CALL if frame.cs & 3 == 3 => {
+            if !scheduler::is_linux() {
+                program_crashed(frame, "General Protection Fault");
+            }
+            // (From user mode: no kernel locks held.)
+            cpu::enable_interrupts();
+            let arguments = [frame.rbx, frame.rcx, frame.rdx, frame.rsi, frame.rdi, frame.rbp].map(|r| r as u32);
+            frame.rax = crate::linux::call_32bit(frame.rax as u32, arguments);
+            cpu::disable_interrupts();
+            stop_if_ended(frame);
         }
         // The kernel copying to or from a program's memory (see
         // `usercopy`), which changed after the system call checked it:
@@ -283,9 +298,12 @@ fn linux_fault_handled(frame: &mut InterruptFrame) -> bool {
         frame.r8, frame.r9, frame.r10, frame.r11, frame.r12, frame.r13, frame.r14, frame.r15, frame.rdi, frame.rsi, frame.rbp, frame.rbx, frame.rdx, frame.rax,
         frame.rcx, frame.rsp, frame.rip, frame.rflags,
     ]);
-    let handled = crate::linux::fault_to_handler(frame.vector, frame.error_code, cr2, &mut registers);
+    let handled = crate::linux::fault_to_handler(frame.vector, frame.error_code, cr2, frame.cs as u16, &mut registers);
     cpu::disable_interrupts();
     if handled {
+        // The handler is 64-bit code, whatever faulted (32-bit code's
+        // segment is in the frame, for `rt_sigreturn` to go back to).
+        (frame.cs, frame.ss) = (gdt::USER_CODE as u64, gdt::USER_DATA as u64);
         let r = registers.0;
         (frame.r8, frame.r9, frame.r10, frame.r11, frame.r12, frame.r13, frame.r14, frame.r15) = (r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
         (frame.rdi, frame.rsi, frame.rbp, frame.rbx, frame.rdx, frame.rax, frame.rcx) = (r[8], r[9], r[10], r[11], r[12], r[13], r[14]);

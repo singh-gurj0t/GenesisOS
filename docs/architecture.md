@@ -132,7 +132,7 @@ Inside `kernel/src/`:
 | `console/grid.rs` | The terminal's screen while a Linux program has it: a grid of characters and colours, changed by the codes terminals understand (VT100 and xterm's) |
 | `serial.rs` | Serial port, for debug output to the host PC |
 | `cpu.rs` | Wrappers for low-level CPU instructions |
-| `gdt.rs` | Each core's segment table and task state: kernel and user segments, emergency stack |
+| `gdt.rs` | Each core's segment table and task state: kernel segments, user ones where Linux has them (32-bit code, data, 64-bit code), the running thread's own (thread-local) ones, emergency stack |
 | `smp.rs` | Multi-core: each core's own state, and starting the other cores |
 | `interrupts.rs` | Interrupt table, crash screen, stopping crashed apps |
 | `acpi.rs` | Reads the firmware's ACPI tables to find CPU cores and interrupt controllers, how to turn the PC off, and where its events are (the AML in them runs in `laptop.rs`) |
@@ -205,6 +205,7 @@ Inside `kernel/src/`:
 | `linux/unix.rs` | Sockets between Linux programs (AF_UNIX): named by files or abstract names, or made in pairs; streams, datagrams and packets, passing open files |
 | `linux/terminal.rs` | The terminal as Linux programs see it: lines or single keys, shown or not, the keys' codes, Ctrl+C as a signal, its process group |
 | `linux/procfs.rs` | `/proc`, made up as it's read: a folder for each process, how busy the processors are; and of `/sys`, which processors there are |
+| `linux/tls.rs` | A Linux program's thread-local segments (`set_thread_area`, `get_thread_area`), which Wine's 32-bit side finds each thread's TEB through: only data segments, as Linux allows |
 | `linux/threads.rs` | A Linux program's threads: each one's number, the signals it blocks and those sent to it alone, the word cleared when it ends |
 | `linux/sound.rs` | Sound for Linux programs: ALSA's devices (`/dev/snd/controlC0`, `/dev/snd/pcmC0D0p`), its rules for a stream's parameters, and each stream played as a queue in Genesis's mixer |
 | `shell.rs` | The `genesis>` command line |
@@ -869,6 +870,36 @@ Linux program:
   `/sys/devices/system/cpu/online` says which processors there are (Wine
   answers Windows programs' GetLogicalProcessorInformation from it).
 
+  32-bit Windows programs run in the same 64-bit process, as Wine 11's
+  WoW64 runs them: Wine switches the processor to 32-bit code itself (a
+  far return to code segment 0x23) and back (to 0x33), with no system
+  call. So the segment table (`gdt.rs`) has Linux's user segments in
+  Linux's places: 32-bit code at 0x23, data at 0x2B, 64-bit code at 0x33
+  (`sysret` takes the last two from STAR, built from the first), and
+  entries 12 to 14 for the running thread's own segments. Wine's 32-bit
+  code finds its TEB through FS, a segment Wine asks for with
+  `set_thread_area` (`linux/tls.rs`), which it calls the 32-bit way, with
+  `int 0x80`: so that gate may be used from ring 3 now, and answers
+  `set_thread_area` and `get_thread_area` only (anything else, ENOSYS; a
+  Genesis program using it is ended as a crash). A program may make only
+  what Linux allows there: data segments, 32-bit, present, ring 3, never
+  64-bit code, at entries 12 to 14 only. Every user segment's base and
+  limit are 32-bit, so 32-bit code reaches only the program's own memory
+  below 4 GiB, through its own page tables. Each thread keeps its three
+  segments and the selectors its code left in FS, DS and ES (Wine loads
+  its data segment into DS and ES for 32-bit code, once, and counts on
+  them staying): put in its core's table, and the selectors loaded again,
+  as the scheduler switches to it (FS with no segment gets `arch_prctl`'s
+  base, which setting clears the segment, as on Linux); a thread or
+  process it starts gets them, `execve` clears them. A signal's frame
+  keeps which code segment the program was in, and `rt_sigreturn` takes
+  back 0x33, or 0x23 with an address below 4 GiB (above it, the program
+  ends with SIGSEGV): any other segment becomes 0x33, so a frame can't
+  name the kernel's, and its return (`iretq`) can't fault in the kernel.
+  AMD's processors allow `syscall` from 32-bit code: that goes to its own
+  entry (CSTAR), which says ENOSYS; `sysenter` has no code segment to go
+  to (a fault, the program's).
+
 Tried in QEMU: `programs/linuxtest` (a Linux program of Genesis's own, made
 with no library and Linux's calls only) passes 86 checks, and BusyBox
 1.35's static build runs `ls`, `cat`, `cp`, `mv`, `rm`, `find`, `du`, `wc`,
@@ -901,7 +932,9 @@ clicks and wheel. Since part 78, Alpine's own Wayland programs run: `wev`
 bold, with Noto Sans Mono; `apk add foot` (20 packages, thousands of
 files) takes 40 seconds in QEMU where it was minutes. Since part 84,
 Windows' Notepad, through Wine, has one title bar, Windows' own, and is
-moved, maximized, restored, resized and closed by it.
+moved, maximized, restored, resized and closed by it. Wine's own 32-bit
+`cmd` and Notepad run too, and Notepad++'s 32-bit installer (made with
+NSIS) installs the 32-bit Notepad++ and starts it.
 
 ## Floating point in apps
 

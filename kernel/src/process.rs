@@ -1254,7 +1254,7 @@ pub fn fork_linux(parent: &Process, state: crate::linux::State, files: FileTable
     // none of them.)
     unsafe { crate::vectors::save(vectors.as_ptr()) };
     let process = Arc::new(Process::new(&parent.name, memory, &parent.cwd(), Some(state), &parent.args, files));
-    let resume = Box::new(Resume { registers, fs_base, gs_base: scheduler::gs_base(), vectors: Some(vectors), child_tid, thread: Some(thread) });
+    let resume = Box::new(Resume { registers, fs_base, gs_base: scheduler::gs_base(), tls: scheduler::tls(), data_selectors: crate::cpu::read_data_selectors(), vectors: Some(vectors), child_tid, thread: Some(thread) });
     let id = start(&parent.name, tables, process, resume_user_mode, resume)?;
     scheduler::detach(id);
     Ok(id)
@@ -1273,7 +1273,7 @@ pub fn start_linux_thread(process: &Arc<Process>, registers: Registers, fs_base:
     let tables = process.memory.lock().tables;
     let vectors = VectorState::new().ok_or(OUT_OF_MEMORY)?;
     unsafe { crate::vectors::save(vectors.as_ptr()) };
-    let resume = Box::into_raw(Box::new(Resume { registers, fs_base, gs_base: scheduler::gs_base(), vectors: Some(vectors), child_tid: None, thread: Some(thread) })) as usize;
+    let resume = Box::into_raw(Box::new(Resume { registers, fs_base, gs_base: scheduler::gs_base(), tls: scheduler::tls(), data_selectors: crate::cpu::read_data_selectors(), vectors: Some(vectors), child_tid: None, thread: Some(thread) })) as usize;
     let id = scheduler::spawn_worker(process.clone(), tables, resume_user_mode, resume).ok_or_else(|| {
         drop(unsafe { Box::from_raw(resume as *mut Resume) });
         "no room for another thread"
@@ -1321,6 +1321,8 @@ pub fn finish_exec(exec: Exec) -> (u64, u64) {
     drop(old);
     scheduler::set_fs_base(0);
     scheduler::set_gs_base(0);
+    scheduler::set_all_tls([0; crate::gdt::TLS_ENTRIES]);
+    scheduler::set_data_selectors([0; 2]);
     if let Some(fresh) = VectorState::new() {
         crate::cpu::without_interrupts(|| unsafe { crate::vectors::restore(fresh.as_ptr()) });
     }
@@ -1335,6 +1337,9 @@ struct Resume {
     fs_base: u64,
     /// Its GS base: the creator's (as Linux's clone and fork keep it).
     gs_base: u64,
+    /// Its thread-local segments, DS and ES: the creator's, as on Linux.
+    tls: [u64; crate::gdt::TLS_ENTRIES],
+    data_selectors: [u16; 2],
     vectors: Option<VectorState>,
     child_tid: Option<(u64, u32)>,
     /// Its Linux self, noted before it runs any of the program's code.
@@ -1344,7 +1349,7 @@ struct Resume {
 /// Drops into a copy of a Linux program where the original was, every
 /// register as it was (`iretq` restores them all, RCX and R11 too).
 fn resume_user_mode(resume: usize) {
-    let Resume { registers: r, fs_base, gs_base, vectors, child_tid, thread } = *unsafe { Box::from_raw(resume as *mut Resume) };
+    let Resume { registers: r, fs_base, gs_base, tls, data_selectors, vectors, child_tid, thread } = *unsafe { Box::from_raw(resume as *mut Resume) };
     if let Some(thread) = thread {
         crate::linux::thread_starts(thread);
     }
@@ -1353,6 +1358,8 @@ fn resume_user_mode(resume: usize) {
     }
     scheduler::set_fs_base(fs_base);
     scheduler::set_gs_base(gs_base);
+    scheduler::set_all_tls(tls);
+    scheduler::set_data_selectors(data_selectors);
     if let Some((address, pid)) = child_tid {
         let _ = crate::usercopy::write(address, &pid.to_le_bytes());
     }
