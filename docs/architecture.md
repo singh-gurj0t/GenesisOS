@@ -12,6 +12,7 @@ app](writing-apps.md) covers the `genesis` library apps are built on, and
 - [Memory layout](#memory-layout)
 - [System calls](#system-calls)
 - [Smooth drawing](#smooth-drawing)
+- [Graphics: the GPU](#graphics-the-gpu)
 
 ## The parts
 
@@ -40,6 +41,7 @@ What each folder holds. Most of them are also tested on the build machine
 | `tls/` | TLS 1.3 and 1.2 and their cryptography, all our own | [Networking](networking.md#https) |
 | `wifi/` | Wi-Fi's hardware-free half | [Networking](networking.md#how-its-built) |
 | `firmware/` | Intel's Wi-Fi firmware for the AX211 (not in the repository: [`firmware/README.md`](../firmware/README.md) says where to get it) | [Networking](networking.md#how-its-built) |
+| `gpu/` | The GPU driver's hardware-free half: Intel's Gen12 graphics (registers, forcewake, the GGTT, a context image, commands, the driver's steps), tested against a simulated GPU | [Graphics](#graphics-the-gpu) |
 | `hid/` | The touchpad driver's hardware-free half: HID report descriptors, touch gestures, and finding touchpads in the ACPI tables | |
 | `aml/` | An interpreter for AML, the bytecode in a PC's ACPI tables | [Below](#aml) |
 | `calc/` | Arithmetic for Search's answers: numbers, `+ - * / % ^`, brackets | |
@@ -172,6 +174,7 @@ Inside `kernel/src/`:
 | `e1000.rs` | Intel e1000 network card driver |
 | `rtl8168.rs` | Realtek RTL8111/8168 network card driver (the wired network in many laptops) |
 | `report.rs` | The hardware report saved to the GENESIS drive |
+| `gpu.rs` | Intel's own graphics: finding the chip, mapping its registers and GGTT, memory it reaches, and the `gpu` command (see [Graphics](#graphics-the-gpu)) |
 | `net/` | TCP/IP: Ethernet, ARP, IPv4, ICMP, UDP (`mod.rs`, which also switches between a cable and a phone, and sends packets for this computer itself round again: the loopback), DHCP, DNS (answers kept for their lifetime, up to 5 minutes) and TCP with HTTP (GET and POST, and unpacking gzip), and waiting for connections for Linux programs' servers (`tcp.rs`); apps' streaming downloads and the connections kept open for them, up to 6 per server (`stream.rs`), which can also switch to a WebSocket and then carry bytes both ways |
 | `gui/lock.rs` | The lock screen (checking the password on a thread of its own), and making the account the first time |
 | `files.rs` | Each app's open files: keyboard, screen and files on disk, each with a lock of its own so a slow disk doesn't hold up the app's other files |
@@ -893,3 +896,93 @@ to 5 times faster, well inside the 6.9 ms a frame lasts at 144 Hz.
   first frame after signing in about 4 ms (it was 150 ms while it read
   the icons). In Browser, **Ctrl+Shift+P** says how long its own
   drawing took (in the status bar and the terminal).
+
+## Graphics: the GPU
+
+Genesis draws everything with the processor, into the framebuffer the
+firmware (UEFI's GOP) left on screen. The Victus has two graphics chips:
+Alder Lake-P's own (Intel UHD Graphics, Xe-LP, also called Gen12; PCI
+`8086:46A3` at 00:02.0) and an NVIDIA RTX 3050. Genesis's GPU driver is
+for the Intel one, and leaves the NVIDIA one alone. QEMU has no Intel
+GPU, so the driver is tested in two ways: its steps run against a
+simulated GPU on the build machine (`gpu/`, `cargo test -p genesis-gpu`),
+and on the laptop itself, by hand. Nothing in it runs unless asked: at
+boot Genesis only reads the chip's PCI configuration.
+
+### How the chip is reached
+
+- **Registers.** BAR0 (16 MiB) holds the registers in its first half (the
+  ones used are below 2 MiB) and the GGTT's entries in its second half.
+  BAR2 is the aperture: the processor's window onto the start of the
+  GGTT's addresses (where the firmware's framebuffer usually is).
+- **Stolen memory.** RAM the firmware sets aside for the chip (where
+  BDSM in the PCI configuration says, as big as GMCH_CTRL says). The
+  framebuffer and the GGTT's entries live there.
+- **Forcewake.** Between jobs the chip sleeps (RC6), and its registers
+  read as 0. Asking a power domain (render, GT, media) to stay awake is a
+  masked write of bit 0 to its register, then waiting for its
+  acknowledgement (50 ms at most, with Linux's fallback bit if it's
+  slow). Which register needs which domain comes from i915's table for
+  Gen12 (`intel_uncore.c`).
+- **GGTT.** The chip's global page table: up to 4 GiB of addresses, an
+  8-byte entry (a page's address, bit 0 for present) per 4 KiB page. The
+  display, the engines' status pages, rings and contexts are reached
+  through it.
+- **PPGTT.** Each context's own 4-level page tables, laid out as the
+  processor's are. Commands such as the blitter's are given addresses in
+  them.
+- **Engines.** Render (RCS), blitter (BCS), video decode (VCS) and
+  video enhancement (VECS). Each runs commands from a ring in memory.
+  Since Gen8 rings are given to an engine through execlists: the driver
+  writes a context's descriptor (where its image is, and how its addresses
+  work) to the engine's submit queue (ELSQ on Gen11 and later), and the
+  engine says what it did in its context status buffer (CSB).
+
+### Stages
+
+1. **Find it and read it** (written, waiting for a laptop test): find the
+   chip on PCI, map BAR0, read what it is (graphics and display versions
+   from its PCI ID, its revision, the GGTT's and stolen memory's sizes),
+   its fuses (slices, dual subslices, EUs, which video engines are there),
+   its clocks (crystal, the lowest and highest GPU speeds, the speed now),
+   RC6, and what the display is showing (plane 1 on pipe A: size, stride
+   and GGTT address, against where Genesis draws). Forcewake is taken and
+   given back, each wait with a time-out. The `gpu` command does this; the
+   hardware report includes it once `gpu` has run.
+2. **One engine** (written, waiting for a laptop test; only with `gpu
+   blit`): put a few pages into unused GGTT entries (above the aperture,
+   checked to be unused first); build a context image for the blitter (a
+   page for the context's own status, then its registers as Gen12's copy
+   engines lay them out: i915's `gen12_xcs_offsets`), a ring and a 4-level
+   PPGTT for a 64 x 64 test buffer; turn execlists on for the blitter (the
+   legacy ring mode off, `RING_HWS_PGA` set); submit through the ELSQ; run
+   `MI_NOOP`s, a store to show the commands ran, an `XY_COLOR_BLT` filling
+   the buffer, and a flush with a store after it; then check every pixel.
+   Every wait has a time-out. If the engine doesn't finish, the driver
+   stops its ring, resets just the blitter (`GDRST`) and says what its
+   registers showed. The pages stay the GPU's until restart, as the engine
+   was told about them.
+3. **2D for the desktop**: the desktop's surfaces in memory the GPU
+   reaches (in the GGTT or a PPGTT); fills and copies by the blitter
+   (`XY_COLOR_BLT`, `XY_SRC_COPY_BLT`, or `XY_FAST_COPY_BLT`); waiting by
+   interrupt (MSI) rather than polling; then showing frames by page
+   flips (writing `PLANE_SURF` at vertical blank) in the mode the firmware
+   set, so drawing never tears. The blitter doesn't blend, so frosted
+   glass and shadows stay on the processor until stage 4 (or a compute
+   kernel). Setting modes of Genesis's own (other resolutions, an
+   external screen) is a separate step: the display's power wells, PLLs
+   and eDP panel power, and the DMC firmware for low-power states.
+4. **3D and Vulkan.** The render engine's context (14 pages on Gen12,
+   and i915's list of workarounds), the 3D pipeline's state, a shader
+   compiler for the EUs' instruction set, memory management with GPU page
+   faults handled, and fences. The realistic way: give Linux programs
+   i915's interface (`/dev/dri/renderD128`: buffer objects, contexts,
+   `execbuffer2`, waits), so Alpine's own Mesa (iris for OpenGL, ANV for
+   Vulkan) drives the chip, with Genesis's kernel doing memory, contexts
+   and submission as in stage 2. Genesis's own apps would then reach
+   Vulkan the same way. Firmware: Linux runs Alder Lake-P with the GuC
+   (submission and power management), the HuC (media) and the DMC
+   (display power), all in linux-firmware (`i915/adlp_guc_70.bin`,
+   `i915/tgl_huc.bin`, `i915/adlp_dmc.bin`). Execlists work without the
+   GuC, so stages 1 to 3 need none of them; any download needs the
+   user's OK first.

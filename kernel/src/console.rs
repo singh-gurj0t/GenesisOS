@@ -52,6 +52,8 @@ type Line = Vec<(char, Color)>;
 #[derive(Clone, Copy)]
 struct Screen {
     base: u64,
+    /// Its physical address.
+    phys: u64,
     width: usize,
     height: usize,
     stride: usize,
@@ -68,7 +70,7 @@ pub fn use_write_combining() -> bool {
     let mut screen = SCREEN.lock();
     let Some(current) = screen.as_mut() else { return false };
     let size = (current.stride * current.height * 4) as u64;
-    let Some(base) = crate::memory::map_write_combining(common::layout::SCREEN_START, current.base - DIRECT_MAP, size) else { return false };
+    let Some(base) = crate::memory::map_write_combining(common::layout::SCREEN_START, current.phys, size) else { return false };
     current.base = base;
     drop(screen);
     // Nothing of the screen may linger in the caches from the old mapping.
@@ -79,6 +81,12 @@ pub fn use_write_combining() -> bool {
         }
     });
     true
+}
+
+/// Where the screen is in memory (the firmware's framebuffer): its
+/// physical address, width, height, and pixels a row.
+pub fn screen_memory() -> Option<(u64, usize, usize, usize)> {
+    SCREEN.lock().as_ref().map(|screen| (screen.phys, screen.width, screen.height, screen.stride))
 }
 
 /// A surface that draws on the screen itself.
@@ -482,6 +490,7 @@ pub fn init(screen: &boot_info::Framebuffer, title: &'static str, version: &'sta
     // The bootloader maps the screen into the direct map.
     *SCREEN.lock() = Some(Screen {
         base: DIRECT_MAP + screen.phys_base,
+        phys: screen.phys_base,
         width: screen.width,
         height: screen.height,
         stride: screen.stride,

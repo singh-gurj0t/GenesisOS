@@ -138,6 +138,9 @@ pub fn text() -> String {
     section(&mut out, "Wi-Fi");
     wifi::status().iter().for_each(|line| out.push_str(&format!("{line}\n")));
 
+    section(&mut out, "Graphics (the GPU)");
+    crate::gpu::describe().iter().for_each(|line| out.push_str(&format!("{line}\n")));
+
     section(&mut out, "Drawing (since starting, or since `frames` last asked)");
     for line in crate::gui::profile::report() {
         let _ = writeln!(out, "{line}");

@@ -129,6 +129,10 @@ name = "genesis-gfx"
 version = "0.3.0"
 
 [[package]]
+name = "genesis-gpu"
+version = "0.3.0"
+
+[[package]]
 name = "genesis-hid"
 version = "0.3.0"
 
@@ -159,6 +163,7 @@ dependencies = [
  "genesis-calc",
  "genesis-fonts",
  "genesis-gfx",
+ "genesis-gpu",
  "genesis-hid",
  "genesis-http",
  "genesis-image",

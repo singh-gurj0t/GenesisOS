@@ -537,6 +537,10 @@ commands:
   [Networking](networking.md).
 - `firewall` shows what's open and what's been turned away: see
   [Security](security.md#the-firewall).
+- `gpu` says what Intel graphics the PC has, reading the chip's registers
+  (its fuses, clocks, power saving and what the display shows); `gpu
+  blit` gives its blitter a first job, filling a test picture. Nothing
+  else uses the GPU yet: see [Graphics](architecture.md#graphics-the-gpu).
 - `battery` shows the battery and charger, and what the firmware's AML
   did: whether ACPI mode was on, the embedded controller, each event
   (`_Q11`, say) and what it told which device.

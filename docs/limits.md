@@ -261,7 +261,8 @@ picture.
   a buffer shown bigger or smaller (a viewport) takes the nearest pixel,
   not a smooth blend. Programs made only for X11 don't run
   (there's no Xwayland), nor, yet, GTK 4 or Qt ones that want a graphics
-  card (there's no GPU driver); GTK 3 ones do (`galculator`). Holes can't
+  card (the GPU driver only reads the chip and tries its blitter so far);
+  GTK 3 ones do (`galculator`). Holes can't
   be punched in shared memory (`fallocate`), which `foot` notes and does
   without.
 - **Windows programs, 64-bit ones.** Wine runs 64-bit Windows programs

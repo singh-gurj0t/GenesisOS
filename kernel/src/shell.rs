@@ -58,6 +58,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("usb", "List what's plugged into the USB ports"),
     ("touchpad", "Say how the touchpad was found (or why not)"),
     ("wifi", "Say which Wi-Fi card this PC has; 'wifi start' tries starting its firmware (AX211)"),
+    ("gpu", "Say what Intel graphics this PC has, reading its registers; 'gpu blit' tries its blitter (an engine) on a test picture"),
     ("battery", "Show the battery and charger, and what the firmware's AML did (Fn keys, the power button)"),
     ("report", "Save the hardware report to the GENESIS drive"),
     ("net", "Show the network connection"),
@@ -447,6 +448,13 @@ fn execute(line: &str, cwd: &mut String) {
                 println!("No Wi-Fi card found. To get online without a cable, plug in a phone and turn on USB tethering.");
             }
             lines.iter().for_each(|line| println!("  {line}"));
+        }
+        "gpu" if rest.trim() == "blit" => {
+            println!("Giving the GPU's blitter its first job (a fraction of a second; at most a second if it doesn't answer)...");
+            crate::gpu::blit().iter().for_each(|line| println!("  {line}"));
+        }
+        "gpu" => {
+            crate::gpu::probe().iter().for_each(|line| println!("  {line}"));
         }
         "touchpad" => {
             let lines = crate::touchpad::status();

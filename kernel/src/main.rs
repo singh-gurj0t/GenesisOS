@@ -28,6 +28,7 @@ mod fat;
 mod files;
 mod fs;
 mod gdt;
+mod gpu;
 mod gui;
 mod hda;
 mod heap;

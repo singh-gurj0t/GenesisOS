@@ -13,7 +13,7 @@ boot menu differ.
 
 | | |
 |---|---|
-| Screen | Works, at the panel's resolution, through the firmware's framebuffer (no graphics acceleration yet) |
+| Screen | Works, at the panel's resolution, through the firmware's framebuffer (no graphics acceleration yet). The GPU driver's first steps, `gpu` and `gpu blit`, are waiting to be tried (see below) |
 | Built-in keyboard | Should work: laptop keyboards behave like PS/2 ones |
 | Touchpad | **Works** (2 Dec: the ELAN pad's touches came through, about 1,800 reports in one session). Tap to click (two fingers for a right click), two fingers to scroll, press the pad to click (on the right with two fingers, or in the bottom right corner). `touchpad` (and the hardware report) says how it went |
 | USB keyboard and mouse | Should work (xHCI), plugged into the laptop or into a USB hub |
@@ -213,7 +213,32 @@ since. In Genesis's terminal, too:
 - `wifi` names the Wi-Fi card, and checks the firmware on the stick fits it;
   `wifi start` tries starting the card with that firmware (see below),
 - `touchpad` says how the touchpad was looked for, step by step, and what it
-  answered (a photo of this is the most useful thing if it doesn't work).
+  answered (a photo of this is the most useful thing if it doesn't work),
+- `gpu` says what it read from the Intel graphics chip (see below).
+
+### Trying `gpu` and `gpu blit`
+
+These are the GPU driver's first steps, and haven't met a real chip yet
+(QEMU has none). Nothing touches the GPU at boot. `gpu`:
+
+1. reads the chip's PCI configuration (its ID, where its registers are,
+   how big its GGTT and stolen memory are),
+2. reads registers that are always on: its clocks, and what the display
+   is showing (pipe A and its first plane, against where Genesis draws),
+3. wakes the GT and render domains (forcewake, each wait at most 50 ms),
+4. reads its fuses (how many EUs: 64 on the i7-12650H), which engines it
+   has, and whether its power saving (RC6) is on,
+5. lets them sleep again, and reads one GGTT entry per MiB.
+
+`gpu blit` then gives the blitter, one of the GPU's engines, its first
+job: it puts 64 KiB of memory in unused GGTT entries, turns execlists on
+for the blitter, submits a ring that fills a 64 x 64 picture, and checks
+every pixel. If the blitter doesn't finish within half a second, the
+driver stops its ring and resets the blitter alone, and says what its
+registers showed. Neither should change what's on screen. If the laptop
+stops responding, hold the power button. Type `gpu`, then `gpu blit`,
+then `report`, and bring back `genesis\hardware-report.txt`: its
+"Graphics (the GPU)" section has both.
 
 ### Trying `wifi start`
 
