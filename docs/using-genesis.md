@@ -575,6 +575,12 @@ commands:
 - `battery` shows the battery and charger, and what the firmware's AML
   did: whether ACPI mode was on, the embedded controller, each event
   (`_Q11`, say) and what it told which device.
+- `power` shows where the power goes: the battery's drain in watts and
+  how long that leaves, the processor's watts (package, cores, graphics,
+  and the whole platform) and how much of the time its package and a core
+  spent idle in each state, over two seconds (`power 60`: a minute), and
+  each device's power state and link power saving. The hardware report has
+  the same, since it was last written.
 - `report` saves the hardware report (also saved by itself at every start)
   to `/data/genesis/hardware-report.txt`: the boot log, every device, the
   disks, the network and the touchpad search, for reading on another PC.

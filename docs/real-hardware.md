@@ -216,6 +216,8 @@ since. In Genesis's terminal, too:
   `wifi start` tries starting the card with that firmware (see below),
 - `touchpad` says how the touchpad was looked for, step by step, and what it
   answered (a photo of this is the most useful thing if it doesn't work),
+- `power` says where the power goes (the battery's watts, the processor's
+  watts and idle states, which devices are awake); `power 60` over a minute,
 - `gpu` says what it read from the Intel graphics chip (see below).
 
 ### Trying the graphics commands

@@ -37,6 +37,7 @@ pub const NUDGE_VECTOR: u8 = 0xFB;
 const NON_MASKABLE: u64 = 2;
 const BREAKPOINT: u64 = 3;
 const DOUBLE_FAULT: usize = 8;
+const GENERAL_PROTECTION: u64 = 13;
 const PAGE_FAULT: u64 = 14;
 /// `int 0x80`: Linux's 32-bit system calls (see `linux::call_32bit`).
 const LINUX_32BIT_CALL: u64 = 0x80;
@@ -232,6 +233,12 @@ extern "sysv64" fn dispatch(frame: &mut InterruptFrame) {
             frame.rax = crate::linux::call_32bit(frame.rax as u32, arguments);
             cpu::disable_interrupts();
             stop_if_ended(frame);
+        }
+        // A model-specific register this processor doesn't have, read
+        // through `cpu::try_read_msr`: it says so instead of stopping the
+        // kernel.
+        GENERAL_PROTECTION if frame.cs & 3 == 0 && cpu::msr_way_out(frame.rip).is_some() => {
+            frame.rip = cpu::msr_way_out(frame.rip).unwrap_or(frame.rip);
         }
         // The kernel copying to or from a program's memory (see
         // `usercopy`), which changed after the system call checked it:

@@ -26,6 +26,7 @@ mod cpu;
 mod e1000;
 mod ec;
 mod crypto;
+mod energy;
 mod fat;
 mod files;
 mod fs;

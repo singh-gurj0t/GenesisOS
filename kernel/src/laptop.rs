@@ -34,6 +34,8 @@ pub struct Battery {
     pub plugged_in: bool,
     /// Minutes until empty (or, charging, full), when the firmware says.
     pub minutes: Option<u64>,
+    /// How fast it's draining or charging, in milliwatts, when known.
+    pub milliwatts: Option<u64>,
 }
 
 static BATTERY: Mutex<Option<Battery>> = Mutex::new(None);
@@ -317,6 +319,7 @@ impl Laptop {
                     charging: status.charging,
                     plugged_in: on_charger.map_or(status.charging, |p| p == 1),
                     minutes: battery::minutes_left(info, &status),
+                    milliwatts: battery::milliwatts(info, &status),
                 }),
                 _ => None,
             }

@@ -20,14 +20,15 @@ const CAPABILITIES: u8 = 0x34;
 /// In the status register (the top half of COMMAND's dword): there's a
 /// list of capabilities.
 const STATUS_CAPABILITIES: u32 = 1 << 4;
-const CAPABILITY_POWER: u32 = 0x01;
+const CAPABILITY_POWER: u8 = 0x01;
 /// Interrupts by messages (MSI), and what its first register says.
-const CAPABILITY_MSI: u32 = 0x05;
+const CAPABILITY_MSI: u8 = 0x05;
 const MSI_ENABLE: u32 = 1 << 16;
 /// How many messages it may send (their number's logarithm).
 const MSI_SEVERAL: u32 = 7 << 20;
 const MSI_64_BIT: u32 = 1 << 23;
 const MSI_CAN_MASK: u32 = 1 << 24;
+const CAPABILITY_EXPRESS: u8 = 0x10;
 const BAR_64_BIT: u32 = 0b100;
 
 /// One function of one device on the bus.
@@ -126,8 +127,9 @@ impl Device {
         Some(high << 32 | (low & !0xF) as u64)
     }
 
-    /// Where in its configuration capability `id` is, if it has it.
-    fn capability(&self, id: u32) -> Option<u8> {
+    /// Where its capability `id` is in its configuration space (0x01 power
+    /// management, 0x05 MSI, 0x10 PCI Express), if it has one.
+    pub fn capability(&self, id: u8) -> Option<u8> {
         if (self.read(COMMAND) >> 16) & STATUS_CAPABILITIES == 0 {
             return None;
         }
@@ -137,7 +139,7 @@ impl Device {
                 return None;
             }
             let header = self.read(at);
-            if header & 0xFF == id {
+            if header & 0xFF == id as u32 {
                 return Some(at);
             }
             at = ((header >> 8) & 0xFC) as u8;
@@ -187,6 +189,23 @@ impl Device {
     /// (0 is full power, 3 asleep), if it has them.
     pub fn power_state(&self) -> Option<u32> {
         Some(self.read(self.capability(CAPABILITY_POWER)? + 4) & 3)
+    }
+
+    /// Its PCI Express link, if it has one (not a device built into the
+    /// chipset): the link's power states it supports and has turned on
+    /// (ASPM: bit 0 L0s, bit 1 L1), and whether the link is up.
+    pub fn link_power(&self) -> Option<(u8, u8, bool)> {
+        let at = self.capability(CAPABILITY_EXPRESS)?;
+        // Integrated endpoints (type 9) and event collectors (10) have no link.
+        let kind = (self.read(at) >> 20) & 0xF;
+        if kind == 9 || kind == 10 {
+            return None;
+        }
+        let supported = ((self.read(at + 0x0C) >> 10) & 3) as u8;
+        // Link control, then link status (its negotiated width: 0 if down).
+        let control = self.read(at + 0x10);
+        let up = (control >> 20) & 0x3F != 0;
+        Some((supported, (control & 3) as u8, up))
     }
 
     fn header_type(&self) -> u32 {
@@ -368,7 +387,7 @@ impl Device {
                 return;
             }
             let header = self.read(at);
-            if header & 0xFF == CAPABILITY_POWER {
+            if header & 0xFF == CAPABILITY_POWER as u32 {
                 let control = self.read(at + 4);
                 if control & 3 != 0 {
                     // Waking from D3 resets many devices (those that don't

@@ -143,6 +143,48 @@ pub unsafe fn write_msr(msr: u32, value: u64) {
     unsafe { asm!("wrmsr", in("ecx") msr, in("eax") value as u32, in("edx") (value >> 32) as u32, options(nostack, preserves_flags)) };
 }
 
+// `msr_read(msr, out)` reads a model-specific register into `*out` and
+// returns 0. A register this processor doesn't have faults: the fault
+// handler sends the instruction to its way out (see `msr_way_out`), which
+// returns 1 instead of stopping the kernel, as Linux's `rdmsr_safe` does.
+core::arch::global_asm!(
+    ".global msr_read",
+    ".global msr_read_access",
+    ".global msr_read_out",
+    "msr_read:",
+    "mov ecx, edi",
+    "msr_read_access:",
+    "rdmsr",
+    "shl rdx, 32",
+    "or rax, rdx",
+    "mov [rsi], rax",
+    "xor eax, eax",
+    "ret",
+    "msr_read_out:",
+    "mov eax, 1",
+    "ret",
+);
+
+unsafe extern "sysv64" {
+    fn msr_read(msr: u32, out: *mut u64) -> u32;
+    fn msr_read_access();
+    fn msr_read_out();
+}
+
+/// Reads a model-specific register, or `None` if this processor doesn't
+/// have it (a fault, taken and passed over).
+pub fn try_read_msr(msr: u32) -> Option<u64> {
+    let mut value = 0;
+    (unsafe { msr_read(msr, &mut value) } == 0).then_some(value)
+}
+
+/// Where a general protection fault at `rip` goes on: the way out of a
+/// `try_read_msr`, if it was one.
+pub fn msr_way_out(rip: u64) -> Option<u64> {
+    let table = [(msr_read_access as *const (), msr_read_out as *const ())];
+    table.iter().find(|(at, _)| *at as u64 == rip).map(|(_, out)| *out as u64)
+}
+
 /// The selector in FS: a program's own, as it left it (the kernel never
 /// loads one), 0 unless its 32-bit code loaded one.
 pub fn read_fs() -> u16 {
