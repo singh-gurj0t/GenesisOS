@@ -451,8 +451,19 @@ commands:
 - `cp /boot/genesis/programs/counter.elf counter.elf`, then
   `run counter.elf`, installs an app on the data disk and runs it from
   there.
+- `a | b` sends what `a` prints to `b`; `> file` saves the output to a
+  file, and `>> file` adds it to the end. `grep` (lines with some words;
+  `-i` ignores case), `head` and `tail` (the first or last 10 lines, or as
+  many as you say), `sort` (`-r` backwards) and `wc` (lines, words and
+  bytes) read what's piped in, or a file:
+  - `help | grep wifi`
+  - `ls /boot/genesis/programs | sort -r | head 3`
+  - `grep -i todo notes.txt`, `wc notes.txt`
+  - `help > help.txt`, then `uptime >> help.txt`
+
+  A program started with `run` reads a pipe as its input: `cat notes.txt |
+  run wc`.
 - Type an app's name to run it, with arguments after it:
-  - `wc notes.txt` counts lines, words and bytes.
   - `journal Bought milk` adds an entry to `journal.txt`, which stays on
     disk between restarts.
   - `tree` draws the current folder (or `tree /boot`) as a tree.

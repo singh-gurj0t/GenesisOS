@@ -152,8 +152,12 @@ picture.
   again after every change. (**Ctrl+F** finds, **Ctrl+H** replaces.)
 - **Start shows as many programs as fit.** Past that it says how many more
   there are, and typing finds them; it will need to scroll.
-- **There are no pipes yet.** An app's output can't be sent into another
-  app or a file.
+- **Pipes are simple.** The commands in a pipe run one after another, not
+  at once, so each one's output is held (up to 16 MiB) until the next
+  starts. Only the filters (`grep`, `head`, `tail`, `sort`, `wc`) and
+  programs started with `run` read a pipe. Errors still show on the screen
+  instead of going down the pipe, there's no `<` to read a file as input,
+  and with no quoting, `|` and `>` always mean a pipe or a file.
 - **Only one app at a time can wait for the keyboard.**
 - **Debug builds of apps are large (about 775 KiB)** because they carry debug
   info. Release builds are much smaller.
