@@ -148,11 +148,11 @@ against test vectors at every boot.
   what Linux programs find on their stack at the start, that system calls
   keep their registers, thread-local storage, memory (`MAP_FIXED`,
   `mprotect`, holes, a 1 GiB reservation, pages given as they're touched,
-  `madvise`), files, folders, both renamed while open (to read, to change,
-  being written, mapped shared, with a file in it open) and what `rename`
-  refuses, extended attributes (set on an open new file, listed, moved and
-  gone with their file, a folder's, a link's), symbolic links, the Linux
-  folder, time, the
+  `madvise`, `mincore`), files, folders, both renamed while open (to read,
+  to change, being written, mapped shared, with a file in it open) and what
+  `rename` refuses, extended attributes (set on an open new file, listed,
+  moved and gone with their file, a folder's, a link's), symbolic links,
+  the Linux folder, time, the
   terminal, futexes, and processes (`fork` with its memory its own, `wait4`,
   a pipe between two, `execve` of itself, signal handlers and blocking, a
   child ended by a signal, SIGCHLD, a wait cut short by a signal, process
@@ -451,6 +451,23 @@ against test vectors at every boot.
   and 86 MiB; `wine cmd /c rem`, for comparison, 2.7 seconds (15 for the
   first Windows program since Genesis started). With three VMs running
   and the build machine short of memory, that has taken 60.
+- 3D, drawn by the processor (Alpine's Mesa, its llvmpipe, on the test
+  disk with Wine): `python tests\3d\build.py` (from PowerShell; Git
+  Bash turns `/NODEFAULTLIB` into a path) builds three test programs with
+  Rust alone: `gltest`, a Linux program linked to Alpine's musl, libEGL
+  and libwayland against stand-in libraries made with the real ones'
+  names, and two Windows programs with no C runtime, `wgltest.exe`
+  (WGL) and `d3d9test.exe` (Direct3D 9). `tests\3d\checks.ps1 -Out
+  folder` (on a release build, 2 GiB) serves them to QEMU and runs, in
+  `sh`, `gltest` off screen (EGL's surfaceless platform) and in a
+  Wayland window, at 640 x 480 and 1280 x 720, with one cube or 400,
+  then each Windows one under Wine with one cube and 400 (Wine's
+  desktop started first). Each says how many frames a second it drew,
+  timed by the cycle counter at `CYCLE_MHZ` (QEMU hides the CPUID leaves
+  that give its rate, and the guest's clock runs slow); `gltest` and
+  `wgltest` also check a pixel is the cube's. The host's processor load
+  goes into `host-load.csv`, as other sessions' builds and VMs skew the
+  rates.
 - What a Linux program asks Genesis for: `trace NAME` in Genesis's shell
   sends its system calls (with how long each took) to the serial port as
   it makes them, `trace NAME 20` those taking 20 ms or more; `trace off`

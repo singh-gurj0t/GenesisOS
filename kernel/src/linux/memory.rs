@@ -638,6 +638,28 @@ pub fn madvise(process: &Process, areas: &Mutex<Areas>, address: u64, len: u64, 
     Ok(0)
 }
 
+/// Which pages from `address` are in memory (`mincore`): a byte for each,
+/// 1 if it is, handed to `put` a page of them at a time (with where they
+/// go). Pages are given as they're first touched, so one not yet touched
+/// says 0, as one swapped out would on Linux (a file's too, though the page
+/// cache may have it: Linux says 1 then).
+pub fn mincore(process: &Process, areas: &Mutex<Areas>, address: u64, len: u64, mut put: impl FnMut(u64, &[u8]) -> Result<(), Errno>) -> Result<u64, Errno> {
+    if !address.is_multiple_of(PAGE_SIZE) {
+        return Err(EINVAL);
+    }
+    let end = address.checked_add(whole_pages(len)?).ok_or(EINVAL)?;
+    if !areas.lock().covers(address, end) {
+        return Err(ENOMEM);
+    }
+    let pages = (end - address) / PAGE_SIZE;
+    for first in (0..pages).step_by(PAGE_SIZE as usize) {
+        let last = (first + PAGE_SIZE).min(pages);
+        let bytes: Vec<u8> = (first..last).map(|n| process.linux_page(address + n * PAGE_SIZE).is_some() as u8).collect();
+        put(first, &bytes)?;
+    }
+    Ok(0)
+}
+
 /// The program (if `fetch`, running there; `write`, writing) or a system
 /// call for it touched memory at `address` that has no page: if it's in an
 /// area that may be used so, a page goes there (zero-filled, or shared

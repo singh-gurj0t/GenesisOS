@@ -3,9 +3,9 @@
 //! what it finds on its stack at the start (arguments, environment, the
 //! auxiliary vector), that system calls keep its registers, thread-local
 //! storage through the FS register, memory (brk, mmap, mremap, munmap;
-//! MAP_FIXED, mprotect, madvise, memory given as it's touched), files and
-//! folders (open, read, write, lseek, pread, stat, getdents64, mmap of a
-//! file, unlink), files and folders renamed while open, extended
+//! MAP_FIXED, mprotect, madvise, mincore, memory given as it's touched),
+//! files and folders (open, read, write, lseek, pread, stat, getdents64,
+//! mmap of a file, unlink), files and folders renamed while open, extended
 //! attributes, symbolic links, the Linux folder (/data/linux, seen at
 //! the top), the current folder, the clock, sleeping,
 //! random numbers, the terminal (ioctl), futexes, and processes: fork
@@ -109,6 +109,7 @@ const GETRLIMIT: u64 = 97;
 const SCHED_YIELD: u64 = 24;
 const GETCPU: u64 = 309;
 const MREMAP: u64 = 25;
+const MINCORE: u64 = 27;
 const MADVISE: u64 = 28;
 const NANOSLEEP: u64 = 35;
 const GETPID: u64 = 39;
@@ -490,6 +491,17 @@ fn more_memory() {
     let ok = advised == 0 && unsafe { *(big as *const u8) } == 0 && free_ram() > used;
     check(ok, format_args!("madvise(MADV_DONTNEED) gives it back, and it reads as zeros"));
     sys(MUNMAP, &[big, 512 * MIB]);
+
+    // Which pages are in memory: only the one touched.
+    let three = sys(MMAP, &[0, 3 * 4096, 3, 0x22, u64::MAX, 0]) as u64;
+    unsafe { *((three + 4096) as *mut u8) = 1 };
+    let mut pages = [9u8; 3];
+    let said = sys(MINCORE, &[three, 3 * 4096, pages.as_mut_ptr() as u64]);
+    let crooked = sys(MINCORE, &[three + 1, 4096, pages.as_mut_ptr() as u64]);
+    sys(MUNMAP, &[three, 3 * 4096]);
+    let gone = sys(MINCORE, &[three, 4096, pages.as_mut_ptr() as u64]);
+    let ok = said == 0 && pages == [0, 1, 0] && crooked == -22 && gone == -12;
+    check(ok, format_args!("mincore says only the touched page is in memory ({pages:?}); EINVAL off a page boundary ({crooked}), ENOMEM once unmapped ({gone})"));
 
     // A system call writing into memory not touched yet.
     let fresh = sys(MMAP, &[0, 64 << 10, 3, 0x22, u64::MAX, 0]) as u64;

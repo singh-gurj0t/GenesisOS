@@ -713,6 +713,12 @@ them, take each key as it's pressed, and draw anywhere on the screen.
     ("self-contained"), which don't need Wine Mono: `wine program.exe`
     in their folder, windows too, but some that calculate hard on several
     threads stop for good (see [the limits](limits.md));
+- programs that draw 3D: OpenGL (through EGL, in a Wayland window), and
+  in Windows programs OpenGL and Direct3D 9, all drawn by the processor
+  with Mesa (`apk add mesa-egl mesa-gl`; Wine brings them). Small 3D
+  runs (in QEMU a grid of 400 cubes draws 68 to 177 times a second);
+  games of today need the GPU, which isn't used for 3D yet (see [Known
+  limits](limits.md#linux-programs));
 - full-screen programs: `vi file.txt` (`i` to type, Esc, then `:wq` to save
   and leave), `less file.txt` (Space for the next page, `q` to leave),
   `top` (`q` to leave).

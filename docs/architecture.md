@@ -12,7 +12,7 @@ app](writing-apps.md) covers the `genesis` library apps are built on, and
 - [Memory layout](#memory-layout)
 - [System calls](#system-calls)
 - [Smooth drawing](#smooth-drawing)
-- [Graphics: the GPU](#graphics-the-gpu)
+- [Graphics: the GPU](#graphics-the-gpu), and [3D for programs](#3d-drawn-by-the-processor)
 
 ## The parts
 
@@ -192,7 +192,7 @@ Inside `kernel/src/`:
 | `syscall.rs` | System calls, the only way apps can reach the kernel (a Linux program's go to `linux.rs`) |
 | `usercopy.rs` | The kernel's only way into an app's memory: copies to it and from it, and one atomic change (for `futex`), whose page faults fail the call instead of stopping Genesis (see [An app's memory in a system call](#an-apps-memory-in-a-system-call)) |
 | `linux.rs` | Linux programs: starting one as Linux does (its arguments, environment and auxiliary vector on its stack) and answering Linux's system calls with Genesis's files, memory, time and futexes (see [Linux programs](#linux-programs)) |
-| `linux/memory.rs` | A Linux program's memory: its areas (`mmap`, `munmap`, `mprotect`, `mremap`, `brk`), each page given when it's first touched |
+| `linux/memory.rs` | A Linux program's memory: its areas (`mmap`, `munmap`, `mprotect`, `mremap`, `brk`), each page given when it's first touched (`mincore` says which have been) |
 | `linux/memfd.rs` | Memory shared by its descriptor (`memfd_create`) or by a name in `/dev/shm` (`shm_open`): pages, made as they're touched, that every program mapping them (MAP_SHARED), and the desktop, see the same |
 | `linux/events.rs` | Waiting Linux's newer ways: on many files at once (epoll), and on a counter (eventfd) or a timer (timerfd) |
 | `linux/pty.rs` | Pseudo-terminals (`/dev/ptmx`, `/dev/pts/N`): a terminal app's shell's terminal, with Linux's line editing |
@@ -1146,13 +1146,173 @@ boot Genesis only reads the chip's PCI configuration.
    and i915's list of workarounds), the 3D pipeline's state, a shader
    compiler for the EUs' instruction set, memory management with GPU page
    faults handled, and fences. The realistic way: give Linux programs
-   i915's interface (`/dev/dri/renderD128`: buffer objects, contexts,
-   `execbuffer2`, waits), so Alpine's own Mesa (iris for OpenGL, ANV for
-   Vulkan) drives the chip, with Genesis's kernel doing memory, contexts
-   and submission as in stage 2. Genesis's own apps would then reach
+   the interface of one of Linux's Intel drivers (`/dev/dri/renderD128`:
+   buffers, address spaces, submissions, waits), so Alpine's own Mesa
+   (iris for OpenGL, ANV for Vulkan) drives the chip, with Genesis's
+   kernel doing memory, contexts and submission as in stage 2: see
+   [Programs on the GPU](#programs-on-the-gpu-mesas-intel-drivers-a-design). Genesis's own apps would then reach
    Vulkan the same way. Firmware: Linux runs Alder Lake-P with the GuC
    (submission and power management), the HuC (media) and the DMC
    (display power), all in linux-firmware (`i915/adlp_guc_70.bin`,
    `i915/tgl_huc.bin`, `i915/adlp_dmc.bin`). Execlists work without the
    GuC, so stages 1 to 3 need none of them; any download needs the
    user's OK first.
+
+### 3D drawn by the processor
+
+Since part 99, Linux and Windows programs draw 3D: OpenGL, and for
+Windows programs Direct3D, with Mesa's llvmpipe, which does the GPU's
+work on the processor. It's Alpine's own Mesa (26.3.2, with LLVM 23,
+on the test disk since Wine came): llvmpipe compiles each shader with
+LLVM into the processor's vector instructions, and draws on every core.
+
+- **Linux programs** reach it through EGL. In a Wayland window, Mesa
+  draws into shared memory (`wl_shm`) and attaches each frame to the
+  program's surface, as any Wayland program does; EGL's surfaceless
+  platform draws off screen, with no window.
+- **Windows programs**: winewayland gives Wine's OpenGL (WGL) the same
+  EGL, and wined3d turns Direct3D 9 to 11 into OpenGL (9 was tried).
+- **What Genesis needed**: only `mincore` (Linux's call 27, asked for
+  while a window was drawn). The rest (threads, futexes, shared memory,
+  `mprotect` for LLVM's code, Wayland's frame callbacks) was there.
+
+`tests/3d` has the programs that showed it (built on the build machine
+by `tests/3d/build.py`, run in QEMU by `tests/3d/checks.ps1`): `gltest`
+(EGL, OpenGL with shaders and depth, in a window or off screen),
+`wgltest.exe` (WGL, OpenGL 1.1's fixed functions) and `d3d9test.exe`
+(Direct3D 9's fixed functions). Each spins a cube or a grid of them,
+`gltest` and `wgltest` check their first frame holds cubes (not only
+the background), and all say how many frames a second they drew, by the
+processor's cycle counter.
+
+In QEMU, on four virtual cores of the i7-12650H (WHPX; QEMU's processor
+has no AVX, so llvmpipe works in 128-bit SSE vectors), with the host 17%
+busy on average (26% for the rows of 400 cubes; one other Genesis VM
+running beside), timed by the cycle counter (QEMU's guest clock runs
+slow), not waiting for the screen:
+
+| Program | Draws | Size | Frames a second |
+|---|---|---|---|
+| `gltest`, off screen | 1 cube | 640 x 480 | 1057 |
+| `gltest`, off screen | 1 cube | 1280 x 720 | 547 |
+| `gltest`, off screen | 400 cubes | 1280 x 720 | 120 |
+| `gltest`, in a window | 1 cube | 640 x 480 | 874 |
+| `gltest`, in a window | 400 cubes | 1280 x 720 | 177 |
+| `wgltest.exe` (Wine, WGL) | 1 cube | 648 x 485 | 510 |
+| `wgltest.exe` | 400 cubes | 648 x 485 | 68 |
+| `d3d9test.exe` (Wine, wined3d) | 1 cube | 648 x 485 | 177 |
+| `d3d9test.exe` | 400 cubes | 648 x 485 | 92 |
+
+Off screen, `gltest` waits for each frame to finish (`glFinish`); why
+400 cubes drew faster in a window wasn't looked into. `wgltest` sends
+every vertex as a call of its own (`glVertex3f`), through Wine. The host's load
+moves them all: with it 44% busy (other sessions' builds and VMs), the
+first was 639. Waiting for the screen (swap interval 1, Wine's
+OpenGL's own unless a program asks otherwise), frames come at the
+desktop's pace, which in QEMU follows the guest's slow clock: 122 and 13
+a second in two runs.
+
+On the laptop llvmpipe would use AVX2 (256-bit vectors, twice QEMU's)
+and more than QEMU's four cores; it hasn't been measured there. What it's
+for: programs that draw a little 3D, as these do. Modern games need the
+GPU, which Genesis doesn't draw 3D with yet (below); none was tried.
+
+### Programs on the GPU: Mesa's Intel drivers (a design)
+
+To draw on the GPU, Linux programs (and Wine's, through them) would use
+Mesa's own Intel drivers, as on Linux: iris for OpenGL, ANV for Vulkan.
+They don't touch the chip themselves: they ask a kernel driver, through
+a device file, for memory, address spaces and submissions, and write the
+GPU's commands (and compile its shaders) themselves. So Genesis would
+give Linux programs the interface of one of Linux's two Intel drivers,
+backed by its own GPU driver. What follows comes from Linux's interface
+headers (`include/uapi/drm/i915_drm.h`, `xe_drm.h`) and its xe driver's
+device list. Mesa's own source is behind a bot check, so which calls it
+makes, in which order, is to be recorded rather than assumed (stage B2).
+
+**Finding the device.** A render node, `/dev/dri/renderD128` (character
+device 226:128), opened by programs that draw but don't set modes.
+DRM's VERSION call names the kernel driver (`i915` or `xe`), which says
+which interface to speak; libdrm's `drmGetDevice2`, which programs use to
+find GPUs, reads `/sys/dev/char/226:128/device/` (the PCI vendor,
+device, revision and address).
+
+**Two interfaces.**
+
+| | i915 (Linux's default on Alder Lake-P) | xe (Alder Lake-P only when forced) |
+|---|---|---|
+| What the chip is | GETPARAM (chipset ID, revision, ...), QUERY (topology, engines, memory regions) | DEVICE_QUERY (engines, memory regions, config, GTs, topology, engine cycles) |
+| Memory | GEM_CREATE(_EXT), GEM_MMAP_OFFSET then mmap, SET_DOMAIN, WAIT, BUSY, MADVISE, USERPTR | GEM_CREATE, GEM_MMAP_OFFSET then mmap |
+| Address spaces | VM_CREATE / VM_DESTROY, contexts made with one (CONTEXT_CREATE_EXT, SETPARAM) | VM_CREATE / VM_DESTROY, VM_BIND (map and unmap buffers where the program asks) |
+| Work | EXECBUFFER2: a list of buffers (at fixed addresses, "softpinned"), the batch, fences | EXEC_QUEUE_CREATE, then EXEC: a batch address and fences |
+| Waiting | GEM_WAIT, and DRM's syncobjs | WAIT_USER_FENCE, and DRM's syncobjs |
+
+Both share DRM's own calls: closing buffers (GEM_CLOSE), syncobjs
+(fences as handles: create, wait, signal, reset, timelines), and PRIME
+(a buffer as a dma-buf file, to hand to the desktop or another program).
+
+**Which.** xe's interface is the better fit for Genesis: the program
+picks every GPU address and asks for it with VM_BIND, which is what
+[`gpu::vm`](../gpu/src/vm.rs) already does, and there are no
+relocations or caching domains to emulate. But Linux's xe drives Alder
+Lake-P only when forced (`require_force_probe` in its `xe_pci.c`), so
+Mesa's i915 path is the one tested on this chip. The recording (B2)
+decides: whichever Mesa runs on with fewer surprises.
+
+**Memory.** On an integrated GPU every buffer is ordinary memory: pages
+a program owns (counted in its share, like its other memory), mapped
+twice, into its own address space (mmap of the render node at the offset
+GEM_MMAP_OFFSET gave) and into its GPU address space (VM_BIND). The
+processor and GPU share the last-level cache, so most buffers are
+write-back and coherent; the cache setting is the PAT index in each
+page's entry ([`ppgtt`](../gpu/src/ppgtt.rs)).
+
+**Keeping programs apart.** Each program's GPU address space is a PPGTT
+of its own, holding only its own pages ([`vm`](../gpu/src/vm.rs) tests
+this against the simulated GPU: the same address in two spaces reaches
+different pages, and neither reaches what only the other has). Its
+batches run as unprivileged batch buffers (started from its own address
+space by the kernel's ring), so the command streamer refuses them GGTT
+access and privileged registers; the GGTT holds only the kernel's own
+pages (rings, context images, status pages). A context that runs too long is preempted, then
+its engine reset and the context banned (i915 calls this "hang
+detection"; Genesis already resets the blitter alone in stage 2). Freed
+buffers' pages are unbound, the GPU's TLB invalidated, and only then are
+the pages given back.
+
+**Fences.** Each submission ends with a store of a sequence number
+(`MI_FLUSH_DW` on copy engines, `PIPE_CONTROL` on the render engine) and
+an interrupt; the interrupt handler signals the submission's syncobjs and
+wakes their waiters. Until interrupts work, polling with a time-out (as
+stage 2 does) is enough to start.
+
+**Showing it.** A Wayland program hands its buffers to the desktop as
+dma-bufs (`zwp_linux_dmabuf_v1`, and `wp_linux_drm_syncobj_v1` for its
+fences). Being RAM, the desktop can map and composite them with the
+processor at first, as it does `wl_shm` buffers now.
+
+**Firmware.** None for this: execlists submit without the GuC (Linux
+uses the GuC on Alder Lake-P; Genesis doesn't have to), and Mesa's 3D
+drivers need neither the HuC (media) nor the DMC (display power).
+
+**Stages.**
+
+- **B1, done (hardware-free):** a program's GPU address space
+  (`gpu::vm`): buffers bound and unbound at the program's addresses,
+  page tables made and given back, tested against the simulated GPU's
+  own walk of the tables.
+- **B2 (hardware-free):** the render node in the Linux layer, answering
+  from the simulated chip (DRM's VERSION, i915's GETPARAM and QUERY or
+  xe's DEVICE_QUERY, sysfs), with a recording mode that logs every call
+  Mesa's iris makes as it starts. Shown only when asked for, so programs
+  meanwhile keep llvmpipe.
+- **B3 (on the laptop, after stage 2 has run there):** buffers,
+  VM_BIND, one execution queue on the render engine (its 14-page context
+  and i915's workarounds), syncobjs polled; `eglinfo` names iris and a
+  triangle draws.
+- **B4:** interrupts (MSI), dma-buf sharing with the desktop, timeouts
+  and resets per program, several programs at once.
+- **B5:** Vulkan: ANV (Alpine's `mesa-vulkan-intel`, a download that
+  needs the user's OK) and Wine's Vulkan, which its own vkd3d turns
+  Direct3D 12 into; Direct3D 9 to 11 on Vulkan rather than OpenGL needs
+  DXVK (Windows DLLs from outside, also a download).

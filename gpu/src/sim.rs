@@ -46,6 +46,8 @@ pub struct Sim {
     pub reject_blits: bool,
     pub runs: u32,
     pub resets: u32,
+    /// Pages given back.
+    pub freed: u32,
     pub cache_errors: Vec<String>,
 }
 
@@ -77,6 +79,7 @@ impl Sim {
             reject_blits: false,
             runs: 0,
             resets: 0,
+            freed: 0,
             cache_errors: Vec::new(),
         };
         // The firmware's state: the display showing the start of stolen
@@ -144,6 +147,12 @@ impl Sim {
     fn translate_ggtt(&self, address: u64) -> Option<u64> {
         let entry = self.ggtt.get(&((address / ggtt::PAGE) as u32)).copied().unwrap_or(0);
         (entry & ggtt::PRESENT != 0).then(|| (entry & !0xFFF) + address % ggtt::PAGE)
+    }
+
+    /// Where `address` goes in the page tables at `pml4`, as the GPU walks
+    /// them.
+    pub fn walk(&mut self, pml4: u64, address: u64) -> Option<u64> {
+        self.translate_ppgtt(pml4, address)
     }
 
     fn translate_ppgtt(&mut self, pml4: u64, address: u64) -> Option<u64> {
@@ -405,6 +414,10 @@ impl Hardware for Sim {
         let start = self.next_page;
         self.next_page += pages as u64 * ggtt::PAGE;
         Some(start)
+    }
+
+    fn free(&mut self, _: u64, pages: usize) {
+        self.freed += pages as u32;
     }
 
     fn read_memory(&mut self, address: u64) -> u32 {

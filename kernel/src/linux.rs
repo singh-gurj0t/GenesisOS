@@ -756,6 +756,7 @@ mod nr {
     pub const SCHED_YIELD: u64 = 24;
     pub const MREMAP: u64 = 25;
     pub const MSYNC: u64 = 26;
+    pub const MINCORE: u64 = 27;
     pub const MADVISE: u64 = 28;
     pub const DUP: u64 = 32;
     pub const DUP2: u64 = 33;
@@ -1175,6 +1176,7 @@ fn answer(process: &Arc<Process>, state: &State, number: u64, [a1, a2, a3, a4, a
         nr::BRK => Ok(memory::brk(process, &state.memory, a1)),
         nr::MPROTECT => memory::mprotect(process, &state.memory, a1, a2, a3),
         nr::MADVISE => memory::madvise(process, &state.memory, a1, a2, a3),
+        nr::MINCORE => memory::mincore(process, &state.memory, a1, a2, |at, bytes| usercopy::write(a3.wrapping_add(at), bytes).map_err(errno)),
         nr::MSYNC => Ok(0),
 
         // A thread's name, and settings a program makes to be safer, are

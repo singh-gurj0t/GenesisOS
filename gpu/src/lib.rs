@@ -16,6 +16,9 @@
 //!   commands put in its ring.
 //! - [`blit`]: stage 2, running a ring on the blitter through execlists and
 //!   checking what it drew, with a way out if it doesn't finish.
+//! - [`vm`]: a program's own GPU address space, its buffers bound where it
+//!   asks (the start of letting programs use the GPU, see
+//!   docs/architecture.md).
 //!
 //! Everything touches the chip through [`Hardware`], which the kernel
 //! implements with the real registers and memory, and the tests with a
@@ -36,6 +39,7 @@ pub mod ppgtt;
 pub mod regs;
 #[cfg(test)]
 mod sim;
+pub mod vm;
 
 /// What the driver needs from the computer.
 pub trait Hardware {
@@ -52,6 +56,10 @@ pub trait Hardware {
     /// `pages` 4 KiB pages of memory in a row, zeroed, that the GPU can
     /// read and write; their physical address.
     fn allocate(&mut self, pages: usize) -> Option<u64>;
+    /// Gives back `pages` pages from `address`, which [`allocate`] gave.
+    ///
+    /// [`allocate`]: Hardware::allocate
+    fn free(&mut self, address: u64, pages: usize);
     /// Reads 32 bits of memory at physical address `address`.
     fn read_memory(&mut self, address: u64) -> u32;
     /// Writes 32 bits of memory at physical address `address`.

@@ -96,6 +96,10 @@ impl Hardware for Chip {
         memory::allocate_contiguous(pages as u64)
     }
 
+    fn free(&mut self, address: u64, pages: usize) {
+        memory::free_contiguous(address, pages as u64);
+    }
+
     fn read_memory(&mut self, address: u64) -> u32 {
         unsafe { (memory::phys_to_virt(address) as *const u32).read_volatile() }
     }

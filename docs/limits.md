@@ -282,9 +282,9 @@ picture.
   subsurfaces' counts), and there's no scaling of the screen (HiDPI);
   a buffer shown bigger or smaller (a viewport) takes the nearest pixel,
   not a smooth blend. Programs made only for X11 don't run
-  (there's no Xwayland), nor, yet, GTK 4 or Qt ones that want a graphics
-  card (the GPU driver only reads the chip and tries its blitter so far);
-  GTK 3 ones do (`galculator`). Holes can't
+  (there's no Xwayland). GTK 4 and Qt programs draw with OpenGL, which
+  now works, drawn by the processor (below), but none has been tried;
+  GTK 3 ones work (`galculator`). Holes can't
   be punched in shared memory (`fallocate`), which `foot` notes and does
   without.
 - **Windows programs, with gaps.** Wine runs Windows programs, 64-bit
@@ -307,8 +307,11 @@ picture.
     (Genesis draws its own pointer, not the program's);
   - PuTTY sends what's typed as UTF-16 (each letter, then a zero byte),
     for a reason not found yet (Notepad++ gets the same keys right);
-  - there's no GPU, so no Direct3D or Vulkan; Wine's Gecko (its HTML
-    engine) hasn't been tried;
+  - 3D is drawn by the processor (below): OpenGL and Direct3D 9 work
+    (tried with small test programs, 64-bit ones), Direct3D 10 and 11 go
+    the same way (wined3d) but weren't tried, and there's no Vulkan (so no
+    Direct3D 12 and no DXVK);
+  - Wine's Gecko (its HTML engine) hasn't been tried;
   - programs for .NET Framework run with Wine Mono installed, in the
     terminal and with Windows Forms. 64-bit ones and those made for any
     processor have been tried, not ones made only for 32-bit (for those, a
@@ -332,6 +335,18 @@ picture.
     that use COM between processes may fail; and its list of network
     adapters is empty (there's no netlink), so programs that look for one
     find none.
+- **3D is drawn by the processor.** OpenGL (Linux and Windows programs)
+  and Direct3D 9 (Windows programs) work through Mesa's llvmpipe, which
+  does the GPU's work on the processor's cores. That's enough for small
+  3D: in QEMU a spinning cube draws hundreds of times a second, and a
+  grid of 400 of them 68 to 177 times a second (see
+  [Graphics](architecture.md#3d-drawn-by-the-processor)). Modern games
+  need the GPU, which Genesis doesn't draw 3D with yet; none was tried.
+  There's no Vulkan (Alpine's `mesa-vulkan-swrast` and `vulkan-loader`
+  aren't installed: a download). Frames that wait for the screen (swap
+  interval 1, which Wine's OpenGL uses unless a program asks otherwise)
+  come at the desktop's pace, which in QEMU follows the guest's slow
+  clock (13 to 122 a second in two runs).
 - **Linux programs' sound plays, and that's all.** They play through
   ALSA's devices (alsa-lib, and through it `aplay`, `speaker-test`,
   Wine), but can't record (there's no capture stream: microphones wait
