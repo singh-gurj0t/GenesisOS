@@ -170,7 +170,14 @@ unsafe impl GlobalAlloc for KernelHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if layout.size() >= LARGE && layout.align() <= PAGE_SIZE as usize {
             let pages = large_pages(layout.size());
-            if let Some(start) = memory::allocate_contiguous_unzeroed(pages) {
+            // (Pages only the page cache holds go back, if that's what it
+            // takes: with the heap's lock not held, as giving them back
+            // frees some of the heap.)
+            let start = memory::allocate_contiguous_unzeroed(pages).or_else(|| {
+                crate::fs::cache::shrink(pages);
+                memory::allocate_contiguous_unzeroed(pages)
+            });
+            if let Some(start) = start {
                 LARGE_BYTES.fetch_add((pages * PAGE_SIZE) as usize, core::sync::atomic::Ordering::Relaxed);
                 return memory::phys_to_virt(start) as *mut u8;
             }
@@ -179,13 +186,20 @@ unsafe impl GlobalAlloc for KernelHeap {
         let mut heap = self.0.lock();
         let size = block_size(layout);
         let align = layout.align().max(BLOCK_ALIGN);
+        let mut shrunk = false;
         loop {
             if let Some(block) = unsafe { heap.take(size, align) } {
                 heap.used += size;
                 return block;
             }
             if !unsafe { heap.grow(size + align) } {
-                return null_mut();
+                if shrunk {
+                    return null_mut();
+                }
+                drop(heap);
+                crate::fs::cache::shrink(((size + align) / PAGE) as u64 + 1);
+                shrunk = true;
+                heap = self.0.lock();
             }
         }
     }

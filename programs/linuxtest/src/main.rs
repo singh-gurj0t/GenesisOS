@@ -130,6 +130,7 @@ const SETSID: u64 = 112;
 const SIGINT: u64 = 2;
 
 const ENOENT: i64 = 2;
+const EACCES: i64 = 13;
 const EINTR: i64 = 4;
 const ECHILD: i64 = 10;
 const ECONNREFUSED: i64 = 111;
@@ -317,6 +318,7 @@ extern "C" fn start(stack: *const u64) -> ! {
     sockets();
     unix_sockets();
     shared_memory();
+    page_cache();
     waiting_and_terminals();
     threads();
     memory_taken_away();
@@ -1617,6 +1619,189 @@ fn shared_memory() {
     }
     sys(CLOSE, &[big as u64]);
     check(sized == 0 && mapped > 0 && &back == b"far!", format_args!("memfd_create: 256 MiB set and mapped, only the page touched made ({sized}, {})", core::str::from_utf8(&back).unwrap_or("?")));
+}
+
+/// Files mapped into memory share their pages (Genesis's page cache, as
+/// Linux's): two processes mapping a file have one copy of its pages; a
+/// private mapping shows the file as it is, a later write through a
+/// descriptor included, until it writes to a page; a file opened only to
+/// read, mapped shared, can't be made writable; and one replaced (rename)
+/// while it's mapped stays as it was for the mapping, pages not touched yet
+/// included, until it's let go of.
+fn page_cache() {
+    const KIB: u64 = 1024;
+    const PAGES: u64 = 1024;
+    const SIZE: u64 = PAGES * 4096;
+    let path = c"/data/linuxtest-cache.bin";
+    // 4 MiB, each page starting with its number.
+    let fd = sys(OPEN, &[path.as_ptr() as u64, 0o1 | 0o100 | 0o1000, 0o644]);
+    let mut page = [0u8; 4096];
+    for n in 0..PAGES {
+        page[..8].copy_from_slice(&n.to_le_bytes());
+        sys(WRITE, &[fd as u64, page.as_ptr() as u64, 4096]);
+    }
+    sys(CLOSE, &[fd as u64]);
+    let number = |at: u64| unsafe { *(at as *const u64) };
+    let map = |len: u64, prot: u64, flags: u64| -> u64 {
+        let fd = sys(OPEN, &[path.as_ptr() as u64, 0, 0]);
+        let at = sys(MMAP, &[0, len, prot, flags, fd as u64, 0]);
+        sys(CLOSE, &[fd as u64]);
+        at as u64
+    };
+    let whole = |at: u64| (at as i64) > 0 && (0..PAGES).all(|n| number(at + n * 4096) == n);
+
+    // Two processes: the first to touch its pages reads them in; the
+    // second (mapping it by itself) finds them there.
+    let before = free_ram();
+    let one = map(SIZE, 1, 0x02);
+    let read_in = whole(one);
+    let first = before.saturating_sub(free_ram());
+    let pid = fork_with(|| {
+        let before = free_ram();
+        let two = map(SIZE, 1, 0x02);
+        if !whole(two) {
+            return 255;
+        }
+        (before.saturating_sub(free_ram()) / (16 * KIB)).min(254)
+    });
+    let second = ((wait(pid).1 >> 8) & 0xFF) as u64;
+    check(read_in && second != 255 && second * 16 * KIB < first / 4, format_args!("a file mapped by two processes: its pages read in once ({} KiB), then shared (the second took {} KiB)", first / KIB, second * 16));
+
+    // Mapped private, it's the file as it is until the program writes a
+    // page: a later write through a descriptor shows, but not where it
+    // wrote itself.
+    let private = map(3 * 4096, 3, 0x02);
+    let looked = number(private);
+    unsafe { *((private + 4096) as *mut u64) = 0xAAAA };
+    let fd = sys(OPEN, &[path.as_ptr() as u64, 0o1, 0]);
+    for at in [0, 4096, 8192] {
+        sys(PWRITE64, &[fd as u64, b"written!".as_ptr() as u64, 8, at]);
+    }
+    let closed = sys(CLOSE, &[fd as u64]);
+    let written = u64::from_le_bytes(*b"written!");
+    let ok = looked == 0 && closed == 0 && number(private) == written && number(private + 4096) == 0xAAAA && number(private + 8192) == written && number(one) == written;
+    check(ok, format_args!("mapped private, a file shows a later write through a descriptor, but not where the program wrote"));
+    sys(MUNMAP, &[one, SIZE]);
+    sys(MUNMAP, &[private, 3 * 4096]);
+
+    // Mapped shared, opened only to read: it can't be made writable.
+    let shared = map(16 * 4096, 1, 0x01);
+    let refused = sys(MPROTECT, &[shared, 16 * 4096, 3]);
+    check((shared as i64) > 0 && refused == -EACCES && number(shared) == written, format_args!("a file opened to read, mapped shared, can't be made writable ({refused})"));
+
+    // Replaced by another (rename) while mapped: the mapping goes on
+    // showing the old file, pages it hadn't touched too; the name is the
+    // new file's; and the old one goes once it's let go of.
+    write_new_file(c"/data/linuxtest-cache.new", b"the new one");
+    let renamed = sys(RENAME, &[c"/data/linuxtest-cache.new".as_ptr() as u64, path.as_ptr() as u64]);
+    let (now, got) = contents(path);
+    let ok = renamed == 0 && &now[..got] == b"the new one" && number(shared + 12 * 4096) == 12 && number(shared + 4096) == written;
+    check(ok, format_args!("a mapped file replaced (rename): the mapping keeps the old one, the name is the new one's"));
+    sys(MUNMAP, &[shared, 16 * 4096]);
+    let gone = !lists(c"/data", b".genesis-replaced");
+    let unlinked = sys(UNLINK, &[path.as_ptr() as u64]);
+    check(gone && unlinked == 0, format_args!("the old file goes once nothing has it mapped"));
+
+    // Moved (rename) while mapped: the mapping goes on reading the file
+    // where it went, pages it hadn't touched yet too; a new file at the old
+    // name is another, mapped as itself (the cache follows the file, not its
+    // name).
+    let numbered = |at: &core::ffi::CStr, first: u64| {
+        let fd = sys(OPEN, &[at.as_ptr() as u64, 0o1 | 0o100 | 0o1000, 0o644]);
+        let mut page = [0u8; 4096];
+        for n in 0..16 {
+            page[..8].copy_from_slice(&(first + n).to_le_bytes());
+            sys(WRITE, &[fd as u64, page.as_ptr() as u64, 4096]);
+        }
+        sys(CLOSE, &[fd as u64]);
+    };
+    let (place, moved) = (c"/data/linuxtest-cache.move", c"/data/linuxtest-cache.moved");
+    numbered(place, 0);
+    let open_map = |at: &core::ffi::CStr| {
+        let fd = sys(OPEN, &[at.as_ptr() as u64, 0, 0]);
+        let mapped = sys(MMAP, &[0, 16 * 4096, 1, 0x01, fd as u64, 0]);
+        sys(CLOSE, &[fd as u64]);
+        mapped as u64
+    };
+    let old_one = open_map(place);
+    let touched = number(old_one);
+    let renamed = sys(RENAME, &[place.as_ptr() as u64, moved.as_ptr() as u64]);
+    numbered(place, 100);
+    let new_one = open_map(place);
+    let ok = touched == 0 && renamed == 0 && (new_one as i64) > 0 && number(old_one + 5 * 4096) == 5 && number(new_one + 5 * 4096) == 105 && number(new_one) == 100;
+    check(ok, format_args!("a mapped file moved (rename): its mapping reads it where it went, untouched pages too; a new file at its old name is mapped as itself"));
+    sys(MUNMAP, &[old_one, 16 * 4096]);
+    sys(MUNMAP, &[new_one, 16 * 4096]);
+    sys(UNLINK, &[place.as_ptr() as u64]);
+    sys(UNLINK, &[moved.as_ptr() as u64]);
+
+    // Pages only the cache holds go back when memory runs short: 64 MiB of
+    // a file cached, then a child and this program touching all the memory
+    // there is but the kernel's reserve (1/32 of it, 16 to 256 MiB), and 32
+    // MiB more.
+    const MIB: u64 = 1 << 20;
+    let big = c"/data/linuxtest-cache.big";
+    let fd = sys(OPEN, &[big.as_ptr() as u64, 0o1 | 0o100 | 0o1000, 0o644]);
+    let chunk = [7u8; 16384];
+    for _ in 0..64 * MIB / 16384 {
+        sys(WRITE, &[fd as u64, chunk.as_ptr() as u64, chunk.len() as u64]);
+    }
+    sys(CLOSE, &[fd as u64]);
+    let fd = sys(OPEN, &[big.as_ptr() as u64, 0, 0]);
+    let mapped = sys(MMAP, &[0, 64 * MIB, 1, 0x02, fd as u64, 0]) as u64;
+    sys(CLOSE, &[fd as u64]);
+    let read = (mapped as i64) > 0 && (0..64 * MIB).step_by(4096).all(|at| unsafe { *((mapped + at) as *const u8) } == 7);
+    sys(MUNMAP, &[mapped, 64 * MIB]);
+    let cached = cached_kib();
+    let mut info = [0u64; 14];
+    sys(SYSINFO, &[info.as_mut_ptr() as u64]);
+    let reserve = (info[4] / 32).clamp(16 * MIB, 256 * MIB);
+    let half = (info[5].saturating_sub(reserve) + 32 * MIB) / 2 / 4096 * 4096;
+    let touch = |at: u64| {
+        if (at as i64) <= 0 {
+            return false;
+        }
+        for page in (0..half).step_by(4096) {
+            unsafe { *((at + page) as *mut u8) = 1 };
+        }
+        true
+    };
+    let (mut ready, mut done) = ([0i32; 2], [0i32; 2]);
+    sys(PIPE, &[ready.as_mut_ptr() as u64]);
+    sys(PIPE, &[done.as_mut_ptr() as u64]);
+    let pid = fork_with(|| {
+        let theirs = sys(MMAP, &[0, half, 3, 0x22, u64::MAX, 0]) as u64;
+        let ok = touch(theirs);
+        sys(WRITE, &[ready[1] as u64, b"!".as_ptr() as u64, 1]);
+        let mut byte = [0u8];
+        sys(READ, &[done[0] as u64, byte.as_mut_ptr() as u64, 1]);
+        !ok as u64
+    });
+    let mut byte = [0u8];
+    sys(READ, &[ready[0] as u64, byte.as_mut_ptr() as u64, 1]);
+    // (Only room for this half if the cache gives pages back.)
+    let mine = sys(MMAP, &[0, half, 3, 0x22, u64::MAX, 0]) as u64;
+    let mine_ok = touch(mine);
+    let left = cached_kib();
+    sys(WRITE, &[done[1] as u64, b"!".as_ptr() as u64, 1]);
+    let status = wait(pid).1;
+    sys(MUNMAP, &[mine, half]);
+    for end in ready.iter().chain(done.iter()) {
+        sys(CLOSE, &[*end as u64]);
+    }
+    sys(UNLINK, &[big.as_ptr() as u64]);
+    let ok = read && cached >= 64 * 1024 && mine_ok && status == 0 && left + 16 * 1024 <= cached;
+    check(ok, format_args!("memory short: the cache gives back pages only it has ({} MiB cached, {} MiB after two processes took {} MiB)", cached / 1024, left / 1024, 2 * half / MIB));
+}
+
+/// The page cache's size, from /proc/meminfo, in KiB.
+fn cached_kib() -> u64 {
+    let mut text = [0u8; 1024];
+    let fd = sys(OPEN, &[c"/proc/meminfo".as_ptr() as u64, 0, 0]);
+    let got = sys(READ, &[fd as u64, text.as_mut_ptr() as u64, text.len() as u64]).max(0) as usize;
+    sys(CLOSE, &[fd as u64]);
+    let text = core::str::from_utf8(&text[..got]).unwrap_or("");
+    text.lines().find_map(|line| line.strip_prefix("Cached:")).and_then(|rest| rest.trim().trim_end_matches("kB").trim().parse().ok()).unwrap_or(0)
 }
 
 /// An `epoll_event`: what for, and the word handed back (packed: 12 bytes).

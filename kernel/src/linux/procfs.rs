@@ -194,13 +194,15 @@ fn mounts() -> String {
 /// A file at the top of /proc.
 fn file(name: &str) -> Option<String> {
     let stats = ram::stats();
+    let cached = crate::fs::cache::pages() * 4096;
     let ms = interrupts::ticks() * 1000 / interrupts::TIMER_HZ;
     Some(match name {
         "meminfo" => format!(
-            "MemTotal:       {} kB\nMemFree:        {} kB\nMemAvailable:   {} kB\nBuffers:               0 kB\nCached:                0 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n",
+            "MemTotal:       {} kB\nMemFree:        {} kB\nMemAvailable:   {} kB\nBuffers:               0 kB\nCached:         {} kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n",
             stats.total / 1024,
             stats.free / 1024,
-            stats.free / 1024
+            (stats.free + cached) / 1024,
+            cached / 1024
         ),
         "uptime" => format!("{}.{:02} 0.00\n", ms / 1000, ms % 1000 / 10),
         "version" => format!("Linux version 6.6.0-genesis (Genesis OS {})\n", crate::OS_VERSION.trim_start_matches('v')),

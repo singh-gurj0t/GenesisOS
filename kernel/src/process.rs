@@ -21,7 +21,9 @@ use common::paging::{self, ADDRESS, BORROWED, COPY_ON_WRITE, NO_EXECUTE, PRESENT
 use spin::{Mutex, Once};
 
 use crate::files::FileTable;
+use crate::fs::cache::Mapped;
 use crate::gdt::{USER_CODE, USER_DATA};
+use crate::linux::InitialArea;
 use crate::gui::client::{self, AppWindow};
 use crate::memory::{self, KernelFrames};
 use crate::scheduler::{self, ThreadId};
@@ -915,25 +917,40 @@ struct Loaded {
     space: AddressSpace,
     entry: u64,
     stack: u64,
-    areas: Vec<(u64, u64, u64)>,
+    areas: Vec<InitialArea>,
 }
 
 /// What a Linux program is started with: its arguments (the first its name,
-/// as it was asked for), its environment's variables, and where its file is
-/// (as Linux programs see it).
+/// as it was asked for), its environment's variables, where its file is
+/// (as Linux programs see it), and the page cache's handle on its file, if
+/// it could be cached (see `read_program`).
 pub struct LinuxStart<'a> {
     pub argv: &'a [String],
     pub env: &'a [String],
     pub path: &'a str,
+    pub file: Option<Arc<Mapped>>,
+}
+
+/// A segment placed in memory: where it starts and ends, its flags, and
+/// the whole pages of it that show the file's pages in the page cache (a
+/// Linux program's, mapped private as they're touched, as Linux maps
+/// them): where they start and end, the cache's handle, and the place in
+/// the file they start at. The rest of it is copied in.
+struct Placed {
+    start: u64,
+    end: u64,
+    flags: u32,
+    cached: Option<(u64, u64, Arc<Mapped>, u64)>,
 }
 
 /// Copies a program into a new address space. A Linux program (`linux`:
 /// what it's started with) isn't relocated (one built to run anywhere
 /// relocates itself), and finds its arguments, environment and what it's
-/// told about itself on its stack, as Linux leaves them. One that uses
-/// shared libraries names its loader (Linux's "interpreter", such as
-/// "/lib/ld-musl-x86_64.so.1"): that's loaded too, and starts first, to
-/// load the libraries and then start the program.
+/// told about itself on its stack, as Linux leaves them; the whole pages
+/// of its file's it has are the page cache's, if it could be cached. One
+/// that uses shared libraries names its loader (Linux's "interpreter",
+/// such as "/lib/ld-musl-x86_64.so.1"): that's loaded too, the same way,
+/// and starts first, to load the libraries and then start the program.
 fn load(file: &[u8], linux: Option<&LinuxStart>) -> Result<Loaded, &'static str> {
     let elf = Elf::parse(file)?;
     let bias = match (elf.is_position_independent(), linux.is_some()) {
@@ -948,12 +965,13 @@ fn load(file: &[u8], linux: Option<&LinuxStart>) -> Result<Loaded, &'static str>
     // code.
     let mut segments = Vec::new();
     let mut total = 0u64;
-    place_segments(&mut space, &elf, bias, PAGE_SIZE..HEAP_AREA, &mut segments, &mut total)?;
+    let cached = linux.and_then(|start| start.file.as_ref());
+    place_segments(&mut space, &elf, bias, PAGE_SIZE..HEAP_AREA, cached, &mut segments, &mut total)?;
 
     let Some(start) = linux else {
         let mut relocated = true;
         elf.relocate(bias, |address, value| {
-            let inside = segments.iter().any(|&(start, end, _)| address >= start && address.checked_add(8).is_some_and(|last| last <= end));
+            let inside = segments.iter().any(|placed| address >= placed.start && address.checked_add(8).is_some_and(|last| last <= placed.end));
             relocated &= inside && space.write(address, &value.to_le_bytes()).is_some();
         })?;
         if !relocated {
@@ -973,8 +991,8 @@ fn load(file: &[u8], linux: Option<&LinuxStart>) -> Result<Loaded, &'static str>
     let program_entry = bias.checked_add(elf.entry()).ok_or("the program is malformed")?;
     let (mut entry, mut loader_base) = (program_entry, 0);
     if let Some(path) = elf.interpreter() {
-        let file = crate::linux::read_loader(path)?;
-        let loader = Elf::parse(&file)?;
+        let program = crate::linux::read_loader(path)?;
+        let loader = Elf::parse(&program.bytes)?;
         if !loader.is_position_independent() || loader.interpreter().is_some() {
             return Err("the program's loader isn't one Genesis can start");
         }
@@ -982,7 +1000,7 @@ fn load(file: &[u8], linux: Option<&LinuxStart>) -> Result<Loaded, &'static str>
         // the program maps itself.
         let low = loader.loadable().map(|s| s.vaddr / PAGE_SIZE * PAGE_SIZE).min().ok_or("the program's loader is malformed")?;
         loader_base = MAP_AREA.checked_sub(low).ok_or("the program's loader is malformed")?;
-        place_segments(&mut space, &loader, loader_base, MAP_AREA..MAP_AREA_END, &mut segments, &mut total)?;
+        place_segments(&mut space, &loader, loader_base, MAP_AREA..MAP_AREA_END, program.cached.as_ref(), &mut segments, &mut total)?;
         entry = loader_base.checked_add(loader.entry()).ok_or("the program's loader is malformed")?;
     }
     starts_in_code(&segments, entry)?;
@@ -996,27 +1014,45 @@ fn load(file: &[u8], linux: Option<&LinuxStart>) -> Result<Loaded, &'static str>
     space.write_stack(STACK_TOP - image.len() as u64, &image).ok_or("the program's arguments don't fit on its stack")?;
 
     // Its areas: a page two segments share is in the first one's, which
-    // may then be used as both may.
-    let mut areas: Vec<(u64, u64, u64)> = Vec::new();
-    for &(start, end, flags) in &segments {
-        let prot = crate::linux::prot_of_segment(flags);
-        let (mut first, last) = (start / PAGE_SIZE * PAGE_SIZE, end.next_multiple_of(PAGE_SIZE));
-        if let Some(previous) = areas.last_mut().filter(|previous| previous.1 > first) {
-            previous.2 |= prot;
-            first = previous.1;
+    // may then be used as both may; the pages that are the cache's are
+    // areas of their own.
+    let mut areas: Vec<InitialArea> = Vec::new();
+    for placed in &segments {
+        let prot = crate::linux::prot_of_segment(placed.flags);
+        let (mut first, last) = (placed.start / PAGE_SIZE * PAGE_SIZE, placed.end.next_multiple_of(PAGE_SIZE));
+        if let Some(previous) = areas.last_mut().filter(|previous| previous.end > first) {
+            previous.prot |= prot;
+            first = previous.end;
         }
-        if first < last {
-            areas.push((first, last, prot));
+        let mut add = |start: u64, end: u64, file: Option<(Arc<dyn crate::linux::Pages>, u64)>| {
+            if start < end {
+                areas.push(InitialArea { start, end, prot, file });
+            }
+        };
+        match &placed.cached {
+            Some((shown_from, shown_to, cached, offset)) => {
+                let from = (*shown_from).max(first);
+                add(first, from, None);
+                add(from, *shown_to, Some((cached.clone() as Arc<dyn crate::linux::Pages>, offset + (from - shown_from))));
+                add(*shown_to, last, None);
+            }
+            None => add(first, last, None),
         }
     }
-    areas.push((STACK_TOP - LINUX_STACK, STACK_TOP, crate::linux::PROT_READ | crate::linux::PROT_WRITE));
+    areas.push(InitialArea { start: STACK_TOP - LINUX_STACK, end: STACK_TOP, prot: crate::linux::PROT_READ | crate::linux::PROT_WRITE, file: None });
     Ok(Loaded { space, entry, stack, areas })
 }
 
 /// Copies `elf`'s segments into `space`, `bias` bytes above where they
 /// were linked to run, which must be within `room`. Notes each one's
-/// start, end and flags in `segments`, and their size in `total`.
-fn place_segments(space: &mut AddressSpace, elf: &Elf, bias: u64, room: core::ops::Range<u64>, segments: &mut Vec<(u64, u64, u32)>, total: &mut u64) -> Result<(), &'static str> {
+/// start, end and flags in `segments`, and their size in `total`. With
+/// the page cache's handle on the file (`cached`), a segment's whole pages
+/// of the file aren't copied, but left to show the cache's (see `Placed`):
+/// all but a page another segment has part of too, and the last part of
+/// the file's (the rest of that page is zeros: the segment's "bss").
+fn place_segments(space: &mut AddressSpace, elf: &Elf, bias: u64, room: core::ops::Range<u64>, cached: Option<&Arc<Mapped>>, segments: &mut Vec<Placed>, total: &mut u64) -> Result<(), &'static str> {
+    // Where the last segment's pages end.
+    let mut previous_end = 0;
     for segment in elf.loadable() {
         let start = bias.checked_add(segment.vaddr).ok_or("the program is malformed")?;
         let end = start.checked_add(segment.mem_size).ok_or("the program is malformed")?;
@@ -1030,7 +1066,15 @@ fn place_segments(space: &mut AddressSpace, elf: &Elf, bias: u64, room: core::op
         if *total > MAX_PROGRAM {
             return Err("the program is too big (at most 256 MiB)");
         }
-        segments.push((start, end, segment.flags));
+        let data = elf.segment_data(&segment).ok_or("the program file is truncated")?;
+        let first = start / PAGE_SIZE * PAGE_SIZE;
+        // (Only where its place in memory and in the file are as far into
+        // a page, as a linker puts them so a segment can be mapped.)
+        let shown = cached.filter(|_| start % PAGE_SIZE == segment.offset % PAGE_SIZE).and_then(|cached| {
+            let from = if first < previous_end { first + PAGE_SIZE } else { first };
+            let to = (start + segment.file_size) / PAGE_SIZE * PAGE_SIZE;
+            (from < to).then(|| (from, to, cached.clone(), (segment.offset + from).wrapping_sub(start)))
+        });
         let mut flags = 0;
         if segment.flags & PF_WRITE != 0 {
             flags |= WRITABLE;
@@ -1038,18 +1082,30 @@ fn place_segments(space: &mut AddressSpace, elf: &Elf, bias: u64, room: core::op
         if segment.flags & PF_EXECUTE == 0 {
             flags |= memory::no_execute();
         }
-        for page in (start / PAGE_SIZE * PAGE_SIZE..end).step_by(PAGE_SIZE as usize) {
-            space.page(page, flags).ok_or(OUT_OF_MEMORY)?;
+        let (from, to) = shown.as_ref().map_or((0, 0), |shown| (shown.0, shown.1));
+        for page in (first..end).step_by(PAGE_SIZE as usize) {
+            if !(from..to).contains(&page) {
+                space.page(page, flags).ok_or(OUT_OF_MEMORY)?;
+            }
         }
-        let data = elf.segment_data(&segment).ok_or("the program file is truncated")?;
-        space.write_below(start, data, room.end).ok_or("the program is malformed")?;
+        // What isn't shown is copied: before those pages, and after.
+        if shown.is_none() {
+            space.write_below(start, data, room.end).ok_or("the program is malformed")?;
+        } else {
+            let before = from.saturating_sub(start).min(data.len() as u64) as usize;
+            let after = (to - start).min(data.len() as u64) as usize;
+            space.write_below(start, &data[..before], room.end).ok_or("the program is malformed")?;
+            space.write_below(start + after as u64, &data[after..], room.end).ok_or("the program is malformed")?;
+        }
+        segments.push(Placed { start, end, flags: segment.flags, cached: shown });
+        previous_end = end.next_multiple_of(PAGE_SIZE);
     }
     Ok(())
 }
 
 /// A program must start somewhere in its own code.
-fn starts_in_code(segments: &[(u64, u64, u32)], entry: u64) -> Result<(), &'static str> {
-    if segments.iter().any(|&(start, end, flags)| flags & PF_EXECUTE != 0 && (start..end).contains(&entry)) {
+fn starts_in_code(segments: &[Placed], entry: u64) -> Result<(), &'static str> {
+    if segments.iter().any(|placed| placed.flags & PF_EXECUTE != 0 && (placed.start..placed.end).contains(&entry)) {
         Ok(())
     } else {
         Err("the program's starting point isn't in its code")
@@ -1064,19 +1120,48 @@ struct Launch {
     arg: u64,
 }
 
+/// A program's file, as far as a loader needs (see `read_program`), and
+/// the page cache's handle on it, if it could be cached: a Linux program's
+/// pages are then the cache's, shared with every process running it.
+pub struct Program {
+    pub bytes: Vec<u8>,
+    pub cached: Option<Arc<Mapped>>,
+}
+
 /// Reads a program file only as far as a loader needs: its headers and
 /// segments, not the debug information that may follow (most of a
-/// development build).
-pub fn read_program(path: &str) -> Result<Vec<u8>, &'static str> {
-    const FIRST: usize = 64 * 1024;
-    let start = crate::files::read_start(path, FIRST as u64)?;
-    let needed = Elf::parse(&start)?.loaded_size()?;
-    if needed <= start.len() as u64 {
-        let mut start = start;
-        start.truncate(needed as usize);
-        return Ok(start);
+/// development build). Through the page cache, if it can be: read once
+/// for every process that runs it.
+pub fn read_program(path: &str) -> Result<Program, &'static str> {
+    const FIRST: u64 = 64 * 1024;
+    let Some(cached) = crate::files::cached(path)? else {
+        let mut bytes = crate::files::read_start(path, FIRST)?;
+        let needed = Elf::parse(&bytes)?.loaded_size()?;
+        if needed <= bytes.len() as u64 {
+            bytes.truncate(needed as usize);
+        } else {
+            bytes = crate::files::read_start(path, needed)?;
+        }
+        return Ok(Program { bytes, cached: None });
+    };
+    let read = |most: u64| -> Result<Vec<u8>, &'static str> {
+        let wanted = usize::try_from(cached.size().min(most)).map_err(|_| "the program is too big")?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(wanted).map_err(|_| "there isn't enough memory to open that file")?;
+        bytes.resize(wanted, 0);
+        if cached.read_at(0, &mut bytes)? != wanted {
+            return Err("the filesystem is damaged (a file is shorter than it says)");
+        }
+        Ok(bytes)
+    };
+    let mut bytes = read(FIRST)?;
+    let needed = Elf::parse(&bytes)?.loaded_size()?;
+    if needed <= bytes.len() as u64 {
+        bytes.truncate(needed as usize);
+    } else {
+        bytes = read(needed)?;
     }
-    crate::files::read_start(path, needed)
+    Ok(Program { bytes, cached: Some(cached) })
 }
 
 /// Starts the program in `file` as a new process, with command-line
@@ -1088,7 +1173,7 @@ pub fn spawn(name: &str, file: &[u8], args: &str, cwd: &str) -> Result<ThreadId,
 /// The same, with `files` as its open files (for a program in a pipe: see
 /// `FileTable::piped`).
 pub fn spawn_with(name: &str, file: &[u8], args: &str, cwd: &str, files: FileTable) -> Result<ThreadId, &'static str> {
-    spawn_program(name, name, file, args, cwd, files, false)
+    spawn_program(name, name, file, None, args, cwd, files, false)
 }
 
 /// The same, for a program the terminal runs, from the file at `path`.
@@ -1098,8 +1183,10 @@ pub fn spawn_with(name: &str, file: &[u8], args: &str, cwd: &str, files: FileTab
 /// It's a process of its own, in a group and session of its own, and if
 /// it's run in the terminal (`terminal`), the terminal is its: Ctrl+C
 /// interrupts it, and it may set how the terminal behaves (see
-/// linux/terminal.rs).
-pub fn spawn_program(name: &str, path: &str, file: &[u8], args: &str, cwd: &str, files: FileTable, terminal: bool) -> Result<ThreadId, &'static str> {
+/// linux/terminal.rs). `cached` is the page cache's handle on the file, if
+/// it could be cached (see `read_program`).
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_program(name: &str, path: &str, file: &[u8], cached: Option<Arc<Mapped>>, args: &str, cwd: &str, files: FileTable, terminal: bool) -> Result<ThreadId, &'static str> {
     let linux = !Elf::parse(file)?.has_note(b"Genesis");
     if !linux {
         let Loaded { space, entry, stack, .. } = load(file, None)?;
@@ -1109,7 +1196,7 @@ pub fn spawn_program(name: &str, path: &str, file: &[u8], args: &str, cwd: &str,
     }
     let argv: Vec<String> = core::iter::once(String::from(name)).chain(crate::linux::split_arguments(args)).collect();
     let env = crate::linux::environment();
-    let Loaded { space, entry, stack, areas } = load(file, Some(&LinuxStart { argv: &argv, env: &env, path }))?;
+    let Loaded { space, entry, stack, areas } = load(file, Some(&LinuxStart { argv: &argv, env: &env, path, file: cached }))?;
     let tables = space.tables;
     let state = crate::linux::State::first(name, path, &areas, terminal)?;
     let slot = state.slot();
@@ -1209,7 +1296,7 @@ pub struct Exec {
 /// areas of memory. It keeps `old`'s open files (but those marked to close
 /// on exec) and folder. Nothing changes yet: `finish_exec` switches to it,
 /// once the system call has let go of the old program.
-pub fn prepare_exec(old: &Process, name: &str, file: &[u8], start: &LinuxStart, state: impl FnOnce(&[(u64, u64, u64)]) -> crate::linux::State) -> Result<Exec, &'static str> {
+pub fn prepare_exec(old: &Process, name: &str, file: &[u8], start: &LinuxStart, state: impl FnOnce(&[InitialArea]) -> crate::linux::State) -> Result<Exec, &'static str> {
     if Elf::parse(file)?.has_note(b"Genesis") {
         return Err("that's one of Genesis's own programs, which a Linux program can't run");
     }

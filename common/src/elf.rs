@@ -46,7 +46,8 @@ struct FileHeader {
 pub struct Segment {
     kind: u32,
     pub flags: u32,
-    offset: u64,
+    /// Where its bytes are in the file.
+    pub offset: u64,
     /// The address the segment was linked to run at.
     pub vaddr: u64,
     paddr: u64,

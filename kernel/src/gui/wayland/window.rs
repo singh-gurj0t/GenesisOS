@@ -70,6 +70,8 @@ struct Inner {
     /// its program had heard the last size it was given when it drew it.
     presented: bool,
     current: bool,
+    /// It's shown a picture (said once, on the serial port).
+    seen: bool,
     /// Closed by its program, or the program has gone.
     closed: bool,
     /// When the user asked it to close (in timer ticks), until it does.
@@ -94,6 +96,7 @@ impl Window {
             spare: Vec::new(),
             presented: false,
             current: true,
+            seen: false,
             closed: false,
             close_asked: None,
             new_title: None,
@@ -115,8 +118,15 @@ impl Window {
         picture.resize(width * height, 0);
         fill(&mut picture);
         let mut inner = self.inner.lock();
+        let first = !core::mem::replace(&mut inner.seen, true);
         let last = core::mem::replace(&mut inner.shown, picture);
         (inner.spare, inner.size, inner.presented, inner.current) = (last, (width, height), true, current);
+        drop(inner);
+        // (When a program's window first shows: how long programs take to
+        // start is timed by it, see docs/testing.md.)
+        if first {
+            crate::serial::write_fmt(format_args!("wayland: shown {} {width}x{height}\n", self.pid));
+        }
     }
 
     pub fn set_title(&self, title: &str) {

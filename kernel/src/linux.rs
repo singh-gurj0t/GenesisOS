@@ -36,7 +36,7 @@ pub use events::{Counter, Epoll, Timer};
 pub use pty::{Master as PtyMaster, Slave as PtySlave};
 pub use locks::opening_closed as unlock_opening;
 pub use memfd::{Refused, SharedMemory};
-pub use memory::{PROT_READ, PROT_WRITE, prot_of_segment};
+pub use memory::{InitialArea, PROT_READ, PROT_WRITE, Pages, prot_of_segment};
 pub use paths::{find_program, program_at, seen};
 pub use pipes::{PipeReader, PipeWriter};
 pub use sockets::Socket;
@@ -127,7 +127,7 @@ impl State {
     /// The state of a program Genesis's terminal (or a pipe of its) starts:
     /// a process of its own, in a process group and session of its own,
     /// which has the terminal if `terminal`.
-    pub fn first(name: &str, exe: &str, areas: &[(u64, u64, u64)], terminal: bool) -> Result<State, &'static str> {
+    pub fn first(name: &str, exe: &str, areas: &[InitialArea], terminal: bool) -> Result<State, &'static str> {
         let (slot, pid) = processes::add(None).ok_or("too many Linux programs are running")?;
         if terminal {
             terminal::give(pid, pid);
@@ -619,8 +619,9 @@ fn end(state: &State, status: u32) -> Result<u64, Errno> {
 }
 
 /// Reads the loader a Linux program names (its "interpreter", such as
-/// "/lib/ld-musl-x86_64.so.1"), from the Linux folder.
-pub fn read_loader(path: &[u8]) -> Result<Vec<u8>, &'static str> {
+/// "/lib/ld-musl-x86_64.so.1"), from the Linux folder (through the page
+/// cache, as a program is: see `process::read_program`).
+pub fn read_loader(path: &[u8]) -> Result<process::Program, &'static str> {
     const MISSING: &str = "it's a Linux program that uses shared libraries, and its loader isn't in /data/linux (unpack the Linux system it's from there)";
     const MOST: u64 = 16 << 20;
     let path = core::str::from_utf8(path).ok().filter(|path| path.starts_with('/')).ok_or("the program's loader is malformed")?;
@@ -628,7 +629,7 @@ pub fn read_loader(path: &[u8]) -> Result<Vec<u8>, &'static str> {
     if fs::stat(&place)?.size > MOST {
         return Err("the program's loader is too big");
     }
-    fs::read(&place)
+    process::read_program(&place)
 }
 
 /// A Linux program touched memory at `address` that it has but hadn't used
@@ -638,13 +639,16 @@ pub fn read_loader(path: &[u8]) -> Result<Vec<u8>, &'static str> {
 pub fn fill_on_fault(address: u64, error: u64) -> bool {
     const THERE: u64 = 1;
     const WRITE: u64 = 2;
+    const USER: u64 = 4;
     const FETCH: u64 = 16;
     if error & THERE != 0 && error & WRITE == 0 {
         return false;
     }
     let Some(process) = scheduler::current_process() else { return false };
     let Some(state) = &process.linux else { return false };
-    memory::fill(&process, &state.memory, address, error & WRITE != 0, error & FETCH != 0)
+    // (The kernel's own fault, in the middle of a system call, which may
+    // hold the locks reading a file takes: only pages already cached.)
+    memory::fill(&process, &state.memory, address, error & WRITE != 0, error & FETCH != 0, error & USER != 0)
 }
 
 /// The same, for a system call about to read (or `write`) the program's
@@ -652,7 +656,7 @@ pub fn fill_on_fault(address: u64, error: u64) -> bool {
 pub fn fill_for_call(page: u64, write: bool) -> bool {
     let Some(process) = scheduler::current_process() else { return false };
     let Some(state) = &process.linux else { return false };
-    memory::fill(&process, &state.memory, page, write, false)
+    memory::fill(&process, &state.memory, page, write, false, true)
 }
 
 /// Linux's numbers for the system calls answered here (x86-64).
@@ -2183,16 +2187,16 @@ fn execve(process: &Arc<Process>, state: &State, folder: i64, path: u64, argv: u
         let from = process.cwd();
         place = paths::resolve(&fs::absolute(&from, interpreter), true)?;
     }
-    let file = process::read_program(&place).map_err(|problem| match problem {
+    let program = process::read_program(&place).map_err(|problem| match problem {
         _ if problem.starts_with("not ") || problem.contains("isn't") || problem.contains("malformed") || problem.contains("unexpected") => ENOEXEC,
         _ => errno(problem),
     })?;
     let name = asked.rsplit('/').next().unwrap_or(&asked);
     let exe = paths::seen(&place);
-    let start = process::LinuxStart { argv: &arguments, env: &environment, path: &asked };
+    let start = process::LinuxStart { argv: &arguments, env: &environment, path: &asked, file: program.cached.clone() };
     let slot = state.slot;
     let handlers = state.signals.lock().for_exec(slot);
-    let exec = process::prepare_exec(process, name, &file, &start, |areas| State::new(name, &exe, slot, memory::Areas::new(areas), handlers))
+    let exec = process::prepare_exec(process, name, &program.bytes, &start, |areas| State::new(name, &exe, slot, memory::Areas::new(areas), handlers))
         .map_err(|problem| match problem {
             _ if problem.contains("memory") => ENOMEM,
             _ if problem.contains("arguments") => E2BIG,

@@ -386,6 +386,38 @@ against test vectors at every boot.
   `linuxtest` checks a 3 MiB write, read and pread each whole in one
   call, `fstat`'s time, 1000 descriptors at once, and
   `/sys/devices/system/cpu/online`.
+- The page cache (since part 96): `linuxtest` checks a 4 MiB file mapped
+  by two processes, read in once by the first and shared by the second
+  (taking next to no memory: it ends with how much, in 16 KiB units, as
+  its exit code), a private mapping showing a later write through a
+  descriptor but not the page it wrote itself, a file opened to read and
+  mapped shared refusing `PROT_WRITE` (EACCES), and a mapped file
+  replaced by `rename`: the mapping keeps the old one, pages not touched
+  yet too, and the hidden `.genesis-replaced-N` goes once it's unmapped;
+  a mapped file moved by `rename`: its mapping reads it where it went,
+  pages not touched yet too, while a new file at its old name maps as
+  itself (the cache follows the file, not its name);
+  and memory running short: 64 MiB of a file cached, then a child and
+  linuxtest itself touching all the memory there is but the kernel's
+  reserve, and 32 MiB more, which only fits if the cache gives pages
+  back (at 512 MiB: 64 MiB cached, 28 MiB left after 390 MiB taken).
+  `mem` and `grep Cached /proc/meminfo` say how big the cache is. Its
+  figures (QEMU, `-Memory 2G`), taken by a watcher on the build machine
+  noting when each line reaches `serial.log` (the guest's clock runs
+  slow, so `time` in the guest says less): a new Wine prefix (`rm -rf
+  /data/.wine; time wine cmd /c echo hi`), `wine cmd` again, `wine
+  notepad &` until its window's first picture (`wayland: shown PID WxH`
+  on the serial port), `foot &` likewise, and Wine's memory from
+  `/proc/*/status` (`VmRSS`) and Task Manager. Nothing may be typed
+  while `wine` runs in the foreground: its console reads the terminal,
+  and swallows what's typed ahead. Comparisons are fairest in one boot:
+  a test kernel (outside the repository) added `/proc/cacheoff` and
+  `/proc/cacheon`, which switch the cache (off, files are copied whole
+  as before) and empty it, and `/proc/diag`, which prints counters
+  (system calls, faults, the FAT volume lock's holds and waits, the
+  kernel heap's allocations and lock waits, in the cycle counter's host
+  time), so prefixes were made off, on, on, off in one boot, the
+  counters read in the same typed line as the `wine` command.
 - What a Linux program asks Genesis for: `trace NAME` in Genesis's shell
   sends its system calls (with how long each took) to the serial port as
   it makes them, `trace NAME 20` those taking 20 ms or more; `trace off`

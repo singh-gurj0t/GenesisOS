@@ -13,6 +13,8 @@ use spin::Mutex;
 use crate::fat::{self, Entry, Kind, Volume};
 use crate::{storage, vault};
 
+pub mod cache;
+
 pub type Result<T> = core::result::Result<T, &'static str>;
 
 pub struct Mount {
@@ -56,7 +58,17 @@ pub fn mount_disk(disk: &storage::Disk) -> Vec<String> {
 
 /// Takes away everything mounted from `disk` (it was unplugged).
 pub fn unmount_disk(name: &str) {
-    MOUNTS.lock().retain(|m| m.source != name && !m.source.strip_prefix(name).is_some_and(|rest| rest.starts_with('p')));
+    let mut gone = Vec::new();
+    MOUNTS.lock().retain(|m| {
+        let stays = m.source != name && !m.source.strip_prefix(name).is_some_and(|rest| rest.starts_with('p'));
+        if !stays {
+            gone.push(m.source.clone());
+        }
+        stays
+    });
+    for source in gone {
+        cache::forget_drive(&source);
+    }
 }
 
 /// Mounts every FAT volume on every disk: the one Genesis started from
@@ -242,6 +254,11 @@ enum Use {
     /// reads it already goes on reading it (see `Gate`), and it may be
     /// moved while open (see `move_open`), and goes with it.
     Editing,
+    /// Mapped into programs' memory through the page cache (see
+    /// fs/cache.rs): as `Reading`, but the cache reads it again itself when
+    /// it gets new contents (its `Gate` only keeps it from being mapped just
+    /// as that happens).
+    Mapped,
 }
 
 impl Use {
@@ -255,7 +272,7 @@ impl Use {
         match (self, other) {
             // (To be edited while it's read: one that asks to read it while
             // it's edited is given what the editor holds: see files.rs.)
-            (Use::Editing, Use::Reading | Use::Copying) | (Use::Copying, Use::Editing) => false,
+            (Use::Editing, Use::Reading | Use::Copying | Use::Mapped) | (Use::Copying, Use::Editing) => false,
             _ => self.alone() || other.alone(),
         }
     }
@@ -329,6 +346,7 @@ impl Drop for Claim {
             && let Ok(_changing) = claim(&mount, &inner, Use::Changing)
         {
             let _ = mount.volume.remove(&inner);
+            cache::forget(&mount, &inner);
         }
     }
 }
@@ -351,7 +369,8 @@ fn overlaps(a: &str, b: &str) -> bool {
 const OPEN: &str = "that file is open in a program";
 const CHANGING: &str = "that file is being written or changed";
 const BOTH_CHANGING: &str = "that's being written or changed already";
-/// (Not told to anyone: it's done in a moment. See `claim_to_copy`.)
+/// (Not told to anyone: it's done in a moment. See `claim_to_copy` and
+/// `claim_beside`.)
 const SAVING: &str = "that file is being saved just now";
 
 /// Marks the file or folder at `inner` on `mount` as in use `how`, if
@@ -401,6 +420,26 @@ pub fn claimed_goes(id: u64) -> bool {
     let in_use = IN_USE.lock();
     let Some(key) = in_use.iter().find(|u| u.id == id).map(|u| &u.key) else { return false };
     in_use.iter().filter(|u| u.key == *key).count() == 1 && GOING.lock().iter().any(|(going, _, _)| going == key)
+}
+
+/// Marks the file `claim` is of (wherever it is now) as in use `how` too,
+/// if nothing else in use clashes with that.
+fn claim_beside(claim: &Claim, how: Use) -> Result<Claim> {
+    let mut in_use = IN_USE.lock();
+    let user = in_use.iter().find(|u| u.id == claim.id).ok_or("that file isn't open")?;
+    let (key, inner, drive, number) = (user.key.clone(), user.inner.clone(), user.drive.clone(), user.number);
+    if let Some(other) = in_use.iter().find(|u| u.id != claim.id && overlaps(&u.key, &key) && how.clashes(u.how)) {
+        return Err(if other.how.alone() { CHANGING } else { OPEN });
+    }
+    // (Being saved just now: that didn't wait for this one, which could be
+    // given what the file no longer has. Read without the cache, then.)
+    if in_use.iter().any(|u| u.saving && u.key == key) {
+        return Err(SAVING);
+    }
+    let id = NEXT_USE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let gate = Arc::new(Gate { busy: Mutex::new(()), stale: AtomicBool::new(false), edited: AtomicBool::new(false) });
+    in_use.push(InUse { id, key, how, inner, drive, number, gate, saving: false });
+    Ok(Claim { id })
 }
 
 impl Claim {
@@ -472,7 +511,8 @@ fn while_nobody_reads<T>(mount: &Mount, inner: &str, change: impl FnOnce() -> T)
         in_use.iter().filter(|u| u.key == key && !u.how.alone()).map(|u| u.gate.clone()).collect()
     };
     let busy: Vec<_> = gates.iter().map(|gate| gate.pass()).collect();
-    let done = change();
+    // (What the page cache has of it is read again then too.)
+    let done = cache::while_changing(mount, inner, change);
     gates.iter().for_each(|gate| gate.stale.store(true, SeqCst));
     drop(busy);
     IN_USE.lock().iter_mut().filter(|u| u.key == key).for_each(|u| u.saving = false);
@@ -591,6 +631,12 @@ impl FileReader {
     /// The number of its claim (see `claimed_number`).
     pub fn claim(&self) -> Option<u64> {
         self.open.as_ref().map(|(claim, _, _)| claim.id)
+    }
+
+    /// Whether it's read a piece at a time (not opened whole, as a file
+    /// sealed before part 69 is), so the page cache may keep its pages.
+    fn cacheable(&self) -> bool {
+        matches!(self.kind, ReadKind::Plain(_) | ReadKind::Pieces { .. })
     }
 
     /// Whether it's been opened to change since it was opened (or since
@@ -878,7 +924,7 @@ impl FileWriter {
         let Some((claim, mount)) = self.open.take() else {
             return Err((Some(self), "a file being written can only be added to"));
         };
-        self.finish().map_err(|problem| (None, problem))?;
+        self.finish_as(&claim, &mount).map_err(|problem| (None, problem))?;
         Ok((claim, mount))
     }
 
@@ -903,14 +949,32 @@ impl FileWriter {
         Ok(())
     }
 
-    /// Writes the rest and makes it the file's contents.
+    /// Writes the rest and makes it the file's contents. (Opened by path,
+    /// what the page cache has of it is read again then; else whoever made
+    /// it does that: `FileEditor::put`, `copy_within`, `seal_in_place`.)
     pub fn finish(mut self) -> Result<()> {
-        if let Some(sealer) = self.sealer.take() {
+        match self.open.take() {
+            Some((claim, mount)) => self.finish_as(&claim, &mount),
+            None => self.seal_rest()?.finish(),
+        }
+    }
+
+    /// `finish`, for the file claimed with `claim` on `mount`.
+    fn finish_as(self, claim: &Claim, mount: &Mount) -> Result<()> {
+        let raw = self.seal_rest()?;
+        let inner = claim.inner().ok_or("that file isn't open")?;
+        while_nobody_reads(mount, &inner, || raw.finish())
+    }
+
+    /// Writes what's left to seal: what's left to do is to finish that.
+    fn seal_rest(self) -> Result<fat::Writer> {
+        let FileWriter { mut raw, sealer, .. } = self;
+        if let Some(sealer) = sealer {
             let mut sealed = Vec::new();
             sealer.finish(&mut sealed)?;
-            self.raw.write(&sealed)?;
+            raw.write(&sealed)?;
         }
-        self.raw.finish()
+        Ok(raw)
     }
 }
 
@@ -1111,6 +1175,7 @@ fn may_move(in_use: &[InUse], key: &str, held: Option<u64>) -> bool {
 /// from now on: it's been moved there. (It keeps its number.)
 fn follow(in_use: &mut [InUse], from: &str, mount: &Arc<Mount>, inner: &str) {
     let to = use_key(mount, inner);
+    cache::follow(from, &to);
     for user in in_use.iter_mut().filter(|u| u.key == from) {
         user.key.clone_from(&to);
         user.inner = String::from(inner);
@@ -1159,7 +1224,9 @@ pub fn move_aside(path: &str, held: Option<u64>) -> Result<()> {
     let key = use_key(&mount, &inner);
     loop {
         if let Some(_claim) = claim_or_shared(&mount, &inner, held)? {
-            return mount.volume.remove(&inner);
+            let removed = mount.volume.remove(&inner);
+            cache::forget(&mount, &inner);
+            return removed;
         }
         // (No one opens or closes it meanwhile.)
         let mut in_use = IN_USE.lock();
@@ -1286,9 +1353,9 @@ pub fn write(path: &str, contents: &[u8]) -> Result<()> {
 fn write_on(mount: &Mount, inner: &str, contents: &[u8]) -> Result<()> {
     if vault::applies(&mount.name, inner) && vault::enabled() {
         let sealed = vault::seal(contents).ok_or("your files are encrypted, and locked: sign in first")?;
-        return mount.volume.write(inner, &sealed);
+        return cache::while_changing(mount, inner, || mount.volume.write(inner, &sealed));
     }
-    mount.volume.write(inner, contents)
+    cache::while_changing(mount, inner, || mount.volume.write(inner, contents))
 }
 
 /// Seals a file that's on the drive as it is, if it isn't sealed already:
@@ -1306,7 +1373,7 @@ pub fn seal_in_place(path: &str) -> Result<bool> {
         return Ok(false);
     }
     copy_into(&mut old, &mut writer)?;
-    writer.finish()?;
+    cache::while_changing(&mount, &inner, || writer.finish())?;
     Ok(true)
 }
 
@@ -1455,7 +1522,9 @@ pub fn make_dir(path: &str) -> Result<()> {
 pub fn remove(path: &str) -> Result<()> {
     let (mount, inner) = resolve_for_change(path)?;
     let _changing = claim(&mount, &inner, Use::Changing)?;
-    mount.volume.remove(&inner)
+    let removed = mount.volume.remove(&inner);
+    cache::forget(&mount, &inner);
+    removed
 }
 
 /// Gives the file or folder at `path` a new name, in the same folder.
@@ -1463,7 +1532,12 @@ pub fn rename(path: &str, new_name: &str) -> Result<()> {
     let (mount, inner) = resolve_for_change(path)?;
     refuse_moving_account(&inner)?;
     let _changing = claim(&mount, &inner, Use::Changing)?;
-    mount.volume.rename(&inner, new_name)
+    let renamed = mount.volume.rename(&inner, new_name);
+    // (Nothing cached is either name's after: see cache.rs.)
+    cache::forget(&mount, &inner);
+    let (folder, _) = inner.rsplit_once('/').unwrap_or(("", ""));
+    cache::forget(&mount, &if folder.is_empty() { String::from(new_name) } else { format!("{folder}/{new_name}") });
+    renamed
 }
 
 /// Moves a file or folder to `to`, which mustn't exist yet. On one drive
@@ -1483,11 +1557,19 @@ pub fn move_to(from: &str, to: &str) -> Result<()> {
     if is_dir(from) && to.len() > from.len() && to.as_bytes()[..from.len()].eq_ignore_ascii_case(from.as_bytes()) && to.as_bytes()[from.len()] == b'/' {
         return Err("a folder can't be moved into itself");
     }
+    // (Nothing cached is either path's after: see cache.rs.)
+    let forget = || {
+        cache::forget(&from_mount, &from_inner);
+        cache::forget(&to_mount, &to_inner);
+    };
     if kept_alike((&from_mount, &from_inner), (&to_mount, &to_inner)) {
-        return from_mount.volume.move_entry(&from_inner, &to_inner);
+        let moved = from_mount.volume.move_entry(&from_inner, &to_inner);
+        forget();
+        return moved;
     }
-    copy_within(from, to, 0, true)?;
-    remove_all_within(from, 0)
+    let moved = copy_within(from, to, 0, true).and_then(|()| remove_all_within(from, 0));
+    forget();
+    moved
 }
 
 /// The data drive's `genesis` folder holds the account and the key to your
@@ -1518,7 +1600,9 @@ fn child(folder: &str, name: &str) -> Result<String> {
 pub fn remove_all(path: &str) -> Result<()> {
     let (mount, inner) = resolve_for_change(path)?;
     let _changing = claim(&mount, &inner, Use::Changing)?;
-    remove_all_within(path, 0)
+    let removed = remove_all_within(path, 0);
+    cache::forget(&mount, &inner);
+    removed
 }
 
 fn remove_all_within(path: &str, depth: usize) -> Result<()> {
@@ -1561,6 +1645,7 @@ fn copy_within(from: &str, to: &str, depth: usize, ours: bool) -> Result<()> {
         if copied.is_err() && !existed {
             let _ = to_mount.volume.remove(&to_inner);
         }
+        cache::forget(&to_mount, &to_inner);
         return copied;
     }
     if to.starts_with(from) && to[from.len()..].starts_with('/') {

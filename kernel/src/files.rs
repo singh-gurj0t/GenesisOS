@@ -449,6 +449,15 @@ pub fn read_start(path: &str, most: u64) -> Result<Vec<u8>> {
     Ok(data)
 }
 
+/// The page cache's handle on the file at `path`, for a program's loader:
+/// None if it can't be cached (someone has it open to write, say).
+pub fn cached(path: &str) -> Result<Option<Arc<fs::cache::Mapped>>> {
+    match OpenFile::open_to_read(path)? {
+        OpenFile::Reading { file, .. } => Ok(fs::cache::map(&file)),
+        _ => Ok(None),
+    }
+}
+
 /// Whether a program has the file at `path` open, or mapped, to write to it.
 pub fn is_written(path: &str) -> bool {
     match fs::writer_of(path).and_then(live) {

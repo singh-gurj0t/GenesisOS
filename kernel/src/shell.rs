@@ -270,7 +270,7 @@ fn run_piped(cwd: &str, command_line: &str, input: Vec<u8>) -> Option<Vec<u8>> {
     let caught = alloc::sync::Arc::new(spin::Mutex::new(Vec::new()));
     let piped = (!input.is_empty()).then_some(input);
     let files = crate::files::FileTable::piped(piped, Some(caught.clone()));
-    match process::spawn_program(&name, &path, file.bytes(), args.trim(), cwd, files, false) {
+    match process::spawn_program(&name, &path, file.bytes(), file.cached(), args.trim(), cwd, files, false) {
         Err(problem) => {
             error(format_args!("Couldn't start {name}: {problem}."));
             None
@@ -607,6 +607,7 @@ fn mem() {
         ram.free / MIB
     );
     println!("Heap: {} KiB in use, {} KiB mapped", heap.used / KIB, heap.mapped / KIB);
+    println!("File cache: {} MiB (pages only it has go back when memory's short)", fs::cache::pages() * memory::PAGE_SIZE / MIB);
     let stopped = crate::usercopy::STOPPED.load(core::sync::atomic::Ordering::Relaxed);
     if stopped > 0 {
         println!("Copies stopped short by memory their program took away: {stopped}");
@@ -635,14 +636,22 @@ fn programs() {
 /// file named by its path.
 enum ProgramFile {
     Loaded(&'static [u8]),
-    Read(Vec<u8>),
+    Read(process::Program),
 }
 
 impl ProgramFile {
     fn bytes(&self) -> &[u8] {
         match self {
             ProgramFile::Loaded(bytes) => bytes,
-            ProgramFile::Read(bytes) => bytes,
+            ProgramFile::Read(program) => &program.bytes,
+        }
+    }
+
+    /// The page cache's handle on its file, if it's one read through it.
+    fn cached(&self) -> Option<alloc::sync::Arc<crate::fs::cache::Mapped>> {
+        match self {
+            ProgramFile::Loaded(_) => None,
+            ProgramFile::Read(program) => program.cached.clone(),
         }
     }
 }
@@ -703,7 +712,7 @@ fn run_program(cwd: &str, command_line: &str) {
     // (A Linux program run in the foreground has the terminal: see
     // linux/terminal.rs. It's the shell's again once it ends.)
     let files = crate::files::FileTable::new();
-    match process::spawn_program(name, &path, file.bytes(), args.trim(), cwd, files, !background) {
+    match process::spawn_program(name, &path, file.bytes(), file.cached(), args.trim(), cwd, files, !background) {
         Err(problem) => error(format_args!("Couldn't start {name}: {problem}.")),
         Ok(id) if background => {
             scheduler::detach(id);

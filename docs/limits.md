@@ -234,7 +234,8 @@ picture.
   Genesis has no disk check of its own. A file open in a program can't be
   deleted, replaced or moved by another until it's closed, as on Windows
   (Linux programs, Wine's too, may, as on Linux). There's no cache of what
-  was read: reading a file twice reads the disk twice. Adding to the end of
+  was read, but for the files Linux programs map (below): reading a file
+  twice reads the disk twice. Adding to the end of
   an encrypted file writes it all again (a piece at a time), so no nonce is
   used twice. Files sealed whole by part 68 and before are still opened
   whole, up to 128 MiB.
@@ -373,16 +374,40 @@ picture.
   goes in the middle of a rename, a file may be left with both names: delete
   neither before one's been copied (FAT has no journal to finish the job
   by). Times are the PC's clock, taken as UTC.
-- **A file's memory is mostly a copy.** A file mapped into memory to
-  read (`mmap`, as loaders do with libraries) is read in whole when it's
-  mapped, not a page at a time, and each program has its own copy (Wine
-  reads every Windows DLL so). One open to write, mapped shared, is memory
-  that every program mapping it gets, one with the file for whoever opens
-  it, and saved when the last who may write to it closes it, or lets go of
-  the memory: a power cut before then loses what was written, as `msync`
-  writes nothing yet. When such a file's cut shorter, programs that had
-  used the part cut off still have it as it was, though the file grows
-  again (on Linux it's gone, and touching it ends them: SIGBUS).
+- **Files mapped into memory share their pages, but simply.** A file a
+  Linux program maps is read a page at a time as it's touched, and kept
+  once for every program (the page cache), but:
+  - A file written through a descriptor shows its new contents in the
+    mappings that read it (mapped private, or shared but only to read)
+    once they're on the drive, when the last program writing it closes it:
+    until then descriptors show the new contents and those mappings the
+    old, where on Linux both show the new at once.
+  - A file mapped private while someone writes to it is copied then (its
+    contents aren't on the drive yet). One open to write, mapped shared,
+    is memory that every program mapping it gets, one with the file for
+    whoever opens it, and saved when the last who may write to it closes
+    it, or lets go of the memory: a power cut before then loses what was
+    written, as `msync` writes nothing yet. A program that mapped it only
+    to read before sees those changes once they're saved. When such a
+    file's cut shorter, programs that had used the part cut off still have
+    it as it was, though the file grows again (on Linux it's gone, and
+    touching it ends them: SIGBUS).
+  - A file open to change is its editor's, whole (so the 128 MiB limit
+    above stays): the cache only has what's on the drive.
+  - A mapped file made shorter: pages past its new end that a program
+    has keep what they had (Linux would end it with SIGBUS on touching
+    one); ones it hadn't touched fault.
+  - A mapped file is in use, as an open one is: a Linux program's
+    `unlink` takes its name away and keeps it under a hidden name until
+    the last mapping goes, and `rename` moves it, the cache with it; but
+    Genesis's own apps can't delete, move or rename it meanwhile.
+  - A page first touched while its file is being saved waits until that's
+    done, and the program's other threads wait with it if they change its
+    memory or touch a new page too.
+  - A running program's file written into (not replaced, as installers
+    do) changes under it: Linux refuses that (ETXTBSY).
+  - The cache gives pages back only when memory runs short, in no
+    particular order (not the least used first).
 - **Memory taken away during a call, mostly as Linux.** If a thread
   unmaps (or protects) memory another thread's system call is using, the
   call fails with EFAULT, as on Linux, but: a write to a file, a socket

@@ -184,7 +184,7 @@ Inside `kernel/src/`:
 | `net/` | TCP/IP: Ethernet, ARP, IPv4, ICMP, UDP (`mod.rs`, which also switches between a cable and a phone, and sends packets for this computer itself round again: the loopback), DHCP, DNS (answers kept for their lifetime, up to 5 minutes) and TCP with HTTP (GET and POST, and unpacking gzip), and waiting for connections for Linux programs' servers (`tcp.rs`); apps' streaming downloads and the connections kept open for them, up to 6 per server (`stream.rs`), which can also switch to a WebSocket and then carry bytes both ways |
 | `gui/lock.rs` | The lock screen (checking the password on a thread of its own), and making the account the first time |
 | `files.rs` | Each app's open files: keyboard, screen and files on disk, each with a lock of its own so a slow disk doesn't hold up the app's other files |
-| `memory.rs` | Physical memory manager, kernel page tables, kernel stacks |
+| `memory.rs` | Physical memory manager, kernel page tables, kernel stacks. Since part 96, each frame's share count (a Linux program's pages shared with its copy after `fork`, the page cache's with every program mapping them) is an atomic in an array beside the frame bitmap, 2 bytes a frame, not a tree from the kernel heap behind one lock: once the cache kept frames shared, that lock was taken for every page freed, and the heap's every allocation took three times as long while Wine made a prefix |
 | `heap.rs` | Kernel heap, so kernel code can use `Box`, `Vec` and `String`. Big allocations (128 KiB and up: whole-screen pictures, photos, window snapshots) get pages of their own, which go straight back when freed; every few seconds long free stretches give their pages back too, so the heap doesn't stay grown |
 | `scheduler.rs` | Threads and preemptive multitasking; apps' own threads (joining, futexes); since part 93 a "thread cleanup" thread frees threads that ended unwaited-for (a core's idle thread, which did, runs only when nothing else is ready: switched away while it held a lock, such as the kernel heap's, it left every core waiting for it, and Genesis frozen) |
 | `vectors.rs` | Each app thread's vector registers (x87, SSE, AVX), saved and loaded on every switch with XSAVE (or FXSAVE) |
@@ -405,8 +405,8 @@ Linux program:
   and it goes on) or by a system call (`check_user_memory` does), so
   loaders' and allocators' big reservations cost nothing; `madvise`'s
   `MADV_DONTNEED` gives pages back. Memory the program may do nothing
-  with (`PROT_NONE`) keeps its pages, out of its reach. A file's part is
-  read in when it's mapped. The stack is 8 MiB, as Linux's. A file open
+  with (`PROT_NONE`) keeps its pages, out of its reach. A file's pages
+  are the page cache's (below). The stack is 8 MiB, as Linux's. A file open
   to write, mapped shared, is shared memory, filled from the file, which
   every program mapping that file then gets (wineserver keeps state in
   files its programs map). From then on that memory holds the file for
@@ -420,6 +420,60 @@ Linux program:
   others' writes until it writes to a page and gets its own: Linux's way,
   which Wine counts on (its programs read the session's state, which
   wineserver writes, through such a mapping).
+- **Files mapped share a page cache** (since part 96; `fs/cache.rs`). A
+  file on a drive that a Linux program maps (`mmap`: loaders map
+  libraries so, and Wine every Windows DLL), and the program and loader
+  Genesis starts for it, are no longer read in whole and copied for each
+  program. Each page is read from the drive when it's first touched (by
+  the program, or a system call for it; the page fault reads 64 KiB
+  around it, with the areas' lock let go) and kept, once for each file,
+  however many programs map it. A program gets the cache's frame
+  read-only: mapped private, copy-on-write, so it sees the file as it is
+  until it writes to a page and gets its own, as on Linux. The kernel's
+  loader maps a program's and its loader's whole pages of the file so
+  too (a page two segments share, and the one where the file's part ends
+  and zeros start, are still copied). A file is cached by where it is,
+  and fs.rs says when that changes: written (a writer finishing, an
+  editor saving, a shared writable mapping's memory with it, `write`), the
+  new contents are cached at once, nothing reading it meanwhile, and the
+  pages programs have mapped are read again where they are, so they see
+  the change; moved or replaced while programs have it open, what's
+  cached of it goes with it (it follows the file, not its name: fs.rs's
+  `follow`); deleted, or moved when nothing has it open, it's forgotten.
+  While programs have a file mapped, it's in use by a claim of its own,
+  as a reader's: writing to it goes through an editor (see files.rs),
+  whose save the cache reads again; deleting it moves it aside under a
+  hidden name until the last mapping goes, so what they haven't touched
+  yet is still there to read.
+  Pages only the cache has go back when memory runs short (before a
+  program would eat into the kernel's reserve, and before the kernel's
+  heap would fail), and count against a program only once it maps them.
+  Encrypted files are cached opened: the key is kept in memory from
+  sign-in until Genesis stops, and so are they (files sealed whole,
+  before part 69, are copied as before). `mem` says how big the cache
+  is, and `/proc/meminfo` too (`Cached`). A file's frames are kept in
+  one index for it (a frame number for each page), and a window is read
+  straight into a run of frames that become its pages, so the cache
+  takes next to nothing from the kernel heap. In QEMU (`-Memory 2G`, 4
+  cores, WHPX), in host time (the guest's clock runs unevenly), against
+  part 95 (files copied whole), each run in turn on the same disk; the
+  new prefix with a test kernel (kept outside the repository) whose cache
+  could be switched off and on in one boot, before file sharing; the USB
+  SSD and foot on part 83:
+
+  | | Files copied whole | With the page cache |
+  |---|---|---|
+  | A new Wine prefix (`rm -rf /data/.wine; wine cmd /c echo hi`), the test disk in the build machine's memory | 130 and 196 s (the host busier for the second) | 91 and 105 s |
+  | The same on part 83, the test disk on a USB SSD | 686 s | 206 to 263 s |
+  | `wine cmd /c echo hi` just after starting Genesis | 10.6 to 15.6 s | 13.4 and 18.0 s |
+  | `wine notepad` until its window shows, just after | 21.7 and 29.6 s | 20.3 and 28.7 s |
+  | Wine's processes with Notepad up (`VmRSS`, shared pages in each) | 528 to 537 MB, Notepad's 293 MB | 142 and 145 MB, Notepad's 64 MB (and 104 MB cached) |
+  | `foot` until its window shows, from memory / from the USB SSD (part 83) | 0.8 s / 15.9 s | 0.9 to 1.4 s / 0.8 to 1.6 s |
+
+  Where reading the drive costs, only the pages touched are read, once.
+  Where it costs next to nothing, programs start about as fast either way
+  (the timings move with the build machine's load more than that), but
+  Wine's processes take a quarter of the memory.
 - **Where its files are** (`linux/paths.rs`). Genesis's drives are where
   they are (`/data`); every other top folder (`/bin`, `/lib`, `/usr`)
   is in `/data/linux`, where a Linux system's files are unpacked (`/` lists
