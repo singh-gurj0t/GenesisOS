@@ -169,8 +169,8 @@ Inside `kernel/src/`:
 | `bluetooth.rs` | Bluetooth's first stage: `bluetooth start` asks Intel's controller what it is, sends it its firmware, starts it, gives it its configuration and reads its version |
 | `block.rs` | Block devices: disks and slices of them (partitions) |
 | `storage.rs` | The disks found, and their partitions (MBR and GPT) |
-| `fat.rs` | The FAT16/FAT32 filesystem: read, write, folders, long names, formatting. Runs of neighbouring clusters are read and written in one go, and the FAT is written a sector at a time (each sector once per change), before what depends on it. The 64 folders used last are kept as they are on the disk (up to 4 MiB), so a path's folders aren't read again for each file. `fat/stream.rs` reads a file a piece at a time (finding its clusters as reading reaches them) and writes one into new clusters that become its contents when it's finished, so the old contents stay until then |
-| `fs.rs` | Mount points: `/boot` (read-only), `/data` (volumes labelled GENESIS), `/disk1`... (anything else, read-only); files read and written a piece at a time (opened or sealed as they go); which files are open or being changed, so none is deleted, replaced or moved under a program reading or writing it |
+| `fat.rs` | The FAT16/FAT32 filesystem: read, write, folders, long names, formatting. Runs of neighbouring clusters are read and written in one go, and the FAT is written a sector at a time (each sector once per change), before what depends on it. The 64 folders used last are kept as they are on the disk (up to 4 MiB), so a path's folders aren't read again for each file. `fat/stream.rs` reads a file a piece at a time (finding its clusters as reading reaches them) and writes one into new clusters that become its contents when it's finished, so the old contents stay until then. Renaming onto a file that's there switches that file's entry over in one sector's write, so there's a whole file at the name, the old one or the new, whatever fails halfway |
+| `fs.rs` | Mount points: `/boot` (read-only), `/data` (volumes labelled GENESIS), `/disk1`... (anything else, read-only); files read and written a piece at a time (opened or sealed as they go); which files are open or being changed, so none is deleted, replaced or moved under a program reading or writing it (Linux programs may: the file's users follow it) |
 | `accounts.rs` | The user's account: name, and a check value made from the password's salted PBKDF2 |
 | `vault.rs` | Encrypted files: the file key (sealed with a key from the password, opened at sign-in), sealing files in pieces of 64 KiB as they're written and opening them a piece at a time as they're read (each piece's nonce says its number and whether it's the last), and sealing the files already there |
 | `crypto.rs` | SHA-256, HMAC and PBKDF2 (from `tls/`, with the processor's SHA instructions if it has them), checked against test vectors at boot |
@@ -199,6 +199,7 @@ Inside `kernel/src/`:
 | `linux/paths.rs` | Where a Linux program's files are: Genesis's drives, and every other top folder in `/data/linux`; symbolic links followed |
 | `linux/processes.rs` | Linux processes: their numbers, parents, groups and sessions, how each ended (for `wait4`), and the signals sent to each, in a table that a signal can be sent from anywhere into (Ctrl+C from the keyboard's interrupt) |
 | `linux/signals.rs` | What a Linux program does with each signal, which it blocks, and running its handler (a frame on its stack, which `rt_sigreturn` puts back) |
+| `linux/locks.rs` | Locks on files between Linux programs: a process's (`fcntl`), an opening's (F_OFD_SETLK), and `flock`'s |
 | `linux/pipes.rs` | Pipes between Linux programs, and waiting for any of several files (`poll`, `select`) |
 | `linux/sockets.rs` | Network sockets for Linux programs over Genesis's own stack: TCP (made, or waited for: a server), UDP; `/etc/resolv.conf` as the network says |
 | `linux/unix.rs` | Sockets between Linux programs (AF_UNIX): named by files or abstract names, or made in pairs; streams, datagrams and packets, passing open files |
@@ -405,15 +406,16 @@ Linux program:
   loaders' and allocators' big reservations cost nothing; `madvise`'s
   `MADV_DONTNEED` gives pages back. Memory the program may do nothing
   with (`PROT_NONE`) keeps its pages, out of its reach. A file's part is
-  read in when it's mapped. The stack is 8 MiB, as Linux's. Since part
-  83, a file mapped shared and writable is shared memory, filled from the
-  file, which every program mapping that file shared then gets
-  (wineserver keeps state in files its programs map): written back to the
-  file when the last lets go of it, or when the file's closed while it's
-  still mapped (`linux/memfd.rs`). Since part 88, whoever has the file
-  open to change reads and writes that memory while it's mapped, and has
-  what it held afterwards (`files::Edited`): Wine's web cache writes its
-  index so, maps it again to check it, and gave up on finding the old one. Shared memory mapped private shows the
+  read in when it's mapped. The stack is 8 MiB, as Linux's. A file open
+  to write, mapped shared, is shared memory, filled from the file, which
+  every program mapping that file then gets (wineserver keeps state in
+  files its programs map). From then on that memory holds the file for
+  whoever has it open too (`files::Edited`): Wine's web cache writes its
+  index so, maps it again to check it, and gave up on finding the old one.
+  As on Linux, a mapping keeps the file open (`files::Edit`), its
+  descriptor closed or not, so what's written to the memory is saved to
+  that file, wherever it's been moved by then, and to no other that has
+  taken its name. Shared memory mapped private shows the
   memory's own pages, read-only and copy-on-write, so the program sees
   others' writes until it writes to a page and gets its own: Linux's way,
   which Wine counts on (its programs read the session's state, which
@@ -654,12 +656,61 @@ Linux program:
   opened as an editor (`update-mime-database` goes back to fill in its
   database's header). `rename` onto a file that's open (fontconfig locks
   the cache it replaces) moves the old one aside, to a hidden
-  `.genesis-replaced-N` in its folder, its users' claims following it,
-  and deletes it when the last closes it, as Linux's unnamed files go.
+  `.genesis-replaced-N`, its users' claims following it, and deletes it
+  when the last closes it, as Linux's unnamed files go. `unlink` does the
+  same. The hidden name is at the top of the drive, so the file's folder
+  can be deleted too.
   Since part 83, a file made new to read and write (O_RDWR with O_CREAT
   or O_TRUNC, as `apk` unpacks) streams too, and is opened as an editor
   only if it's read back: LLVM's 189 MB library was too big to be held
   whole.
+- **One file, open in several programs** (`files.rs`, `fs.rs`). An editor is
+  held once for everyone who has the file open (`Edited`, found by its
+  claim's number), each opening with its own position and whether it writes
+  (`Edit`); it's written back when the last that writes closes it. Whoever
+  opens a file that's streaming to the drive makes it an editor, and its
+  writer finds itself with one the next time it uses it
+  (`OpenFile::catch_up`, run whenever an open file is locked). If what it
+  wrote can't be saved then (the drive is full), its next write and its
+  `close` say so. A program
+  that has a file open to read when another opens it to change moves over to
+  the editor the same way: the reader's claim has a `Gate`, which says so. A
+  save puts the file's new clusters in place while it holds the gate of
+  every reader, so none reads clusters that have been given back; readers
+  then find the file again. Genesis's own `copy` holds a gate for as long as
+  it copies a file, and a save waits for it: a copy is all of one version.
+- **Renaming and deleting open files** (`files::rename`, `fs::replace`,
+  `fat::Volume::replace`). Windows programs rename files they hold open
+  all the time: Wine's server has a file open while it renames it for its
+  program, and many programs save by writing a new file and renaming it
+  onto the old one. So whoever writes to the file is held off for as long
+  as its entry takes to move, and its users' claims follow it. All else
+  that belongs to an open file goes by its claim's number, or by the file's
+  (`st_ino`), which stay what they are: what it holds, its shared memory,
+  its locks. (Someone may open it to write just as it's to be moved: that's
+  looked at again once no one can.) Linux programs make, move and delete
+  files one at a time (`files::names`), so what one finds at a name is still
+  so when it acts on it: one of two programs makes a lock file with O_EXCL,
+  and a file just moved to a name isn't emptied by one that was to make it.
+  An opening that doesn't change names doesn't wait for that; if a link took
+  the file's place meanwhile, it looks again. On the drive, a
+  rename writes the new entry and makes sure of it (`flush`) before the old
+  one goes. Onto a file that's there, it's that file's own entry that
+  changes, to say where the new contents are: one sector, which a drive
+  writes all of or none of, then the renamed file's old entry goes, and
+  only then are the old contents' clusters freed. (One that's still being
+  written has what's written so far saved first.) If a write fails, what
+  was done is undone, and the program hears of it. `tests/fat-rename`
+  checks that on a drive that fails, or loses its power, after each write.
+- **Locks** (`linux/locks.rs`): one list, by file (its number), owner and
+  part of the file. The owner is a process (F_SETLK), an opening (F_OFD_SETLK) or an
+  opening again (`flock`, which sees only its own kind). A process's go
+  when it closes any descriptor of the file, as POSIX has it, and an
+  opening's with its last descriptor. Those waiting are woken whenever any
+  lock goes, and look again. One that has a `flock` to read and asks for it
+  to write lets go of what it has while it waits, as Linux has it, so two
+  who do don't wait for each other; and a thread that gets a lock while its
+  process is ending lets go of it again.
 - **Sandboxes, honestly refused** (since part 81). `clone` and `unshare`
   asking for namespaces answer EINVAL, as a Linux built without them
   does; `capget` says no capabilities, `capset` sets only none; and
@@ -677,10 +728,8 @@ Linux program:
   other end), "0" was taken for descriptor 0, which zbus closed once its
   D-Bus handshake was done: first a GTK program's terminal, then whatever
   had taken number 0 since (the file a picture was being copied from,
-  so the copy read its own socket and waited forever). F_GETLK says no
-  lock is in the way (F_UNLCK) instead of leaving the program's question
-  as the answer. A timerfd set again wakes the threads waiting on it, to
-  wait for its new time.
+  so the copy read its own socket and waited forever). A timerfd set
+  again wakes the threads waiting on it, to wait for its new time.
 - **Waiting, Linux's newer ways** (since part 78; `linux/events.rs`). An
   epoll set notes which descriptors to watch and for what, without
   keeping them open; waiting on it looks at each as `poll` does

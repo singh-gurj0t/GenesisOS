@@ -6,6 +6,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
 use spin::Mutex;
 
@@ -230,19 +231,58 @@ pub fn is_dir(path: &str) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Use {
     Reading,
+    /// Reading it to copy it, as it is on the drive: what a program that
+    /// has it open hasn't saved yet isn't in the copy.
+    Copying,
     /// Writing it, or changing it (deleting, moving, replacing): one at a
     /// time, and nothing reads it meanwhile. For a folder, that's everything
     /// in it too.
     Changing,
-    /// Open to change anywhere in (a `FileEditor`): as `Changing`, but it
-    /// may be moved aside while open (see `replace`), and goes with it.
+    /// Open to change anywhere in (a `FileEditor`): as `Changing`, but what
+    /// reads it already goes on reading it (see `Gate`), and it may be
+    /// moved while open (see `move_open`), and goes with it.
     Editing,
 }
 
 impl Use {
     /// Whether nothing else may use it meanwhile.
     fn alone(self) -> bool {
-        self != Use::Reading
+        matches!(self, Use::Changing | Use::Editing)
+    }
+
+    /// Whether it may not be done while `other` is.
+    fn clashes(self, other: Use) -> bool {
+        match (self, other) {
+            // (To be edited while it's read: one that asks to read it while
+            // it's edited is given what the editor holds: see files.rs.)
+            (Use::Editing, Use::Reading | Use::Copying) | (Use::Copying, Use::Editing) => false,
+            _ => self.alone() || other.alone(),
+        }
+    }
+}
+
+/// What someone reading a file a piece at a time shares with whoever
+/// changes it meanwhile: a file open to read may be opened to change, by
+/// another program (or the same one), as on Linux.
+pub struct Gate {
+    /// Held while it reads from the drive, and while the file's new
+    /// contents take the old ones' place there.
+    busy: Mutex<()>,
+    /// It has new contents on the drive: what was found of it isn't so.
+    stale: AtomicBool,
+    /// It's been opened to change: what it holds is the editor's to say.
+    edited: AtomicBool,
+}
+
+impl Gate {
+    /// Waits for it asleep: whoever has it may be copying a big file.
+    fn pass(&self) -> spin::MutexGuard<'_, ()> {
+        loop {
+            match self.busy.try_lock() {
+                Some(held) => return held,
+                None => crate::scheduler::sleep(1),
+            }
+        }
     }
 }
 
@@ -252,8 +292,15 @@ struct InUse {
     key: String,
     how: Use,
     /// The path on the volume, as it is (it changes if the file's moved
-    /// aside while open).
+    /// while open), and the folder the volume is at.
     inner: String,
+    drive: String,
+    /// What tells it from other files (see `number`), wherever it's moved.
+    number: u64,
+    gate: Arc<Gate>,
+    /// Its new contents are taking the old ones' place on the drive: no one
+    /// starts to copy it just now (see `while_nobody_reads`).
+    saving: bool,
 }
 
 static IN_USE: Mutex<Vec<InUse>> = Mutex::new(Vec::new());
@@ -286,31 +333,9 @@ impl Drop for Claim {
     }
 }
 
-/// Files deleted while open (see `remove_when_closed`): each one's key, its
-/// drive, and its path there.
+/// Files deleted while open (see `move_aside`): each one's key, its drive,
+/// and its path there.
 static GOING: Mutex<Vec<(String, Arc<Mount>, String)>> = Mutex::new(Vec::new());
-
-/// Deletes the file at `path`, as Linux does: now, if nothing has it open;
-/// else once the last program that has it open closes it (its name stays
-/// till then).
-pub fn remove_when_closed(path: &str) -> Result<()> {
-    let (mount, inner) = resolve_for_change(path)?;
-    if mount.volume.stat(&inner)?.is_dir {
-        return Err("that's a folder");
-    }
-    let key = use_key(&mount, &inner);
-    {
-        let in_use = IN_USE.lock();
-        if in_use.iter().any(|u| u.key == key) {
-            let mut going = GOING.lock();
-            if !going.iter().any(|(k, _, _)| *k == key) {
-                going.push((key, mount.clone(), inner));
-            }
-            return Ok(());
-        }
-    }
-    remove(path)
-}
 
 fn use_key(mount: &Mount, inner: &str) -> String {
     format!("{}/{}", mount.source, inner.trim_matches('/').to_ascii_lowercase())
@@ -322,21 +347,136 @@ fn overlaps(a: &str, b: &str) -> bool {
     a == b || within(a, b) || within(b, a)
 }
 
+/// Why something can't be used: what else it's in use for.
+const OPEN: &str = "that file is open in a program";
+const CHANGING: &str = "that file is being written or changed";
+const BOTH_CHANGING: &str = "that's being written or changed already";
+/// (Not told to anyone: it's done in a moment. See `claim_to_copy`.)
+const SAVING: &str = "that file is being saved just now";
+
 /// Marks the file or folder at `inner` on `mount` as in use `how`, if
 /// nothing else in use clashes with that.
 fn claim(mount: &Mount, inner: &str, how: Use) -> Result<Claim> {
     let key = use_key(mount, inner);
     let mut in_use = IN_USE.lock();
-    if let Some(other) = in_use.iter().find(|u| overlaps(&u.key, &key) && (how.alone() || u.how.alone())) {
+    if let Some(other) = in_use.iter().find(|u| overlaps(&u.key, &key) && how.clashes(u.how)) {
         return Err(match (other.how.alone(), how.alone()) {
-            (false, _) => "that file is open in a program",
-            (true, false) => "that file is being written or changed",
-            (true, true) => "that's being written or changed already",
+            (false, _) => OPEN,
+            (true, false) => CHANGING,
+            (true, true) => BOTH_CHANGING,
         });
     }
+    if how == Use::Copying && in_use.iter().any(|u| u.saving && u.key == key) {
+        return Err(SAVING);
+    }
+    if how == Use::Editing {
+        in_use.iter().filter(|u| u.key == key).for_each(|u| u.gate.edited.store(true, SeqCst));
+    }
     let id = NEXT_USE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    in_use.push(InUse { id, key, how, inner: String::from(inner) });
+    let gate = Arc::new(Gate { busy: Mutex::new(()), stale: AtomicBool::new(false), edited: AtomicBool::new(false) });
+    let number = number_in(&in_use, mount, inner);
+    in_use.push(InUse { id, key, how, inner: String::from(inner), drive: mount.name.clone(), number, gate, saving: false });
     Ok(Claim { id })
+}
+
+/// What `f` says of the use with the number `id`, if it's still going on.
+fn of_use<T>(id: u64, f: impl FnOnce(&InUse) -> T) -> Option<T> {
+    IN_USE.lock().iter().find(|u| u.id == id).map(f)
+}
+
+/// Where the file (or folder) claimed with the number `id` is now.
+pub fn claimed_path(id: u64) -> Option<String> {
+    of_use(id, |u| format!("/{}/{}", u.drive, u.inner.trim_matches('/')))
+}
+
+/// Its number (see `number`): the same for everyone who has it open, and
+/// wherever it's moved.
+pub fn claimed_number(id: u64) -> Option<u64> {
+    of_use(id, |u| u.number)
+}
+
+/// Whether the file claimed with the number `id` has been deleted, and no
+/// one else has it open: what's in it doesn't matter any more.
+pub fn claimed_goes(id: u64) -> bool {
+    let in_use = IN_USE.lock();
+    let Some(key) = in_use.iter().find(|u| u.id == id).map(|u| &u.key) else { return false };
+    in_use.iter().filter(|u| u.key == *key).count() == 1 && GOING.lock().iter().any(|(going, _, _)| going == key)
+}
+
+impl Claim {
+    /// The path of what it's of now, on its volume (it may have been moved
+    /// since).
+    fn inner(&self) -> Option<String> {
+        of_use(self.id, |u| u.inner.clone())
+    }
+
+    fn gate(&self) -> Option<Arc<Gate>> {
+        of_use(self.id, |u| u.gate.clone())
+    }
+}
+
+/// Who has the file at `path` open to write, or is changing it (the
+/// number of its claim), if anyone does.
+pub fn writer_of(path: &str) -> Option<u64> {
+    let (mount, inner) = resolve(path).ok()?;
+    let key = use_key(&mount, &inner);
+    IN_USE.lock().iter().find(|u| u.key == key && u.how.alone()).map(|u| u.id)
+}
+
+/// The same for the file claimed with the number `id`, by whoever else has
+/// it open: asked so, it's that file, wherever it's been moved.
+pub fn writer_beside(id: u64) -> Option<u64> {
+    let in_use = IN_USE.lock();
+    let key = &in_use.iter().find(|u| u.id == id)?.key;
+    in_use.iter().find(|u| u.key == *key && u.how.alone()).map(|u| u.id)
+}
+
+/// The number that tells the file or folder at `path` from every other
+/// (Linux's `st_ino`). FAT keeps none, so it's made from the path; but one
+/// that's open keeps its number where it's moved, and another at its old
+/// path meanwhile gets another (a program that follows a log, or Wine's
+/// server, knows files by it).
+pub fn number(path: &str) -> u64 {
+    match resolve(path) {
+        Ok((mount, inner)) => number_in(&IN_USE.lock(), &mount, &inner),
+        Err(_) => path_number(path),
+    }
+}
+
+fn number_in(in_use: &[InUse], mount: &Mount, inner: &str) -> u64 {
+    let key = use_key(mount, inner);
+    if let Some(user) = in_use.iter().find(|u| u.key == key) {
+        return user.number;
+    }
+    let mut number = path_number(&format!("/{}/{}", mount.name, inner.trim_matches('/')));
+    while in_use.iter().any(|u| u.number == number) {
+        number = number.wrapping_add(0x9E37_79B9_7F4A_7C15).max(2);
+    }
+    number
+}
+
+fn path_number(path: &str) -> u64 {
+    path.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, b| (hash ^ b.to_ascii_lowercase() as u64).wrapping_mul(0x100_0000_01b3)).max(2)
+}
+
+/// Does `change`, which gives the file at `inner` on `mount` new contents
+/// on the drive, while nobody reads the old ones (if they're being copied,
+/// once that's done); who reads it finds the new ones next. The caller has
+/// claimed it to edit, so no one else starts to read it meanwhile, but to
+/// copy it (see `open_to_copy`).
+fn while_nobody_reads<T>(mount: &Mount, inner: &str, change: impl FnOnce() -> T) -> T {
+    let key = use_key(mount, inner);
+    let gates: Vec<Arc<Gate>> = {
+        let mut in_use = IN_USE.lock();
+        in_use.iter_mut().filter(|u| u.key == key).for_each(|u| u.saving = true);
+        in_use.iter().filter(|u| u.key == key && !u.how.alone()).map(|u| u.gate.clone()).collect()
+    };
+    let busy: Vec<_> = gates.iter().map(|gate| gate.pass()).collect();
+    let done = change();
+    gates.iter().for_each(|gate| gate.stale.store(true, SeqCst));
+    drop(busy);
+    IN_USE.lock().iter_mut().filter(|u| u.key == key).for_each(|u| u.saving = false);
+    done
 }
 
 /// The most a file read whole (`read`) may hold.
@@ -349,7 +489,9 @@ const COPY_PIECE: usize = 1 << 20;
 pub struct FileReader {
     kind: ReadKind,
     size: u64,
-    _claim: Option<Claim>,
+    /// Opened by path (`open_read`): its claim, its drive, and what it
+    /// shares with whoever changes it meanwhile.
+    open: Option<(Claim, Arc<Mount>, Arc<Gate>)>,
 }
 
 enum ReadKind {
@@ -362,10 +504,50 @@ enum ReadKind {
 /// Opens the file at `path` to read a piece at a time.
 pub fn open_read(path: &str) -> Result<FileReader> {
     let (mount, inner) = resolve(path)?;
-    let claim = claim(&mount, &inner, Use::Reading)?;
-    let mut reader = reader_on(&mount, &inner)?;
-    reader._claim = Some(claim);
-    Ok(reader)
+    loop {
+        if let Some(reader) = open_claimed(claim(&mount, &inner, Use::Reading)?, &mount, &inner)? {
+            return Ok(reader);
+        }
+    }
+}
+
+/// Opens the file at `inner` on `mount` to copy it as it is on the drive,
+/// whether or not someone has it open to change.
+fn open_to_copy(mount: &Arc<Mount>, inner: &str) -> Result<FileReader> {
+    loop {
+        if let Some(reader) = open_claimed(claim_to_copy(mount, inner)?, mount, inner)? {
+            return Ok(reader);
+        }
+    }
+}
+
+/// Claims the file (or folder) at `inner` on `mount` to copy it, once
+/// whoever is just saving it has.
+fn claim_to_copy(mount: &Mount, inner: &str) -> Result<Claim> {
+    loop {
+        match claim(mount, inner, Use::Copying) {
+            Err(SAVING) => crate::scheduler::sleep(1),
+            claimed => return claimed,
+        }
+    }
+}
+
+/// The reader for the file at `inner` on `mount`, claimed with `claim`.
+/// None if it's been moved, or replaced, since: what's found there isn't
+/// what's claimed.
+fn open_claimed(claim: Claim, mount: &Arc<Mount>, inner: &str) -> Result<Option<FileReader>> {
+    let gate = claim.gate().ok_or("that file isn't open")?;
+    let reader = {
+        // (Its contents aren't replaced while they're looked for.)
+        let _busy = gate.pass();
+        reader_on(mount, inner)
+    };
+    if claim.inner().is_none_or(|now| now != inner) {
+        return Ok(None);
+    }
+    let mut reader = reader?;
+    reader.open = Some((claim, mount.clone(), gate));
+    Ok(Some(reader))
 }
 
 fn reader_on(mount: &Mount, inner: &str) -> Result<FileReader> {
@@ -397,7 +579,7 @@ fn reader_on(mount: &Mount, inner: &str) -> Result<FileReader> {
             (ReadKind::Pieces { raw, pieces, cached: None }, size)
         }
     };
-    Ok(FileReader { kind, size, _claim: None })
+    Ok(FileReader { kind, size, open: None })
 }
 
 impl FileReader {
@@ -406,9 +588,80 @@ impl FileReader {
         self.size
     }
 
+    /// The number of its claim (see `claimed_number`).
+    pub fn claim(&self) -> Option<u64> {
+        self.open.as_ref().map(|(claim, _, _)| claim.id)
+    }
+
+    /// Whether it's been opened to change since it was opened (or since
+    /// this was last asked), so that another holds what's in it.
+    pub fn superseded(&self) -> bool {
+        self.open.as_ref().is_some_and(|(_, _, gate)| gate.edited.load(SeqCst) && gate.edited.swap(false, SeqCst))
+    }
+
+    /// Makes `superseded` say so again.
+    pub fn supersede(&self) {
+        if let Some((_, _, gate)) = &self.open {
+            gate.edited.store(true, SeqCst);
+        }
+    }
+
+    /// Finds the file again, if it has new contents on the drive.
+    pub fn refresh(&mut self) -> Result<()> {
+        let Some((_, _, gate)) = &self.open else { return Ok(()) };
+        if !gate.stale.load(SeqCst) {
+            return Ok(());
+        }
+        let gate = gate.clone();
+        let _busy = gate.pass();
+        self.find_again()
+    }
+
+    /// The same, for whoever holds the gate.
+    fn find_again(&mut self) -> Result<()> {
+        let Some((claim, mount, gate)) = &self.open else { return Ok(()) };
+        if !gate.stale.swap(false, SeqCst) {
+            return Ok(());
+        }
+        // (Moved between asking where it is and looking there, where another
+        // may be by now: again.)
+        let mut inner = claim.inner().ok_or("that file isn't open")?;
+        let found = loop {
+            let found = reader_on(mount, &inner);
+            match claim.inner() {
+                Some(now) if now != inner => inner = now,
+                _ => break found,
+            }
+        };
+        match found {
+            Ok(found) => (self.kind, self.size) = (found.kind, found.size),
+            Err(problem) => {
+                gate.stale.store(true, SeqCst);
+                return Err(problem);
+            }
+        }
+        Ok(())
+    }
+
     /// Reads from `offset` into `buffer`; returns how many bytes it read,
     /// which is 0 at the end of the file.
     pub fn read_at(&mut self, offset: u64, buffer: &mut [u8]) -> Result<usize> {
+        self.held(|reader| reader.read_now(offset, buffer))
+    }
+
+    /// Does `f`, which reads it, with the contents it has on the drive now:
+    /// they stay there meanwhile (whoever saves it waits), so what's read
+    /// is all of one version of it, and its clusters don't become another
+    /// file's.
+    fn held<T>(&mut self, f: impl FnOnce(&mut FileReader) -> Result<T>) -> Result<T> {
+        let Some(gate) = self.open.as_ref().map(|(_, _, gate)| gate.clone()) else { return f(self) };
+        let _busy = gate.pass();
+        self.find_again()?;
+        f(self)
+    }
+
+    /// `read_at`, for whoever has it `held`.
+    fn read_now(&mut self, offset: u64, buffer: &mut [u8]) -> Result<usize> {
         match &mut self.kind {
             ReadKind::Plain(raw) => raw.read_at(offset, buffer),
             ReadKind::Whole(data) => {
@@ -444,6 +697,10 @@ impl FileReader {
 
     /// The first `most` bytes (all of them, if the file is shorter).
     fn read_start(&mut self, most: u64) -> Result<Vec<u8>> {
+        self.held(|reader| reader.read_start_now(most))
+    }
+
+    fn read_start_now(&mut self, most: u64) -> Result<Vec<u8>> {
         let wanted = self.size.min(most);
         if wanted > MAX_WHOLE {
             return Err("that file is too big to open whole (at most 128 MiB)");
@@ -453,7 +710,7 @@ impl FileReader {
         data.resize(wanted as usize, 0);
         let mut done = 0;
         while done < data.len() {
-            match self.read_at(done as u64, &mut data[done..])? {
+            match self.read_now(done as u64, &mut data[done..])? {
                 0 => return Err("the filesystem is damaged (a file is shorter than it says)"),
                 count => done += count,
             }
@@ -469,9 +726,31 @@ pub struct FileWriter {
     raw: fat::Writer,
     sealer: Option<vault::Sealer>,
     size: u64,
-    _claim: Option<Claim>,
-    /// Where it is (opened to write a piece at a time: `open_write`).
-    path: String,
+    /// Opened by path (`open_write`): its claim, and its drive.
+    open: Option<(Claim, Arc<Mount>)>,
+}
+
+/// How a file's opened to write to it, for whom it matters whether it's
+/// there already.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Start {
+    /// It's there: as it is (written a piece at a time: on its end).
+    AsItIs,
+    /// It's there, and what's in it goes.
+    Emptied,
+    /// It isn't there: it's made. (`THERE`, if it is.)
+    New,
+}
+
+impl Start {
+    fn check(self, mount: &Mount, inner: &str) -> Result<()> {
+        match (self, mount.volume.stat(inner)) {
+            (_, Ok(entry)) if entry.is_dir => Err("there's a folder with that name"),
+            (Start::New, Ok(_)) => Err(THERE),
+            (Start::New, Err(_)) => Ok(()),
+            (_, found) => found.map(|_| ()),
+        }
+    }
 }
 
 /// Opens the file at `path` to write a piece at a time, creating it if
@@ -480,8 +759,19 @@ pub fn open_write(path: &str, append: bool) -> Result<FileWriter> {
     let (mount, inner) = resolve_for_change(path)?;
     let claim = claim(&mount, &inner, Use::Changing)?;
     let mut writer = writer_on(&mount, &inner, append)?;
-    writer._claim = Some(claim);
-    writer.path = String::from(path);
+    writer.open = Some((claim, mount));
+    Ok(writer)
+}
+
+/// Opens the file at `path` to write a piece at a time, as `start` says.
+pub fn open_stream(path: &str, start: Start) -> Result<FileWriter> {
+    let (mount, inner) = resolve_for_change(path)?;
+    // (Also before it's claimed, which one that's there may refuse.)
+    start.check(&mount, &inner)?;
+    let claim = claim(&mount, &inner, Use::Changing)?;
+    start.check(&mount, &inner)?;
+    let mut writer = writer_on(&mount, &inner, start == Start::AsItIs)?;
+    writer.open = Some((claim, mount));
     Ok(writer)
 }
 
@@ -502,7 +792,7 @@ fn writer_on(mount: &Mount, inner: &str, append: bool) -> Result<FileWriter> {
             }
             false => None,
         };
-        Ok(FileWriter { raw, sealer, size: 0, _claim: None, path: String::new() })
+        Ok(FileWriter { raw, sealer, size: 0, open: None })
     };
     if !append {
         return fresh(mount);
@@ -512,7 +802,7 @@ fn writer_on(mount: &Mount, inner: &str, append: bool) -> Result<FileWriter> {
         // On its end, as it is.
         (ReadKind::Plain(_), false) => {
             let size = old.size;
-            Ok(FileWriter { raw: mount.volume.writer(inner, size)?, sealer: None, size, _claim: None, path: String::new() })
+            Ok(FileWriter { raw: mount.volume.writer(inner, size)?, sealer: None, size, open: None })
         }
         // Sealed (its last piece can't be sealed again with more in it
         // under the same nonce: the old one stays in the freed clusters),
@@ -541,9 +831,63 @@ impl FileWriter {
         self.size
     }
 
-    /// Where the file is (if it was opened with `open_write`).
-    pub fn path(&self) -> &str {
-        &self.path
+    /// The number of its claim (see `writer_of`).
+    pub fn claim(&self) -> Option<u64> {
+        self.open.as_ref().map(|(claim, _)| claim.id)
+    }
+
+    /// The file may have been moved while it's being written: it's finished
+    /// where it is now.
+    pub fn moved(&mut self) {
+        if let Some(inner) = self.open.as_ref().and_then(|(claim, _)| claim.inner()) {
+            self.raw.moved(&inner);
+        }
+    }
+
+    /// Makes what's written the file's contents, and opens it to change
+    /// anywhere in, without letting go of it in between. If it can't, the
+    /// writer is given back to go on writing (one too big to be opened
+    /// whole, say), unless what's written couldn't be saved: that's lost,
+    /// and whoever writes it is to be told.
+    pub fn into_editor(self) -> core::result::Result<FileEditor, (Option<FileWriter>, &'static str)> {
+        if self.size > MAX_WHOLE {
+            return Err((Some(self), "that file is being written, and too big to open whole meanwhile (at most 128 MiB)"));
+        }
+        let (claim, mount) = self.end_part()?;
+        let data = claim.inner().ok_or("that file isn't open").and_then(|inner| reader_on(&mount, &inner)?.read_start(u64::MAX));
+        match data {
+            Ok(data) => {
+                if let Some(user) = IN_USE.lock().iter_mut().find(|u| u.id == claim.id) {
+                    user.how = Use::Editing;
+                }
+                Ok(FileEditor { mount, data, changed: false, claim })
+            }
+            Err(problem) => Err((FileWriter::go_on(claim, mount).ok(), problem)),
+        }
+    }
+
+    /// Makes what's written so far the file's contents on the drive, and
+    /// goes on writing on its end. (If it can't: as `into_editor`.)
+    pub fn settle(self) -> core::result::Result<FileWriter, (Option<FileWriter>, &'static str)> {
+        let (claim, mount) = self.end_part()?;
+        FileWriter::go_on(claim, mount).map_err(|problem| (None, problem))
+    }
+
+    /// Writes the rest and makes it the file's contents, keeping its claim.
+    fn end_part(mut self) -> core::result::Result<(Claim, Arc<Mount>), (Option<FileWriter>, &'static str)> {
+        let Some((claim, mount)) = self.open.take() else {
+            return Err((Some(self), "a file being written can only be added to"));
+        };
+        self.finish().map_err(|problem| (None, problem))?;
+        Ok((claim, mount))
+    }
+
+    /// Writes on the end of the file claimed with `claim`.
+    fn go_on(claim: Claim, mount: Arc<Mount>) -> Result<FileWriter> {
+        let inner = claim.inner().ok_or("that file isn't open")?;
+        let mut writer = writer_on(&mount, &inner, true)?;
+        writer.open = Some((claim, mount));
+        Ok(writer)
     }
 
     pub fn write(&mut self, data: &[u8]) -> Result<()> {
@@ -582,25 +926,38 @@ pub struct FileEditor {
     claim: Claim,
 }
 
-/// Opens the file at `path` to change, creating it (empty) if it's not
-/// there.
-pub fn open_edit(path: &str) -> Result<FileEditor> {
+/// Opens the file at `path` to change, as `start` says: when it's emptied,
+/// it isn't read. (`open_stream` does that and `New` too, unless it's open
+/// to read, or it or its folder is being copied.)
+pub fn open_edit(path: &str, start: Start) -> Result<FileEditor> {
     let (mount, inner) = resolve_for_change(path)?;
+    start.check(&mount, &inner)?;
     let claim = claim(&mount, &inner, Use::Editing)?;
-    let data = match mount.volume.stat(&inner) {
-        Ok(entry) if entry.is_dir => return Err("there's a folder with that name"),
-        Ok(_) => reader_on(&mount, &inner)?.read_start(u64::MAX)?,
-        Err(_) => {
+    start.check(&mount, &inner)?;
+    let data = match start {
+        Start::AsItIs => reader_on(&mount, &inner)?.read_start(u64::MAX)?,
+        Start::Emptied => Vec::new(),
+        Start::New => {
             mount.volume.write(&inner, &[])?;
             Vec::new()
         }
     };
-    Ok(FileEditor { mount, data, changed: false, claim })
+    Ok(FileEditor { mount, data, changed: start == Start::Emptied, claim })
 }
 
 impl FileEditor {
+    /// The number of its claim (see `writer_of`).
+    pub fn claim(&self) -> u64 {
+        self.claim.id
+    }
+
     pub fn size(&self) -> u64 {
         self.data.len() as u64
+    }
+
+    /// All it holds.
+    pub fn contents(&self) -> &[u8] {
+        &self.data
     }
 
     /// Reads from `offset` into `buffer`: how much (0 at the end).
@@ -634,115 +991,278 @@ impl FileEditor {
         Ok(())
     }
 
-    /// Makes it hold `data` (what its memory holds, mapped shared: see
-    /// linux/memfd.rs).
-    pub fn set_contents(&mut self, data: Vec<u8>) {
-        self.data = data;
-        self.changed = true;
-    }
-
-    /// What its memory held, if it was mapped and let go of meanwhile (see
-    /// `write_back`), is what it holds.
-    pub fn take_back(&mut self) {
-        if HANDED_BACK.lock().is_empty() {
-            return;
-        }
-        let Some(inner) = self.place() else { return };
-        let key = use_key(&self.mount, &inner);
-        let handed = {
-            let mut handed = HANDED_BACK.lock();
-            handed.iter().position(|(k, _)| *k == key).map(|at| handed.swap_remove(at).1)
-        };
-        if let Some(data) = handed {
-            self.set_contents(data);
-        }
-    }
-
-    /// Where it is on its drive now (moved aside, if it was replaced while
-    /// open).
-    fn place(&self) -> Option<String> {
-        IN_USE.lock().iter().find(|u| u.id == self.claim.id).map(|u| u.inner.clone())
+    /// Lets go of what it holds: from now on its memory does (it's mapped
+    /// shared: see `files::Edited`), and it's saved from there.
+    pub fn handed_over(&mut self) {
+        self.data = Vec::new();
+        self.changed = false;
     }
 
     /// Writes it back to the drive, if it was changed: where it is now.
     pub fn save(&mut self) -> Result<()> {
-        self.take_back();
-        let inner = self.place().ok_or("that file isn't open")?;
-        if !self.changed {
-            return Ok(());
+        if self.changed {
+            self.put(|writer| self.data.chunks(COPY_PIECE).try_for_each(|piece| writer.write(piece)))?;
+            self.changed = false;
         }
-        let mut writer = writer_on(&self.mount, &inner, false)?;
-        for piece in self.data.chunks(COPY_PIECE) {
-            writer.write(piece)?;
-        }
-        writer.finish()?;
-        self.changed = false;
         Ok(())
     }
-}
 
-/// What was in a file's memory (mapped shared and writable: see
-/// linux/memfd.rs) when it was let go of while the file was open to change,
-/// by key: whoever has it open takes it from here, before it uses the file
-/// again (see `FileEditor::take_back`).
-static HANDED_BACK: Mutex<Vec<(String, Vec<u8>)>> = Mutex::new(Vec::new());
-
-/// Writes `data` to the file at `path`, as its memory held: now, if
-/// nothing has it open to change; else what has takes it over.
-pub fn write_back(path: &str, data: Vec<u8>) {
-    if write(path, &data).is_ok() {
-        return;
-    }
-    if let Ok((mount, inner)) = resolve(path) {
-        let key = use_key(&mount, &inner);
-        let mut handed = HANDED_BACK.lock();
-        handed.retain(|(k, _)| *k != key);
-        handed.push((key, data));
-    }
-}
-
-/// Moves `from` to `to`, replacing the file there, as Linux's `rename`
-/// does even if programs have it open: then it's first moved aside, to a
-/// hidden name in its folder, for them to go on using (as Linux's do a
-/// file without a name), and deleted when the last closes it. One being
-/// written a piece at a time (a `FileWriter`, which becomes the file at
-/// its path when it's done) can't be.
-pub fn replace(from: &str, to: &str) -> Result<()> {
-    let (mount, inner) = resolve_for_change(to)?;
-    let key = use_key(&mount, &inner);
-    let open = {
-        let in_use = IN_USE.lock();
-        let users: Vec<Use> = in_use.iter().filter(|u| overlaps(&u.key, &key)).map(|u| u.how).collect();
-        if users.contains(&Use::Changing) {
-            return Err("that file is being written or changed");
+    /// Writes what `read` gives to the drive as its contents (from an
+    /// offset into a buffer: how much there was, 0 at the end), if that's
+    /// not what's there already.
+    pub fn save_from(&mut self, read: impl Fn(u64, &mut [u8]) -> usize) -> Result<()> {
+        if self.holds(&read).unwrap_or(false) {
+            return Ok(());
         }
-        !users.is_empty()
-    };
-    if !open {
-        remove(to)?;
-        return move_to(from, to);
+        self.put(|writer| {
+            let mut piece = vec![0; COPY_PIECE];
+            loop {
+                match read(writer.size(), &mut piece) {
+                    0 => return Ok(()),
+                    count => writer.write(&piece[..count])?,
+                }
+            }
+        })
     }
+
+    /// Whether what `read` gives is what the file holds on the drive.
+    fn holds(&self, read: impl Fn(u64, &mut [u8]) -> usize) -> Result<bool> {
+        let inner = self.claim.inner().ok_or("that file isn't open")?;
+        let mut old = reader_on(&self.mount, &inner)?;
+        let (mut there, mut here) = (vec![0; COPY_PIECE], vec![0; COPY_PIECE]);
+        let mut at = 0;
+        loop {
+            let count = old.read_at(at, &mut there)?;
+            if read(at, &mut here) != count || here[..count] != there[..count] {
+                return Ok(false);
+            }
+            if count == 0 {
+                return Ok(true);
+            }
+            at += count as u64;
+        }
+    }
+
+    /// Makes what `fill` writes its contents on the drive, where it is now
+    /// (moved aside, if it was replaced or deleted while open).
+    fn put(&self, fill: impl FnOnce(&mut FileWriter) -> Result<()>) -> Result<()> {
+        let inner = self.claim.inner().ok_or("that file isn't open")?;
+        let mut writer = writer_on(&self.mount, &inner, false)?;
+        fill(&mut writer)?;
+        while_nobody_reads(&self.mount, &inner, || writer.finish())
+    }
+}
+
+/// Whether `problem` says that a file is in use, just now or for as long as
+/// a program has it open.
+pub fn says_in_use(problem: &str) -> bool {
+    [OPEN, CHANGING, BOTH_CHANGING].contains(&problem)
+}
+
+/// How long to wait for whoever is just making, saving, moving or deleting
+/// a file, which takes a moment, or closing it.
+const PATIENCE: u64 = 5000;
+
+/// Does `f`, which uses the files at `paths`: again, while it can't because
+/// someone is changing one of them.
+pub fn patiently<T>(paths: &[&str], f: impl Fn() -> Result<T>) -> Result<T> {
+    let until = crate::interrupts::ticks() + PATIENCE * crate::interrupts::TIMER_HZ / 1000;
+    let mut free = 0;
+    loop {
+        let problem = match f() {
+            Err(problem) if says_in_use(problem) => problem,
+            done => return done,
+        };
+        // (No one is: they've finished since. Or it's something else that's
+        // in the way, a file open in a folder say, and stays there.)
+        free = if paths.iter().any(|path| writer_of(path).is_some()) { 0 } else { free + 1 };
+        if free > 5 || crate::interrupts::ticks() >= until || crate::scheduler::should_stop() {
+            return Err(problem);
+        }
+        crate::scheduler::sleep(1);
+    }
+}
+
+/// For moving or deleting the file (or folder) at `inner` on `mount`: a
+/// claim on it, or None if programs have it open and it can go on being
+/// theirs meanwhile. One who writes to it must be `held` off by the caller
+/// (the number of their claim): else it's in use.
+fn claim_or_shared(mount: &Mount, inner: &str, held: Option<u64>) -> Result<Option<Claim>> {
+    let problem = match claim(mount, inner, Use::Changing) {
+        Ok(claim) => return Ok(Some(claim)),
+        Err(problem) => problem,
+    };
+    match may_move(&IN_USE.lock(), &use_key(mount, inner), held) {
+        true => Ok(None),
+        false => Err(problem),
+    }
+}
+
+/// Whether what has the key `key` may be moved or deleted though it's in
+/// use: not while someone who isn't `held` off writes to it, nor (a folder)
+/// with something open in it, nor in a folder that's being changed or
+/// copied. Asked again with `IN_USE` held for the move itself: someone may
+/// have opened it to write since.
+fn may_move(in_use: &[InUse], key: &str, held: Option<u64>) -> bool {
+    !in_use.iter().any(|u| overlaps(&u.key, key) && (u.key != key || u.how.alone() && Some(u.id) != held))
+}
+
+/// Whoever uses the file with the key `from` uses it at `inner` on `mount`
+/// from now on: it's been moved there. (It keeps its number.)
+fn follow(in_use: &mut [InUse], from: &str, mount: &Arc<Mount>, inner: &str) {
+    let to = use_key(mount, inner);
+    for user in in_use.iter_mut().filter(|u| u.key == from) {
+        user.key.clone_from(&to);
+        user.inner = String::from(inner);
+    }
+    // (If it was to be deleted once they're done, it still is.)
+    for (key, _, at) in GOING.lock().iter_mut().filter(|(key, _, _)| *key == from) {
+        key.clone_from(&to);
+        *at = String::from(inner);
+    }
+}
+
+/// Where the file at `inner` on `mount` goes when it's deleted or replaced
+/// while programs have it open, for them to go on using it (as Linux's do a
+/// file without a name): a hidden name of its own, at the top of its drive
+/// (so its folder can be deleted), or, if files are encrypted differently
+/// there, in its folder.
+fn aside(mount: &Mount, inner: &str) -> String {
+    let folder = match inner.trim_matches('/').rsplit_once('/') {
+        Some((folder, _)) if vault::applies(&mount.name, inner) != vault::applies(&mount.name, "x") => folder,
+        _ => "",
+    };
+    hidden(mount, folder, "replaced")
+}
+
+/// A hidden name for a file in `folder` on `mount` that nothing there has
+/// (one could be left from before the power went).
+fn hidden(mount: &Mount, folder: &str, what: &str) -> String {
+    loop {
+        let id = NEXT_USE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        let path = format!("{folder}/.genesis-{what}-{id}");
+        let path = path.trim_start_matches('/');
+        if mount.volume.stat(path).is_err() {
+            return String::from(path);
+        }
+    }
+}
+
+/// Deletes the file at `path`, as Linux does, even if programs have it
+/// open: then it's moved aside for them (see `aside`), and deleted when the
+/// last closes it. `held`: see `claim_or_shared`.
+pub fn move_aside(path: &str, held: Option<u64>) -> Result<()> {
+    let (mount, inner) = resolve_for_change(path)?;
     if mount.volume.stat(&inner)?.is_dir {
         return Err("that's a folder");
     }
-    // Aside: a name of its own in the same folder.
-    let (folder, _) = inner.rsplit_once('/').unwrap_or(("", &inner));
-    let id = NEXT_USE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    let aside_name = format!(".genesis-replaced-{id}");
-    let aside = if folder.is_empty() { aside_name.clone() } else { format!("{folder}/{aside_name}") };
-    mount.volume.rename(&inner, &aside_name)?;
-    let aside_key = use_key(&mount, &aside);
-    // Its users go with it, and it goes when they're done.
-    for user in IN_USE.lock().iter_mut().filter(|u| u.key == key) {
-        user.key = aside_key.clone();
-        user.inner = aside.clone();
+    let key = use_key(&mount, &inner);
+    loop {
+        if let Some(_claim) = claim_or_shared(&mount, &inner, held)? {
+            return mount.volume.remove(&inner);
+        }
+        // (No one opens or closes it meanwhile.)
+        let mut in_use = IN_USE.lock();
+        if !in_use.iter().any(|u| u.key == key) {
+            continue;
+        }
+        if !may_move(&in_use, &key, held) {
+            return Err(BOTH_CHANGING);
+        }
+        let aside = aside(&mount, &inner);
+        mount.volume.move_entry(&inner, &aside)?;
+        follow(&mut in_use, &key, &mount, &aside);
+        leave_aside(&mount, aside);
+        return Ok(());
     }
-    {
-        let mut going = GOING.lock();
-        going.retain(|(k, _, _)| *k != key);
-        going.push((aside_key, mount.clone(), aside));
+}
+
+/// The file at `inner` on `mount`, moved aside, goes when the last closes
+/// it. (Called with `IN_USE` held, so none has yet.)
+fn leave_aside(mount: &Arc<Mount>, inner: String) {
+    let key = use_key(mount, &inner);
+    let mut going = GOING.lock();
+    going.retain(|(k, _, _)| *k != key);
+    going.push((key, mount.clone(), inner));
+}
+
+/// Something has the name a file was to have.
+pub const THERE: &str = "something with that name is already there";
+/// (Linux programs copy it then, as they do between drives on Linux.)
+const ELSEWHERE: &str = "that's on another drive, or kept another way there, so it would have to be copied";
+
+/// Moves `from` to `to`, where there's nothing yet, as Linux's `rename`
+/// does, even if programs have it open: they go on using it where it is
+/// then. (Not a folder with something open in it, which is in use; nor to
+/// another drive, or into or out of the part that's encrypted.) `held`: see
+/// `claim_or_shared`.
+pub fn move_open(from: &str, to: &str, held: Option<u64>) -> Result<()> {
+    let (from_mount, from_inner) = resolve_for_change(from)?;
+    let (to_mount, to_inner) = resolve_for_change(to)?;
+    refuse_moving_account(&from_inner)?;
+    if !kept_alike((&from_mount, &from_inner), (&to_mount, &to_inner)) {
+        return Err(ELSEWHERE);
     }
-    move_to(from, to)
+    let ours = claim_or_shared(&from_mount, &from_inner, held)?;
+    let (from_key, to_key) = (use_key(&from_mount, &from_inner), use_key(&to_mount, &to_inner));
+    // (Its own name in other letters, large or small, isn't in the way.)
+    let _there = if from_key == to_key {
+        None
+    } else {
+        let there = claim(&to_mount, &to_inner, Use::Changing)?;
+        if exists(to) {
+            return Err(THERE);
+        }
+        Some(there)
+    };
+    let mut in_use = IN_USE.lock();
+    if ours.is_none() && !may_move(&in_use, &from_key, held) {
+        return Err(BOTH_CHANGING);
+    }
+    from_mount.volume.move_entry(&from_inner, &to_inner)?;
+    follow(&mut in_use, &from_key, &to_mount, &to_inner);
+    Ok(())
+}
+
+/// Moves the file at `from` to `to` in place of the file there, as Linux's
+/// `rename` does, even if programs have either open: they go on using the
+/// one they opened (what was at `to` is moved aside for them: see
+/// `move_aside`). If it fails, both are as they were (see
+/// `fat::Volume::replace`). `held`: whose writing to each is held off (see
+/// `claim_or_shared`).
+pub fn replace(from: &str, to: &str, held: [Option<u64>; 2]) -> Result<()> {
+    let (from_mount, from_inner) = resolve_for_change(from)?;
+    let (to_mount, to_inner) = resolve_for_change(to)?;
+    refuse_moving_account(&from_inner)?;
+    if !kept_alike((&from_mount, &from_inner), (&to_mount, &to_inner)) {
+        return Err(ELSEWHERE);
+    }
+    let ours = claim_or_shared(&from_mount, &from_inner, held[0])?;
+    let theirs = claim_or_shared(&to_mount, &to_inner, held[1])?;
+    if from_mount.volume.stat(&from_inner)?.is_dir || to_mount.volume.stat(&to_inner)?.is_dir {
+        return Err("that's a folder");
+    }
+    let (from_key, to_key) = (use_key(&from_mount, &from_inner), use_key(&to_mount, &to_inner));
+    let mut in_use = IN_USE.lock();
+    if ours.is_none() && !may_move(&in_use, &from_key, held[0]) || theirs.is_none() && !may_move(&in_use, &to_key, held[1]) {
+        return Err(BOTH_CHANGING);
+    }
+    // (Closed since, or not: then it's to be kept for them.)
+    let aside = (theirs.is_none() && in_use.iter().any(|u| u.key == to_key)).then(|| aside(&to_mount, &to_inner));
+    from_mount.volume.replace(&from_inner, &to_inner, aside.as_deref())?;
+    if let Some(aside) = aside {
+        follow(&mut in_use, &to_key, &to_mount, &aside);
+        leave_aside(&to_mount, aside);
+    }
+    follow(&mut in_use, &from_key, &to_mount, &to_inner);
+    Ok(())
+}
+
+/// Whether files at these two places are kept on one drive in one way
+/// (sealed, or not): only then does moving one leave its contents where
+/// they are.
+fn kept_alike((a, a_inner): (&Mount, &str), (b, b_inner): (&Mount, &str)) -> bool {
+    a.name == b.name && vault::applies(&a.name, a_inner) == vault::applies(&b.name, b_inner)
 }
 
 /// A file's contents (opened, if it's sealed: see `vault`).
@@ -760,11 +1280,15 @@ pub fn read_prefix(path: &str, most: usize) -> Result<Vec<u8>> {
 pub fn write(path: &str, contents: &[u8]) -> Result<()> {
     let (mount, inner) = resolve_for_change(path)?;
     let _changing = claim(&mount, &inner, Use::Changing)?;
-    if vault::applies(&mount.name, &inner) && vault::enabled() {
+    write_on(&mount, &inner, contents)
+}
+
+fn write_on(mount: &Mount, inner: &str, contents: &[u8]) -> Result<()> {
+    if vault::applies(&mount.name, inner) && vault::enabled() {
         let sealed = vault::seal(contents).ok_or("your files are encrypted, and locked: sign in first")?;
-        return mount.volume.write(&inner, &sealed);
+        return mount.volume.write(inner, &sealed);
     }
-    mount.volume.write(&inner, contents)
+    mount.volume.write(inner, contents)
 }
 
 /// Seals a file that's on the drive as it is, if it isn't sealed already:
@@ -786,18 +1310,21 @@ pub fn seal_in_place(path: &str) -> Result<bool> {
     Ok(true)
 }
 
-/// Everything `reader` reads, written to `writer`, a piece at a time.
+/// Everything `reader` reads, written to `writer`, a piece at a time: all
+/// of one version of it, if it's being changed meanwhile.
 fn copy_into(reader: &mut FileReader, writer: &mut FileWriter) -> Result<()> {
-    let mut piece = vec![0; COPY_PIECE];
-    let mut at = 0;
-    loop {
-        let count = reader.read_at(at, &mut piece)?;
-        if count == 0 {
-            return Ok(());
+    reader.held(|reader| {
+        let mut piece = vec![0; COPY_PIECE];
+        let mut at = 0;
+        loop {
+            let count = reader.read_now(at, &mut piece)?;
+            if count == 0 {
+                return Ok(());
+            }
+            writer.write(&piece[..count])?;
+            at += count as u64;
         }
-        writer.write(&piece[..count])?;
-        at += count as u64;
-    }
+    })
 }
 
 /// The account file, the key to the files and the keychain
@@ -843,7 +1370,7 @@ pub fn make_link(path: &str, target: &str) -> Result<()> {
         return Err("that isn't a valid place for a link to point");
     }
     if exists(path) {
-        return Err("something with that name is already there");
+        return Err(THERE);
     }
     let mut contents = Vec::from(LINK_START);
     contents.extend_from_slice(target.as_bytes());
@@ -851,13 +1378,20 @@ pub fn make_link(path: &str, target: &str) -> Result<()> {
     write_marked(path, &contents)
 }
 
-/// Writes a file and marks it (a link, a socket).
+/// Writes a file and marks it (a link, a socket): no one opens it before
+/// it's marked, as a file that isn't one.
 fn write_marked(path: &str, contents: &[u8]) -> Result<()> {
-    write(path, contents)?;
     let (mount, inner) = resolve_for_change(path)?;
+    let _changing = claim(&mount, &inner, Use::Changing)?;
+    write_on(&mount, &inner, contents)?;
     mount.volume.mark_system(&inner).inspect_err(|_| {
-        let _ = remove(path);
+        let _ = mount.volume.remove(&inner);
     })
+}
+
+/// The start of a marked file, once whoever is just replacing it has.
+fn read_marked(path: &str, most: usize) -> Option<Vec<u8>> {
+    patiently(&[path], || read_prefix(path, most)).ok()
 }
 
 /// What a socket's file starts with: a Linux program names a socket by a
@@ -868,7 +1402,7 @@ const SOCKET_START: &[u8] = b"!<socket>";
 /// Makes the file for socket `id` at `path`.
 pub fn make_socket(path: &str, id: u64) -> Result<()> {
     if exists(path) {
-        return Err("something with that name is already there");
+        return Err(THERE);
     }
     let mut contents = Vec::from(SOCKET_START);
     contents.extend_from_slice(&id.to_le_bytes());
@@ -881,19 +1415,36 @@ pub fn socket_id(path: &str, entry: &Listed) -> Option<u64> {
     if !entry.marked || entry.size != (SOCKET_START.len() + 8) as u64 {
         return None;
     }
-    let contents = read_prefix(path, SOCKET_START.len() + 8).ok()?;
+    let contents = read_marked(path, SOCKET_START.len() + 8)?;
     Some(u64::from_le_bytes(contents.strip_prefix(SOCKET_START)?.try_into().ok()?))
 }
 
 /// Where the symbolic link at `path` points, if it's one (`entry` is what
 /// `stat` says of it).
 pub fn link_target(path: &str, entry: &Listed) -> Option<String> {
-    if !entry.marked || entry.size > (LINK_START.len() + MAX_LINK) as u64 {
-        return None;
-    }
-    let contents = read_prefix(path, LINK_START.len() + MAX_LINK).ok()?;
+    may_be_link(entry).then(|| read_marked(path, LINK_START.len() + MAX_LINK)).flatten().and_then(|contents| target_in(&contents))
+}
+
+fn may_be_link(entry: &Listed) -> bool {
+    entry.marked && entry.size <= (LINK_START.len() + MAX_LINK) as u64
+}
+
+/// Where a link whose file holds `contents` points.
+fn target_in(contents: &[u8]) -> Option<String> {
     let target = contents.strip_prefix(LINK_START)?.split(|&b| b == 0).next()?;
     core::str::from_utf8(target).ok().filter(|t| !t.is_empty()).map(String::from)
+}
+
+/// Whether the file claimed with the number `id` is a symbolic link's: a
+/// link took a file's place just as that was opened.
+pub fn claimed_link(id: u64) -> bool {
+    let Some(path) = claimed_path(id) else { return false };
+    if !stat(&path).is_ok_and(|entry| may_be_link(&entry)) {
+        return false;
+    }
+    // (Who asks has it open, so its contents stay where they are.)
+    let contents = resolve(&path).and_then(|(mount, inner)| reader_on(&mount, &inner)?.read_start((LINK_START.len() + MAX_LINK) as u64));
+    contents.is_ok_and(|contents| target_in(&contents).is_some())
 }
 
 pub fn make_dir(path: &str) -> Result<()> {
@@ -927,15 +1478,15 @@ pub fn move_to(from: &str, to: &str) -> Result<()> {
         return Err("no such file or folder");
     }
     if exists(to) {
-        return Err("something with that name is already there");
+        return Err(THERE);
     }
     if is_dir(from) && to.len() > from.len() && to.as_bytes()[..from.len()].eq_ignore_ascii_case(from.as_bytes()) && to.as_bytes()[from.len()] == b'/' {
         return Err("a folder can't be moved into itself");
     }
-    if from_mount.name == to_mount.name && vault::applies(&from_mount.name, &from_inner) == vault::applies(&to_mount.name, &to_inner) {
+    if kept_alike((&from_mount, &from_inner), (&to_mount, &to_inner)) {
         return from_mount.volume.move_entry(&from_inner, &to_inner);
     }
-    copy_within(from, to, 0)?;
+    copy_within(from, to, 0, true)?;
     remove_all_within(from, 0)
 }
 
@@ -988,11 +1539,13 @@ fn remove_all_within(path: &str, depth: usize) -> Result<()> {
 pub fn copy(from: &str, to: &str) -> Result<()> {
     let (from_mount, from_inner) = resolve(from)?;
     let (to_mount, to_inner) = resolve_for_change(to)?;
-    let _claims = (claim(&from_mount, &from_inner, Use::Reading)?, claim(&to_mount, &to_inner, Use::Changing)?);
-    copy_within(from, to, 0)
+    let _claims = (claim_to_copy(&from_mount, &from_inner)?, claim(&to_mount, &to_inner, Use::Changing)?);
+    copy_within(from, to, 0, false)
 }
 
-fn copy_within(from: &str, to: &str, depth: usize) -> Result<()> {
+/// Copies what's at `from`, which no one else can use meanwhile if it's
+/// `ours`; else programs may open what's in it and save it.
+fn copy_within(from: &str, to: &str, depth: usize, ours: bool) -> Result<()> {
     if depth > MAX_DEPTH {
         return Err("those folders go too deep (or loop)");
     }
@@ -1000,7 +1553,7 @@ fn copy_within(from: &str, to: &str, depth: usize) -> Result<()> {
         // A piece at a time, so a file of any size can be copied.
         let (from_mount, from_inner) = resolve(from)?;
         let (to_mount, to_inner) = resolve_for_change(to)?;
-        let mut reader = reader_on(&from_mount, &from_inner)?;
+        let mut reader = if ours { reader_on(&from_mount, &from_inner)? } else { open_to_copy(&from_mount, &from_inner)? };
         let existed = to_mount.volume.stat(&to_inner).is_ok();
         let mut writer = writer_on(&to_mount, &to_inner, false)?;
         let copied = copy_into(&mut reader, &mut writer).and_then(|()| writer.finish());
@@ -1016,7 +1569,7 @@ fn copy_within(from: &str, to: &str, depth: usize) -> Result<()> {
     let (to_mount, to_inner) = resolve_for_change(to)?;
     to_mount.volume.make_dir(&to_inner)?;
     for entry in list(from)? {
-        copy_within(&child(from, &entry.name)?, &child(to, &entry.name)?, depth + 1)?;
+        copy_within(&child(from, &entry.name)?, &child(to, &entry.name)?, depth + 1, ours)?;
     }
     Ok(())
 }

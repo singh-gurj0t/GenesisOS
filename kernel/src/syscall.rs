@@ -311,14 +311,15 @@ fn process_call(process: &Arc<Process>, number: u64, [a1, a2, a3, a4, a5]: [u64;
             // (The table is held only to find the file: writing to the
             // disk mustn't hold up the program's other files.)
             let file = process.files.lock().get(a1)?;
-            Ok(file.lock().write(&data)? as u64)
+            Ok(file.write(&data)? as u64)
         }
         OPEN => {
             if !process.files.lock().has_room() {
                 return Err("too many open files");
             }
             let file = files::OpenFile::open(&path(a1, a2)?, a3)?;
-            process.files.lock().add(file)
+            let status = if a3 == files::APPEND { files::ADDS } else { 0 };
+            process.files.lock().add_shared(files::shared_with(file, status), 0)
         }
         READ => {
             let len = a3.min(MAX_TRANSFER);

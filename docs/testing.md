@@ -37,6 +37,20 @@ with `cargo test`:
 | [`tls/`](networking.md#https) | `cargo test -p genesis-tls` | Published test vectors, signatures made by Windows, and values from OpenSSL (`tls/src/testdata/tls12.py`) |
 | [`js/`](browser.md#how-its-built) | `cargo test -p genesis-js` | lodash, Preact and React must give the same output as Node (`js/tests/libs`) |
 
+### `tests/fat-rename`
+
+Renames halfway through: `tests/fat-rename` takes the kernel's own
+`fat.rs` and moves files (to a new name, another folder, onto another
+file, onto one that's open) on a drive in memory whose power goes after
+each write in turn, with any of the writes since the last `flush` on the
+disk and any not, and one where each write in turn fails, alone or with all
+after it. Both files' contents must be there every time, with a whole file
+at the new name, and all as it was if the rename said it failed:
+
+```powershell
+cargo run --release --manifest-path tests/fat-rename/Cargo.toml
+```
+
 ### `media/`
 
 Test clips cut into DASH-style segments (and rewritten as fragmented MP4)
@@ -176,6 +190,45 @@ against test vectors at every boot.
   to change, written into again, and replaced while open; /proc/self/fd;
   close_range; and PR_SET_PDEATHSIG. `trace` shows the paths calls name,
   and takes a program's whole name (it matches the first 15 letters).
+- Files open in several programs, and locks (`linuxtest`'s `sharing.rs`): a
+  file being written read by another opening, and changed by a third; one
+  open to read changed, then written anew, by another process; its number
+  (`fstat`) the same for all; one opened only to read refused writing, and
+  one only to write refused reading; 200 lines each added by two processes
+  at once (O_APPEND), none lost; deleted while open, a new file taking its
+  name. Renames: of a file another process reads and writes, to another name
+  and another folder; onto one another process has open (which keeps the old
+  one); of a file that's locked, or mapped shared; refused ones, which
+  change nothing; and 300 saves by renaming a new file onto the old one
+  while another process opens it over and over, and must find a whole file
+  each time. Files changed through their memory (mapped shared), which is
+  let go of, then renamed, deleted or replaced before they're closed: what
+  was written is in the file, and not in a new one with its old name; and
+  one written anew by its name while it's still mapped. Programs at the
+  same files at the same moment, a hundred times or more each: two writing past
+  the end of a mapped file, links replaced while files are opened through
+  them, three taking turns with a lock file, a file moved to a name (or only
+  if it's free) while another process makes one there, and a file saved and
+  replaced while another process reads it (`linuxtest races 10` does only
+  these, ten times as many of each: some mishaps are rare enough to need
+  it). A program that's open to write isn't run (ETXTBSY), and a file just
+  made can be mapped private. Locks: `fcntl`'s,
+  from another process (refused, told who holds it, waiting for it, a signal
+  ending the wait, or not (SA_RESTART), let go of when any descriptor is
+  closed or the process ends), an opening's (F_OFD_SETLK) and `flock`; two
+  that read, both asking to write; one to write made one to read, which who
+  waits to read is told; and a program killed while its threads
+  wait for a lock, which none of them has after that (60 times; `linuxtest
+  killed 3000` does only this, that often).
+- Genesis's `copy` while a Linux program saves what it copies: `linuxtest
+  saves &` in the terminal saves a file of 8 MiB again and again; meanwhile
+  `copy /data/linuxtest-saves /data/linuxtest-copy-01`, `-02` and so on
+  (or `.../big.bin` alone); then `linuxtest copies 14` stops it, looks at 14
+  copies, and says how many are one version, whole.
+- `linuxtest full`: with the drive filled (all of it, so not part of the
+  rest), a file that can't be saved when another opens it, or it's renamed:
+  both the one that asks and the writer's `close` hear it, and the files are
+  as they were.
 - Wake-ups: `linuxtest wakeups N C` runs C copies at once (processes of
   their own) of N rounds each of a futex passed between two threads, an
   eventfd heard in epoll and armed again by another thread, the same

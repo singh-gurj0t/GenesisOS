@@ -12,17 +12,16 @@
 //! it's touched: a program may make it far bigger than it uses (a terminal
 //! reserves room to scroll through), and what's not been written is zeros.
 //!
-//! A file on a drive mapped shared and writable (MAP_SHARED, PROT_WRITE)
-//! is such memory too, filled with the file: every program that maps that
-//! file shared while it is gets the same memory (wineserver writes its
-//! session's state where the Windows programs read it), and what was
-//! written goes back to the file when the last lets go of it. Whoever has
-//! the file open to change reads and writes that memory meanwhile, and has
-//! what it held afterwards (see `files::Edited`), as on Linux.
+//! A file on a drive that's open to write, mapped shared (MAP_SHARED), is
+//! such memory too, filled with the file: every program that maps the file
+//! gets the same memory (wineserver writes its session's state where the
+//! Windows programs read it), whoever has the file open reads and writes
+//! that memory, and what's in it goes to the file when the last who may
+//! write to either has let go of it (see `files::Edited`).
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use common::layout::PAGE_SIZE;
@@ -42,9 +41,6 @@ const F_SEAL_FUTURE_WRITE: u32 = 16;
 
 pub struct SharedMemory {
     inner: Mutex<Pages>,
-    /// The file it's the memory of (a file mapped shared and writable),
-    /// where what's in it goes when it's let go of.
-    backing: Mutex<Option<String>>,
 }
 
 struct Pages {
@@ -66,7 +62,7 @@ pub enum Refused {
 
 impl SharedMemory {
     pub fn new(sealable: bool) -> Arc<SharedMemory> {
-        Arc::new(SharedMemory { inner: Mutex::new(Pages { frames: BTreeMap::new(), size: 0, seals: 0, sealable }), backing: Mutex::new(None) })
+        Arc::new(SharedMemory { inner: Mutex::new(Pages { frames: BTreeMap::new(), size: 0, seals: 0, sealable }) })
     }
 
     pub fn size(&self) -> u64 {
@@ -128,13 +124,20 @@ impl SharedMemory {
     /// Puts `data` at `offset`, growing it to reach that far if need be.
     pub fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, Refused> {
         let end = offset.checked_add(data.len() as u64).ok_or(Refused::TooBig)?;
-        if self.inner.lock().seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
+        let mut inner = self.inner.lock();
+        if inner.seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
             return Err(Refused::Sealed);
         }
-        if end > self.size() {
-            self.resize(end)?;
+        // (At once with the writing: two may write past its end.)
+        if end > inner.size {
+            if end > MAX_SIZE {
+                return Err(Refused::TooBig);
+            }
+            if inner.seals & F_SEAL_GROW != 0 {
+                return Err(Refused::Sealed);
+            }
+            inner.size = end;
         }
-        let mut inner = self.inner.lock();
         let count = (inner.size.saturating_sub(offset) as usize).min(data.len());
         // (Each page touched is made first.)
         for page in offset / PAGE_SIZE..(offset + count as u64).div_ceil(PAGE_SIZE) {
@@ -156,16 +159,6 @@ impl SharedMemory {
         let frame = Self::frame(&mut inner, page)?;
         memory::share_frame(frame);
         Some(frame)
-    }
-
-    /// All that's in it (None if there's no memory for a copy).
-    pub fn contents(&self) -> Option<Vec<u8>> {
-        let size = self.size() as usize;
-        let mut data = Vec::new();
-        data.try_reserve_exact(size).ok()?;
-        data.resize(size, 0);
-        self.read_at(0, &mut data);
-        Some(data)
     }
 
     /// Whether a program may map it to write to it (not sealed against
@@ -258,57 +251,8 @@ fn copy(frames: &BTreeMap<u64, u64>, offset: u64, count: usize, mut f: impl FnMu
 
 impl Drop for SharedMemory {
     fn drop(&mut self) {
-        // A file's memory: what's in it goes back to the file, if it's
-        // still there (a file deleted while mapped, as wineserver's
-        // session, has nowhere to go). Only then is it off the list, so
-        // whoever maps or reads the file next has it as it was here.
-        if let Some(place) = self.backing.get_mut().take() {
-            if crate::fs::exists(&place)
-                && let Some(data) = self.contents()
-            {
-                crate::fs::write_back(&place, data);
-            }
-            let this: *const SharedMemory = self;
-            FILE_MEMORY.lock().retain(|(_, memory)| memory.as_ptr() != this);
-        }
         for &frame in self.inner.get_mut().frames.values() {
             memory::release_frame(frame);
         }
     }
-}
-
-/// Files mapped shared and writable: where each is (in lowercase: FAT
-/// ignores case), and its memory, until that's gone back to the file.
-static FILE_MEMORY: Mutex<Vec<(String, Weak<SharedMemory>)>> = Mutex::new(Vec::new());
-
-/// The memory the file at `place` is mapped shared as, if it is.
-pub fn file_memory(place: &str) -> Option<Arc<SharedMemory>> {
-    if FILE_MEMORY.lock().is_empty() {
-        return None;
-    }
-    let key = place.to_ascii_lowercase();
-    loop {
-        match FILE_MEMORY.lock().iter().find(|(at, _)| *at == key) {
-            None => return None,
-            Some((_, memory)) => {
-                if let Some(memory) = memory.upgrade() {
-                    return Some(memory);
-                }
-            }
-        }
-        // Another thread has just let go of it, and is giving it back to
-        // the file (see `Drop`): the file has it in a moment.
-        crate::scheduler::yield_now();
-    }
-}
-
-/// New memory for the file at `place`, mapped shared and writable, holding
-/// `contents` (its changes go back there: see `Drop`).
-pub fn new_file_memory(place: &str, contents: &[u8]) -> Result<Arc<SharedMemory>, Refused> {
-    let memory = SharedMemory::new(false);
-    memory.resize(contents.len() as u64)?;
-    memory.write_at(0, contents)?;
-    *memory.backing.lock() = Some(String::from(place));
-    FILE_MEMORY.lock().push((place.to_ascii_lowercase(), Arc::downgrade(&memory)));
-    Ok(memory)
 }

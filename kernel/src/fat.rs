@@ -17,6 +17,8 @@ use spin::Mutex;
 
 use crate::block::{BlockDevice, SECTOR_SIZE};
 
+// (Said where it is for tests/fat-rename, which takes this file by its path.)
+#[path = "fat/stream.rs"]
 mod stream;
 pub use stream::{Reader, Writer};
 
@@ -592,8 +594,8 @@ impl Volume {
     }
 
     /// Adds an entry named `name` to `data`, growing the directory if
-    /// needed, and writes it to disk.
-    fn add_entry(&self, state: &mut State, data: &mut DirData, name: &str, attributes: u8, cluster: u32, size: u32, (date, time): (u16, u16)) -> Result<()> {
+    /// needed, and writes it to disk. Returns its slots (see `Entry`).
+    fn add_entry(&self, state: &mut State, data: &mut DirData, name: &str, attributes: u8, cluster: u32, size: u32, (date, time): (u16, u16)) -> Result<Range<usize>> {
         let short = short_name(data, name).ok_or("the folder is full")?;
         let units: Vec<u16> = name.encode_utf16().collect();
         let long_entries = units.len().div_ceil(CHARS_PER_LONG_ENTRY);
@@ -648,7 +650,42 @@ impl Volume {
         put_u16(slot, 24, date);
         set_entry_cluster(slot, cluster);
         put_u32(slot, 28, size);
-        self.save_dir(state, data, start..short_slot + ENTRY_SIZE)
+        self.save_dir(state, data, start..short_slot + ENTRY_SIZE)?;
+        Ok(start..short_slot + ENTRY_SIZE)
+    }
+
+    /// Changes what's at `at` in the directory `dir`, on the disk too, to
+    /// `bytes`.
+    fn put_slots(&self, state: &mut State, dir: Dir, at: usize, bytes: &[u8]) -> Result<()> {
+        let mut data = self.load_dir(state, dir)?;
+        data.bytes[at..at + bytes.len()].copy_from_slice(bytes);
+        self.save_dir(state, &data, at..at + bytes.len())
+    }
+
+    /// Marks the entry at `slots` in the directory `dir` deleted. What it
+    /// was the entry of stays where it is on the disk.
+    fn drop_entry(&self, state: &mut State, dir: Dir, slots: &Range<usize>) -> Result<()> {
+        let mut data = self.load_dir(state, dir)?;
+        for slot in slots.clone().step_by(ENTRY_SIZE) {
+            data.bytes[slot] = DELETED;
+        }
+        self.save_dir(state, &data, slots.clone())
+    }
+
+    /// The last step of giving something a new name: its new entry is in
+    /// `to`, at `new`, and its old one goes now (at `old` in `from`, holding
+    /// `was`). The new one is on the disk for good first, so if the power
+    /// goes there's one or the other, or both. If the old one can't be
+    /// changed, the new one goes instead: it's where it was.
+    fn finish_move(&self, state: &mut State, (from, old, was): (Dir, &Range<usize>, &[u8]), (to, new): (Dir, &Range<usize>)) -> Result<()> {
+        // (Both in one sector: its last write has it right either way.)
+        let sector = |at: usize| at / SECTOR_SIZE;
+        let one_sector = from == to && sector(old.start.min(new.start)) == sector(old.end.max(new.end) - 1);
+        let gone = if one_sector { Ok(()) } else { self.device.flush() }.and_then(|()| self.drop_entry(state, from, old));
+        if gone.is_err() && self.put_slots(state, from, old.start, was).is_ok() {
+            let _ = self.drop_entry(state, to, new);
+        }
+        gone
     }
 
     // The public interface. Paths are relative to the volume's root and
@@ -708,7 +745,7 @@ impl Volume {
                 let old_chain = self.chain(&mut state, old.first_cluster)?;
                 self.free_clusters(&mut state, &old_chain)?;
             }
-            None => self.add_entry(&mut state, &mut data, name, ARCHIVE, first, size, now())?,
+            None => self.add_entry(&mut state, &mut data, name, ARCHIVE, first, size, now()).map(|_| ())?,
         }
         self.device.flush()
     }
@@ -804,13 +841,14 @@ impl Volume {
         // attributes, and its clusters (a folder's ".." still points at the
         // same parent).
         let attributes = data.bytes[entry.slots.end - ENTRY_SIZE + 11];
+        let was = data.bytes[entry.slots.clone()].to_vec();
         // A new name doesn't change when it was last changed.
-        self.add_entry(&mut state, &mut data, new_name, attributes, entry.first_cluster, entry.size, entry.modified)?;
-        for slot in entry.slots.clone().step_by(ENTRY_SIZE) {
-            data.bytes[slot] = DELETED;
-        }
-        self.save_dir(&mut state, &data, entry.slots.clone())?;
-        self.device.flush()
+        let new = self.add_entry(&mut state, &mut data, new_name, attributes, entry.first_cluster, entry.size, entry.modified)?;
+        self.finish_move(&mut state, (dir, &entry.slots, &was), (dir, &new))?;
+        // (It's done, whatever comes of this: saying it isn't would send
+        // whoever asked looking for it where it was.)
+        let _ = self.device.flush();
+        Ok(())
     }
 
     /// Moves a file or folder to `to` (in another folder, or the same one
@@ -831,7 +869,7 @@ impl Volume {
             drop(state);
             return self.rename(from, new_name);
         }
-        let mut source = self.load_dir(&mut state, source_dir)?;
+        let source = self.load_dir(&mut state, source_dir)?;
         let entry = find_entry(&source, name).ok_or("no such file or folder")?;
         // (Found by where folders are on the disk, not by their names: a
         // damaged disk can have two names for one folder.)
@@ -845,24 +883,113 @@ impl Volume {
         // The new entry first, then the old one goes (as renaming does);
         // moving doesn't change when it was last changed.
         let attributes = source.bytes[entry.slots.end - ENTRY_SIZE + 11];
-        self.add_entry(&mut state, &mut target, new_name, attributes, entry.first_cluster, entry.size, entry.modified)?;
-        for slot in entry.slots.clone().step_by(ENTRY_SIZE) {
-            source.bytes[slot] = DELETED;
+        let new = self.add_entry(&mut state, &mut target, new_name, attributes, entry.first_cluster, entry.size, entry.modified)?;
+        self.finish_move(&mut state, (source_dir, &entry.slots, &source.bytes[entry.slots.clone()]), (target_dir, &new))?;
+        // (It's moved. What's left can fail, but not undo that: Genesis
+        // itself never goes by a folder's "..".)
+        let _ = self.point_up(&mut state, &entry, target_dir);
+        let _ = self.device.flush();
+        Ok(())
+    }
+
+    /// Points the ".." of the folder `entry`, just moved to `parent`, there.
+    fn point_up(&self, state: &mut State, entry: &Entry, parent: Dir) -> Result<()> {
+        if !entry.is_dir || entry.first_cluster == 0 {
+            return Ok(());
         }
-        self.save_dir(&mut state, &source, entry.slots.clone())?;
-        if entry.is_dir && entry.first_cluster != 0 {
-            let mut moved = self.load_dir(&mut state, Dir::Chain(entry.first_cluster))?;
-            let dot_dot = ENTRY_SIZE..2 * ENTRY_SIZE;
-            if moved.bytes.get(dot_dot.start..dot_dot.start + 3) == Some(b".. ") {
-                let parent_cluster = match target_dir {
-                    Dir::Chain(first) if first != self.root_cluster => first,
-                    _ => 0, // as `make_dir` does
-                };
-                set_entry_cluster(&mut moved.bytes[dot_dot.clone()], parent_cluster);
-                self.save_dir(&mut state, &moved, dot_dot)?;
+        let mut moved = self.load_dir(state, Dir::Chain(entry.first_cluster))?;
+        let dot_dot = ENTRY_SIZE..2 * ENTRY_SIZE;
+        if moved.bytes.get(dot_dot.start..dot_dot.start + 3) == Some(b".. ") {
+            let parent_cluster = match parent {
+                Dir::Chain(first) if first != self.root_cluster => first,
+                _ => 0, // as `make_dir` does
+            };
+            set_entry_cluster(&mut moved.bytes[dot_dot.clone()], parent_cluster);
+            self.save_dir(state, &moved, dot_dot)?;
+        }
+        Ok(())
+    }
+
+    /// Moves the file at `from` to `to` in place of the file there, which
+    /// is deleted, or, given `aside` (a path nothing is at yet), is there
+    /// from then on.
+    ///
+    /// Whatever fails on the way, or if the power goes, both files' contents
+    /// are still somewhere, and there's always a whole file at `to`, the old
+    /// one or the new: its entry, which says where on the disk its contents
+    /// are, changes by writing one sector, which a drive does all of or none
+    /// of. `from`'s entry goes only once that's on the disk, and the old
+    /// file's contents only after that. An error means nothing has changed.
+    pub fn replace(&self, from: &str, to: &str, aside: Option<&str>) -> Result<()> {
+        let (from_parent, from_name) = split_parent(from);
+        let (to_parent, to_name) = split_parent(to);
+        let mut state = self.state.lock();
+        let source_dir = self.find_dir(&mut state, from_parent)?;
+        let source_data = self.load_dir(&mut state, source_dir)?;
+        let source = find_entry(&source_data, from_name).ok_or("no such file or folder")?;
+        let target_dir = self.find_dir(&mut state, to_parent)?;
+        let target_data = self.load_dir(&mut state, target_dir)?;
+        let target = find_entry(&target_data, to_name).ok_or("no such file or folder")?;
+        if source.is_dir || target.is_dir {
+            return Err("that's a folder");
+        }
+        if source_dir == target_dir && source.slots == target.slots {
+            return Ok(());
+        }
+        // The old one gets its other name first.
+        let aside = match aside {
+            None => None,
+            Some(path) => {
+                let (parent, name) = split_parent(path);
+                let dir = self.find_dir(&mut state, parent)?;
+                let mut data = self.load_dir(&mut state, dir)?;
+                if !valid_name(name) || find_entry(&data, name).is_some() {
+                    return Err("something with that name is already there");
+                }
+                let attributes = target_data.bytes[target.slots.end - ENTRY_SIZE + 11];
+                let slots = self.add_entry(&mut state, &mut data, name, attributes, target.first_cluster, target.size, target.modified)?;
+                Some((dir, slots))
             }
+        };
+        // The entry at `to` keeps its name (the first 11 bytes, and the
+        // letters' case in byte 12); all else is as in `from`'s.
+        let at = target.slots.end - ENTRY_SIZE;
+        let old = &target_data.bytes[at..at + ENTRY_SIZE];
+        let mut new = source_data.bytes[source.slots.end - ENTRY_SIZE..source.slots.end].to_vec();
+        new[..11].copy_from_slice(&old[..11]);
+        new[12] = old[12];
+        let was = &source_data.bytes[source.slots.clone()];
+        let changed = (|| {
+            if aside.is_some() {
+                self.device.flush()?;
+            }
+            self.put_slots(&mut state, target_dir, at, &new)?;
+            self.device.flush()?;
+            self.drop_entry(&mut state, source_dir, &source.slots)
+        })();
+        if let Err(problem) = changed {
+            // Back as it was. (The old one keeps its other name unless it's
+            // sure to have this one.)
+            let back = self.put_slots(&mut state, source_dir, source.slots.start, was).and_then(|()| self.put_slots(&mut state, target_dir, at, old));
+            if back.is_ok()
+                && let Some((dir, slots)) = &aside
+            {
+                let _ = self.drop_entry(&mut state, *dir, slots);
+            }
+            return Err(problem);
         }
-        self.device.flush()
+        // It's done. (If the old one's room can't be freed, it's room lost,
+        // no more. Two names for one file, which the power going in the
+        // middle of this can leave: the room is the new one's.)
+        let _ = self.device.flush();
+        if aside.is_none()
+            && target.first_cluster != 0
+            && target.first_cluster != source.first_cluster
+            && let Ok(chain) = self.chain(&mut state, target.first_cluster)
+        {
+            let _ = self.free_clusters(&mut state, &chain).and_then(|()| self.device.flush());
+        }
+        Ok(())
     }
 }
 

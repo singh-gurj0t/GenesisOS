@@ -1069,14 +1069,14 @@ struct Launch {
 /// development build).
 pub fn read_program(path: &str) -> Result<Vec<u8>, &'static str> {
     const FIRST: usize = 64 * 1024;
-    let start = crate::fs::read_prefix(path, FIRST)?;
+    let start = crate::files::read_start(path, FIRST as u64)?;
     let needed = Elf::parse(&start)?.loaded_size()?;
     if needed <= start.len() as u64 {
         let mut start = start;
         start.truncate(needed as usize);
         return Ok(start);
     }
-    crate::fs::read_prefix(path, usize::try_from(needed).map_err(|_| "the program is too big")?)
+    crate::files::read_start(path, needed)
 }
 
 /// Starts the program in `file` as a new process, with command-line
@@ -1217,7 +1217,7 @@ pub fn prepare_exec(old: &Process, name: &str, file: &[u8], start: &LinuxStart, 
     let tables = space.tables;
     let state = state(&areas);
     let mut files = core::mem::replace(&mut *old.files.lock(), FileTable::empty());
-    files.close_on_exec();
+    crate::linux::files_closed(files.close_on_exec());
     let args = start.argv.get(1..).unwrap_or_default().join(" ");
     let process = Arc::new(Process::new(name, space, &old.cwd(), Some(state), &args, files));
     Ok(Exec { process, tables, entry, stack })

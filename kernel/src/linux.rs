@@ -17,6 +17,7 @@
 //! terminal says so once per call.
 
 mod events;
+mod locks;
 mod memfd;
 mod memory;
 mod paths;
@@ -33,7 +34,8 @@ pub mod unix;
 
 pub use events::{Counter, Epoll, Timer};
 pub use pty::{Master as PtyMaster, Slave as PtySlave};
-pub use memfd::{Refused, SharedMemory, file_memory};
+pub use locks::opening_closed as unlock_opening;
+pub use memfd::{Refused, SharedMemory};
 pub use memory::{PROT_READ, PROT_WRITE, prot_of_segment};
 pub use paths::{find_program, program_at, seen};
 pub use pipes::{PipeReader, PipeWriter};
@@ -239,6 +241,10 @@ fn ending_process(code: i64) {
     let status = state.ending.lock().take().unwrap_or(if code < 0 { signals::SIGKILL } else { ((code as u32) & 0xFF) << 8 });
     let files = process.files.lock().take_all();
     drop(files);
+    // (What it wrote to files' memory is theirs by the time it's told.)
+    let mapped = state.memory.lock().take_files();
+    drop(mapped);
+    locks::ended(processes::entry(state.slot).pid);
     processes::end(state.slot, status);
 }
 
@@ -313,7 +319,9 @@ const ENOMEM: Errno = 12;
 const EACCES: Errno = 13;
 const EFAULT: Errno = 14;
 const EBUSY: Errno = 16;
+const ETXTBSY: Errno = 26;
 const EEXIST: Errno = 17;
+const EXDEV: Errno = 18;
 const ENOTDIR: Errno = 20;
 const EISDIR: Errno = 21;
 const EINVAL: Errno = 22;
@@ -348,10 +356,14 @@ fn errno(problem: &str) -> Errno {
         EFAULT
     } else if has("memory") {
         ENOMEM
+    } else if has("another drive") {
+        EXDEV
     } else if has("that's a folder") || has("there's a folder") {
         EISDIR
     } else if has("not a folder") {
         ENOTDIR
+    } else if fs::says_in_use(problem) {
+        EBUSY
     } else if has("already") || has("is already there") {
         EEXIST
     } else if has("read-only") {
@@ -362,7 +374,7 @@ fn errno(problem: &str) -> Errno {
         ENOSPC
     } else if has("too many open files") {
         EMFILE
-    } else if has("open in a program") || has("being written") {
+    } else if has("being written") {
         EBUSY
     } else if has("part of Genesis") || has("your account") || has("locked") {
         EACCES
@@ -932,15 +944,14 @@ fn answer(process: &Arc<Process>, state: &State, number: u64, [a1, a2, a3, a4, a
         nr::OPEN => open(process, AT_FDCWD, a1, a2),
         nr::OPENAT => open(process, a1 as i64, a2, a3),
         nr::CLOSE => {
-            let file = process.files.lock().take(a1).map_err(|_| EBADF)?;
+            let mut file = process.files.lock().take(a1).map_err(|_| EBADF)?;
+            locks::closed(processes::entry(state.slot).pid, &file);
             // The last descriptor for it: closed now, so a problem saving
-            // it can be told.
-            match Arc::try_unwrap(file) {
-                Ok(cell) => {
-                    let result = cell.lock().close();
-                    result.map(|()| 0).map_err(errno)
-                }
-                Err(_) => Ok(0),
+            // it can be told. (Closed where it is, not taken out: an
+            // opening's locks go by where that is, once it's dropped.)
+            match Arc::get_mut(&mut file) {
+                Some(cell) => cell.lock().close().map(|()| 0).map_err(errno),
+                None => Ok(0),
             }
         }
         // Closes (or, CLOSE_RANGE_CLOEXEC, marks to close when it runs
@@ -967,6 +978,7 @@ fn answer(process: &Arc<Process>, state: &State, number: u64, [a1, a2, a3, a4, a
             }
             drop(files);
             // (Closed outside the table's lock: saving a file takes time.)
+            closing.iter().for_each(|file| locks::closed(processes::entry(state.slot).pid, file));
             drop(closing);
             Ok(0)
         }
@@ -999,6 +1011,9 @@ fn answer(process: &Arc<Process>, state: &State, number: u64, [a1, a2, a3, a4, a
                 files.set_close_on_exec(a2, true);
             }
             drop(files);
+            if let Some(old) = &old {
+                locks::closed(processes::entry(state.slot).pid, old);
+            }
             drop(old);
             Ok(a2)
         }
@@ -1028,8 +1043,19 @@ fn answer(process: &Arc<Process>, state: &State, number: u64, [a1, a2, a3, a4, a
         nr::RMDIR => remove(&link_at(process, AT_FDCWD, a1)?, true),
         nr::UNLINK => remove(&link_at(process, AT_FDCWD, a1)?, false),
         nr::UNLINKAT => remove(&link_at(process, a1 as i64, a2)?, a3 & 0x200 != 0),
-        nr::RENAME => rename(&link_at(process, AT_FDCWD, a1)?, &link_at(process, AT_FDCWD, a2)?),
-        nr::RENAMEAT | nr::RENAMEAT2 => rename(&link_at(process, a1 as i64, a2)?, &link_at(process, a3 as i64, a4)?),
+        nr::RENAME => rename(&link_at(process, AT_FDCWD, a1)?, &link_at(process, AT_FDCWD, a2)?, true),
+        nr::RENAMEAT => rename(&link_at(process, a1 as i64, a2)?, &link_at(process, a3 as i64, a4)?, true),
+        nr::RENAMEAT2 => {
+            const RENAME_NOREPLACE: u64 = 1;
+            let (from, to) = (link_at(process, a1 as i64, a2)?, link_at(process, a3 as i64, a4)?);
+            match a5 {
+                0 => rename(&from, &to, true),
+                RENAME_NOREPLACE if fs::exists(&from) && fs::exists(&to) => Err(EEXIST),
+                RENAME_NOREPLACE => rename(&from, &to, false),
+                // (Two files changing places: not on FAT, nor on Linux's.)
+                _ => Err(EINVAL),
+            }
+        }
         nr::READLINK => readlink(process, AT_FDCWD, a1, a2, a3),
         nr::READLINKAT => readlink(process, a1 as i64, a2, a3, a4),
         // FAT has no owners or permissions, and keeps no access times.
@@ -1044,16 +1070,10 @@ fn answer(process: &Arc<Process>, state: &State, number: u64, [a1, a2, a3, a4, a
         nr::UTIMENSAT => exists(process, &path_at_with(process, a1 as i64, a2, a4 & AT_SYMLINK_NOFOLLOW == 0)?),
         nr::UMASK => Ok(0o022),
         nr::FSYNC | nr::FDATASYNC | nr::FADVISE64 => Ok(0),
-        // A lock on a file (one program at a time, as a package manager
-        // keeps its database): taken (Genesis's files aren't shared by
-        // programs that would fight over them).
-        nr::FLOCK => file(process, a1).map(|_| 0),
+        nr::FLOCK => locks::flock(state.slot, &file(process, a1)?, a2),
         nr::STATFS => statfs(&path_at(process, AT_FDCWD, a1)?, a2),
         nr::FSTATFS => {
-            let place = match &*file(process, a1)?.lock() {
-                OpenFile::Reading { path, .. } | OpenFile::Folder { path, .. } | OpenFile::Editing { path, .. } => path.clone(),
-                _ => process.cwd(),
-            };
+            let place = file(process, a1)?.lock().place().unwrap_or_else(|| process.cwd());
             statfs(&place, a2)
         }
         nr::FTRUNCATE => {
@@ -1066,7 +1086,7 @@ fn answer(process: &Arc<Process>, state: &State, number: u64, [a1, a2, a3, a4, a
             }
             match &mut *file {
                 OpenFile::Memory { memory, .. } => memory.resize(a2).map(|()| 0).map_err(refused),
-                OpenFile::Editing { file, .. } => file.set_size(a2).map(|()| 0).map_err(errno),
+                OpenFile::Editing { file, .. } if file.writes() => file.set_size(a2).map(|()| 0).map_err(errno),
                 OpenFile::Writing(_) => Ok(0),
                 _ => Err(EINVAL),
             }
@@ -1395,6 +1415,12 @@ fn link_at(process: &Process, folder: i64, address: u64) -> Result<String, Errno
 }
 
 fn path_at_with(process: &Process, folder: i64, address: u64, follow: bool) -> Result<String, Errno> {
+    find(&asked_at(process, folder, address)?, follow)
+}
+
+/// The path at `address`, from `folder` if it's not from the top, as the
+/// program asks for it: links on the way aren't followed yet (see `find`).
+fn asked_at(process: &Process, folder: i64, address: u64) -> Result<String, Errno> {
     let path = read_cstr(address)?;
     if path.is_empty() {
         return Err(ENOENT);
@@ -1402,7 +1428,12 @@ fn path_at_with(process: &Process, folder: i64, address: u64, follow: bool) -> R
     // (The current folder, and those descriptors are open on, are kept as
     // places on Genesis's drives, which are paths a Linux program can use.)
     let from = if path.starts_with('/') || folder == AT_FDCWD { process.cwd() } else { folder_of(process, folder as u64)? };
-    let place = paths::resolve(&fs::absolute(&from, &path), follow)?;
+    Ok(fs::absolute(&from, &path))
+}
+
+/// Where the file a program asks for is on Genesis's drives now.
+fn find(asked: &str, follow: bool) -> Result<String, Errno> {
+    let place = paths::resolve(asked, follow)?;
     // As for Genesis's programs: Genesis's own folder on a data drive (the
     // account, the keys) is out of reach.
     if fs::is_private(&place) {
@@ -1475,8 +1506,7 @@ fn proc_node(process: &Process, path: &str, follow: bool) -> Option<procfs::Node
 /// What an open file is, as Linux names it in /proc/self/fd.
 fn described(file: &OpenFile) -> String {
     match file {
-        OpenFile::Reading { path, .. } | OpenFile::Editing { path, .. } | OpenFile::Folder { path, .. } => paths::seen(path),
-        OpenFile::Writing(writer) if !writer.path().is_empty() => paths::seen(writer.path()),
+        OpenFile::Reading { .. } | OpenFile::Editing { .. } | OpenFile::Writing(_) | OpenFile::Folder { .. } if let Some(path) = file.place() => paths::seen(&path),
         OpenFile::Nothing => String::from("/dev/null"),
         OpenFile::Zero => String::from("/dev/zero"),
         OpenFile::Random => String::from("/dev/urandom"),
@@ -1686,6 +1716,9 @@ fn pwrite(process: &Process, descriptor: u64, address: u64, len: u64, offset: u6
         }
         match &mut *file {
             OpenFile::Memory { memory, .. } => memory.write_at(at, data).map(|n| n as u64).map_err(refused),
+            // (Opened to read only.)
+            OpenFile::Reading { .. } | OpenFile::Folder { .. } => Err(EBADF),
+            OpenFile::Editing { file, .. } if !file.writes() => Err(EBADF),
             OpenFile::Editing { file, .. } => file.write_at(at, data).map(|n| n as u64).map_err(errno),
             // (At its end.)
             OpenFile::Writing(_) => file.write(data).map(|n| n as u64).map_err(errno),
@@ -1694,9 +1727,13 @@ fn pwrite(process: &Process, descriptor: u64, address: u64, len: u64, offset: u6
     })
 }
 
-/// A file opened to read and write that's being written as it goes, read:
-/// what's written is made the file, opened whole to change.
+/// A file about to be read: refused if it was opened to write only. One
+/// opened to read and write that's being written as it goes is opened whole
+/// to change, what's written made the file.
 fn readable(file: &Shared, opened: &mut OpenFile) -> Result<(), Errno> {
+    if file.status() & WRITES_ONLY != 0 {
+        return Err(EBADF);
+    }
     if matches!(opened, OpenFile::Writing(_)) && file.status() & READS_TOO != 0 {
         opened.make_editable().map_err(errno)?;
     }
@@ -1709,16 +1746,12 @@ fn write(process: &Process, state: &State, descriptor: u64, address: u64, len: u
     // A file's write is whole (see `in_pieces`), each piece copied first
     // (see `usercopy`).
     if matches!(kind, Kind::Other) {
+        if !access_of(&file).1 {
+            return Err(EBADF);
+        }
         return in_pieces(len, |done, size| {
             let data = &usercopy::vec(address + done, size).map_err(errno)?[..];
-            let mut opened = file.lock();
-            // (O_APPEND: each write goes on the end.)
-            if file.status() & O_APPEND as u32 != 0
-                && let OpenFile::Editing { file, position, .. } = &mut *opened
-            {
-                *position = file.size();
-            }
-            opened.write(data).map(|n| n as u64).map_err(errno)
+            file.write(data).map(|n| n as u64).map_err(errno)
         });
     }
     let len = len.min(MAX_TRANSFER);
@@ -1748,14 +1781,7 @@ fn write(process: &Process, state: &State, descriptor: u64, address: u64, len: u
         Kind::Sound(Some(pcm)) => pcm.write(data, nonblocking, state.slot),
         Kind::Sound(None) => Err(EINVAL),
         _ => {
-            let mut opened = file.lock();
-            // (O_APPEND: each write goes on the end.)
-            if file.status() & O_APPEND as u32 != 0
-                && let OpenFile::Editing { file, position, .. } = &mut *opened
-            {
-                *position = file.size();
-            }
-            opened.write(data).map(|n| n as u64).map_err(errno)
+            file.write(data).map(|n| n as u64).map_err(errno)
         }
     }
 }
@@ -2134,7 +2160,10 @@ fn execve(process: &Arc<Process>, state: &State, folder: i64, path: u64, argv: u
         if fs::is_dir(&place) {
             return Err(EACCES);
         }
-        let head = fs::read_prefix(&place, 256).map_err(errno)?;
+        if files::is_written(&place) {
+            return Err(ETXTBSY);
+        }
+        let head = files::read_start(&place, 256).map_err(errno)?;
         let Some(line) = head.strip_prefix(b"#!") else { break };
         let line = line.split(|&b| b == b'\n').next().unwrap_or_default();
         let line = core::str::from_utf8(line).map_err(|_| ENOEXEC)?.trim();
@@ -2276,11 +2305,13 @@ const O_WRONLY: u64 = 1;
 /// own: it was opened to read too (O_RDWR), though it's written as it
 /// goes for now (read, it's opened whole to change: see `readable`).
 pub(crate) const READS_TOO: u32 = 1 << 30;
+/// The same, for one opened to write only (O_WRONLY).
+pub(crate) const WRITES_ONLY: u32 = 1 << 29;
 const O_RDWR: u64 = 2;
 const O_CREAT: u64 = 0o100;
 const O_EXCL: u64 = 0o200;
 const O_TRUNC: u64 = 0o1000;
-const O_APPEND: u64 = 0o2000;
+const O_APPEND: u64 = crate::files::ADDS as u64;
 const O_NONBLOCK: u64 = 0o4000;
 const O_DIRECT: u64 = 0o40000;
 const O_DIRECTORY: u64 = 0o200000;
@@ -2294,11 +2325,25 @@ const O_CLOEXEC: u64 = 0o2000000;
 /// opened whole to change (`fs::FileEditor`), and written back when it's
 /// closed.
 fn open(process: &Process, folder: i64, address: u64, flags: u64) -> Result<u64, Errno> {
+    let asked = asked_at(process, folder, address)?;
+    loop {
+        if let Some(descriptor) = open_now(process, &asked, flags)? {
+            return Ok(descriptor);
+        }
+        if scheduler::should_stop() {
+            return Err(EINTR);
+        }
+    }
+}
+
+/// `open`, once: None if another program just made, moved or deleted what
+/// the name led to, so that it has to be looked up again.
+fn open_now(process: &Process, asked: &str, flags: u64) -> Result<Option<u64>, Errno> {
     // A link at the end is followed, unless the program says not to, or
     // asks for a new file (O_EXCL), which it then isn't.
     let exclusive = flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL;
     let follow = flags & O_NOFOLLOW == 0 && !exclusive;
-    let path = path_at_with(process, folder, address, follow)?;
+    let path = find(asked, follow)?;
     if !follow && let Ok(entry) = fs::stat(&path) && fs::link_target(&path, &entry).is_some() {
         return Err(if exclusive { EEXIST } else { ELOOP });
     }
@@ -2347,10 +2392,10 @@ fn open(process: &Process, folder: i64, address: u64, flags: u64) -> Result<u64,
         }
         // A pseudo-terminal: a new one's master end; a terminal; the
         // terminal of the opener's session, if it's a pseudo-terminal.
-        "/dev/ptmx" => return add_opened(process, pty::open_master()?, flags),
+        "/dev/ptmx" => return add_opened(process, pty::open_master()?, flags).map(Some),
         _ if path.starts_with("/dev/pts/") => {
             let slot = process.linux.as_ref().map_or(0, |state| state.slot);
-            return add_opened(process, pty::open_terminal(&path[9..], slot, flags & O_NOCTTY == 0)?, flags);
+            return add_opened(process, pty::open_terminal(&path[9..], slot, flags & O_NOCTTY == 0)?, flags).map(Some);
         }
         "/dev/pts" => {
             if writing {
@@ -2371,7 +2416,7 @@ fn open(process: &Process, folder: i64, address: u64, flags: u64) -> Result<u64,
         }
         _ if path.starts_with("/dev/snd") => sound::open(&path)?,
         "/dev/tty" if let Some(terminal) = process.linux.as_ref().and_then(|state| pty::of_session(processes::entry(state.slot).session)) => {
-            return add_opened(process, terminal, flags);
+            return add_opened(process, terminal, flags).map(Some);
         }
         "/dev/tty" if writing => OpenFile::Screen,
         "/dev/tty" => OpenFile::Keyboard,
@@ -2396,42 +2441,77 @@ fn open(process: &Process, folder: i64, address: u64, flags: u64) -> Result<u64,
             OpenFile::Folder { path, entries, next: 0 }
         }
         _ if flags & O_DIRECTORY != 0 => return Err(if fs::exists(&path) { ENOTDIR } else { ENOENT }),
-        _ => {
-            let exists = fs::exists(&path);
-            if exists && flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL {
-                return Err(EEXIST);
-            }
-            if !exists && flags & O_CREAT == 0 {
-                return Err(ENOENT);
-            }
-            if !writing {
-                if !exists {
-                    fs::write(&path, &[]).map_err(errno)?;
-                }
-                OpenFile::open(&path, files::READ).map_err(errno)?
-            } else if exists && flags & (O_TRUNC | O_APPEND) == 0 {
-                // To read or write into as it is: opened whole to change.
-                OpenFile::edit(&path).map_err(errno)?
-            } else {
-                // From its start (O_TRUNC, or a new file) or onto its end:
-                // written as it goes, even opened to read too (there's
-                // nothing to read yet; reading, or going back into it,
-                // opens it whole to change: a library apk unpacks may be
-                // bigger than that can hold).
-                // (O_TRUNC, or a new file: written from the start.)
-                let mode = if flags & O_APPEND != 0 { files::APPEND } else { files::WRITE };
-                OpenFile::open(&path, mode).map_err(errno)?
-            }
-        }
+        _ => match open_file(asked, follow, &path, flags)? {
+            Some(opened) => opened,
+            None => return Ok(None),
+        },
     };
-    add_opened(process, files::shared_with(opened, 0), flags)
+    add_opened(process, files::shared_with(opened, 0), flags).map(Some)
+}
+
+/// Opens the file at `path`, where what the program `asked` for was found
+/// (links at its end `follow`ed or not). None if it isn't there any more, or
+/// another is: to be looked up again.
+fn open_file(asked: &str, follow: bool, path: &str, flags: u64) -> Result<Option<OpenFile>, Errno> {
+    let writing = flags & (O_WRONLY | O_RDWR) != 0;
+    let (makes, empties) = (flags & O_CREAT != 0, writing && flags & O_TRUNC != 0);
+    // No one makes, moves or deletes it till it's made or emptied: of two
+    // programs making the same one with O_EXCL, as a lock, one alone does,
+    // and only the file it finds is emptied.
+    let naming = (makes || empties).then(files::names);
+    if naming.is_some() && find(asked, follow)? != path {
+        return Ok(None);
+    }
+    if !fs::exists(path) {
+        if !makes {
+            return Err(ENOENT);
+        }
+        return match OpenFile::make(path) {
+            Ok(mut made) if !writing => {
+                made.close().map_err(errno)?;
+                OpenFile::open(path, files::READ).map(Some).map_err(errno)
+            }
+            Ok(made) => Ok(Some(made)),
+            // (By a program of Genesis's own, just now.)
+            Err(fs::THERE) => Ok(None),
+            Err(problem) => Err(errno(problem)),
+        };
+    }
+    if makes && flags & O_EXCL != 0 {
+        return Err(EEXIST);
+    }
+    if !empties {
+        drop(naming);
+    }
+    // Emptied (O_TRUNC), or added to its end: it's written as it goes, even
+    // opened to read too (there's nothing to read yet; reading, or going
+    // back into it, opens it whole to change: a library apk unpacks may be
+    // bigger than that can hold). To read or write into as it is: opened
+    // whole to change.
+    let opened = match (writing, empties || flags & O_APPEND != 0) {
+        (false, _) => OpenFile::open(path, files::READ),
+        (true, true) => OpenFile::open_to_write(path, !empties),
+        (true, false) => OpenFile::edit(path),
+    };
+    match opened {
+        // (A link took its place since it was looked up.)
+        Ok(opened) if !empties && opened.is_link() => Ok(None),
+        Ok(opened) => Ok(Some(opened)),
+        // (Deleted, or moved, since.)
+        Err(_) if makes && !fs::exists(path) => Ok(None),
+        Err(problem) => Err(errno(problem)),
+    }
 }
 
 /// Gives the process a descriptor for a file just opened, with the status
 /// and close-on-exec flags `open` was given.
 fn add_opened(process: &Process, file: Shared, flags: u64) -> Result<u64, Errno> {
-    let reads_too = if flags & 3 == O_RDWR { READS_TOO } else { 0 };
-    file.set_status((flags & (O_NONBLOCK | O_APPEND)) as u32 | reads_too);
+    let access = match flags & 3 {
+        O_RDWR => READS_TOO,
+        O_WRONLY => WRITES_ONLY,
+        _ => 0,
+    };
+    file.set_status((flags & (O_NONBLOCK | O_APPEND)) as u32 | access);
     let mut files = process.files.lock();
     let descriptor = files.add_shared(file, 0).map_err(errno)?;
     files.set_close_on_exec(descriptor, flags & O_CLOEXEC != 0);
@@ -2468,7 +2548,7 @@ fn remove(path: &str, folder: bool) -> Result<u64, Errno> {
     match (folder, fs::is_dir(path)) {
         (true, false) => Err(ENOTDIR),
         (false, true) => Err(EISDIR),
-        (false, false) => fs::remove_when_closed(path).map(|()| 0).map_err(errno),
+        (false, false) => files::unlink(path).map(|()| 0).map_err(errno),
         (true, true) => fs::remove(path).map(|()| 0).map_err(errno),
     }
 }
@@ -2509,21 +2589,29 @@ fn capabilities(header: u64, data: u64, set: bool) -> Result<u64, Errno> {
 }
 
 /// Renames or moves, replacing a file already at `to` (as Linux does).
-fn rename(from: &str, to: &str) -> Result<u64, Errno> {
+fn rename(from: &str, to: &str, replacing: bool) -> Result<u64, Errno> {
     if !fs::exists(from) {
         return Err(ENOENT);
     }
-    if from.eq_ignore_ascii_case(to) {
+    if from == to {
         return Ok(0);
     }
-    if fs::exists(to) {
-        if fs::is_dir(to) {
-            return Err(if fs::is_dir(from) { ENOTEMPTY } else { EISDIR });
-        }
-        // (Even if a program has it open: it goes on using the old one.)
-        return fs::replace(from, to).map(|()| 0).map_err(errno);
+    // (A folder into itself.)
+    let (inner, outer) = (to.as_bytes(), from.as_bytes());
+    if fs::is_dir(from) && inner.len() > outer.len() && inner[outer.len()] == b'/' && inner[..outer.len()].eq_ignore_ascii_case(outer) {
+        return Err(EINVAL);
     }
-    fs::move_to(from, to).map(|()| 0).map_err(errno)
+    if fs::exists(to) && !from.eq_ignore_ascii_case(to) {
+        match (fs::is_dir(from), fs::is_dir(to)) {
+            (true, true) => return Err(ENOTEMPTY),
+            (false, true) => return Err(EISDIR),
+            (true, false) => return Err(ENOTDIR),
+            (false, false) => {}
+        }
+    }
+    // (Even if programs have either open: they go on using the one they
+    // opened.)
+    files::rename(from, to, replacing).map(|()| 0).map_err(errno)
 }
 
 fn access(process: &Process, folder: i64, address: u64, mode: u64) -> Result<u64, Errno> {
@@ -2566,6 +2654,7 @@ fn symlink(process: &Process, target: u64, folder: i64, address: u64) -> Result<
     if target.is_empty() {
         return Err(ENOENT);
     }
+    let _naming = files::names();
     let path = link_at(process, folder, address)?;
     if fs::exists(&path) || is_special(&path) {
         return Err(EEXIST);
@@ -2603,6 +2692,10 @@ fn lseek(process: &Process, descriptor: u64, offset: i64, whence: u64) -> Result
 /// file's), else from the file's.
 fn sendfile(process: &Process, to: u64, from: u64, offset: u64, count: u64) -> Result<u64, Errno> {
     let (source, target) = (file(process, from)?, file(process, to)?);
+    readable(&source, &mut source.lock())?;
+    if !access_of(&target).1 {
+        return Err(EBADF);
+    }
     let mut at = if offset != 0 { get::<u64>(offset)? } else { source.lock().position().map_err(|_| EINVAL)? };
     let mut piece = vec![0u8; count.min(MAX_TRANSFER) as usize];
     let mut done = 0;
@@ -2616,7 +2709,7 @@ fn sendfile(process: &Process, to: u64, from: u64, offset: u64, count: u64) -> R
         if got == 0 {
             break;
         }
-        target.lock().write(&piece[..got]).map_err(errno)?;
+        target.write(&piece[..got]).map_err(errno)?;
         at += got as u64;
         done += got as u64;
     }
@@ -2663,10 +2756,9 @@ fn getdents(process: &Process, descriptor: u64, address: u64, size: u64) -> Resu
     Ok(used as u64)
 }
 
-/// A number that stands for a file (FAT has none): from its path, without
-/// regard to case, as FAT's names are.
+/// A file's number (st_ino): see `fs::number`.
 fn inode(path: &str) -> u64 {
-    path.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, b| (hash ^ b.to_ascii_lowercase() as u64).wrapping_mul(0x100_0000_01b3)).max(2)
+    fs::number(path)
 }
 
 /// Seconds since 1970 for FAT's date and time.
@@ -2770,7 +2862,11 @@ fn fstat(process: &Process, descriptor: u64, buffer: u64) -> Result<u64, Errno> 
     // was made from so (fontconfig threw away every cache, its time 0, and
     // looked at every font again in every program, each of Wine's too).
     let modified = |path: &str| fs::stat(path).map_or(0, |entry| fat_seconds(entry.modified));
-    let record = match &*file.lock() {
+    let opened = file.lock();
+    // (By where it is now: it's the same file wherever it's moved.)
+    let place = opened.place().unwrap_or_default();
+    let number = opened.number().unwrap_or_else(|| inode(&place));
+    let record = match &*opened {
         OpenFile::Keyboard | OpenFile::Screen => stat_record(0o020620, 0, 0, 4, 0x8800),
         OpenFile::Nothing => stat_record(0o020666, 0, 0, 3, 0x103),
         OpenFile::Zero => stat_record(0o020666, 0, 0, 8, 0x105),
@@ -2779,10 +2875,10 @@ fn fstat(process: &Process, descriptor: u64, buffer: u64) -> Result<u64, Errno> 
         OpenFile::Caught(_) => stat_record(0o010600, 0, 0, 6, 0),
         // (The same file has the same number, as a loader checks it hasn't
         // loaded a library already.)
-        OpenFile::Reading { file, path, .. } => stat_record(mode_for(path, false), file.size(), modified(path), inode(path), 0),
+        OpenFile::Reading { file, .. } => stat_record(mode_for(&place, false), file.size(), modified(&place), number, 0),
         // (Being written: now.)
-        OpenFile::Writing(file) => stat_record(0o100600, file.size(), realtime().0, 7 + descriptor, 0),
-        OpenFile::Editing { file, path, .. } => stat_record(mode_for(path, false), file.size(), modified(path), inode(path), 0),
+        OpenFile::Writing(file) => stat_record(mode_for(&place, false), file.size(), realtime().0, number, 0),
+        OpenFile::Editing { file, .. } => stat_record(mode_for(&place, false), file.size(), modified(&place), number, 0),
         OpenFile::Folder { path, .. } => stat_record(0o040700, 0, modified(path), inode(path), 0),
         OpenFile::PipeIn(end) => stat_record(0o010600, end.0.available() as u64, 0, Arc::as_ptr(&end.0) as u64, 0),
         OpenFile::PipeOut(end) => stat_record(0o010600, 0, 0, Arc::as_ptr(&end.0) as u64, 0),
@@ -2850,6 +2946,26 @@ fn ioctl(process: &Process, state: &State, descriptor: u64, request: u64, argume
     }
 }
 
+/// Whether `file` was opened to read, and to write.
+fn access_of(file: &Shared) -> (bool, bool) {
+    match &*file.lock() {
+        _ if file.status() & READS_TOO != 0 => (true, true),
+        _ if file.status() & WRITES_ONLY != 0 => (false, true),
+        OpenFile::Writing(_) | OpenFile::Screen | OpenFile::Caught(_) | OpenFile::PipeOut(_) => (false, true),
+        OpenFile::Editing { file, .. } => (true, file.writes()),
+        OpenFile::Nothing | OpenFile::Socket(_) | OpenFile::Memory { .. } | OpenFile::Epoll(_) | OpenFile::Counter(_) | OpenFile::Timer(_) | OpenFile::PtyMaster(_) | OpenFile::PtySlave(_) | OpenFile::SoundControl | OpenFile::SoundPcm(_) => (true, true),
+        _ => (true, false),
+    }
+}
+
+/// The running process has closed `files` (another program runs in it).
+pub fn files_closed(files: Vec<Shared>) {
+    let pid = scheduler::current_process().and_then(|process| process.linux.as_ref().map(|state| processes::entry(state.slot).pid));
+    if let Some(pid) = pid {
+        files.iter().for_each(|file| locks::closed(pid, file));
+    }
+}
+
 fn fcntl(process: &Process, descriptor: u64, command: u64, argument: u64) -> Result<u64, Errno> {
     const FD_CLOEXEC: u64 = 1;
     let file = file(process, descriptor)?;
@@ -2869,24 +2985,25 @@ fn fcntl(process: &Process, descriptor: u64, command: u64, argument: u64) -> Res
         }
         // F_GETFL: how it was opened, and whether it waits.
         3 => {
-            let access = match &*file.lock() {
-                _ if file.status() & READS_TOO != 0 => O_RDWR,
-                OpenFile::Writing(_) | OpenFile::Screen | OpenFile::Caught(_) | OpenFile::PipeOut(_) => O_WRONLY,
-                OpenFile::Nothing | OpenFile::Editing { .. } | OpenFile::Socket(_) | OpenFile::Memory { .. } | OpenFile::Epoll(_) | OpenFile::Counter(_) | OpenFile::Timer(_) | OpenFile::PtyMaster(_) | OpenFile::PtySlave(_) | OpenFile::SoundControl | OpenFile::SoundPcm(_) => O_RDWR,
+            let access = match access_of(&file) {
+                (true, true) => O_RDWR,
+                (false, true) => O_WRONLY,
                 _ => 0,
             };
-            Ok(access | (file.status() & !READS_TOO) as u64)
+            Ok(access | (file.status() & !(READS_TOO | WRITES_ONLY)) as u64)
         }
         // F_SETFL: whether it waits (and adds at the end).
         4 => {
-            file.set_status((argument & (O_NONBLOCK | O_APPEND)) as u32 | (file.status() & READS_TOO));
+            file.set_status((argument & (O_NONBLOCK | O_APPEND)) as u32 | (file.status() & (READS_TOO | WRITES_ONLY)));
             Ok(0)
         }
-        // F_GETLK: whether another holds a lock that's in the way: none
-        // does (`struct flock`'s l_type is made F_UNLCK, as Linux says).
-        5 => put(argument, &2u16).map(|()| 0),
-        // Locks taken (no one else is writing it), and who hears of input.
-        6..=9 => Ok(0),
+        // F_GETLK, F_SETLK, F_SETLKW, and an opening's: see `locks`.
+        5..=7 | 36..=38 => {
+            let slot = process.linux.as_ref().map_or(0, |state| state.slot);
+            locks::fcntl(slot, processes::entry(slot).pid, &file, access_of(&file), command, argument)
+        }
+        // Who hears of input (F_SETOWN, F_GETOWN).
+        8 | 9 => Ok(0),
         // F_GETPIPE_SZ
         1032 => Ok(64 * 1024),
         // F_ADD_SEALS, F_GET_SEALS: on shared memory only.

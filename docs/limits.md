@@ -227,16 +227,17 @@ picture.
   awake the package as a whole can't reach its deepest states.
 - **One lock for all scheduling.** That's fine for a handful of cores; many
   cores would want a run queue per core.
-- **Files are read and written a piece at a time, but simply.** A file
-  being written goes into new clusters that become its contents when it's
-  closed; if the computer stops first, the file is as it was, but the
-  clusters written are lost to every file until the disk is checked (on
-  Windows), as Genesis has no disk check of its own. A file open in a
-  program can't be deleted, replaced or moved by another until it's closed,
-  as on Windows. There's no cache of what was read: reading a file twice
-  reads the disk twice. Adding to the end of an encrypted file writes it
-  all again (a piece at a time), so no nonce is used twice. Files sealed
-  whole by part 68 and before are still opened whole, up to 128 MiB.
+- **Files are read and written a piece at a time, but simply.** A file being
+  written goes into new clusters that become its contents when it's closed;
+  if the computer stops first, the file is as it was, but the clusters
+  written are lost to every file until the disk is checked (on Windows), as
+  Genesis has no disk check of its own. A file open in a program can't be
+  deleted, replaced or moved by another until it's closed, as on Windows
+  (Linux programs, Wine's too, may, as on Linux). There's no cache of what
+  was read: reading a file twice reads the disk twice. Adding to the end of
+  an encrypted file writes it all again (a piece at a time), so no nonce is
+  used twice. Files sealed whole by part 68 and before are still opened
+  whole, up to 128 MiB.
 - **Apps give back only their big blocks.** Blocks of 256 KiB and up go
   back to the computer when freed; small ones are kept for the app's next
   small blocks, so an app that once had many small ones keeps that memory
@@ -305,14 +306,7 @@ picture.
   - Wine says RpcSs, Windows' COM service, didn't start, so programs
     that use COM between processes may fail; and its list of network
     adapters is empty (there's no netlink), so programs that look for one
-    find none;
-  - a file one program is writing can't be opened by another meanwhile
-    (Genesis says it's busy), and `fcntl` locks are only pretended: so
-    `wineserver -k` and `wineserver -w` fail (they open the lock file the
-    running wineserver holds), and a log being written can't be read
-    until its writers close it (Wine's background processes keep files
-    they were started with: start Wine first with its output going to
-    `/dev/null`).
+    find none.
 - **Linux programs' sound plays, and that's all.** They play through
   ALSA's devices (alsa-lib, and through it `aplay`, `speaker-test`,
   Wine), but can't record (there's no capture stream: microphones wait
@@ -350,26 +344,45 @@ picture.
   of the screen, a second screen for full-screen programs. Not the mouse,
   pasting, or characters two columns wide; Page Up and Page Down scroll
   Genesis's terminal rather than reaching the program.
-- **Files are Genesis's.** A file opened for reading and writing at once
-  (or to write into as it is) is read whole when it's opened, so at most
-  128 MiB, and written back whole when it's closed, if it was changed;
-  until then other programs see it as it was, and only one program at a
-  time may have it open so. A file written from its start is written as
-  it goes, until a program goes back into it (then it's handled as one
-  opened to change). FAT has no owners or permissions: every file is the
-  user's, and `chmod` changes nothing. Symbolic links are kept as small
-  marked files (Linux programs follow them; to Genesis's own apps they're
-  files), and hard links (`ln` without `-s`) fail. A file deleted while
-  it's open goes once it's closed, its name staying until then. Times are
-  the PC's clock, taken as UTC.
+- **Files are Genesis's.** A file opened for reading and writing at once (or
+  to write into as it is) is read whole when it's opened, so at most 128
+  MiB, and written back whole when the last that writes to it closes it, if
+  it was changed: a power cut before then loses the changes (`fsync` says
+  they're written, but writes nothing yet). Linux programs that have one
+  file open share it, as on Linux: each reads what the others write at once.
+  To do that, a file one program writes as it goes is held whole in memory
+  once another opens it, so it can't be opened by another when it's over 128
+  MiB by then. Genesis's own apps can read such a file too, but not write to
+  it; the terminal's own commands and Files can copy it, as it was last
+  saved, and nothing else until every program has closed it (and let go of
+  its memory, if it's mapped shared). While they copy a folder, Linux
+  programs can save what's in it, but not rename or delete it (EBUSY).
+  `stat` by a file's name gives the size it was last saved with. A file's
+  number (`st_ino`) is made of its path, so it changes when the file's
+  renamed, unless a program has it open. A rename to another drive fails
+  (EXDEV), as on Linux: `mv` copies the file then. Locks
+  (`flock`, `fcntl`'s) are real between Linux programs, but one waiting for
+  itself isn't told so (EDEADLK): it waits. FAT has no owners or
+  permissions: every file is the user's, and `chmod` changes nothing.
+  Symbolic links are kept as small marked files (Linux programs follow them;
+  to Genesis's own apps they're files), and hard links (`ln` without `-s`)
+  fail. A file deleted while it's open, or replaced, is kept under a hidden
+  name (`.genesis-replaced-N`) until it's closed; if the computer stops
+  first, it stays there. A folder with a file open in it can't be renamed,
+  and one can't be renamed onto another, even an empty one. If the power
+  goes in the middle of a rename, a file may be left with both names: delete
+  neither before one's been copied (FAT has no journal to finish the job
+  by). Times are the PC's clock, taken as UTC.
 - **A file's memory is mostly a copy.** A file mapped into memory to
   read (`mmap`, as loaders do with libraries) is read in whole when it's
   mapped, not a page at a time, and each program has its own copy (Wine
-  reads every Windows DLL so). One mapped shared and writable is memory
-  that every program mapping it shared gets, one with the file for
-  whoever has that open to change, and written back to the drive when the
-  file's closed and the last has let go of it: a power cut before then
-  loses it.
+  reads every Windows DLL so). One open to write, mapped shared, is memory
+  that every program mapping it gets, one with the file for whoever opens
+  it, and saved when the last who may write to it closes it, or lets go of
+  the memory: a power cut before then loses what was written, as `msync`
+  writes nothing yet. When such a file's cut shorter, programs that had
+  used the part cut off still have it as it was, though the file grows
+  again (on Linux it's gone, and touching it ends them: SIGBUS).
 - **Memory taken away during a call, mostly as Linux.** If a thread
   unmaps (or protects) memory another thread's system call is using, the
   call fails with EFAULT, as on Linux, but: a write to a file, a socket

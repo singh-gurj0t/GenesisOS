@@ -567,6 +567,7 @@ pub fn bind(process: &Process, socket: &Arc<UnixSocket>, at: u64, len: u64) -> R
         },
         Some(0) => Key::Abstract(name[1..].to_vec()),
         Some(_) => {
+            let _naming = crate::files::names();
             let place = place_of(process, &name, false)?;
             if fs::exists(&place) {
                 return Err(EADDRINUSE);

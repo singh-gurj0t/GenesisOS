@@ -16,8 +16,10 @@
 //! two sharing memory, each its own number, joined as a C library joins
 //! them; a futex between them; a signal to one thread; exit_group from a
 //! thread; a process going on after its first thread has ended; fork from
-//! a thread; exec while other threads run; and sound, as alsa-lib plays
-//! it (see sound.rs). It ends with `linuxtest: PASS` or `linuxtest: FAIL`.
+//! a thread; exec while other threads run; files several programs have
+//! open at once, renaming them, and locks on them (see sharing.rs); and
+//! sound, as alsa-lib plays it (see sound.rs). It ends with
+//! `linuxtest: PASS` or `linuxtest: FAIL`.
 //!
 //! `linuxtest [words...]` prints its arguments too; `linuxtest child N`
 //! (what its exec check runs) just ends with code N.
@@ -32,6 +34,7 @@ use core::fmt::{self, Write};
 // file Genesis's library and kernel use).
 #[path = "../../../user/src/mem.rs"]
 mod mem;
+mod sharing;
 mod sound;
 mod wakeups;
 
@@ -271,6 +274,20 @@ extern "C" fn start(stack: *const u64) -> ! {
         sound::tone(number(2, 44_100), args.get(3).copied().unwrap_or("s16"), number(4, 2), number(5, 1000));
         finish();
     }
+    // `linuxtest saves &`, copies made in the shell, then `linuxtest copies
+    // N`; `linuxtest races N`; `linuxtest killed N`; and `linuxtest full`
+    // (see sharing.rs).
+    if argc >= 2 && ["saves", "copies", "races", "killed", "full"].contains(&args[1]) {
+        let times = args.get(2).and_then(|n| n.parse().ok()).unwrap_or(1);
+        match args[1] {
+            "saves" => sharing::saves(),
+            "copies" => sharing::copies(times),
+            "races" => sharing::at_once(times),
+            "killed" => sharing::killed_waiting(times),
+            _ => sharing::full_drive(),
+        }
+        finish();
+    }
     check(argc >= 1 && !args[0].is_empty(), format_args!("argc {argc}, argv[0] {:?}", args[0]));
     check(env >= 1 && !home.is_empty(), format_args!("{env} environment variables, HOME={home}"));
     check(page == 4096, format_args!("AT_PAGESZ {page}"));
@@ -285,6 +302,12 @@ extern "C" fn start(stack: *const u64) -> ! {
     more_memory();
     files();
     editing();
+    sharing::shared_files();
+    sharing::renames();
+    sharing::mapped_files();
+    sharing::at_once(1);
+    sharing::locks();
+    sharing::waiting_for_locks();
     descriptors_and_parents();
     folders();
     the_rest();

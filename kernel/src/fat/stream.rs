@@ -188,6 +188,12 @@ impl Volume {
 }
 
 impl Writer {
+    /// The file has been moved to `path` on its volume: it's found there
+    /// when it's finished.
+    pub fn moved(&mut self, path: &str) {
+        self.path = String::from(path);
+    }
+
     pub fn write(&mut self, data: &[u8]) -> Result<()> {
         if self.size + data.len() as u64 > LARGEST_FILE {
             return Err("FAT files can't be over 4 GiB");
