@@ -217,11 +217,39 @@ pub struct TileDec<'a> {
     pub plane_tx_type: usize,
     pub residual: Vec<i32>,
     pub dequant: Vec<i32>,
+    /// Rows of `quant` the last coefficients read may be nonzero in.
+    pub coeff_rows: usize,
+    /// Coefficient levels while reading them, padded (see residual.rs).
+    pub levels: Vec<u8>,
     /// Scratch for inter prediction.
     pub scratch: crate::inter::InterScratch,
 }
 
 pub const COLOR_MAP_STRIDE: usize = 128;
+
+/// A tile decoder's larger buffers, kept from frame to frame (each is
+/// written before it is read, so a kept one needs no clearing).
+pub struct TileBufs {
+    color_map_y: Vec<u8>,
+    color_map_uv: Vec<u8>,
+    quant: Vec<i32>,
+    residual: Vec<i32>,
+    dequant: Vec<i32>,
+    scratch: crate::inter::InterScratch,
+}
+
+impl Default for TileBufs {
+    fn default() -> Self {
+        TileBufs {
+            color_map_y: vec![0; COLOR_MAP_STRIDE * COLOR_MAP_STRIDE],
+            color_map_uv: vec![0; COLOR_MAP_STRIDE * COLOR_MAP_STRIDE],
+            quant: vec![0; 1024],
+            residual: vec![0; 64 * 64],
+            dequant: vec![0; 1024],
+            scratch: Default::default(),
+        }
+    }
+}
 
 impl<'a> TileDec<'a> {
     #[allow(clippy::too_many_arguments)]
@@ -233,6 +261,7 @@ impl<'a> TileDec<'a> {
         data: &'a [u8],
         tile_row: usize,
         tile_col: usize,
+        bufs: TileBufs,
     ) -> TileDec<'a> {
         let mut cdf = Box::new((*f.cdf).clone());
         cdf.intra_frame_y_mode = Default_Intra_Frame_Y_Mode_Cdf;
@@ -262,14 +291,28 @@ impl<'a> TileDec<'a> {
             block_decoded: [[[false; 35]; 35]; 3],
             b: Block::default(),
             mvp: MvPred::default(),
-            color_map_y: vec![0; COLOR_MAP_STRIDE * COLOR_MAP_STRIDE],
-            color_map_uv: vec![0; COLOR_MAP_STRIDE * COLOR_MAP_STRIDE],
-            quant: vec![0; 1024],
+            color_map_y: bufs.color_map_y,
+            color_map_uv: bufs.color_map_uv,
+            quant: bufs.quant,
             plane_tx_type: 0,
-            residual: vec![0; 64 * 64],
-            dequant: vec![0; 1024],
+            residual: bufs.residual,
+            dequant: bufs.dequant,
+            coeff_rows: 0,
+            levels: vec![0; (32 + crate::residual::LEVEL_PAD) * (32 + crate::residual::LEVEL_PAD)],
             f,
-            scratch: Default::default(),
+            scratch: bufs.scratch,
+        }
+    }
+
+    /// The buffers, for the next frame's tiles.
+    pub fn into_bufs(self) -> TileBufs {
+        TileBufs {
+            color_map_y: self.color_map_y,
+            color_map_uv: self.color_map_uv,
+            quant: self.quant,
+            residual: self.residual,
+            dequant: self.dequant,
+            scratch: self.scratch,
         }
     }
 

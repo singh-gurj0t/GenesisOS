@@ -65,6 +65,84 @@ impl FrameBuf {
         }
         FrameBuf { planes, bit_depth, subsampling_x: ssx, subsampling_y: ssy }
     }
+
+    /// No planes (a placeholder while the real picture is moved out).
+    pub fn empty() -> FrameBuf {
+        FrameBuf { planes: Vec::new(), bit_depth: 8, subsampling_x: 0, subsampling_y: 0 }
+    }
+
+    /// Whether this picture is what `new` would make for these arguments.
+    pub fn fits(&self, width: usize, height: usize, num_planes: usize, bit_depth: u32, ssx: usize, ssy: usize) -> bool {
+        let aw = (width + 127) & !127;
+        let ah = (height + 127) & !127;
+        self.planes.len() == num_planes
+            && self.bit_depth == bit_depth
+            && self.subsampling_x == ssx
+            && self.subsampling_y == ssy
+            && self.planes[0].width == aw
+            && self.planes[0].height == ah
+    }
+
+    /// Copies `src`, a picture of the same geometry, into this one.
+    pub fn copy_from(&mut self, src: &FrameBuf) {
+        for (d, s) in self.planes.iter_mut().zip(&src.planes) {
+            d.data.copy_from_slice(&s.data);
+        }
+    }
+}
+
+/// Pictures kept for reuse: decoding writes every sample it later reads,
+/// so a picture from the pool needs no clearing.
+#[derive(Default)]
+pub struct PicturePool {
+    free: Vec<FrameBuf>,
+}
+
+impl PicturePool {
+    /// A picture as `FrameBuf::new` makes, reused when one fits.
+    pub fn take(&mut self, width: usize, height: usize, num_planes: usize, bit_depth: u32, ssx: usize, ssy: usize) -> FrameBuf {
+        match self.free.iter().position(|b| b.fits(width, height, num_planes, bit_depth, ssx, ssy)) {
+            Some(i) => self.free.swap_remove(i),
+            None => FrameBuf::new(width, height, num_planes, bit_depth, ssx, ssy),
+        }
+    }
+
+    /// A copy of `src` in a pooled picture.
+    pub fn copy_of(&mut self, src: &FrameBuf) -> FrameBuf {
+        let p = &src.planes[0];
+        let mut b = match self.free.iter().position(|b| {
+            b.planes.len() == src.planes.len()
+                && b.bit_depth == src.bit_depth
+                && b.subsampling_x == src.subsampling_x
+                && b.subsampling_y == src.subsampling_y
+                && b.planes[0].width == p.width
+                && b.planes[0].height == p.height
+                && b.planes.iter().zip(&src.planes).all(|(x, y)| x.data.len() == y.data.len())
+        }) {
+            Some(i) => self.free.swap_remove(i),
+            None => return src.clone(),
+        };
+        b.copy_from(src);
+        b
+    }
+
+    /// Keeps a picture no longer used (the last few: older ones, perhaps
+    /// of another size, go).
+    pub fn give(&mut self, b: FrameBuf) {
+        if !b.planes.is_empty() {
+            if self.free.len() == 6 {
+                self.free.remove(0);
+            }
+            self.free.push(b);
+        }
+    }
+
+    /// Keeps a shared picture once nothing else holds it.
+    pub fn give_shared(&mut self, b: Option<alloc::sync::Arc<FrameBuf>>) {
+        if let Some(b) = b.and_then(|a| alloc::sync::Arc::try_unwrap(a).ok()) {
+            self.give(b);
+        }
+    }
 }
 
 /// A motion vector, [row, col] in 1/8 luma samples.
@@ -150,32 +228,33 @@ pub struct FrameState {
     /// The frame's CDFs, and the ones saved from context_update_tile_id.
     pub cdf: alloc::boxed::Box<CdfContext>,
     pub saved_cdf: Option<alloc::boxed::Box<CdfContext>>,
-    /// MotionFieldMvs[ ref ][ row >> 1 ][ col >> 1 ] (motion field estimation).
-    pub motion_field_mvs: [Vec<Mv>; 8],
+    /// Motion field estimation's result per 8x8 position: the motion
+    /// vector projected last and the distance it spans (0: none). The
+    /// specification's MotionFieldMvs[ ref ] is that vector projected to
+    /// ref, `mf_ref_dist[ ref ]` away: done when a block asks for it.
+    pub mf: Vec<(Mv, i32)>,
+    pub mf_ref_dist: [i32; 8],
     pub mf_stride: usize,
+    /// Use the AVX2 code (`simd.rs`).
+    pub avx2: bool,
 }
 
-pub const INVALID_MV: i32 = -(1 << 15);
+/// MI grid allocation: whole 128x128 superblocks.
+fn mi_alloc(mi_rows: usize, mi_cols: usize) -> (usize, usize) {
+    ((mi_cols + 31) & !31, (mi_rows + 31) & !31)
+}
+
 
 impl FrameState {
-    pub fn new(
-        width: usize,
-        height: usize,
-        mi_rows: usize,
-        mi_cols: usize,
-        num_planes: usize,
-        bit_depth: u32,
-        ssx: usize,
-        ssy: usize,
-        cdf: alloc::boxed::Box<CdfContext>,
-    ) -> FrameState {
-        let mi_stride = (mi_cols + 31) & !31;
-        let mi_alloc_rows = (mi_rows + 31) & !31;
+    /// The state for a frame of `mi_rows` x `mi_cols`, decoding into `cur`
+    /// (a picture of at least that size).
+    pub fn new(mi_rows: usize, mi_cols: usize, cur: FrameBuf, cdf: alloc::boxed::Box<CdfContext>) -> FrameState {
+        let (mi_stride, mi_alloc_rows) = mi_alloc(mi_rows, mi_cols);
         let n = mi_stride * mi_alloc_rows;
         let cdef_stride = mi_stride >> 4;
         let mf_stride = mi_stride >> 1;
         FrameState {
-            cur: FrameBuf::new(width.max(mi_cols * 4), height.max(mi_rows * 4), num_planes, bit_depth, ssx, ssy),
+            cur,
             mi_stride,
             mi_alloc_rows,
             mi: vec![MiInfo::default(); n],
@@ -187,9 +266,35 @@ impl FrameState {
             lr: Default::default(),
             cdf,
             saved_cdf: None,
-            motion_field_mvs: Default::default(),
+            mf: Vec::new(),
+            mf_ref_dist: [0; 8],
             mf_stride,
+            avx2: false,
         }
+    }
+
+    /// This state, made ready for another frame like `new`, reusing its
+    /// buffers when the MI grid is the same size. Everything a frame reads
+    /// before writing is reset; palette colours are only read where this
+    /// frame's blocks have a palette (so written).
+    pub fn reuse(mut self, mi_rows: usize, mi_cols: usize, cur: FrameBuf, cdf: alloc::boxed::Box<CdfContext>) -> FrameState {
+        if mi_alloc(mi_rows, mi_cols) != (self.mi_stride, self.mi_alloc_rows) {
+            return FrameState::new(mi_rows, mi_cols, cur, cdf);
+        }
+        self.cur = cur;
+        self.mi.fill(MiInfo::default());
+        for t in &mut self.lf_tx_size {
+            t.fill(0);
+        }
+        self.prev_segment_ids.fill(0);
+        self.cdef_idx.fill(-1);
+        self.lr = Default::default();
+        self.cdf = cdf;
+        self.saved_cdf = None;
+        self.mf.clear();
+        self.mf_ref_dist = [0; 8];
+        self.avx2 = false;
+        self
     }
 
     #[inline]

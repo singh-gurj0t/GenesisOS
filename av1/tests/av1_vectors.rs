@@ -39,14 +39,17 @@ fn packets(data: &[u8]) -> Result<Vec<Vec<u8>>, &'static str> {
     Ok(out)
 }
 
-/// Checks one vector on one thread, then on several.
+/// Checks one vector with the plain code and with AVX2 (where the
+/// processor has it), each on one thread and on several.
 fn check(path: &Path) -> Result<usize, String> {
-    let n = check_with(path, false)?;
-    check_with(path, true).map_err(|e| format!("with threads: {e}"))?;
+    let n = check_with(path, false, false)?;
+    check_with(path, true, false).map_err(|e| format!("with threads: {e}"))?;
+    check_with(path, false, true).map_err(|e| format!("AVX2: {e}"))?;
+    check_with(path, true, true).map_err(|e| format!("AVX2 with threads: {e}"))?;
     Ok(n)
 }
 
-fn check_with(path: &Path, threads: bool) -> Result<usize, String> {
+fn check_with(path: &Path, threads: bool, simd: bool) -> Result<usize, String> {
     let data = std::fs::read(path).map_err(|e| e.to_string())?;
     let md5_path = PathBuf::from(format!("{}.md5", path.display()));
     let expected: Vec<String> = std::fs::read_to_string(&md5_path)
@@ -55,6 +58,7 @@ fn check_with(path: &Path, threads: bool) -> Result<usize, String> {
         .filter_map(|l| l.split_whitespace().next().map(str::to_string))
         .collect();
     let mut dec = Decoder::new();
+    dec.set_simd(simd);
     if threads {
         dec.set_pool(std::sync::Arc::new(genesis_av1::pool::StdPool::new(8)));
     }

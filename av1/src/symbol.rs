@@ -7,8 +7,11 @@
 
 pub struct SymbolDecoder<'a> {
     data: &'a [u8],
-    /// Next bit to read, in bits from the start of `data`.
-    pos: usize,
+    /// The next bits to read, from the top bit down: `window_bits` of
+    /// them, then zeros; `next` is the first byte not yet in the window.
+    window: u64,
+    window_bits: u32,
+    next: usize,
     value: u32,
     range: u32,
     /// Bits still available (may go negative: padding zeros).
@@ -23,7 +26,16 @@ impl<'a> SymbolDecoder<'a> {
     /// init_symbol( sz ) on `data` (sz = data.len()).
     pub fn new(data: &'a [u8], disable_update: bool) -> SymbolDecoder<'a> {
         let sz = data.len();
-        let mut d = SymbolDecoder { data, pos: 0, value: 0, range: 1 << 15, max_bits: 8 * sz as i64 - 15, disable_update };
+        let mut d = SymbolDecoder {
+            data,
+            window: 0,
+            window_bits: 0,
+            next: 0,
+            value: 0,
+            range: 1 << 15,
+            max_bits: 8 * sz as i64 - 15,
+            disable_update,
+        };
         let num_bits = (sz * 8).min(15) as u32;
         let buf = d.read_bits(num_bits);
         let padded = buf << (15 - num_bits);
@@ -31,13 +43,24 @@ impl<'a> SymbolDecoder<'a> {
         d
     }
 
+    /// The next `n` (at most 32) bits of the data; zeros past its end.
+    #[inline]
     fn read_bits(&mut self, n: u32) -> u32 {
-        let mut x = 0;
-        for _ in 0..n {
-            let byte = self.data.get(self.pos >> 3).copied().unwrap_or(0);
-            x = (x << 1) | ((byte >> (7 - (self.pos & 7))) & 1) as u32;
-            self.pos += 1;
+        if n == 0 {
+            return 0;
         }
+        if self.window_bits < n {
+            // Whole bytes, while they fit below the bits still waiting.
+            while self.window_bits <= 56 {
+                let byte = self.data.get(self.next).copied().unwrap_or(0);
+                self.window |= (byte as u64) << (56 - self.window_bits);
+                self.window_bits += 8;
+                self.next += 1;
+            }
+        }
+        let x = (self.window >> (64 - n)) as u32;
+        self.window <<= n;
+        self.window_bits -= n;
         x
     }
 
@@ -64,12 +87,13 @@ impl<'a> SymbolDecoder<'a> {
         if !self.disable_update {
             let count = cdf[n];
             let rate = 3 + (count > 15) as u32 + (count > 31) as u32 + (n as u32).ilog2().min(2);
-            for (i, c) in cdf.iter_mut().enumerate().take(n - 1) {
-                if i >= symbol {
-                    *c += ((32768 - *c as u32) >> rate) as u16;
-                } else {
-                    *c -= *c >> rate;
-                }
+            // Below the symbol the CDF falls, from it on it rises.
+            let split = symbol.min(n - 1);
+            for c in &mut cdf[..split] {
+                *c -= *c >> rate;
+            }
+            for c in &mut cdf[split..n - 1] {
+                *c += ((32768 - *c as u32) >> rate) as u16;
             }
             cdf[n] += (count < 32) as u16;
         }

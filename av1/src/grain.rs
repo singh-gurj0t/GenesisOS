@@ -2,7 +2,7 @@
 
 use crate::header::{FilmGrainParams, SequenceHeader};
 use crate::tables::*;
-use crate::Frame;
+use crate::frame::FrameBuf;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -23,10 +23,9 @@ impl Rng {
     }
 }
 
-pub fn apply(seq: &SequenceHeader, g: &FilmGrainParams, out: &mut Frame) {
+/// Adds film grain to the visible `w` x `h` of a picture.
+pub fn apply(seq: &SequenceHeader, g: &FilmGrainParams, out: &mut FrameBuf, w: usize, h: usize) {
     let bd = out.bit_depth;
-    let w = out.width;
-    let h = out.height;
     let sub_x = out.subsampling_x;
     let sub_y = out.subsampling_y;
     let num_planes = if seq.mono_chrome { 1 } else { 3 };
@@ -267,20 +266,20 @@ pub fn apply(seq: &SequenceHeader, g: &FilmGrainParams, out: &mut Frame) {
     if num_planes > 1 {
         let cw = (w + sub_x) >> sub_x;
         let ch = (h + sub_y) >> sub_y;
-        let ys = out.strides[0];
-        let cs = out.strides[1];
+        let ys = out.planes[0].stride;
+        let cs = out.planes[1].stride;
         for y in 0..ch {
             for x in 0..cw {
                 let luma_x = x << sub_x;
                 let luma_y = y << sub_y;
                 let luma_next_x = (luma_x + 1).min(w - 1);
                 let average_luma = if sub_x != 0 {
-                    round2(out.planes[0][luma_y * ys + luma_x] as i32 + out.planes[0][luma_y * ys + luma_next_x] as i32, 1)
+                    round2(out.planes[0].data[luma_y * ys + luma_x] as i32 + out.planes[0].data[luma_y * ys + luma_next_x] as i32, 1)
                 } else {
-                    out.planes[0][luma_y * ys + luma_x] as i32
+                    out.planes[0].data[luma_y * ys + luma_x] as i32
                 };
                 if g.num_cb_points > 0 || g.chroma_scaling_from_luma {
-                    let orig = out.planes[1][y * cs + x] as i32;
+                    let orig = out.planes[1].data[y * cs + x] as i32;
                     let merged = if g.chroma_scaling_from_luma {
                         average_luma
                     } else {
@@ -289,10 +288,10 @@ pub fn apply(seq: &SequenceHeader, g: &FilmGrainParams, out: &mut Frame) {
                     };
                     let noise = noise_image[1][y * cw + x];
                     let noise = round2(scale_lut(1, merged) * noise, scaling_shift);
-                    out.planes[1][y * cs + x] = (orig + noise).clamp(min_value, max_chroma) as u16;
+                    out.planes[1].data[y * cs + x] = (orig + noise).clamp(min_value, max_chroma) as u16;
                 }
                 if g.num_cr_points > 0 || g.chroma_scaling_from_luma {
-                    let orig = out.planes[2][y * cs + x] as i32;
+                    let orig = out.planes[2].data[y * cs + x] as i32;
                     let merged = if g.chroma_scaling_from_luma {
                         average_luma
                     } else {
@@ -301,19 +300,19 @@ pub fn apply(seq: &SequenceHeader, g: &FilmGrainParams, out: &mut Frame) {
                     };
                     let noise = noise_image[2][y * cw + x];
                     let noise = round2(scale_lut(2, merged) * noise, scaling_shift);
-                    out.planes[2][y * cs + x] = (orig + noise).clamp(min_value, max_chroma) as u16;
+                    out.planes[2].data[y * cs + x] = (orig + noise).clamp(min_value, max_chroma) as u16;
                 }
             }
         }
     }
     if g.num_y_points > 0 {
-        let ys = out.strides[0];
+        let ys = out.planes[0].stride;
         for y in 0..h {
             for x in 0..w {
-                let orig = out.planes[0][y * ys + x] as i32;
+                let orig = out.planes[0].data[y * ys + x] as i32;
                 let noise = noise_image[0][y * w + x];
                 let noise = round2(scale_lut(0, orig) * noise, scaling_shift);
-                out.planes[0][y * ys + x] = (orig + noise).clamp(min_value, max_luma) as u16;
+                out.planes[0].data[y * ys + x] = (orig + noise).clamp(min_value, max_luma) as u16;
             }
         }
     }
