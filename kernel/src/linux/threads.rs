@@ -27,6 +27,14 @@ pub struct Thread {
     /// Another thread of its process runs another program (`execve`), or
     /// ends the process: it's to end, at its next chance.
     pub must_end: AtomicBool,
+    /// Its alternate stack for signal handlers (`sigaltstack`): where it
+    /// starts and how big (0: none).
+    pub alt_stack: AtomicU64,
+    pub alt_size: AtomicU64,
+    /// Every register to go back to the program with, by `iretq` (after
+    /// `rt_sigreturn`, which `sysret` couldn't give back RCX and R11 for):
+    /// in `crate::process::drop_to_user`'s order.
+    pub full_return: spin::Mutex<Option<[u64; 20]>>,
 }
 
 pub static THREADS: [Thread; MAX_THREADS] = [const {
@@ -39,6 +47,9 @@ pub static THREADS: [Thread; MAX_THREADS] = [const {
         saved_mask: AtomicU64::new(0),
         has_saved_mask: AtomicBool::new(false),
         must_end: AtomicBool::new(false),
+        alt_stack: AtomicU64::new(0),
+        alt_size: AtomicU64::new(0),
+        full_return: spin::Mutex::new(None),
     }
 }; MAX_THREADS];
 
@@ -52,6 +63,10 @@ pub fn register(thread: ThreadId, tid: u32, slot: usize, blocked: u64, clear_tid
     entry.clear_tid.store(clear_tid, SeqCst);
     entry.has_saved_mask.store(false, SeqCst);
     entry.must_end.store(false, SeqCst);
+    // (A new thread has no alternate stack, as Linux's.)
+    entry.alt_stack.store(0, SeqCst);
+    entry.alt_size.store(0, SeqCst);
+    *entry.full_return.lock() = None;
     entry.tid.store(tid, SeqCst);
 }
 
@@ -66,6 +81,9 @@ pub fn forget(thread: ThreadId) {
     entry.clear_tid.store(0, SeqCst);
     entry.has_saved_mask.store(false, SeqCst);
     entry.must_end.store(false, SeqCst);
+    entry.alt_stack.store(0, SeqCst);
+    entry.alt_size.store(0, SeqCst);
+    *entry.full_return.lock() = None;
 }
 
 /// The running thread's.

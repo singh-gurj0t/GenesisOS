@@ -4,7 +4,10 @@
 //! drive, /data/linux. A Linux system's files (Alpine's, Debian's)
 //! unpacked there are where its programs look for their libraries and
 //! settings. Symbolic links, kept as marked files (see `fs::make_link`),
-//! are followed on the way.
+//! are followed on the way. A name may have characters FAT's can't (Wine's
+//! drives are links named "c:" and "z:"): they're kept as stand-ins from
+//! Unicode's private use area, U+F000 and the character, as Windows' own
+//! Linux keeps them on NTFS, and given back as they were.
 
 use alloc::format;
 use alloc::string::String;
@@ -21,20 +24,45 @@ const MAX_LINKS: usize = 40;
 /// Where programs are kept, in the order a shell looks.
 const PROGRAM_FOLDERS: [&str; 6] = ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"];
 
+/// Whether a Linux name's character can't be in a FAT name.
+fn forbidden(c: char) -> bool {
+    matches!(c, '"' | '*' | ':' | '<' | '>' | '?' | '\\' | '|') || ('\u{1}'..='\u{1f}').contains(&c)
+}
+
+/// The stand-ins' first: U+F000 and the character.
+const STAND_IN: u32 = 0xF000;
+
+/// `path` with the characters FAT can't keep as their stand-ins.
+fn escape(path: &str) -> String {
+    path.chars().map(|c| if forbidden(c) { char::from_u32(STAND_IN + c as u32).unwrap_or(c) } else { c }).collect()
+}
+
+/// A name (or path) from Genesis's drives as the Linux program named it:
+/// the stand-ins back as what they stand for.
+pub fn unescape(name: &str) -> String {
+    name.chars()
+        .map(|c| match (c as u32).checked_sub(STAND_IN).and_then(char::from_u32) {
+            Some(original) if forbidden(original) => original,
+            _ => c,
+        })
+        .collect()
+}
+
 /// Where `path` (a Linux program's, absolute and tidied, as `fs::absolute`
 /// gives) is on Genesis's drives.
 pub fn place(path: &str) -> String {
     let top = path.trim_start_matches('/').split('/').next().unwrap_or("");
     if top.is_empty() || is_special(path) || fs::is_drive(top) {
-        String::from(path)
+        escape(path)
     } else {
-        format!("{LINUX_FOLDER}{path}")
+        escape(&format!("{LINUX_FOLDER}{path}"))
     }
 }
 
 /// How a place on Genesis's drives looks to a Linux program: what's in the
 /// Linux folder is at the top.
 pub fn seen(place: &str) -> String {
+    let place = unescape(place);
     let prefix = LINUX_FOLDER.as_bytes();
     let bytes = place.as_bytes();
     if bytes.len() >= prefix.len() && bytes[..prefix.len()].eq_ignore_ascii_case(prefix) {
@@ -44,7 +72,7 @@ pub fn seen(place: &str) -> String {
             _ => {}
         }
     }
-    String::from(place)
+    place
 }
 
 /// Follows the links on the way to what `path` (a Linux program's, absolute

@@ -75,7 +75,7 @@ const MAX_SIDE: u32 = 4096;
 
 /// What the server offers (wl_registry's globals): its number, interface
 /// and highest version.
-const GLOBALS: [(u32, &str, u32); 9] = [
+const GLOBALS: [(u32, &str, u32); 10] = [
     (1, "wl_compositor", 5),
     (2, "wl_shm", 1),
     (3, "xdg_wm_base", 5),
@@ -85,6 +85,7 @@ const GLOBALS: [(u32, &str, u32); 9] = [
     (7, "wl_data_device_manager", 3),
     (8, "wl_subcompositor", 1),
     (9, "org_kde_kwin_server_decoration_manager", 1),
+    (10, "wp_viewporter", 1),
 ];
 
 // wl_display's errors.
@@ -216,6 +217,49 @@ struct Buffer {
     format: u32,
 }
 
+/// What a surface's viewport (wp_viewport) asks for: the part of the
+/// buffer shown (x, y, width, height, in 24.8 fixed point) and the size
+/// it's shown at. Neither: the buffer as it is.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Crop {
+    source: Option<[i32; 4]>,
+    destination: Option<(i32, i32)>,
+}
+
+impl Crop {
+    /// `picture` (`size` big) cut and scaled as asked (the nearest pixel),
+    /// and its size: None if that's the picture as it is.
+    fn apply(&self, picture: &[u32], size: (usize, usize)) -> Option<(Vec<u32>, (usize, usize))> {
+        let (width, height) = size;
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let whole = [0, 0, (width as i32) << 8, (height as i32) << 8];
+        let [x, y, source_width, source_height] = self.source.unwrap_or(whole);
+        let (to_width, to_height) = match self.destination {
+            Some((w, h)) => (w as usize, h as usize),
+            None => ((source_width >> 8).max(1) as usize, (source_height >> 8).max(1) as usize),
+        };
+        let (to_width, to_height) = (to_width.min(MAX_SIDE as usize), to_height.min(MAX_SIDE as usize));
+        if [x, y, source_width, source_height] == whole && (to_width, to_height) == size {
+            return None;
+        }
+        let mut out = alloc::vec![0; to_width * to_height];
+        // Each pixel's middle, where it is in the buffer.
+        let at = |start: i32, span: i32, i: usize, count: usize, most: usize| {
+            let fixed = start as i64 + span as i64 * (2 * i as i64 + 1) / (2 * count as i64);
+            ((fixed >> 8).max(0) as usize).min(most - 1)
+        };
+        for row in 0..to_height {
+            let from = at(y, source_height, row, to_height, height) * width;
+            for column in 0..to_width {
+                out[row * to_width + column] = picture[from + at(x, source_width, column, to_width, width)];
+            }
+        }
+        Some((out, (to_width, to_height)))
+    }
+}
+
 struct Surface {
     /// A buffer attached since the last commit (`Some(None)`: none, which
     /// takes the window off the screen).
@@ -237,6 +281,15 @@ struct Surface {
     parent: Option<u32>,
     position: (i32, i32),
     children: Vec<u32>,
+    /// Its viewport, if it has one: what that asks for, and what it's
+    /// asked since the last commit. The last buffer's picture as it came,
+    /// if the viewport changed it (so a new crop needn't wait for a new
+    /// buffer).
+    viewport: Option<u32>,
+    crop: Crop,
+    pending_crop: Option<Crop>,
+    uncropped: Vec<u32>,
+    uncropped_size: (usize, usize),
 }
 
 impl Surface {
@@ -253,6 +306,25 @@ impl Surface {
             parent: None,
             position: (0, 0),
             children: Vec::new(),
+            viewport: None,
+            crop: Crop::default(),
+            pending_crop: None,
+            uncropped: Vec::new(),
+            uncropped_size: (0, 0),
+        }
+    }
+
+    /// Shows `picture` (`size` big, as a buffer came) as its viewport asks.
+    fn show(&mut self, picture: Vec<u32>, size: (usize, usize)) {
+        match self.crop.apply(&picture, size) {
+            Some((cropped, cropped_size)) => {
+                (self.picture, self.size) = (cropped, cropped_size);
+                (self.uncropped, self.uncropped_size) = (picture, size);
+            }
+            None => {
+                (self.picture, self.size) = (picture, size);
+                (self.uncropped, self.uncropped_size) = (Vec::new(), (0, 0));
+            }
         }
     }
 }
@@ -293,6 +365,9 @@ enum Object {
     DataOffer,
     Subcompositor,
     Subsurface { surface: u32 },
+    Viewporter,
+    /// A surface's viewport (its surface 0 once that's gone).
+    Viewport { surface: u32 },
 }
 
 /// A positioner's rules for placing a popup: its size; the rectangle on
@@ -878,6 +953,51 @@ impl Client {
                 self.restack(surface, sibling, opcode == 2);
             }
             (Object::Subsurface { .. }, 4 | 5) => {}
+            // wp_viewporter: destroy, get_viewport.
+            (Object::Viewporter, 0) => self.delete(id),
+            (Object::Viewporter, 1) => {
+                let (new, surface) = (args.object()?, args.object()?);
+                match self.objects.get(&surface) {
+                    Some(Object::Surface(Surface { viewport: None, .. })) => {}
+                    Some(Object::Surface(_)) => return Err(Fail(id, 0, "that surface has a viewport")),
+                    _ => return Err(Fail(id, INVALID_OBJECT, "that isn't a surface")),
+                }
+                self.add(new, Object::Viewport { surface })?;
+                self.surface_mut(surface).viewport = Some(new);
+            }
+            // wp_viewport: destroy (what it asked goes, at the next
+            // commit), set_source, set_destination.
+            (&Object::Viewport { surface }, 0) => {
+                if surface != 0 {
+                    let state = self.surface_mut(surface);
+                    state.viewport = None;
+                    state.pending_crop = Some(Crop::default());
+                }
+                self.delete(id);
+            }
+            (&Object::Viewport { surface }, 1 | 2) => {
+                if surface == 0 {
+                    return Err(Fail(id, 3, "its surface is gone"));
+                }
+                let state = self.surface_mut(surface);
+                let mut crop = state.pending_crop.unwrap_or(state.crop);
+                if opcode == 1 {
+                    let source = [args.int()?, args.int()?, args.int()?, args.int()?];
+                    // (All -1: none.)
+                    crop.source = match source {
+                        [-256, -256, -256, -256] => None,
+                        [x, y, width, height] if x >= 0 && y >= 0 && width > 0 && height > 0 => Some(source),
+                        _ => return Err(Fail(id, 0, "not a rectangle")),
+                    };
+                } else {
+                    crop.destination = match (args.int()?, args.int()?) {
+                        (-1, -1) => None,
+                        (width, height) if width > 0 && height > 0 => Some((width, height)),
+                        _ => return Err(Fail(id, 0, "not a size")),
+                    };
+                }
+                self.surface_mut(surface).pending_crop = Some(crop);
+            }
             _ => return Err(bad_opcode),
         }
         Ok(())
@@ -916,6 +1036,7 @@ impl Client {
                 self.add(new, Object::KdeDecorationManager)?;
                 self.send(Event::new(new, 0).uint(SERVER_SIDE));
             }
+            10 => self.add(new, Object::Viewporter)?,
             _ => {
                 self.add(new, Object::Output)?;
                 let screen = console::screen_surface();
@@ -965,6 +1086,11 @@ impl Client {
                 for callback in core::mem::take(&mut self.surface_mut(id).waiting) {
                     self.done(callback);
                 }
+                if let Some(viewport) = self.surface_mut(id).viewport
+                    && let Some(Object::Viewport { surface }) = self.objects.get_mut(&viewport)
+                {
+                    *surface = 0;
+                }
                 self.delete(id);
             }
             // attach
@@ -992,6 +1118,14 @@ impl Client {
     fn commit(&mut self, id: u32) -> Result<(), Fail> {
         let surface = self.surface_mut(id);
         let (attached, frames, xdg) = (surface.attached.take(), core::mem::take(&mut surface.frames), surface.xdg);
+        // Its viewport's asks take effect too.
+        let recrop = match surface.pending_crop.take() {
+            Some(crop) if crop != surface.crop => {
+                surface.crop = crop;
+                true
+            }
+            _ => false,
+        };
         // Its role's side: the geometry set for this commit; the first
         // configure, after the first commit (which has no buffer).
         let mut first_configure = false;
@@ -1024,16 +1158,28 @@ impl Client {
                     let bytes = unsafe { core::slice::from_raw_parts_mut(line.as_mut_ptr().cast::<u8>(), width * 4) };
                     buffer.memory.read_at(buffer.offset + row as u64 * buffer.stride as u64, bytes);
                 }
-                (surface.picture, surface.size, surface.alpha) = (picture, (width, height), buffer.format == ARGB8888);
+                surface.show(picture, (width, height));
+                surface.alpha = buffer.format == ARGB8888;
                 // Copied: the program may have it back.
                 self.send(Event::new(buffer_id, 0));
             }
             Some(None) => {
                 let surface = self.surface_mut(id);
                 (surface.picture, surface.size) = (Vec::new(), (0, 0));
+                (surface.uncropped, surface.uncropped_size) = (Vec::new(), (0, 0));
                 if let Some(window) = surface.window.take() {
                     window.close();
                 }
+            }
+            // The same picture, cut or scaled anew.
+            None if recrop && self.surface_mut(id).size != (0, 0) => {
+                let surface = self.surface_mut(id);
+                let (picture, size) = if surface.uncropped.is_empty() {
+                    (core::mem::take(&mut surface.picture), surface.size)
+                } else {
+                    (core::mem::take(&mut surface.uncropped), surface.uncropped_size)
+                };
+                surface.show(picture, size);
             }
             None => {}
         }

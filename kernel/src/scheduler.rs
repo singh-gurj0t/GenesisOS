@@ -92,6 +92,9 @@ pub struct Thread {
     futex: Option<(u64, u64)>,
     /// Its FS segment's base: a Linux program's thread-local storage.
     fs_base: u64,
+    /// Its GS segment's base, in user mode (Wine keeps a Windows thread's
+    /// TEB there, where Windows code looks for it).
+    gs_base: u64,
     /// It runs a Linux program, whose system calls are Linux's.
     linux: bool,
     /// Waiting in `block_for`: `wake` ends the wait even if it has a time
@@ -160,6 +163,7 @@ struct Switch {
     save_vectors: *mut u8,
     load_vectors: *mut u8,
     fs_base: u64,
+    gs_base: u64,
     linux: bool,
 }
 
@@ -232,6 +236,7 @@ impl Scheduler {
             save_vectors,
             load_vectors: new.vectors.as_ref().map_or(null_mut(), VectorState::as_ptr),
             fs_base: new.fs_base,
+            gs_base: new.gs_base,
             linux: new.linux,
         })
     }
@@ -293,6 +298,7 @@ pub fn init() {
         worker: false,
         futex: None,
         fs_base: 0,
+        gs_base: 0,
         linux: false,
         interruptible: false,
     });
@@ -330,6 +336,7 @@ pub fn add_idle(cpu_index: usize, stack: KernelStack) -> Option<ThreadId> {
         worker: false,
         futex: None,
         fs_base: 0,
+        gs_base: 0,
         linux: false,
         interruptible: false,
     }))
@@ -383,6 +390,7 @@ fn new_thread(
         worker: false,
         futex: None,
         fs_base: 0,
+        gs_base: 0,
         linux,
         interruptible: false,
     }))
@@ -500,6 +508,23 @@ pub fn fs_base() -> u64 {
     cpu::without_interrupts(|| smp::current().fs_base.load(Relaxed))
 }
 
+/// Sets the running thread's GS base in user mode (a Linux program's
+/// `arch_prctl`): while the kernel runs, that's in KERNEL_GS_BASE (the
+/// way in swapped it there), and the way out swaps it back.
+pub fn set_gs_base(base: u64) {
+    cpu::without_interrupts(|| {
+        let here = smp::current();
+        SCHEDULER.lock().thread(here.current.load(Relaxed)).gs_base = base;
+        unsafe { cpu::write_msr(smp::KERNEL_GS_BASE, base) };
+        here.gs_base.store(base, Relaxed);
+    });
+}
+
+/// The running thread's GS base in user mode.
+pub fn gs_base() -> u64 {
+    cpu::without_interrupts(|| smp::current().gs_base.load(Relaxed))
+}
+
 /// Whether the running thread runs a Linux program.
 pub fn is_linux() -> bool {
     cpu::without_interrupts(|| smp::current().linux.load(Relaxed))
@@ -526,6 +551,10 @@ unsafe fn perform(switch: Switch) {
     if here.fs_base.load(Relaxed) != switch.fs_base {
         unsafe { cpu::write_msr(FS_BASE, switch.fs_base) };
         here.fs_base.store(switch.fs_base, Relaxed);
+    }
+    if here.gs_base.load(Relaxed) != switch.gs_base {
+        unsafe { cpu::write_msr(smp::KERNEL_GS_BASE, switch.gs_base) };
+        here.gs_base.store(switch.gs_base, Relaxed);
     }
     if cpu::read_cr3() != switch.address_space {
         // Said before it's done: see `memory::flush_program`.

@@ -112,8 +112,9 @@ against test vectors at every boot.
   and `hello` packages (also kept outside the repository) are served the
   same way, the Debian ones repacked on the build machine as one tar of
   glibc's libraries and `hello`, with the `/lib64` link. On the test disk,
-  BusyBox unpacks Alpine into `/data/linux` (`gunzip`, then `tar xf ...
-  -C /`), then Alpine's `apk info`, `/bin/ls`, `getconf` and
+  BusyBox unpacks Alpine into `/data/linux` (made first: `mkdir
+  /data/linux`; then `tar xzf /data/alpine.tar.gz -C /`), then Alpine's
+  `apk info`, `/bin/ls`, `getconf` and
   `/lib/ld-musl-x86_64.so.1 --list /sbin/apk` run; Alpine's `tar` unpacks
   the glibc tar, and `/usr/bin/hello` and
   `/lib64/ld-linux-x86-64.so.2 --list /usr/bin/hello` run.
@@ -174,6 +175,25 @@ against test vectors at every boot.
   foot`, Genesis's `NotoSansMono.ttf` fetched from the build machine's
   server into `/usr/share/fonts/noto`, then `foot`, a command typed in it
   (plain, and coloured with `printf`), a screenshot, and Alt+F4.
+- Windows programs through Wine (its download OK'd beforehand: `apk add
+  wine`, about 240 MB; 93 packages on a fresh test disk), with
+  `-Memory 2G`: in `sh`, `export WINEDLLOVERRIDES="mscoree,mshtml="`
+  first (a new prefix otherwise offers to download Wine Mono, and a
+  typed Enter would say yes), then `time wine cmd /c echo hello from
+  Windows` (five minutes the first time, as it makes `/data/.wine`;
+  5.5 seconds after), `wine notepad &` (a screenshot shows its window)
+  and Alt+F4. `linuxtest` checks names with `:` and `?` (a link named
+  `c:`, as Wine's drives), faults going to handlers (SIGSEGV on an
+  alternate stack with its address, `int3`), ARCH_SET_GS, a file mapped
+  shared and writable (a child sees what's written; the file has it
+  after), shared memory mapped private following others' writes until
+  it writes, and a thread's `read` arriving while another forks;
+  `waylandtest` a viewport (its square's top-left quarter at twice the
+  size: a screenshot shows a 192-pixel square). `trace` shows `mmap`'s
+  descriptor and offset too. With `+loaddll,+timestamp,+pid` in
+  `WINEDEBUG`, Wine's log says when each process loaded what: how the
+  stalls were told from slowness (a full `trace` of Wine slows it to a
+  crawl, the serial port taking every line).
 - What a Linux program asks Genesis for: `trace NAME` in Genesis's shell
   sends its system calls (with how long each took) to the serial port as
   it makes them, `trace NAME 20` those taking 20 ms or more; `trace off`
@@ -203,8 +223,10 @@ as `target\name.png`.
   `target\monitor.log`)
 
 Headless runs record the sound to `target\audio.wav`, and use a data disk
-of their own (`target\test-data.img`), so tests never touch your account or
-files. Tests that sign in use the account in `tests/test-account.txt`, which
+of their own (`target\test-data.img`, made 4 GiB, as Wine needs the room;
+format it with `format sata1` at its first boot), so tests never touch
+your account or files. `-Memory 2G` gives the virtual PC 2 GiB rather than
+512 MiB (Wine's processes need more). Tests that sign in use the account in `tests/test-account.txt`, which
 only ever exists on that test disk. That file isn't in the repository: on a
 fresh copy, make the account at the test disk's first boot and write its
 name and password there.

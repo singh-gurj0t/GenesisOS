@@ -487,12 +487,15 @@ impl Process {
     /// nothing is, with `flags`. On failure the shares not used go back,
     /// and the pages mapped stay, for the caller to take back.
     pub(crate) fn linux_share(&self, start: u64, frames: &[u64], flags: u64) -> Result<(), &'static str> {
+        // (Shared, unless it's to be copied once written: then it's as a
+        // page shared with a copy of the program after `fork`.)
+        let flags = if flags & COPY_ON_WRITE != 0 { flags } else { flags | SHARED };
         let mut result = self.may_have(frames.len() as u64);
         let mut space = self.memory.lock();
         let mut mapped = 0;
         if result.is_ok() {
             for (i, &frame) in frames.iter().enumerate() {
-                if paging::map(&mut KernelFrames, space.tables, start + i as u64 * PAGE_SIZE, frame, flags | SHARED, false).is_none() {
+                if paging::map(&mut KernelFrames, space.tables, start + i as u64 * PAGE_SIZE, frame, flags, false).is_none() {
                     result = Err(OUT_OF_MEMORY);
                     break;
                 }
@@ -649,6 +652,11 @@ pub static HOLES_FILLED: AtomicU64 = AtomicU64::new(0);
 
 /// Where position-independent programs are loaded.
 const PROGRAM_BASE: u64 = 0x40_0000;
+/// Where a Linux program that's position-independent is: high, as Linux
+/// puts one (its 0x5555_5555_4000, scaled to fit below the heap), not
+/// in the low memory Wine reserves for Windows (its preloader takes
+/// everything from 64 KiB to 1.6 GiB).
+const LINUX_PROGRAM_BASE: u64 = 0x0555_5555_4000;
 /// The program's heap grows upward from here, up to `MAX_HEAP`; the program
 /// itself must fit below.
 pub(crate) const HEAP_AREA: u64 = 0x1000_0000_0000;
@@ -956,7 +964,11 @@ pub struct LinuxStart<'a> {
 /// load the libraries and then start the program.
 fn load(file: &[u8], linux: Option<&LinuxStart>) -> Result<Loaded, &'static str> {
     let elf = Elf::parse(file)?;
-    let bias = if elf.is_position_independent() { PROGRAM_BASE } else { 0 };
+    let bias = match (elf.is_position_independent(), linux.is_some()) {
+        (true, true) => LINUX_PROGRAM_BASE,
+        (true, false) => PROGRAM_BASE,
+        (false, _) => 0,
+    };
     let mut space = AddressSpace::new().ok_or(OUT_OF_MEMORY)?;
 
     // Where each segment went, and how it may be used: relocations may
@@ -1183,7 +1195,7 @@ pub fn fork_linux(parent: &Process, state: crate::linux::State, files: FileTable
     // none of them.)
     unsafe { crate::vectors::save(vectors.as_ptr()) };
     let process = Arc::new(Process::new(&parent.name, memory, &parent.cwd(), Some(state), &parent.args, files));
-    let resume = Box::new(Resume { registers, fs_base, vectors: Some(vectors), child_tid, thread: Some(thread) });
+    let resume = Box::new(Resume { registers, fs_base, gs_base: scheduler::gs_base(), vectors: Some(vectors), child_tid, thread: Some(thread) });
     let id = start(&parent.name, tables, process, resume_user_mode, resume)?;
     scheduler::detach(id);
     Ok(id)
@@ -1202,7 +1214,7 @@ pub fn start_linux_thread(process: &Arc<Process>, registers: Registers, fs_base:
     let tables = process.memory.lock().tables;
     let vectors = VectorState::new().ok_or(OUT_OF_MEMORY)?;
     unsafe { crate::vectors::save(vectors.as_ptr()) };
-    let resume = Box::into_raw(Box::new(Resume { registers, fs_base, vectors: Some(vectors), child_tid: None, thread: Some(thread) })) as usize;
+    let resume = Box::into_raw(Box::new(Resume { registers, fs_base, gs_base: scheduler::gs_base(), vectors: Some(vectors), child_tid: None, thread: Some(thread) })) as usize;
     let id = scheduler::spawn_worker(process.clone(), tables, resume_user_mode, resume).ok_or_else(|| {
         drop(unsafe { Box::from_raw(resume as *mut Resume) });
         "no room for another thread"
@@ -1249,6 +1261,7 @@ pub fn finish_exec(exec: Exec) -> (u64, u64) {
     let old = scheduler::replace_process(process, tables, &name);
     drop(old);
     scheduler::set_fs_base(0);
+    scheduler::set_gs_base(0);
     if let Some(fresh) = VectorState::new() {
         crate::cpu::without_interrupts(|| unsafe { crate::vectors::restore(fresh.as_ptr()) });
     }
@@ -1261,6 +1274,8 @@ pub fn finish_exec(exec: Exec) -> (u64, u64) {
 struct Resume {
     registers: Registers,
     fs_base: u64,
+    /// Its GS base: the creator's (as Linux's clone and fork keep it).
+    gs_base: u64,
     vectors: Option<VectorState>,
     child_tid: Option<(u64, u32)>,
     /// Its Linux self, noted before it runs any of the program's code.
@@ -1270,7 +1285,7 @@ struct Resume {
 /// Drops into a copy of a Linux program where the original was, every
 /// register as it was (`iretq` restores them all, RCX and R11 too).
 fn resume_user_mode(resume: usize) {
-    let Resume { registers: r, fs_base, vectors, child_tid, thread } = *unsafe { Box::from_raw(resume as *mut Resume) };
+    let Resume { registers: r, fs_base, gs_base, vectors, child_tid, thread } = *unsafe { Box::from_raw(resume as *mut Resume) };
     if let Some(thread) = thread {
         crate::linux::thread_starts(thread);
     }
@@ -1278,6 +1293,7 @@ fn resume_user_mode(resume: usize) {
         crate::cpu::without_interrupts(|| unsafe { crate::vectors::restore(vectors.as_ptr()) });
     }
     scheduler::set_fs_base(fs_base);
+    scheduler::set_gs_base(gs_base);
     if let Some((address, pid)) = child_tid
         && let Ok(memory) = crate::syscall::user_bytes_mut(address, 4)
     {
@@ -1288,6 +1304,14 @@ fn resume_user_mode(resume: usize) {
         r.r15, r.r14, r.r13, r.r12, r.rbp, r.rbx, r.r11, r.r10, r.r9, r.r8, r.rax, r.rcx, r.rdx, r.rsi, r.rdi,
         r.rcx, USER_CODE as u64, (r.r11 & USER_FLAGS_KEPT) | USER_FLAGS, r.rsp, USER_DATA as u64,
     ];
+    drop_to_user(&frame)
+}
+
+/// Goes to user mode with every register as `frame` says (R15, R14, R13,
+/// R12, RBP, RBX, R11, R10, R9, R8, RAX, RCX, RDX, RSI, RDI, then RIP, CS,
+/// RFLAGS, RSP and SS, as `iretq` takes them). Never returns; the kernel
+/// stack starts again at the next way in.
+pub fn drop_to_user(frame: &[u64; 20]) -> ! {
     unsafe {
         asm!(
             // Interrupts off from here: one arriving after `swapgs` would

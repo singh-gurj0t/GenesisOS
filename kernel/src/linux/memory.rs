@@ -18,11 +18,12 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use common::layout::PAGE_SIZE;
-use common::paging::{USER, WRITABLE};
+use common::paging::{COPY_ON_WRITE, USER, WRITABLE};
 use spin::Mutex;
 
 use super::{EACCES, EBADF, EEXIST, EFAULT, EINVAL, ENODEV, ENOMEM, EPERM, Errno};
 use super::SharedMemory;
+use super::memfd;
 use crate::files::{OpenFile, Shared};
 use crate::memory;
 use crate::process::{self, Process};
@@ -63,7 +64,8 @@ struct Area {
     from_file: bool,
     /// Shared memory's pages (MAP_SHARED): which (see `Areas::mappings`).
     /// Its pages are its memory's; past its end, touching one is a fault,
-    /// as on Linux.
+    /// as on Linux. Mapped private, its pages are the memory's too, until
+    /// the program writes to one and gets a copy of its own.
     shared: Option<u32>,
     /// Being changed: it can't be used, or changed again, meanwhile.
     busy: bool,
@@ -74,9 +76,10 @@ struct Area {
 pub struct Areas {
     map: BTreeMap<u64, Area>,
     brk: u64,
-    /// The shared memory areas show, by number: the memory, and where its
-    /// start would be (an address minus this is the place in it).
-    mappings: BTreeMap<u32, (Arc<SharedMemory>, u64)>,
+    /// The shared memory areas show, by number: the memory, where its
+    /// start would be (an address minus this is the place in it), and
+    /// whether it's mapped private (copied page by page as it's written).
+    mappings: BTreeMap<u32, (Arc<SharedMemory>, u64, bool)>,
     next_mapping: u32,
 }
 
@@ -143,10 +146,10 @@ impl Areas {
     }
 
     /// A new mapping of `memory`, whose place `offset` is at `start`.
-    fn add_mapping(&mut self, memory: Arc<SharedMemory>, start: u64, offset: u64) -> u32 {
+    fn add_mapping(&mut self, memory: Arc<SharedMemory>, start: u64, offset: u64, private: bool) -> u32 {
         let id = self.next_mapping;
         self.next_mapping = self.next_mapping.wrapping_add(1);
-        self.mappings.insert(id, (memory, start.wrapping_sub(offset)));
+        self.mappings.insert(id, (memory, start.wrapping_sub(offset), private));
         id
     }
 
@@ -221,11 +224,41 @@ pub fn mmap(process: &Process, areas: &Mutex<Areas>, hint: u64, len: u64, prot: 
     }
     let size = whole_pages(len)?;
     let mut shared = None;
+    // Shared memory mapped private: its pages, until written. Linux shows
+    // a file mapped private as it is (changed by others too) until the
+    // program writes to a page, and Wine counts on that: its programs read
+    // what wineserver writes in the session's memory so.
+    let mut private = false;
     let file = if flags & MAP_ANONYMOUS == 0 {
         let file = super::file(process, u64::try_from(descriptor).map_err(|_| EBADF)?)?;
-        match &*file.lock() {
-            // Changes to a file's memory can't go back to the file (yet).
-            OpenFile::Reading { .. } | OpenFile::Editing { .. } if flags & MAP_TYPE != MAP_PRIVATE && prot & PROT_WRITE != 0 => return Err(EACCES),
+        let sharing = flags & MAP_TYPE != MAP_PRIVATE;
+        let mut opened = file.lock();
+        // (Opened to read and write, written as it goes: made whole first.)
+        if sharing && matches!(*opened, OpenFile::Writing(_)) && file.status() & super::READS_TOO != 0 {
+            opened.make_editable().map_err(super::errno)?;
+        }
+        match &mut *opened {
+            // A file mapped shared and writable is memory every program
+            // mapping it shares, its changes going back to the file (see
+            // memfd.rs); one mapped shared while it is, shares it too.
+            OpenFile::Editing { file: editor, path, .. } if sharing && (prot & PROT_WRITE != 0 || memfd::file_memory(path).is_some()) => {
+                let memory = match memfd::file_memory(path) {
+                    Some(memory) => memory,
+                    None => {
+                        let mut contents = Vec::new();
+                        contents.try_reserve_exact(editor.size() as usize).map_err(|_| ENOMEM)?;
+                        contents.resize(editor.size() as usize, 0);
+                        editor.read_at(0, &mut contents);
+                        memfd::new_file_memory(path, &contents).map_err(|_| ENOMEM)?
+                    }
+                };
+                shared = Some(memory);
+            }
+            // Opened to read only: not to be written (as on Linux).
+            OpenFile::Reading { .. } if sharing && prot & PROT_WRITE != 0 => return Err(EACCES),
+            OpenFile::Reading { path, .. } | OpenFile::Editing { path, .. } if let Some(memory) = memfd::file_memory(path) => {
+                (shared, private) = (Some(memory), !sharing);
+            }
             OpenFile::Reading { .. } | OpenFile::Editing { .. } => {}
             OpenFile::Memory { memory, .. } if flags & MAP_TYPE != MAP_PRIVATE => {
                 if prot & PROT_WRITE != 0 && !memory.writable() {
@@ -233,10 +266,11 @@ pub fn mmap(process: &Process, areas: &Mutex<Areas>, hint: u64, len: u64, prot: 
                 }
                 shared = Some(memory.clone());
             }
-            OpenFile::Memory { .. } => {}
+            OpenFile::Memory { memory, .. } => (shared, private) = (Some(memory.clone()), true),
             OpenFile::Writing(_) => return Err(EACCES),
             _ => return Err(ENODEV),
         }
+        drop(opened);
         Some(file)
     } else {
         None
@@ -282,7 +316,7 @@ pub fn mmap(process: &Process, areas: &Mutex<Areas>, hint: u64, len: u64, prot: 
         return Err(code);
     }
     let mut held = areas.lock();
-    let mapping = shared.map(|memory| held.add_mapping(memory, start, offset));
+    let mapping = shared.map(|memory| held.add_mapping(memory, start, offset, private));
     held.map.insert(start, Area { end: start + size, prot, from_file: file.is_some(), shared: mapping, busy: false });
     // (What MAP_FIXED replaced may have been the last to show some.)
     held.forget_unused_mappings();
@@ -429,9 +463,9 @@ pub fn mremap(process: &Process, areas: &Mutex<Areas>, old: u64, old_len: u64, n
     match moved {
         Ok(()) => {
             // Shared memory moved shows the same places in it.
-            let shared = area.shared.and_then(|id| held.mappings.get(&id).cloned()).map(|(memory, origin)| {
+            let shared = area.shared.and_then(|id| held.mappings.get(&id).cloned()).map(|(memory, origin, private)| {
                 let offset = old.wrapping_sub(origin);
-                held.add_mapping(memory, to, offset)
+                held.add_mapping(memory, to, offset, private)
             });
             held.map.insert(to, Area { end: to + new_size, busy: false, shared, ..area });
             held.forget_unused_mappings();
@@ -522,9 +556,16 @@ pub fn fill(process: &Process, areas: &Mutex<Areas>, address: u64, write: bool, 
     if let Some(id) = area.shared
         && process.linux_page(page).is_none()
     {
-        let Some((memory, origin)) = held.mappings.get(&id) else { return false };
+        let Some((memory, origin, private)) = held.mappings.get(&id) else { return false };
         let Some(frame) = memory.share_page(page.wrapping_sub(*origin) / PAGE_SIZE) else { return false };
-        return process.linux_share(page, &[frame], flags_for(area.prot)).is_ok();
+        if !*private {
+            return process.linux_share(page, &[frame], flags_for(area.prot)).is_ok();
+        }
+        // Mapped private: the memory's page, read-only, until it's written
+        // (then copied: see `Process::linux_fill`, below).
+        if process.linux_share(page, &[frame], (flags_for(area.prot) & !WRITABLE) | COPY_ON_WRITE).is_err() {
+            return false;
+        }
     }
     // (The lock stays held, so the area can't go meanwhile.)
     process.linux_fill(page, flags_for(area.prot), write)

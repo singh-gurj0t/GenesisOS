@@ -249,11 +249,21 @@ picture.
   doesn't fit there is flipped or slid inside it (or cut shorter), never
   drawn past the window's edge. The window itself is drawn without
   transparency (its own alpha is ignored; its subsurfaces'
-  counts), and there's no scaling. Programs made only for X11 don't run
+  counts), and there's no scaling of the screen (HiDPI); a buffer shown
+  bigger or smaller (a viewport) takes the nearest pixel, not a smooth
+  blend. Programs made only for X11 don't run
   (there's no Xwayland), nor, yet, GTK 4 or Qt ones that want a graphics
   card (there's no GPU driver); GTK 3 ones do (`galculator`). Holes can't
   be punched in shared memory (`fallocate`), which `foot` notes and does
   without.
+- **Windows programs, a start.** Wine runs Windows programs (`cmd`,
+  Notepad), but making a new Wine folder takes minutes, not seconds (five
+  in QEMU); their windows have two title bars (Windows' own, which Wine
+  draws, and Genesis's), and dragging Wine's moves nothing yet; there's
+  no GPU, so no Direct3D or Vulkan; Wine Mono (for .NET programs) and
+  Gecko (its HTML engine) aren't installed; and Wine says RpcSs,
+  Windows' COM service, didn't start, so programs that use COM between
+  processes may fail.
 - **No sandboxes for Linux programs.** Genesis has no namespaces, no
   seccomp filters and no capabilities, so a sandbox (`bwrap`) can't be
   made: asked for one, Genesis says so, as a Linux built without them
@@ -287,10 +297,13 @@ picture.
   files), and hard links (`ln` without `-s`) fail. A file deleted while
   it's open goes once it's closed, its name staying until then. Times are
   the PC's clock, taken as UTC.
-- **A file's memory is a copy.** A file mapped into memory (`mmap`, as
-  loaders do with libraries) is read in whole when it's mapped, not a page
-  at a time, and programs don't share it; changes to it stay in memory
-  (a shared, writable mapping is refused).
+- **A file's memory is mostly a copy.** A file mapped into memory to
+  read (`mmap`, as loaders do with libraries) is read in whole when it's
+  mapped, not a page at a time, and each program has its own copy (Wine
+  reads every Windows DLL so). One mapped shared and writable is memory
+  that every program mapping it shared gets, written back to the file
+  when the last lets go of it or the file's closed; until then, the file
+  read through a descriptor is as it was on the drive.
 - **Only some of /proc**: a folder for each process (`stat`, `status`,
   `cmdline`, `comm`, `exe`), `self`, `stat`, `mounts`, `meminfo`,
   `uptime`, `version`, `loadavg` and `cpuinfo`: enough for `ps`, `top`,
@@ -305,6 +318,8 @@ picture.
   (network packets, websites' TLS, drives and USB devices, programs'
   system calls) has been reviewed and hardened, but some gaps are known:
   a program can still use up the kernel's memory (there are no per-program
-  limits yet), SMAP isn't used, a TLS connection the network cuts off
+  limits yet), SMAP isn't used, a Linux program can stop Genesis by
+  taking away memory (`munmap`) that a system call of another of its
+  threads is still reading or writing, a TLS connection the network cuts off
   with a plain TCP close is taken as finished, and certificates with name
   constraints are refused rather than checked.

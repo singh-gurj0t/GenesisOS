@@ -215,6 +215,10 @@ extern "sysv64" fn dispatch(registers: &mut Registers) {
         if registers.rcx >= USER_END || scheduler::should_stop() {
             scheduler::exit(crate::linux::stop_code());
         }
+        // After `rt_sigreturn`: every register back, RCX and R11 too.
+        if let Some(frame) = crate::linux::take_full_return() {
+            crate::process::drop_to_user(&frame);
+        }
         return;
     }
     let result = call(number, registers.rdi, registers.rsi, registers.rdx, registers.r10, registers.r8);

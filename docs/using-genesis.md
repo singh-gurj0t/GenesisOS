@@ -634,6 +634,14 @@ them, take each key as it's pressed, and draw anywhere on the screen.
   Ctrl+Shift+C and Ctrl+Shift+V). GTK 3 programs run too: `apk add
   galculator`, then `galculator`, is a scientific calculator, its menus,
   dialogs and pictures and all;
+- Windows programs, through Wine: `apk add wine` (about 240 MB to
+  download), then `wine notepad` opens Windows' Notepad in a window, and
+  `wine cmd` gives Windows' command line in the terminal. The first time,
+  Wine makes its Windows folder, `/data/.wine` (its C: drive is
+  `drive_c`), which takes a few minutes, and offers to download Wine Mono
+  for .NET programs (Cancel is fine; `export
+  WINEDLLOVERRIDES="mscoree,mshtml="` first and it doesn't ask). Their
+  windows have Windows' own title bar inside Genesis's, for now;
 - full-screen programs: `vi file.txt` (`i` to type, Esc, then `:wq` to save
   and leave), `less file.txt` (Space for the next page, `q` to leave),
   `top` (`q` to leave).

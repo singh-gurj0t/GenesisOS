@@ -256,7 +256,14 @@ impl OpenFile {
     pub fn close(&mut self) -> Result<()> {
         match core::mem::replace(self, OpenFile::Closed) {
             OpenFile::Writing(file) => file.finish(),
-            OpenFile::Editing { mut file, .. } => file.save(),
+            OpenFile::Editing { mut file, path, .. } => {
+                // Mapped shared and writable still: what's in its memory is
+                // the file (as on Linux, where they're one).
+                if let Some(data) = crate::linux::mapped_contents(&path) {
+                    file.set_contents(data);
+                }
+                file.save()
+            }
             _ => Ok(()),
         }
     }

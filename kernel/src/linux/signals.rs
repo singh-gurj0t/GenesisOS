@@ -1,10 +1,14 @@
 //! Linux's signals: what each program does with each one (`sigaction`),
 //! which it blocks for now (`sigprocmask`), and handing them over as Linux
-//! does, when a system call returns. A handler runs on the program's
-//! stack, with what the program was doing saved in a frame below it
-//! (Linux's `rt_sigframe`); returning from the handler goes through
-//! `rt_sigreturn`, which puts it all back. A signal the program does
-//! nothing about does what Linux does: ends it, or nothing.
+//! does, when a system call returns, and at once for a fault of its own
+//! (SIGSEGV, SIGILL, SIGFPE, SIGTRAP, SIGBUS: Wine makes Windows'
+//! exceptions of them). A handler runs on the program's stack, or its
+//! alternate one (`sigaltstack`, SA_ONSTACK), with what the program was
+//! doing saved in a frame below it (Linux's `rt_sigframe`: every
+//! register, the fault, and the FPU and SSE state); returning from the
+//! handler goes through `rt_sigreturn`, which puts it all back, every
+//! register (by `iretq`). A signal the program does nothing about does
+//! what Linux does: ends it, or nothing.
 //!
 //! Sent signals are kept in the process table (see `processes`), and
 //! those sent to one thread, and those each thread blocks, in the table of
@@ -56,6 +60,7 @@ const UNBLOCKABLE: u64 = bit(SIGKILL) | bit(SIGSTOP);
 pub const SIG_DFL: u64 = 0;
 pub const SIG_IGN: u64 = 1;
 const SA_NOCLDWAIT: u64 = 2;
+const SA_ONSTACK: u64 = 0x0800_0000;
 const SA_RESTART: u64 = 0x1000_0000;
 const SA_NODEFER: u64 = 0x4000_0000;
 const SA_RESETHAND: u64 = 0x8000_0000;
@@ -266,13 +271,13 @@ pub fn deliver(state: &State, registers: &mut Registers, number: u64, result: u6
             SIG_IGN => continue,
             SIG_DFL if DEFAULT_IGNORED & bit(signal) != 0 => continue,
             SIG_DFL => return Outcome::Die(signal),
-            handler => {
+            _ => {
                 let (rax, rip) = match restart {
                     true if action.flags & SA_RESTART != 0 => (number, registers.rcx.wrapping_sub(2)),
                     true => ((super::EINTR as i64).wrapping_neg() as u64, registers.rcx),
                     false => (result, registers.rcx),
                 };
-                return run_handler(state, registers, signal, handler, action, rax, rip);
+                return run_handler(state, registers, signal, action, rax, rip);
             }
         }
     }
@@ -283,68 +288,213 @@ pub fn deliver(state: &State, registers: &mut Registers, number: u64, result: u6
     Outcome::Return(result)
 }
 
-/// Puts a frame for `signal`'s handler on the program's stack, holding its
-/// registers (RAX as `rax`, going on at `rip`) and blocked signals, and
-/// sends it to the handler with the frame's parts as its arguments.
-fn run_handler(state: &State, registers: &mut Registers, signal: u32, handler: u64, action: Action, rax: u64, rip: u64) -> Outcome {
+/// What a handler's frame keeps of the program, as Linux's `sigcontext`
+/// orders it: R8 to R15, RDI, RSI, RBP, RBX, RDX, RAX, RCX, RSP, RIP and
+/// RFLAGS. The handler's own are put in it too.
+#[derive(Clone, Copy, Default)]
+pub struct UserRegisters(pub [u64; 18]);
+
+impl UserRegisters {
+    pub const RDI: usize = 8;
+    pub const RSI: usize = 9;
+    pub const RDX: usize = 12;
+    pub const RAX: usize = 13;
+    pub const RSP: usize = 15;
+    pub const RIP: usize = 16;
+    pub const RFLAGS: usize = 17;
+}
+
+/// What a fault is, besides the signal: Linux's `si_code`, the address
+/// (`si_addr`), and for the frame the CPU's exception, error code and CR2.
+#[derive(Clone, Copy, Default)]
+pub struct Fault {
+    pub code: i32,
+    pub address: u64,
+    pub trap: u64,
+    pub error: u64,
+    pub cr2: u64,
+}
+
+/// The FPU and SSE state's size, as `fxsave` keeps it.
+const FX_SIZE: u64 = 512;
+
+#[repr(C, align(64))]
+struct FxArea([u8; FX_SIZE as usize]);
+
+/// The running thread's alternate stack, if it has one: where it starts,
+/// and its size.
+fn alt_stack() -> Option<(u64, u64)> {
+    let me = threads::current();
+    let size = me.alt_size.load(SeqCst);
+    (size != 0).then(|| (me.alt_stack.load(SeqCst), size))
+}
+
+/// Puts a frame for `signal`'s handler on the program's stack (or its
+/// alternate one, if the handler asks and it's not on it already),
+/// holding `registers`, its FPU and SSE state, the fault if it's one, and
+/// its blocked signals; then makes `registers` the handler's: going in at
+/// it with the frame's parts as its arguments. False if there's no room
+/// for the frame (the program ends, as on Linux).
+fn push_frame(state: &State, registers: &mut UserRegisters, signal: u32, action: Action, fault: Option<Fault>) -> bool {
     let (these, me) = (&SIGNALS[state.slot], threads::current());
     let mask = if me.has_saved_mask.swap(false, SeqCst) { me.saved_mask.load(SeqCst) } else { me.blocked.load(SeqCst) };
-    if action.flags & SA_RESETHAND != 0 {
-        state.signals.lock().actions[signal as usize - 1] = Action::default();
-        these.caught.fetch_and(!bit(signal), SeqCst);
-    }
+    let r = registers.0;
+    let alt = alt_stack();
+    let on_alt = alt.is_some_and(|(start, size)| (start..start + size).contains(&r[UserRegisters::RSP]));
+    let top = match alt {
+        Some((start, size)) if action.flags & SA_ONSTACK != 0 && !on_alt => start + size,
+        _ => r[UserRegisters::RSP].saturating_sub(RED_ZONE),
+    };
+    let fx_at = top.saturating_sub(FX_SIZE) & !63;
+    let sp = (fx_at.saturating_sub(FRAME as u64) & !15).saturating_sub(8);
 
-    let r = *registers;
     let mut frame = [0u8; FRAME];
     let mut at = |offset: usize, value: u64| frame[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
     at(0, action.restorer);
-    // uc_stack: none (SS_DISABLE).
-    at(UCONTEXT + 24, 2);
-    let saved = [r.r8, r.r9, r.r10, r.r11, r.r12, r.r13, r.r14, r.r15, r.rdi, r.rsi, r.rbp, r.rbx, r.rdx, rax, r.rcx, r.rsp, rip, r.r11];
-    for (i, value) in saved.iter().enumerate() {
+    // uc_stack: the alternate stack, and whether it's on it (SS_ONSTACK)
+    // or has none (SS_DISABLE).
+    let (alt_start, alt_size) = alt.unwrap_or((0, 0));
+    at(UCONTEXT + 16, alt_start);
+    at(UCONTEXT + 24, if alt.is_none() { 2 } else if on_alt { 1 } else { 0 });
+    at(UCONTEXT + 32, alt_size);
+    for (i, value) in r.iter().enumerate() {
         at(MCONTEXT + i * 8, *value);
     }
-    // CS and SS (Linux's numbers for user code and data), then oldmask.
-    at(MCONTEXT + 144, 0x33 | (0x2B << 48));
+    // CS and SS (Genesis's, which the program's are), then the fault's
+    // error code, exception and address, oldmask, and the FPU state's
+    // place.
+    at(MCONTEXT + 144, crate::gdt::USER_CODE as u64 | (crate::gdt::USER_DATA as u64) << 48);
+    let fault = fault.unwrap_or_default();
+    at(MCONTEXT + 152, fault.error);
+    at(MCONTEXT + 160, fault.trap);
     at(MCONTEXT + 168, mask);
+    at(MCONTEXT + 176, fault.cr2);
+    at(MCONTEXT + 184, fx_at);
     at(SIGMASK, mask);
-    // siginfo: the signal, and that it was sent by a program (SI_USER).
+    // siginfo: the signal, how it came (sent by a program, SI_USER: 0;
+    // or the fault's code), and the fault's address.
     at(SIGINFO, signal as u64);
+    at(SIGINFO + 8, fault.code as u32 as u64);
+    at(SIGINFO + 16, fault.address);
 
-    let sp = (r.rsp.saturating_sub(RED_ZONE + FRAME as u64) & !15).saturating_sub(8);
-    match user_bytes_mut(sp, FRAME as u64) {
-        Ok(memory) => memory.copy_from_slice(&frame),
-        // No room on its stack for the frame: as on Linux, it ends.
-        Err(_) => return Outcome::Die(SIGSEGV),
+    // The FPU and SSE state, as the program has it now (the kernel uses
+    // neither).
+    let mut fx = FxArea([0; FX_SIZE as usize]);
+    unsafe { core::arch::asm!("fxsave64 [{}]", in(reg) fx.0.as_mut_ptr(), options(nostack)) };
+    let written = user_bytes_mut(fx_at, FX_SIZE).map(|memory| memory.copy_from_slice(&fx.0)).and_then(|()| user_bytes_mut(sp, FRAME as u64).map(|memory| memory.copy_from_slice(&frame)));
+    if written.is_err() {
+        return false;
+    }
+    if action.flags & SA_RESETHAND != 0 {
+        state.signals.lock().actions[signal as usize - 1] = Action::default();
+        these.caught.fetch_and(!bit(signal), SeqCst);
     }
     if action.flags & SA_NODEFER == 0 {
         me.blocked.fetch_or(bit(signal), SeqCst);
     }
     me.blocked.fetch_or(action.mask, SeqCst);
-    registers.rcx = handler;
-    registers.rsp = sp;
-    registers.rdi = signal as u64;
-    registers.rsi = sp + SIGINFO as u64;
-    registers.rdx = sp + UCONTEXT as u64;
-    // The direction flag is clear in a handler, as the ABI wants.
-    registers.r11 &= !0x400;
+    registers.0[UserRegisters::RIP] = action.handler;
+    registers.0[UserRegisters::RSP] = sp;
+    registers.0[UserRegisters::RDI] = signal as u64;
+    registers.0[UserRegisters::RSI] = sp + SIGINFO as u64;
+    registers.0[UserRegisters::RDX] = sp + UCONTEXT as u64;
+    registers.0[UserRegisters::RAX] = 0;
+    // The direction flag is clear in a handler, as the ABI wants, and it
+    // isn't stepped through.
+    registers.0[UserRegisters::RFLAGS] &= !0x500;
+    true
+}
+
+/// Puts a frame for `signal`'s handler on the program's stack as a system
+/// call returns (RAX as `rax`, going on at `rip`), and sends it to the
+/// handler with the frame's parts as its arguments.
+fn run_handler(state: &State, registers: &mut Registers, signal: u32, action: Action, rax: u64, rip: u64) -> Outcome {
+    let r = *registers;
+    let mut user = UserRegisters([r.r8, r.r9, r.r10, r.r11, r.r12, r.r13, r.r14, r.r15, r.rdi, r.rsi, r.rbp, r.rbx, r.rdx, rax, r.rcx, r.rsp, rip, r.r11]);
+    if !push_frame(state, &mut user, signal, action, None) {
+        // No room on its stack for the frame: as on Linux, it ends.
+        return Outcome::Die(SIGSEGV);
+    }
+    let u = user.0;
+    registers.rcx = u[UserRegisters::RIP];
+    registers.rsp = u[UserRegisters::RSP];
+    registers.rdi = u[UserRegisters::RDI];
+    registers.rsi = u[UserRegisters::RSI];
+    registers.rdx = u[UserRegisters::RDX];
+    registers.r11 = u[UserRegisters::RFLAGS];
     Outcome::Return(0)
+}
+
+/// A fault of the running Linux program's own (CPU exception `vector`,
+/// with its error code, at `cr2`, its registers as they were): its handler
+/// for the signal runs at once, as on Linux, if it has one and doesn't
+/// block it; `registers` are made the handler's. False if not (it ends).
+pub fn fault(state: &State, vector: u64, error: u64, cr2: u64, registers: &mut UserRegisters) -> bool {
+    const SI_KERNEL: i32 = 0x80;
+    let rip = registers.0[UserRegisters::RIP];
+    let (signal, code, address) = match vector {
+        // A page that isn't there (SEGV_MAPERR), or may not be used so
+        // (SEGV_ACCERR).
+        14 => (SIGSEGV, if error & 1 != 0 { 2 } else { 1 }, cr2),
+        // A general protection or stack fault, an overflow or bounds check.
+        4 | 5 | 12 | 13 => (SIGSEGV, SI_KERNEL, 0),
+        // An instruction it doesn't know (ILL_ILLOPN).
+        6 => (SIGILL, 2, rip),
+        // Dividing by 0 (FPE_INTDIV), or the FPU's or SSE's own.
+        0 => (SIGFPE, 1, rip),
+        16 | 19 => (SIGFPE, 7, rip),
+        // int3 (SI_KERNEL), or a debug trap (TRAP_TRACE).
+        3 => (SIGTRAP, SI_KERNEL, 0),
+        1 => (SIGTRAP, 2, rip),
+        // Misaligned (BUS_ADRALN).
+        17 => (SIGBUS, 1, cr2),
+        _ => return false,
+    };
+    let action = state.signals.lock().actions[signal as usize - 1];
+    let blocked = threads::current().blocked.load(SeqCst) & bit(signal) != 0;
+    if blocked || action.handler == SIG_DFL || action.handler == SIG_IGN {
+        return false;
+    }
+    let fault = Fault { code, address, trap: vector, error, cr2: if vector == 14 { cr2 } else { 0 } };
+    push_frame(state, registers, signal, action, Some(fault))
 }
 
 /// `rt_sigreturn`: a handler has returned; the program's registers and
 /// blocked signals come back from the frame (its stack pointer now just
 /// above where the handler returned to).
 pub fn sigreturn(_state: &State, registers: &mut Registers) -> Outcome {
-    let Ok(context) = user_bytes(registers.rsp, 304) else { return Outcome::Die(SIGSEGV) };
+    let Ok(context) = user_bytes(registers.rsp, 304) else {
+        return Outcome::Die(SIGSEGV);
+    };
     let word = |offset: usize| u64::from_le_bytes(context[offset..offset + 8].try_into().unwrap_or_default());
     let m = |i: usize| word(40 + i * 8);
     let (rip, rsp) = (m(16), m(15));
-    // `sysret` to an address outside the program's half would fault in the
-    // kernel.
+    // An address outside the program's half: it's not going there.
     if rip >= common::layout::USER_END || rsp >= common::layout::USER_END {
         return Outcome::Die(SIGSEGV);
     }
+    // Its FPU and SSE state, as the frame has it (MXCSR's reserved bits
+    // clear, which `fxrstor` would fault on).
+    let fx_at = m(23);
+    if fx_at != 0 {
+        let Ok(saved) = user_bytes(fx_at, FX_SIZE) else {
+            return Outcome::Die(SIGSEGV);
+        };
+        let mut fx = FxArea([0; FX_SIZE as usize]);
+        fx.0.copy_from_slice(saved);
+        let mxcsr = u32::from_le_bytes(fx.0[24..28].try_into().unwrap_or_default()) & 0xFFFF;
+        fx.0[24..28].copy_from_slice(&mxcsr.to_le_bytes());
+        unsafe { core::arch::asm!("fxrstor64 [{}]", in(reg) fx.0.as_ptr(), options(nostack)) };
+    }
     let rax = m(13);
+    let flags = (m(17) & USER_FLAGS_KEPT) | 0x202;
+    // Every register as the frame says, RCX and R11 too: `iretq` takes it
+    // back (see `crate::process::drop_to_user`).
+    let full = [
+        m(7), m(6), m(5), m(4), m(10), m(11), m(3), m(2), m(1), m(0), rax, m(14), m(12), m(9), m(8),
+        rip, crate::gdt::USER_CODE as u64, flags, rsp, crate::gdt::USER_DATA as u64,
+    ];
+    *threads::current().full_return.lock() = Some(full);
     *registers = Registers {
         r8: m(0),
         r9: m(1),
@@ -361,18 +511,54 @@ pub fn sigreturn(_state: &State, registers: &mut Registers) -> Outcome {
         rax,
         rsp,
         rcx: rip,
-        r11: (m(17) & USER_FLAGS_KEPT) | 0x202,
+        r11: flags,
     };
     threads::current().blocked.store(word(296) & !UNBLOCKABLE, SeqCst);
     Outcome::Return(rax)
 }
 
-/// What the alternate stack is, for a program that asks (it's never used:
-/// handlers run on the program's own stack).
-pub fn sigaltstack(old: u64) -> Result<u64, Errno> {
+/// The registers `rt_sigreturn` left for the running thread to go back to
+/// the program with, every one (by `iretq`), if it did.
+pub fn take_full_return() -> Option<[u64; 20]> {
+    threads::current().full_return.lock().take()
+}
+
+/// `sigaltstack`: the running thread's alternate stack for handlers that
+/// ask for it (SA_ONSTACK): what it was (at `old`: ss_sp, ss_flags,
+/// ss_size; SS_ONSTACK if it's on it, SS_DISABLE if there's none), and a
+/// new one (at `new`), unless it's on it now (EPERM).
+pub fn sigaltstack(new: u64, old: u64, rsp: u64) -> Result<u64, Errno> {
+    const SS_ONSTACK: u64 = 1;
+    const SS_DISABLE: u64 = 2;
+    const MINSIGSTKSZ: u64 = 2048;
+    let me = threads::current();
+    let alt = alt_stack();
+    let on_it = alt.is_some_and(|(start, size)| (start..start + size).contains(&rsp));
     if old != 0 {
-        // ss_sp, ss_flags (SS_DISABLE), ss_size.
-        put(old, &[0u64, 2, 0]).map_err(|_| EFAULT)?;
+        let (start, size) = alt.unwrap_or((0, 0));
+        let flags = if alt.is_none() { SS_DISABLE } else if on_it { SS_ONSTACK } else { 0 };
+        put(old, &[start, flags, size]).map_err(|_| EFAULT)?;
+    }
+    if new != 0 {
+        let [start, flags, size]: [u64; 3] = get(new)?;
+        if on_it {
+            return Err(super::EPERM);
+        }
+        // (SS_AUTODISARM, 1 << 31, asks for what Genesis does anyway.)
+        match flags & 0xFFFF_FFFF & !(1 << 31) {
+            SS_DISABLE => {
+                me.alt_size.store(0, SeqCst);
+                me.alt_stack.store(0, SeqCst);
+            }
+            0 | SS_ONSTACK => {
+                if size < MINSIGSTKSZ {
+                    return Err(super::ENOMEM);
+                }
+                me.alt_stack.store(start, SeqCst);
+                me.alt_size.store(size, SeqCst);
+            }
+            _ => return Err(EINVAL),
+        }
     }
     Ok(0)
 }

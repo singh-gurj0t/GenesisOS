@@ -24,7 +24,7 @@ use crate::{acpi, apic, cpu, interrupts, scheduler, syscall};
 pub const MAX_CPUS: usize = 16;
 
 const GS_BASE: u32 = 0xC000_0101;
-const KERNEL_GS_BASE: u32 = 0xC000_0102;
+pub const KERNEL_GS_BASE: u32 = 0xC000_0102;
 
 /// One core's state. The first three fields are read from assembly by
 /// offset, so they must stay where they are.
@@ -66,9 +66,11 @@ pub struct Cpu {
     /// memory a program gives back is forgotten only by the cores that may
     /// remember it: loading other tables forgets a program's pages.
     pub address_space: AtomicU64,
-    /// The running thread's FS base (as last loaded), and whether it runs
-    /// a Linux program.
+    /// The running thread's FS base (as last loaded), its GS base (as
+    /// last loaded into KERNEL_GS_BASE, where a program's is while the
+    /// kernel runs), and whether it runs a Linux program.
     pub fs_base: AtomicU64,
+    pub gs_base: AtomicU64,
     pub linux: AtomicBool,
 }
 
@@ -96,6 +98,7 @@ impl Cpu {
             vector_state: AtomicPtr::new(null_mut()),
             address_space: AtomicU64::new(0),
             fs_base: AtomicU64::new(0),
+            gs_base: AtomicU64::new(0),
             linux: AtomicBool::new(false),
         }
     }

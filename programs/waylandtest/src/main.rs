@@ -153,6 +153,8 @@ const MENU_XDG: u32 = 100_008;
 const MENU_SURFACE: u32 = 100_009;
 const MENU: u32 = 100_010;
 const MENU_BUFFER: u32 = 100_011;
+const VIEWPORTER: u32 = 100_012;
+const VIEWPORT: u32 = 100_013;
 const MENU_WIDTH: usize = 120;
 const MENU_HEIGHT: usize = 80;
 /// What it copies (and leaves on the clipboard), and the square's side.
@@ -220,7 +222,7 @@ struct Client {
     /// What the server offers: wl_compositor, wl_shm, xdg_wm_base,
     /// wl_output, wl_seat, zxdg_decoration_manager_v1 (their numbers, 0
     /// until seen).
-    globals: [u32; 8],
+    globals: [u32; 9],
     /// The clipboard: asked for what it copied; its copy done with; the
     /// offer it's been given last, and whether it's text.
     copy_asked: bool,
@@ -346,6 +348,7 @@ impl Client {
                     "zxdg_decoration_manager_v1" => 5,
                     "wl_data_device_manager" => 6,
                     "wl_subcompositor" => 7,
+                    "wp_viewporter" => 8,
                     _ => return,
                 };
                 self.globals[slot] = args[0];
@@ -563,7 +566,7 @@ extern "C" fn start(stack: *const u64) -> ! {
         socket,
         input: [0; 8192],
         filled: 0,
-        globals: [0; 8],
+        globals: [0; 9],
         copy_asked: false,
         copy_done: false,
         offer: 0,
@@ -604,11 +607,11 @@ extern "C" fn start(stack: *const u64) -> ! {
     client.send(Message::new(DISPLAY, 0).uint(SYNC));
     let synced = client.until(5000, |c| c.synced);
     let found = client.globals.iter().all(|&name| name != 0);
-    check(synced && found, format_args!("the registry offers wl_compositor, wl_shm, xdg_wm_base, wl_output, wl_seat and xdg-decoration ({:?}); sync is answered", client.globals));
+    check(synced && found, format_args!("the registry offers wl_compositor, wl_shm, xdg_wm_base, wl_output, wl_seat, xdg-decoration, the clipboard, subsurfaces and viewports ({:?}); sync is answered", client.globals));
     if !found {
         finish();
     }
-    let [compositor, shm, wm_base, output, seat, decorations, data, subcompositor] = client.globals;
+    let [compositor, shm, wm_base, output, seat, decorations, data, subcompositor, viewporter] = client.globals;
     client.send(Message::new(REGISTRY, 0).uint(compositor).string("wl_compositor").uint(4).uint(COMPOSITOR));
     client.send(Message::new(REGISTRY, 0).uint(shm).string("wl_shm").uint(1).uint(SHM));
     client.send(Message::new(REGISTRY, 0).uint(wm_base).string("xdg_wm_base").uint(2).uint(WM_BASE));
@@ -739,6 +742,21 @@ extern "C" fn start(stack: *const u64) -> ! {
         client.send(Message::new(DISPLAY, 0).uint(SYNC));
         client.until(5000, |c| c.synced);
         check(!client.error, format_args!("a subsurface: a half-clear square over the window's picture"));
+
+        // A viewport (wp_viewporter, which Wine's windows need): the
+        // square's top left quarter, shown twice its size (as big as the
+        // whole square was).
+        client.send(Message::new(REGISTRY, 0).uint(viewporter).string("wp_viewporter").uint(1).uint(VIEWPORTER));
+        client.send(Message::new(VIEWPORTER, 1).uint(VIEWPORT).uint(SQUARE_SURFACE));
+        let half = (SQUARE_SIDE as i32 / 2) << 8;
+        client.send(Message::new(VIEWPORT, 1).int(0).int(0).int(half).int(half));
+        client.send(Message::new(VIEWPORT, 2).int(SQUARE_SIDE as i32 * 2).int(SQUARE_SIDE as i32 * 2));
+        client.send(Message::new(SQUARE_SURFACE, 6));
+        client.send(Message::new(SURFACE, 6));
+        client.synced = false;
+        client.send(Message::new(DISPLAY, 0).uint(SYNC));
+        client.until(5000, |c| c.synced);
+        check(!client.error, format_args!("a viewport: the square's top left quarter, shown at twice the square's size"));
 
         // The clipboard: copied, read into Genesis's, offered back, pasted.
         client.send(Message::new(REGISTRY, 0).uint(seat).string("wl_seat").uint(5).uint(SEAT));

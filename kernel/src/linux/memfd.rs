@@ -11,10 +11,17 @@
 //! and shrinks as one (`ftruncate`). As on Linux, a page is only there once
 //! it's touched: a program may make it far bigger than it uses (a terminal
 //! reserves room to scroll through), and what's not been written is zeros.
+//!
+//! A file on a drive mapped shared and writable (MAP_SHARED, PROT_WRITE)
+//! is such memory too, filled with the file: every program that maps that
+//! file shared while it is gets the same memory (wineserver writes its
+//! session's state where the Windows programs read it), and what was
+//! written goes back to the file when the last lets go of it. Meanwhile
+//! the file read and written by descriptor is the file on the drive.
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
 use common::layout::PAGE_SIZE;
@@ -34,6 +41,9 @@ const F_SEAL_FUTURE_WRITE: u32 = 16;
 
 pub struct SharedMemory {
     inner: Mutex<Pages>,
+    /// The file it's the memory of (a file mapped shared and writable),
+    /// where what's in it goes when it's let go of.
+    backing: Mutex<Option<String>>,
 }
 
 struct Pages {
@@ -55,7 +65,7 @@ pub enum Refused {
 
 impl SharedMemory {
     pub fn new(sealable: bool) -> Arc<SharedMemory> {
-        Arc::new(SharedMemory { inner: Mutex::new(Pages { frames: BTreeMap::new(), size: 0, seals: 0, sealable }) })
+        Arc::new(SharedMemory { inner: Mutex::new(Pages { frames: BTreeMap::new(), size: 0, seals: 0, sealable }), backing: Mutex::new(None) })
     }
 
     pub fn size(&self) -> u64 {
@@ -145,6 +155,16 @@ impl SharedMemory {
         let frame = Self::frame(&mut inner, page)?;
         memory::share_frame(frame);
         Some(frame)
+    }
+
+    /// All that's in it (None if there's no memory for a copy).
+    fn contents(&self) -> Option<Vec<u8>> {
+        let size = self.size() as usize;
+        let mut data = Vec::new();
+        data.try_reserve_exact(size).ok()?;
+        data.resize(size, 0);
+        self.read_at(0, &mut data);
+        Some(data)
     }
 
     /// Whether a program may map it to write to it (not sealed against
@@ -237,8 +257,45 @@ fn copy(frames: &BTreeMap<u64, u64>, offset: u64, count: usize, mut f: impl FnMu
 
 impl Drop for SharedMemory {
     fn drop(&mut self) {
+        // A file's memory: what's in it goes back to the file, if it's
+        // still there (a file deleted while mapped, as wineserver's
+        // session, has nowhere to go).
+        if let Some(place) = self.backing.get_mut().take()
+            && crate::fs::exists(&place)
+            && let Some(data) = self.contents()
+        {
+            crate::fs::write_back(&place, data);
+        }
         for &frame in self.inner.get_mut().frames.values() {
             memory::release_frame(frame);
         }
     }
+}
+
+/// Files mapped shared and writable: where each is (in lowercase: FAT
+/// ignores case), and its memory, while that's mapped.
+static FILE_MEMORY: Mutex<Vec<(String, Weak<SharedMemory>)>> = Mutex::new(Vec::new());
+
+/// The memory the file at `place` is mapped shared as, if it is.
+pub fn file_memory(place: &str) -> Option<Arc<SharedMemory>> {
+    let key = place.to_ascii_lowercase();
+    let mut files = FILE_MEMORY.lock();
+    files.retain(|(_, memory)| memory.strong_count() > 0);
+    files.iter().find(|(at, _)| *at == key).and_then(|(_, memory)| memory.upgrade())
+}
+
+/// What's in the memory the file at `place` is mapped shared as, if it is.
+pub fn mapped_contents(place: &str) -> Option<Vec<u8>> {
+    file_memory(place)?.contents()
+}
+
+/// New memory for the file at `place`, mapped shared and writable, holding
+/// `contents` (its changes go back there: see `Drop`).
+pub fn new_file_memory(place: &str, contents: &[u8]) -> Result<Arc<SharedMemory>, Refused> {
+    let memory = SharedMemory::new(false);
+    memory.resize(contents.len() as u64)?;
+    memory.write_at(0, contents)?;
+    *memory.backing.lock() = Some(String::from(place));
+    FILE_MEMORY.lock().push((place.to_ascii_lowercase(), Arc::downgrade(&memory)));
+    Ok(memory)
 }

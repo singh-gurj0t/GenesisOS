@@ -103,6 +103,7 @@ const SYMLINK: u64 = 88;
 const READLINK: u64 = 89;
 const SYSINFO: u64 = 99;
 const ARCH_PRCTL: u64 = 158;
+const SIGALTSTACK: u64 = 131;
 const FUTEX: u64 = 202;
 const GETDENTS64: u64 = 217;
 const CLOCK_GETTIME: u64 = 228;
@@ -278,6 +279,7 @@ extern "C" fn start(stack: *const u64) -> ! {
     the_rest();
     processes();
     signals();
+    faults();
     sockets();
     unix_sockets();
     shared_memory();
@@ -477,6 +479,13 @@ fn files() {
     check(sys(UNLINK, &[PATH.as_ptr() as u64]) == 0 && sys(STAT, &[PATH.as_ptr() as u64, stat.as_mut_ptr() as u64]) == -ENOENT, format_args!("unlink, and it's gone (ENOENT)"));
 }
 
+/// Makes the file at `path` hold `text` (and nothing else).
+fn write_new_file(path: &core::ffi::CStr, text: &[u8]) {
+    let fd = sys(OPEN, &[path.as_ptr() as u64, 0o1 | 0o100 | 0o1000, 0o644]);
+    sys(WRITE, &[fd as u64, text.as_ptr() as u64, text.len() as u64]);
+    sys(CLOSE, &[fd as u64]);
+}
+
 /// What's in the file at `path` (its first 64 bytes).
 fn contents(path: &core::ffi::CStr) -> ([u8; 64], usize) {
     let mut data = [0u8; 64];
@@ -542,6 +551,19 @@ fn editing() {
     let (data, len) = contents(path);
     check(&data[..len] == b"ZbXYef", format_args!("write-only without O_TRUNC writes over its start, keeping the rest ({:?})", core::str::from_utf8(&data[..len]).unwrap_or("?")));
 
+    // Made anew to read and write (O_RDWR, O_TRUNC, as apk unpacks): it's
+    // written as it goes (a library may be over what's opened whole), and
+    // read back after going back to its start.
+    let fd = sys(OPEN, &[path.as_ptr() as u64, 0o2 | 0o100 | 0o1000, 0o644]);
+    let wrote = sys(WRITE, &[fd as u64, b"fresh".as_ptr() as u64, 5]);
+    let mut flags = sys(FCNTL, &[fd as u64, 3, 0]);
+    sys(LSEEK, &[fd as u64, 0, 0]);
+    let mut back = [0u8; 8];
+    let got = sys(READ, &[fd as u64, back.as_mut_ptr() as u64, 8]);
+    sys(CLOSE, &[fd as u64]);
+    flags &= 3;
+    check(wrote == 5 && flags == 2 && &back[..got.max(0) as usize] == b"fresh", format_args!("made anew to read and write: written, F_GETFL O_RDWR ({flags}), read back after lseek"));
+
     // Written from the start (O_TRUNC), then gone back into to fill in
     // what was left blank (as a database's maker does), then added to.
     let fd = sys(OPEN, &[path.as_ptr() as u64, 0o1 | 0o100 | 0o1000, 0o644]);
@@ -553,6 +575,34 @@ fn editing() {
     sys(CLOSE, &[fd as u64]);
     let (data, len) = contents(path);
     check(back == 0 && end == 8 && &data[..len] == b"HEADbody!", format_args!("a file being written, gone back into and filled in, then added to ({:?})", core::str::from_utf8(&data[..len]).unwrap_or("?")));
+
+    // Mapped shared and writable: another process mapping it shared sees
+    // what's written (wineserver and the Windows programs share a file so);
+    // what's written is the file's once it's let go of.
+    let fd = sys(OPEN, &[path.as_ptr() as u64, 0o2 | 0o100 | 0o1000, 0o644]);
+    let sized = sys(FTRUNCATE, &[fd as u64, 4096]);
+    let mapped = sys(MMAP, &[0, 4096, 3, 0x01, fd as u64, 0]);
+    let mut ends = [0i32; 2];
+    sys(PIPE, &[ends.as_mut_ptr() as u64]);
+    let child = fork_with(|| {
+        let seen = sys(MMAP, &[0, 4096, 1, 0x01, fd as u64, 0]);
+        let mut go = [0u8; 1];
+        sys(READ, &[ends[0] as u64, go.as_mut_ptr() as u64, 1]);
+        let word = unsafe { core::ptr::read_volatile(seen as *const u64) };
+        (word == 0x5EA5_1DE5) as u64
+    });
+    if mapped > 0 {
+        unsafe { core::ptr::write_volatile(mapped as *mut u64, 0x5EA5_1DE5) };
+    }
+    sys(WRITE, &[ends[1] as u64, b"!".as_ptr() as u64, 1]);
+    let (_, status) = wait(child);
+    sys(CLOSE, &[ends[0] as u64]);
+    sys(CLOSE, &[ends[1] as u64]);
+    sys(MUNMAP, &[mapped as u64, 4096]);
+    sys(CLOSE, &[fd as u64]);
+    let (data, len) = contents(path);
+    let on_disk = len >= 8 && data[..8] == 0x5EA5_1DE5u64.to_le_bytes();
+    check(sized == 0 && mapped > 0 && status >> 8 == 1 && on_disk, format_args!("a file mapped shared and writable: a child mapping it sees what's written ({}), and it's the file's after ({on_disk})", status >> 8));
 
     // Replaced while open: the name is the new file's; the open one reads
     // the old, which goes once it's closed.
@@ -598,6 +648,19 @@ fn descriptors_and_parents() {
     let got = sys(READLINK, &[link.as_ptr() as u64, target.as_mut_ptr() as u64, 64]);
     let named = core::str::from_utf8(&target[..got.max(0) as usize]).unwrap_or("?");
     check(named == "/data/linuxtest-fd.txt", format_args!("readlink /proc/self/fd/{fd}: {named:?}"));
+    // Names FAT can't keep (Wine's drives are links named "c:"): kept as
+    // stand-ins, listed and found as they were named.
+    let odd = c"/tmp/odd:name?";
+    write_new_file(odd, b"odd");
+    let linked = sys(SYMLINK, &[c"/tmp".as_ptr() as u64, c"/tmp/c:".as_ptr() as u64]);
+    let mut target = [0u8; 16];
+    let read = sys(READLINK, &[c"/tmp/c:".as_ptr() as u64, target.as_mut_ptr() as u64, 16]);
+    let (data, len) = contents(odd);
+    let listed = lists(c"/tmp", b"odd:name?") && lists(c"/tmp", b"c:");
+    sys(UNLINK, &[odd.as_ptr() as u64]);
+    sys(UNLINK, &[c"/tmp/c:".as_ptr() as u64]);
+    check(linked == 0 && &target[..read.max(0) as usize] == b"/tmp" && &data[..len] == b"odd" && listed, format_args!("names with : and ? (a link named \"c:\", as Wine's drives): made, read, listed as named"));
+
     // A socket option Genesis doesn't have is said so (ENOPROTOOPT), and
     // nothing's written: SO_PEERPIDFD's answer, written as 0, was taken
     // for descriptor 0 (and closed). One it has reads as it is.
@@ -883,6 +946,97 @@ fn catch(signal: u64) -> i64 {
 
 fn caught(signal: u64) -> bool {
     unsafe { core::ptr::read_volatile(&raw const CAUGHT) & 1 << signal != 0 }
+}
+
+/// What the fault handler saw: the signal, si_code, si_addr, the frame's
+/// exception and error code, whether it ran on the alternate stack, and
+/// whether the frame held the FPU state.
+static SEEN: [core::sync::atomic::AtomicU64; 7] = [const { core::sync::atomic::AtomicU64::new(0) }; 7];
+static ALT: [core::sync::atomic::AtomicU64; 2] = [const { core::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// A fault's handler (SA_SIGINFO): notes what it's told, clobbers XMM0
+/// (rt_sigreturn must put it back), and goes on past the faulting
+/// instruction (an 8-byte load, for SIGSEGV; int3's RIP is past it).
+extern "C" fn on_fault(signal: u64, info: *const u8, context: *mut u8) {
+    use core::sync::atomic::Ordering::SeqCst;
+    let word = |at: *const u8| unsafe { core::ptr::read_unaligned(at as *const u64) };
+    let mcontext = unsafe { context.add(40) };
+    let here = &signal as *const u64 as u64;
+    let (start, size) = (ALT[0].load(SeqCst), ALT[1].load(SeqCst));
+    SEEN[0].store(signal, SeqCst);
+    SEEN[1].store(word(unsafe { info.add(8) }) & 0xFFFF_FFFF, SeqCst);
+    SEEN[2].store(word(unsafe { info.add(16) }), SeqCst);
+    SEEN[3].store(word(unsafe { mcontext.add(160) }), SeqCst);
+    SEEN[4].store(word(unsafe { mcontext.add(152) }), SeqCst);
+    SEEN[5].store((here >= start && here < start + size) as u64, SeqCst);
+    SEEN[6].store((word(unsafe { mcontext.add(184) }) != 0) as u64, SeqCst);
+    unsafe { asm!("pxor xmm0, xmm0", out("xmm0") _) };
+    if signal == 11 {
+        let rip = unsafe { mcontext.add(128) as *mut u64 };
+        unsafe { core::ptr::write_unaligned(rip, core::ptr::read_unaligned(rip) + 8) };
+    }
+}
+
+/// Faults of its own as signals, as Wine needs them for Windows'
+/// exceptions: SIGSEGV for a page that isn't there, on the alternate stack,
+/// its handler going on past the instruction with every register back (RCX,
+/// R11 and XMM0 too); SIGTRAP for int3; and the GS base (ARCH_SET_GS),
+/// where Wine keeps a Windows thread's TEB.
+fn faults() {
+    use core::sync::atomic::Ordering::SeqCst;
+    const SA_SIGINFO: u64 = 4;
+    const SA_ONSTACK: u64 = 0x0800_0000;
+    const SA_RESTORER: u64 = 0x0400_0000;
+    let size = 64 << 10;
+    let start = sys(MMAP, &[0, size, 3, 0x22, u64::MAX, 0]) as u64;
+    ALT[0].store(start, SeqCst);
+    ALT[1].store(size, SeqCst);
+    let set = sys(SIGALTSTACK, &[[start, 0, size].as_ptr() as u64, 0]);
+    let action = [on_fault as *const () as u64, SA_SIGINFO | SA_ONSTACK | SA_RESTORER, restorer as *const () as u64, 0];
+    sys(RT_SIGACTION, &[11, action.as_ptr() as u64, 0, 8]);
+    sys(RT_SIGACTION, &[5, action.as_ptr() as u64, 0, 8]);
+
+    let (rcx, r11, xmm): (u64, u64, u64);
+    unsafe {
+        asm!(
+            "mov rcx, 0x1111",
+            "mov r11, 0x2222",
+            "mov rdx, 0x3333",
+            "movq xmm0, rdx",
+            // Faults (address 16 isn't there); the handler skips it.
+            "mov rax, qword ptr [16]",
+            "movq rdx, xmm0",
+            out("rcx") rcx,
+            out("r11") r11,
+            out("rdx") xmm,
+            out("rax") _,
+            out("xmm0") _,
+        );
+    }
+    let seen: [u64; 7] = core::array::from_fn(|i| SEEN[i].load(SeqCst));
+    let ok = set == 0 && seen[0] == 11 && seen[1] == 1 && seen[2] == 16 && seen[3] == 14 && seen[4] & 4 != 0 && seen[5] == 1 && seen[6] == 1 && rcx == 0x1111 && r11 == 0x2222 && xmm == 0x3333;
+    check(ok, format_args!("a fault as SIGSEGV: SEGV_MAPERR at {:#x}, trap {} error {:#x}, on the alternate stack ({}), FPU state there ({}); back past it with RCX {rcx:#x}, R11 {r11:#x}, XMM0 {xmm:#x}", seen[2], seen[3], seen[4], seen[5], seen[6]));
+
+    unsafe { asm!("int3") };
+    let seen: [u64; 7] = core::array::from_fn(|i| SEEN[i].load(SeqCst));
+    check(seen[0] == 5 && seen[1] == 0x80 && seen[3] == 3, format_args!("int3 as SIGTRAP (si_code {:#x}, trap {}), and on", seen[1], seen[3]));
+
+    static TEB: [u64; 2] = [0x7EB0_7EB0, 0];
+    let set = sys(ARCH_PRCTL, &[0x1001, TEB.as_ptr() as u64]);
+    let mut got = 0u64;
+    sys(ARCH_PRCTL, &[0x1004, &raw mut got as u64]);
+    let through: u64;
+    unsafe { asm!("mov {}, qword ptr gs:[0]", out(reg) through) };
+    sys(ARCH_PRCTL, &[0x1001, 0]);
+    check(set == 0 && got == TEB.as_ptr() as u64 && through == 0x7EB0_7EB0, format_args!("ARCH_SET_GS: gs:[0] reads the memory it's set to ({through:#x})"));
+
+    // (The alternate stack off again: SS_DISABLE.)
+    let disable = [0u64, 2, 0];
+    sys(SIGALTSTACK, &[disable.as_ptr() as u64, 0]);
+    let default = [0u64, 0, 0, 0];
+    sys(RT_SIGACTION, &[11, default.as_ptr() as u64, 0, 8]);
+    sys(RT_SIGACTION, &[5, default.as_ptr() as u64, 0, 8]);
+    sys(MUNMAP, &[start, size]);
 }
 
 fn signals() {
@@ -1302,16 +1456,22 @@ fn shared_memory() {
     });
     wait(pid);
     let from_child = unsafe { core::slice::from_raw_parts(two, 5) } == b"child";
-    let private = sys(MMAP, &[0, 4096, 3, 2, fd as u64, 0]) as *mut u8;
+    let private = sys(MMAP, &[0, 8192, 3, 2, fd as u64, 0]) as *mut u8;
+    // Mapped private, it shows the memory as it is, changes and all, until
+    // it's written (Linux's way, which Wine counts on); then that page is
+    // its own.
+    unsafe { core::ptr::copy_nonoverlapping(b"later".as_ptr(), one.add(4096), 5) };
+    let follows = unsafe { core::slice::from_raw_parts(private.add(4096), 5) } == b"later";
     unsafe { *private = b'P' };
-    let kept = unsafe { *one } == b'c' && unsafe { *private } == b'P';
-    check(from_child && kept, format_args!("a child's writes to shared memory are its parent's to see; a private mapping's stay its own"));
+    unsafe { core::ptr::copy_nonoverlapping(b"again".as_ptr(), one, 5) };
+    let kept = unsafe { *one } == b'a' && unsafe { *private } == b'P' && unsafe { core::slice::from_raw_parts(private.add(4096), 5) } == b"later";
+    check(from_child && follows && kept, format_args!("a child's writes to shared memory are its parent's to see; mapped private, it shows others' writes until it writes, then its own"));
 
     // Sealed against growing and shrinking.
     let sealed = sys(FCNTL, &[fd as u64, 1033, 2 | 4]);
     let grown = sys(FTRUNCATE, &[fd as u64, 16384]);
     let seals = sys(FCNTL, &[fd as u64, 1034]);
-    for (at, len) in [(one as u64, 8192), (two as u64, 8192), (private as u64, 4096)] {
+    for (at, len) in [(one as u64, 8192), (two as u64, 8192), (private as u64, 8192)] {
         sys(MUNMAP, &[at, len]);
     }
     sys(CLOSE, &[fd as u64]);
@@ -1526,6 +1686,21 @@ fn spawn(f: extern "C" fn(u64), arg: u64, stack: u64, tid: *mut u32) -> i64 {
     result
 }
 
+/// What `blocked_reader` reads into, and how much it got.
+struct Reader {
+    buffer: core::sync::atomic::AtomicU64,
+    got: core::sync::atomic::AtomicI64,
+}
+
+static READER: Reader = Reader { buffer: core::sync::atomic::AtomicU64::new(0), got: core::sync::atomic::AtomicI64::new(0) };
+
+/// Reads up to 16 bytes from descriptor `fd` (waiting for them).
+extern "C" fn blocked_reader(fd: u64) {
+    use core::sync::atomic::Ordering::SeqCst;
+    let got = sys(READ, &[fd, READER.buffer.load(SeqCst), 16]);
+    READER.got.store(got, SeqCst);
+}
+
 /// A stack of 64 KiB for a thread: its top.
 fn stack() -> u64 {
     let base = sys(MMAP, &[0, 64 << 10, 3, 0x22, u64::MAX, 0]);
@@ -1644,6 +1819,29 @@ fn threads() {
     join(&raw mut tid);
     let on = HANDLED_ON.load(SeqCst);
     check(sent == 0 && on == target as u64, format_args!("tgkill: the signal is handled on the thread it was sent to ({on})"));
+
+    // A thread waiting in read while another forks: every page is shared
+    // with the copy then, read-only until written, the one it reads into
+    // too; the answer still gets there (the kernel takes the page back, as
+    // the program would). It stopped Genesis, when Wine started a service.
+    let page = sys(MMAP, &[0, 4096, 3, 0x22, u64::MAX, 0]) as u64;
+    unsafe { core::ptr::write_volatile(page as *mut u8, 0) };
+    READER.buffer.store(page, SeqCst);
+    let mut ends = [0i32; 2];
+    sys(PIPE, &[ends.as_mut_ptr() as u64]);
+    let mut tid = 0u32;
+    spawn(blocked_reader, ends[0] as u64, stack(), &raw mut tid);
+    nap(20);
+    let pid = fork_with(|| 0);
+    wait(pid);
+    sys(WRITE, &[ends[1] as u64, b"after the fork".as_ptr() as u64, 14]);
+    join(&raw mut tid);
+    let got = READER.got.load(SeqCst);
+    let arrived = got == 14 && unsafe { core::slice::from_raw_parts(page as *const u8, 14) } == b"after the fork";
+    sys(CLOSE, &[ends[0] as u64]);
+    sys(CLOSE, &[ends[1] as u64]);
+    sys(MUNMAP, &[page, 4096]);
+    check(arrived, format_args!("a thread waiting in read while another forks: what it reads still arrives ({got} bytes)"));
 
     let pid = fork_with(|| {
         let mut tid = 0u32;

@@ -326,7 +326,16 @@ Linux program:
   loaders' and allocators' big reservations cost nothing; `madvise`'s
   `MADV_DONTNEED` gives pages back. Memory the program may do nothing
   with (`PROT_NONE`) keeps its pages, out of its reach. A file's part is
-  read in when it's mapped. The stack is 8 MiB, as Linux's.
+  read in when it's mapped. The stack is 8 MiB, as Linux's. Since part
+  83, a file mapped shared and writable is shared memory, filled from the
+  file, which every program mapping that file shared then gets
+  (wineserver keeps state in files its programs map): written back to the
+  file when the last lets go of it, or when the file's closed while it's
+  still mapped (`linux/memfd.rs`). Shared memory mapped private shows the
+  memory's own pages, read-only and copy-on-write, so the program sees
+  others' writes until it writes to a page and gets its own: Linux's way,
+  which Wine counts on (its programs read the session's state, which
+  wineserver writes, through such a mapping).
 - **Where its files are** (`linux/paths.rs`). Genesis's drives are where
   they are (`/data`); every other top folder (`/bin`, `/lib`, `/usr`)
   is in `/data/linux`, where a Linux system's files are unpacked (`/` lists
@@ -335,14 +344,24 @@ Linux program:
   Cygwin keeps them): a path is looked up whole first (a link can only be
   its last part, as it's a file), and only if that fails, a part at a time
   for a link on the way. An open file's inode comes from its path, as
-  loaders use it to tell whether they have a library already.
+  loaders use it to tell whether they have a library already. Since part
+  83, a name with characters FAT can't have (`" * : < > ? \ |` and
+  control characters; Wine names its drives' links `c:` and `z:`) keeps
+  each as a stand-in from Unicode's private use area, U+F000 plus the
+  character, as Windows' own Linux (WSL 1) does on NTFS, and gives them
+  back in listings and paths. Files are the user's alone (mode 0600, or
+  0700 for programs and folders), as wineserver insists its folder is.
 - **What Linux keeps that Genesis didn't.** A system call leaves the
   program's registers as they were, but for RAX (the result), RCX and R11,
   as Linux does: `syscall_entry` saves every one of them at the top of the
   thread's kernel stack (`Registers`), and puts back what's there as the
   call returns, so a call can change where the program goes on. Each
   thread has its FS base (`arch_prctl`), its thread-local storage, loaded
-  on every switch.
+  on every switch, and since part 83 its GS base too (`ARCH_SET_GS`, where
+  Wine keeps each Windows thread's TEB), in the CPU's KERNEL_GS_BASE
+  while it runs, which `swapgs` makes GS on the way back. A program built
+  to be loaded anywhere (PIE) is loaded at 0x5555_5555_4000, where Linux
+  puts one: Wine's loader keeps the low 1.6 GiB for Windows programs.
 - **Processes** (since part 72; `linux/processes.rs`). `fork` (and
   `vfork`, and `clone` making a process) copies the program without
   copying its memory: both share every page, each marked read-only and
@@ -371,7 +390,15 @@ Linux program:
   registers back; a call that was waiting when it came says EINTR, or
   starts again if the handler asked (`SA_RESTART`). One the program does
   nothing about does what Linux does: nothing, or ends it, at once if
-  it's busy (the timer's interrupt checks).
+  it's busy (the timer's interrupt checks). Since part 83, a program's
+  own faults go to its handlers, as Wine needs (it makes Windows'
+  exceptions of them): a page fault is SIGSEGV with the address and
+  whether the page was there, `int3` SIGTRAP, a bad instruction SIGILL,
+  dividing by zero SIGFPE; the frame holds the error and trap numbers and
+  CR2 as Linux's does, and its FPU and SSE state (`fxsave`), put back by
+  `rt_sigreturn`, which returns with every register as the frame says
+  (`iretq`, not `sysret`, as RCX and R11 are the program's then). An
+  alternate stack (`sigaltstack`, SA_ONSTACK) takes the frame when asked.
 - **Pipes and waiting** (`linux/pipes.rs`). A pipe holds up to 64 KiB; a
   reader waits for something (or the end, once every writer has closed),
   a writer for room (or gets EPIPE and SIGPIPE once every reader has).
@@ -487,6 +514,10 @@ Linux program:
   title bar rather than its own. A clipboard copy asked for again while
   one is being read is let run to its end and dropped (a program writing
   it into a closed pipe complains).
+  Since part 83, `wp_viewporter` (Wine's driver needs it): a surface's
+  viewport crops its buffer and gives the size it's shown at, applied as
+  the picture's copied at commit (the nearest pixel), so a viewport that
+  changes nothing, as Wine's usually, costs nothing.
 - **Files to change, and files replaced while open** (since part 81;
   `fs.rs`, `files.rs`). A Linux program's file opened to read and write
   (O_RDWR), or to write into as it is, is a `FileEditor`: read whole
@@ -500,6 +531,10 @@ Linux program:
   the cache it replaces) moves the old one aside, to a hidden
   `.genesis-replaced-N` in its folder, its users' claims following it,
   and deletes it when the last closes it, as Linux's unnamed files go.
+  Since part 83, a file made new to read and write (O_RDWR with O_CREAT
+  or O_TRUNC, as `apk` unpacks) streams too, and is opened as an editor
+  only if it's read back: LLVM's 189 MB library was too big to be held
+  whole.
 - **Sandboxes, honestly refused** (since part 81). `clone` and `unshare`
   asking for namespaces answer EINVAL, as a Linux built without them
   does; `capget` says no capabilities, `capset` sets only none; and
@@ -539,6 +574,19 @@ Linux program:
   its foreground group gets Ctrl+C's signal and SIGWINCH. The master
   closing hangs the session up; the last of the terminal closing makes
   the master's reads say EIO.
+- **Windows programs, through Wine** (since part 83). Wine 11 (Alpine's
+  `wine`, built for Wayland) runs as the Linux program it is: a
+  `wineserver`, and a `wine-preloader` for each Windows program, which
+  maps Windows DLLs (Wine's own, built as Windows files) where Windows
+  would and runs them. Besides what's above, it needed `getpriority`,
+  `setpriority`, `sched_setaffinity` and `preadv`/`pwritev` (and their
+  `2`s) answered, and extended attributes said to be absent
+  (EOPNOTSUPP), as on a filesystem without them. And the kernel's own
+  writes into a program's memory (a system call's answer) now take a
+  page back as the program would, when it was made copy-on-write
+  meanwhile: a thread waiting in `read` while another forked (Wine
+  starting a service) stopped Genesis, as the answer went to a page
+  `fork` had made read-only (`interrupts.rs`).
 
 Tried in QEMU: `programs/linuxtest` (a Linux program of Genesis's own, made
 with no library and Linux's calls only) passes 86 checks, and BusyBox

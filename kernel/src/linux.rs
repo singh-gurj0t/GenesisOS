@@ -32,7 +32,7 @@ pub mod unix;
 
 pub use events::{Counter, Epoll, Timer};
 pub use pty::{Master as PtyMaster, Slave as PtySlave};
-pub use memfd::{Refused, SharedMemory};
+pub use memfd::{Refused, SharedMemory, mapped_contents};
 pub use memory::{PROT_READ, PROT_WRITE, prot_of_segment};
 pub use paths::{find_program, program_at, seen};
 pub use pipes::{PipeReader, PipeWriter};
@@ -238,6 +238,17 @@ fn ending_process(code: i64) {
     let files = process.files.lock().take_all();
     drop(files);
     processes::end(state.slot, status);
+}
+
+pub use signals::{UserRegisters, take_full_return};
+
+/// A fault of the running Linux program's own (CPU exception `vector`):
+/// its handler for the signal runs, if it has one (see `signals::fault`);
+/// `registers` are made the handler's. False if not (it crashes).
+pub fn fault_to_handler(vector: u64, error: u64, cr2: u64, registers: &mut UserRegisters) -> bool {
+    let Some(process) = scheduler::current_process() else { return false };
+    let Some(state) = &process.linux else { return false };
+    signals::fault(state, vector, error, cr2, registers)
 }
 
 /// The running Linux program crashed (CPU exception `vector`): its parent
@@ -469,7 +480,14 @@ fn note_call(state: &State, number: u64, args: &[u64; 6], result: u64, started: 
             named.push_str(&format!(" files from {first} ({length} bytes of control)"));
         }
     }
-    let line = format!("trace {} {pid}/{tid}: {number}({:#x}, {:#x}, {:#x}, {:#x}){named} = {} in {took} ms\n", state.name, args[0], args[1], args[2], args[3], result as i64);
+    // (mmap's descriptor and offset are its fifth and sixth.)
+    let more = if number == 9 { format!(", {}, {:#x}", args[4] as i64, args[5]) } else { String::new() };
+    // (What came back: an error's number, a count, or an address.)
+    let result = match result as i64 {
+        code if code < 0x10000 => format!("{code}"),
+        address => format!("{address:#x}"),
+    };
+    let line = format!("trace {} {pid}/{tid}: {number}({:#x}, {:#x}, {:#x}, {:#x}{more}){named} = {result} in {took} ms\n", state.name, args[0], args[1], args[2], args[3]);
     write_traced(&line);
 }
 
@@ -521,7 +539,10 @@ pub fn call(number: u64, args: [u64; 6], registers: &mut Registers) -> u64 {
     };
     note_call(state, number, &args, result, started);
     let exec = state.exec.lock().take();
-    if exec.is_none() && state.ending.lock().is_none() {
+    // (After `rt_sigreturn` puts every register back, signals wait for
+    // its next call.)
+    let full_return = threads::current().full_return.lock().is_some();
+    if exec.is_none() && state.ending.lock().is_none() && !full_return {
         match signals::deliver(state, registers, number, result) {
             Outcome::Return(rax) => result = rax,
             Outcome::Die(signal) => *state.ending.lock() = Some(signal),
@@ -742,6 +763,13 @@ mod nr {
     pub const TIME: u64 = 201;
     pub const FUTEX: u64 = 202;
     pub const SCHED_GETAFFINITY: u64 = 204;
+    pub const SCHED_SETAFFINITY: u64 = 203;
+    pub const GETPRIORITY: u64 = 140;
+    pub const SETPRIORITY: u64 = 141;
+    pub const PREADV: u64 = 295;
+    pub const PWRITEV: u64 = 296;
+    pub const PREADV2: u64 = 327;
+    pub const PWRITEV2: u64 = 328;
     pub const GETDENTS64: u64 = 217;
     pub const SET_TID_ADDRESS: u64 = 218;
     pub const FADVISE64: u64 = 221;
@@ -816,34 +844,42 @@ fn answer(process: &Arc<Process>, state: &State, number: u64, [a1, a2, a3, a4, a
             Ok(total)
         }
         nr::SENDFILE => sendfile(process, a1, a2, a3, a4),
-        nr::PREAD64 => {
-            let buffer = user_bytes_mut(a2, a3.min(MAX_TRANSFER)).map_err(errno)?;
-            let file = file(process, a1)?;
-            let mut file = file.lock();
-            match &mut *file {
-                OpenFile::Reading { file, .. } => file.read_at(a4, buffer).map(|n| n as u64).map_err(errno),
-                OpenFile::Editing { file, .. } => Ok(file.read_at(a4, buffer) as u64),
-                OpenFile::Memory { memory, .. } => Ok(memory.read_at(a4, buffer) as u64),
-                _ => Err(ESPIPE),
+        nr::PREAD64 => pread(process, a1, a2, a3, a4),
+        nr::PWRITE64 => pwrite(process, a1, a2, a3, a4),
+        // Pieces read or written in turn from `a4` on (the v2 calls: from
+        // where the file is, if -1, as readv and writev).
+        nr::PREADV | nr::PWRITEV | nr::PREADV2 | nr::PWRITEV2 => {
+            let reading = matches!(number, nr::PREADV | nr::PREADV2);
+            let mut total = 0;
+            for i in 0..a3.min(1024) {
+                let [base, len]: [u64; 2] = get(a2 + i * 16)?;
+                let done = match (reading, a4 as i64 == -1) {
+                    (true, true) => read(process, state, a1, base, len),
+                    (false, true) => write(process, state, a1, base, len),
+                    (true, false) => pread(process, a1, base, len, a4 + total),
+                    (false, false) => pwrite(process, a1, base, len, a4 + total),
+                };
+                let done = match done {
+                    Ok(done) => done,
+                    Err(_) if total > 0 => break,
+                    Err(code) => return Err(code),
+                };
+                total += done;
+                if done < len {
+                    break;
+                }
             }
+            Ok(total)
         }
-        nr::PWRITE64 => {
-            let data = user_bytes(a2, a3.min(MAX_TRANSFER)).map_err(errno)?;
-            let file = file(process, a1)?;
-            let mut file = file.lock();
-            if let OpenFile::Writing(writer) = &*file
-                && writer.size() != a4
-            {
-                file.make_editable().map_err(errno)?;
-            }
-            match &mut *file {
-                OpenFile::Memory { memory, .. } => memory.write_at(a4, data).map(|n| n as u64).map_err(refused),
-                OpenFile::Editing { file, .. } => file.write_at(a4, data).map(|n| n as u64).map_err(errno),
-                // (At its end.)
-                OpenFile::Writing(_) => file.write(data).map(|n| n as u64).map_err(errno),
-                _ => Err(ESPIPE),
-            }
-        }
+        // One priority for all (`nice` 0, as Linux says it: 20 - nice).
+        // Extended attributes (setxattr ... fremovexattr): FAT has none,
+        // so not here, as Linux says of such a filesystem (Wine then keeps
+        // a file's DOS attributes without them).
+        188..=199 => Err(EOPNOTSUPP),
+        nr::GETPRIORITY => Ok(20),
+        nr::SETPRIORITY => Ok(0),
+        // Any core will do for any thread.
+        nr::SCHED_SETAFFINITY => Ok(0),
         nr::MEMFD_CREATE => memfd_create(process, a1, a2),
         nr::EPOLL_CREATE if (a1 as i32) <= 0 => Err(EINVAL),
         nr::EPOLL_CREATE => events::create(process, 0),
@@ -1079,6 +1115,14 @@ fn answer(process: &Arc<Process>, state: &State, number: u64, [a1, a2, a3, a4, a
                 Ok(0)
             }
             0x1003 => put(a2, &scheduler::fs_base()).map(|()| 0),
+            // ARCH_SET_GS, ARCH_GET_GS (Wine keeps a Windows thread's
+            // TEB there).
+            0x1001 if a2 < 0x0000_8000_0000_0000 => {
+                scheduler::set_gs_base(a2);
+                Ok(0)
+            }
+            0x1001 => Err(EPERM),
+            0x1004 => put(a2, &scheduler::gs_base()).map(|()| 0),
             _ => Err(EINVAL),
         },
         // One thread a process: its thread's number is the process's.
@@ -1122,7 +1166,7 @@ fn answer(process: &Arc<Process>, state: &State, number: u64, [a1, a2, a3, a4, a
         nr::RT_SIGACTION => signals::sigaction(state, a1, a2, a3, a4),
         nr::RT_SIGPROCMASK => signals::sigprocmask(state, a1, a2, a3, a4),
         nr::RT_SIGPENDING => put(a1, &signals::pending(state.slot)).map(|()| 0),
-        nr::SIGALTSTACK => signals::sigaltstack(a2),
+        nr::SIGALTSTACK => signals::sigaltstack(a1, a2, registers.rsp),
         nr::RT_SIGSUSPEND => {
             signals::suspend_mask(state, a1)?;
             wait_for_signal(state)
@@ -1498,8 +1542,55 @@ fn read(process: &Process, state: &State, descriptor: u64, address: u64, len: u6
         Kind::Timer(timer) => timer.read(buffer, nonblocking, state.slot).map(|n| n as u64),
         Kind::Pty(pty, true) => pty.master_read(buffer, nonblocking, state.slot).map(|n| n as u64),
         Kind::Pty(pty, false) => pty.slave_read(buffer, nonblocking, state.slot).map(|n| n as u64),
-        _ => file.lock().read(buffer).map(|n| n as u64).map_err(errno),
+        _ => {
+            let mut opened = file.lock();
+            readable(&file, &mut opened)?;
+            opened.read(buffer).map(|n| n as u64).map_err(errno)
+        }
     }
+}
+
+/// `pread64`: reads into `address` (`len` bytes at most) from `offset` in
+/// the file, not moving where it is.
+fn pread(process: &Process, descriptor: u64, address: u64, len: u64, offset: u64) -> Result<u64, Errno> {
+    let buffer = user_bytes_mut(address, len.min(MAX_TRANSFER)).map_err(errno)?;
+    let shared = file(process, descriptor)?;
+    let mut file = shared.lock();
+    readable(&shared, &mut file)?;
+    match &mut *file {
+        OpenFile::Reading { file, .. } => file.read_at(offset, buffer).map(|n| n as u64).map_err(errno),
+        OpenFile::Editing { file, .. } => Ok(file.read_at(offset, buffer) as u64),
+        OpenFile::Memory { memory, .. } => Ok(memory.read_at(offset, buffer) as u64),
+        _ => Err(ESPIPE),
+    }
+}
+
+/// `pwrite64`: writes `len` bytes from `address` at `offset` in the file.
+fn pwrite(process: &Process, descriptor: u64, address: u64, len: u64, offset: u64) -> Result<u64, Errno> {
+    let data = user_bytes(address, len.min(MAX_TRANSFER)).map_err(errno)?;
+    let file = file(process, descriptor)?;
+    let mut file = file.lock();
+    if let OpenFile::Writing(writer) = &*file
+        && writer.size() != offset
+    {
+        file.make_editable().map_err(errno)?;
+    }
+    match &mut *file {
+        OpenFile::Memory { memory, .. } => memory.write_at(offset, data).map(|n| n as u64).map_err(refused),
+        OpenFile::Editing { file, .. } => file.write_at(offset, data).map(|n| n as u64).map_err(errno),
+        // (At its end.)
+        OpenFile::Writing(_) => file.write(data).map(|n| n as u64).map_err(errno),
+        _ => Err(ESPIPE),
+    }
+}
+
+/// A file opened to read and write that's being written as it goes, read:
+/// what's written is made the file, opened whole to change.
+fn readable(file: &Shared, opened: &mut OpenFile) -> Result<(), Errno> {
+    if matches!(opened, OpenFile::Writing(_)) && file.status() & READS_TOO != 0 {
+        opened.make_editable().map_err(errno)?;
+    }
+    Ok(())
 }
 
 fn write(process: &Process, state: &State, descriptor: u64, address: u64, len: u64) -> Result<u64, Errno> {
@@ -2042,6 +2133,10 @@ fn tell(state: &State, number: u64) {
 // Files and folders.
 
 const O_WRONLY: u64 = 1;
+/// In an open file's status (beside O_NONBLOCK and O_APPEND), Genesis's
+/// own: it was opened to read too (O_RDWR), though it's written as it
+/// goes for now (read, it's opened whole to change: see `readable`).
+pub(crate) const READS_TOO: u32 = 1 << 30;
 const O_RDWR: u64 = 2;
 const O_CREAT: u64 = 0o100;
 const O_EXCL: u64 = 0o200;
@@ -2138,7 +2233,11 @@ fn open(process: &Process, folder: i64, address: u64, flags: u64) -> Result<u64,
             let mut entries = vec![dot(".", &path), dot("..", &path)];
             // (Genesis's own folder on a data drive is out of reach, so it
             // isn't listed either.)
-            entries.extend(fs::list(&path).map_err(errno)?.iter().filter(|e| !fs::is_private(&fs::absolute(&path, &e.name))).map(fs::Listed::from));
+            // (Names as the program gave them: see `paths::unescape`.)
+            entries.extend(fs::list(&path).map_err(errno)?.iter().filter(|e| !fs::is_private(&fs::absolute(&path, &e.name))).map(fs::Listed::from).map(|mut listed| {
+                listed.name = paths::unescape(&listed.name);
+                listed
+            }));
             // At the top, Genesis's drives and the Linux folder's folders.
             if path == "/"
                 && let Ok(linux) = fs::list(paths::LINUX_FOLDER)
@@ -2161,15 +2260,15 @@ fn open(process: &Process, folder: i64, address: u64, flags: u64) -> Result<u64,
                     fs::write(&path, &[]).map_err(errno)?;
                 }
                 OpenFile::open(&path, files::READ).map_err(errno)?
-            } else if flags & O_RDWR != 0 || (exists && flags & (O_TRUNC | O_APPEND) == 0) {
-                let mut opened = OpenFile::edit(&path).map_err(errno)?;
-                if flags & O_TRUNC != 0
-                    && let OpenFile::Editing { file, .. } = &mut opened
-                {
-                    file.set_size(0).map_err(errno)?;
-                }
-                opened
+            } else if exists && flags & (O_TRUNC | O_APPEND) == 0 {
+                // To read or write into as it is: opened whole to change.
+                OpenFile::edit(&path).map_err(errno)?
             } else {
+                // From its start (O_TRUNC, or a new file) or onto its end:
+                // written as it goes, even opened to read too (there's
+                // nothing to read yet; reading, or going back into it,
+                // opens it whole to change: a library apk unpacks may be
+                // bigger than that can hold).
                 // (O_TRUNC, or a new file: written from the start.)
                 let mode = if flags & O_APPEND != 0 { files::APPEND } else { files::WRITE };
                 OpenFile::open(&path, mode).map_err(errno)?
@@ -2182,7 +2281,8 @@ fn open(process: &Process, folder: i64, address: u64, flags: u64) -> Result<u64,
 /// Gives the process a descriptor for a file just opened, with the status
 /// and close-on-exec flags `open` was given.
 fn add_opened(process: &Process, file: Shared, flags: u64) -> Result<u64, Errno> {
-    file.set_status((flags & (O_NONBLOCK | O_APPEND)) as u32);
+    let reads_too = if flags & 3 == O_RDWR { READS_TOO } else { 0 };
+    file.set_status((flags & (O_NONBLOCK | O_APPEND)) as u32 | reads_too);
     let mut files = process.files.lock();
     let descriptor = files.add_shared(file, 0).map_err(errno)?;
     files.set_close_on_exec(descriptor, flags & O_CLOEXEC != 0);
@@ -2460,10 +2560,13 @@ fn stat_record(mode: u32, size: u64, modified: u64, inode: u64, device: u64) -> 
 fn mode_for(path: &str, is_dir: bool) -> u32 {
     let writable = fs::writable(&fs::absolute(path, ".."));
     let name = path.rsplit('/').next().unwrap_or("");
+    // (The user's alone: there's no one else on Genesis to share them
+    // with, and a program may insist on that, as wineserver does of its
+    // folder.)
     let base = match (is_dir, name.contains('.')) {
-        (true, _) => 0o040755,
-        (false, false) => 0o100755,
-        (false, true) => 0o100644,
+        (true, _) => 0o040700,
+        (false, false) => 0o100700,
+        (false, true) => 0o100600,
     };
     if writable { base } else { base & !0o222 }
 }
@@ -2516,9 +2619,9 @@ fn fstat(process: &Process, descriptor: u64, buffer: u64) -> Result<u64, Errno> 
         // (The same file has the same number, as a loader checks it hasn't
         // loaded a library already.)
         OpenFile::Reading { file, path, .. } => stat_record(mode_for(path, false), file.size(), 0, inode(path), 0),
-        OpenFile::Writing(file) => stat_record(0o100644, file.size(), 0, 7 + descriptor, 0),
+        OpenFile::Writing(file) => stat_record(0o100600, file.size(), 0, 7 + descriptor, 0),
         OpenFile::Editing { file, path, .. } => stat_record(mode_for(path, false), file.size(), 0, inode(path), 0),
-        OpenFile::Folder { path, .. } => stat_record(0o040755, 0, 0, inode(path), 0),
+        OpenFile::Folder { path, .. } => stat_record(0o040700, 0, 0, inode(path), 0),
         OpenFile::PipeIn(end) => stat_record(0o010600, end.0.available() as u64, 0, Arc::as_ptr(&end.0) as u64, 0),
         OpenFile::PipeOut(end) => stat_record(0o010600, 0, 0, Arc::as_ptr(&end.0) as u64, 0),
         OpenFile::Socket(socket) => stat_record(0o140777, 0, 0, Arc::as_ptr(socket) as u64, 0),
@@ -2597,15 +2700,16 @@ fn fcntl(process: &Process, descriptor: u64, command: u64, argument: u64) -> Res
         // F_GETFL: how it was opened, and whether it waits.
         3 => {
             let access = match &*file.lock() {
+                _ if file.status() & READS_TOO != 0 => O_RDWR,
                 OpenFile::Writing(_) | OpenFile::Screen | OpenFile::Caught(_) | OpenFile::PipeOut(_) => O_WRONLY,
                 OpenFile::Nothing | OpenFile::Editing { .. } | OpenFile::Socket(_) | OpenFile::Memory { .. } | OpenFile::Epoll(_) | OpenFile::Counter(_) | OpenFile::Timer(_) | OpenFile::PtyMaster(_) | OpenFile::PtySlave(_) => O_RDWR,
                 _ => 0,
             };
-            Ok(access | file.status() as u64)
+            Ok(access | (file.status() & !READS_TOO) as u64)
         }
         // F_SETFL: whether it waits (and adds at the end).
         4 => {
-            file.set_status((argument & (O_NONBLOCK | O_APPEND)) as u32);
+            file.set_status((argument & (O_NONBLOCK | O_APPEND)) as u32 | (file.status() & READS_TOO));
             Ok(0)
         }
         // F_GETLK: whether another holds a lock that's in the way: none

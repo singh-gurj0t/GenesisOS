@@ -634,13 +634,31 @@ impl FileEditor {
         Ok(())
     }
 
+    /// Makes it hold `data` (what its memory holds, mapped shared: see
+    /// linux/memfd.rs).
+    pub fn set_contents(&mut self, data: Vec<u8>) {
+        self.data = data;
+        self.changed = true;
+    }
+
     /// Writes it back to the drive, if it was changed: where it is now
-    /// (moved aside, if it was replaced while open).
+    /// (moved aside, if it was replaced while open). What its memory held,
+    /// if it was mapped and let go of meanwhile (see `write_back`), is what
+    /// it holds.
     pub fn save(&mut self) -> Result<()> {
+        let inner = IN_USE.lock().iter().find(|u| u.id == self.claim.id).map(|u| u.inner.clone()).ok_or("that file isn't open")?;
+        let key = use_key(&self.mount, &inner);
+        let handed = {
+            let mut handed = HANDED_BACK.lock();
+            handed.iter().position(|(k, _)| *k == key).map(|at| handed.swap_remove(at).1)
+        };
+        if let Some(data) = handed {
+            self.data = data;
+            self.changed = true;
+        }
         if !self.changed {
             return Ok(());
         }
-        let inner = IN_USE.lock().iter().find(|u| u.id == self.claim.id).map(|u| u.inner.clone()).ok_or("that file isn't open")?;
         let mut writer = writer_on(&self.mount, &inner, false)?;
         for piece in self.data.chunks(COPY_PIECE) {
             writer.write(piece)?;
@@ -648,6 +666,25 @@ impl FileEditor {
         writer.finish()?;
         self.changed = false;
         Ok(())
+    }
+}
+
+/// What was in a file's memory (mapped shared and writable: see
+/// linux/memfd.rs) when it was let go of while the file was open to change,
+/// by key: the editor saves it (see `FileEditor::save`).
+static HANDED_BACK: Mutex<Vec<(String, Vec<u8>)>> = Mutex::new(Vec::new());
+
+/// Writes `data` to the file at `path`, as its memory held: now, if
+/// nothing has it open to change; else when that closes it.
+pub fn write_back(path: &str, data: Vec<u8>) {
+    if write(path, &data).is_ok() {
+        return;
+    }
+    if let Ok((mount, inner)) = resolve(path) {
+        let key = use_key(&mount, &inner);
+        let mut handed = HANDED_BACK.lock();
+        handed.retain(|(k, _)| *k != key);
+        handed.push((key, data));
     }
 }
 
@@ -775,7 +812,8 @@ pub fn write_guarded(path: &str, contents: &[u8]) -> Result<()> {
 pub fn is_private(path: &str) -> bool {
     let Ok((mount, inner)) = resolve(path) else { return false };
     let inner = inner.trim_matches('/');
-    !mount.read_only && (inner.eq_ignore_ascii_case("genesis") || inner.len() > 8 && inner[..8].eq_ignore_ascii_case("genesis/"))
+    // (By bytes: a name's 8th may be in the middle of a character.)
+    !mount.read_only && (inner.eq_ignore_ascii_case("genesis") || inner.len() > 8 && inner.as_bytes()[..8].eq_ignore_ascii_case(b"genesis/"))
 }
 
 /// What a symbolic link's file starts with. FAT has no links, so one is
