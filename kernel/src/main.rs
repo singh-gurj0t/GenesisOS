@@ -63,9 +63,10 @@ mod vault;
 mod vectors;
 mod wifi;
 
+use core::mem::MaybeUninit;
 use core::panic::PanicInfo;
 
-use common::boot_info::{BootInfo, FileCheck};
+use common::boot_info::{BOOT_INFO_MAGIC, BootInfo, FileCheck, legacy};
 
 /// What the bootloader found: whether Secure Boot was on, and how checking
 /// Genesis's files against their signed list went (Task Manager shows it).
@@ -76,12 +77,46 @@ const OS_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 
 const MIB: u64 = 1024 * 1024;
 
+/// Where what an older bootloader handed over is kept, in this kernel's
+/// layout (see `handed_over`). Zeros are an empty, valid `BootInfo`.
+static mut FROM_OLDER_BOOTLOADER: MaybeUninit<BootInfo> = MaybeUninit::zeroed();
+
+/// What the bootloader handed over. A bootloader older than this kernel
+/// (part 40 or earlier, still on some boot drive) left it in the old
+/// layout, which has no magic word and room for 16 programs: its facts
+/// are moved into this layout, and the second value says so.
+///
+/// # Safety
+/// `raw` is the bootloader's `BootInfo`, in either layout; called once,
+/// before anything else reads it.
+unsafe fn handed_over(raw: *const BootInfo) -> (&'static BootInfo, bool) {
+    unsafe {
+        if (*raw).magic == BOOT_INFO_MAGIC {
+            return (&*raw, false);
+        }
+        let old = &*(raw as *const legacy::BootInfo);
+        let new = (*(&raw mut FROM_OLDER_BOOTLOADER)).assume_init_mut();
+        new.magic = BOOT_INFO_MAGIC;
+        new.framebuffer = old.framebuffer;
+        new.memory_regions.copy_from_slice(&old.memory_regions);
+        new.memory_region_count = old.memory_region_count.min(old.memory_regions.len());
+        new.modules[..old.modules.len()].copy_from_slice(&old.modules);
+        new.module_count = old.module_count.min(old.modules.len());
+        new.rsdp = old.rsdp;
+        new.secure_boot = old.secure_boot;
+        new.files = old.files;
+        new.programs_skipped = old.programs_skipped;
+        (new, true)
+    }
+}
+
 #[unsafe(no_mangle)]
-extern "sysv64" fn _start(boot_info: &'static BootInfo) -> ! {
+extern "sysv64" fn _start(raw: *const BootInfo) -> ! {
     // The firmware's interrupt handlers are gone; interrupts stay off until
     // we install our own.
     cpu::disable_interrupts();
     vectors::enable_this_cpu();
+    let (boot_info, older_bootloader) = unsafe { handed_over(raw) };
 
     serial::init();
     let screen = &boot_info.framebuffer;
@@ -89,6 +124,12 @@ extern "sysv64" fn _start(boot_info: &'static BootInfo) -> ! {
     let ok = console::ok;
 
     ok(format_args!("Loaded by our own bootloader"));
+    if older_bootloader {
+        console::warn(format_args!(
+            "Started by an older Genesis bootloader, which passes at most {} programs: copy this build's EFI\\BOOT\\BOOTX64.EFI to the drive it started from",
+            legacy::MAX_MODULES
+        ));
+    }
     FILE_CHECK.call_once(|| (boot_info.secure_boot, boot_info.files));
     match (boot_info.files, boot_info.secure_boot) {
         (FileCheck::Matched, true) => ok(format_args!("Secure Boot on: the bootloader, kernel and programs are all signed with Genesis's key")),
