@@ -34,6 +34,12 @@ pub enum Value {
 }
 
 impl Value {
+    /// Whether it refers to something kept elsewhere (and counted).
+    #[inline(always)]
+    pub fn is_heap(&self) -> bool {
+        !matches!(self, Value::Undefined | Value::Null | Value::Bool(_) | Value::Number(_))
+    }
+
     pub fn str(text: &str) -> Value {
         Value::String(JsStr::new(text))
     }
@@ -285,7 +291,7 @@ pub struct DictEntry {
 /// which is which) or, for objects whose properties come and go, in a
 /// dictionary.
 pub enum Props {
-    Shaped { shape: Rc<Shape>, values: Vec<Value> },
+    Shaped { shape: Rc<Shape>, values: Slots },
     Dict(Box<Dict>),
 }
 
@@ -340,7 +346,7 @@ impl Dict {
 
 impl Props {
     pub fn new(shape: Rc<Shape>) -> Props {
-        Props::Shaped { shape, values: Vec::new() }
+        Props::Shaped { shape, values: Slots::default() }
     }
 
     pub fn len(&self) -> usize {
@@ -461,7 +467,7 @@ impl Props {
     pub fn to_dict(&mut self) {
         let Props::Shaped { shape, values } = self else { return };
         let mut dict = Dict::default();
-        for (i, value) in core::mem::take(values).into_iter().enumerate() {
+        for (i, value) in core::mem::take(values).into_vec().into_iter().enumerate() {
             let e = shape.entry(i);
             dict.push(e.key.clone(), value, e.flags);
         }
@@ -516,9 +522,9 @@ impl Props {
         }
     }
 
-    pub(crate) fn take_values(&mut self, out: &mut Vec<Owned>) {
+    pub(crate) fn take_values(&mut self, out: &mut Pending) {
         match self {
-            Props::Shaped { values, .. } => out.extend(core::mem::take(values).into_iter().map(Owned::Value)),
+            Props::Shaped { values, .. } => core::mem::take(values).each_owned(|v| out.push(Owned::Value(v))),
             Props::Dict(d) => out.extend(core::mem::take(&mut d.entries).into_iter().flatten().map(|e| Owned::Value(e.value))),
         }
     }
@@ -580,6 +586,19 @@ pub struct Obj(pub Rc<RefCell<Object>>);
 pub struct GcCell {
     pub mark: Cell<u32>,
     pub refs: Cell<i32>,
+    /// Where it is in the list of what the collector tracks (if it's
+    /// tracked): it leaves the list when it goes.
+    pub(crate) slot: Cell<u32>,
+    pub(crate) list: Cell<Option<Rc<crate::gc::Tracked>>>,
+}
+
+impl GcCell {
+    #[inline]
+    fn untrack(&self) {
+        if let Some(list) = self.list.take() {
+            list.remove(self.slot.get());
+        }
+    }
 }
 
 pub struct Object {
@@ -744,7 +763,7 @@ impl Object {
 
     /// Moves what this object holds to `out`, to be dropped a piece at a
     /// time (so a long chain of objects doesn't recurse when freed).
-    pub(crate) fn take_children(&mut self, out: &mut Vec<Owned>) {
+    pub(crate) fn take_children(&mut self, out: &mut Pending) {
         self.props.take_values(out);
         if let Some(proto) = self.proto.take() {
             out.push(Owned::Value(Value::Object(proto)));
@@ -767,8 +786,10 @@ impl Object {
             }
         };
         self.props.values(&mut check);
-        if let Some(p) = &self.proto {
-            check(&Value::Object(p.clone()));
+        if let Some(p) = &self.proto
+            && Rc::strong_count(&p.0) == 1
+        {
+            frees = true;
         }
         frees || self.kind.may_free_others()
     }
@@ -784,32 +805,88 @@ pub(crate) enum Owned {
 
 impl Drop for Object {
     fn drop(&mut self) {
+        self.gc.untrack();
         if !self.frees_others() {
             return;
         }
-        let mut stack = Vec::new();
+        let mut stack = Pending::new();
         self.take_children(&mut stack);
-        drop_all(stack);
+        stack.drain();
     }
 }
 
-/// Drops what objects and environments held, a piece at a time.
-pub(crate) fn drop_all(mut stack: Vec<Owned>) {
-    while let Some(item) = stack.pop() {
-        match item {
-            Owned::Value(Value::Object(o)) => {
-                if let Ok(cell) = Rc::try_unwrap(o.0) {
-                    let mut object = cell.into_inner();
-                    object.take_children(&mut stack);
+/// What objects and environments held, to be dropped a piece at a time
+/// (so a long chain of objects doesn't recurse when freed). Only what will
+/// be freed with them is kept (an object or environment nothing else
+/// holds); the rest is let go at once, which frees nothing further.
+pub(crate) struct Pending {
+    small: [Option<Owned>; 8],
+    n: usize,
+    more: Vec<Owned>,
+}
+
+impl Pending {
+    pub(crate) fn new() -> Pending {
+        Pending { small: [const { None }; 8], n: 0, more: Vec::new() }
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, item: Owned) {
+        let keep = match &item {
+            Owned::Value(Value::Object(o)) => Rc::strong_count(&o.0) == 1,
+            Owned::Value(_) => false,
+            Owned::Env(e) => Rc::strong_count(e) == 1,
+            Owned::Other(_) => true,
+        };
+        if !keep {
+            return;
+        }
+        if self.n < self.small.len() {
+            self.small[self.n] = Some(item);
+            self.n += 1;
+        } else {
+            self.more.push(item);
+        }
+    }
+
+    pub(crate) fn extend(&mut self, items: impl IntoIterator<Item = Owned>) {
+        for item in items {
+            self.push(item);
+        }
+    }
+
+    fn pop(&mut self) -> Option<Owned> {
+        if let Some(item) = self.more.pop() {
+            return Some(item);
+        }
+        if self.n == 0 {
+            return None;
+        }
+        self.n -= 1;
+        self.small[self.n].take()
+    }
+
+    /// Drops everything kept, and what that held, and so on.
+    pub(crate) fn drain(&mut self) {
+        while let Some(item) = self.pop() {
+            match item {
+                Owned::Value(Value::Object(mut o)) => {
+                    // Emptied where it is (moving it out copies it), then
+                    // let go.
+                    if let Some(cell) = Rc::get_mut(&mut o.0) {
+                        cell.get_mut().take_children(self);
+                    } else if let Ok(cell) = Rc::try_unwrap(o.0) {
+                        let mut object = cell.into_inner();
+                        object.take_children(self);
+                    }
                 }
-            }
-            Owned::Env(e) => {
-                if let Ok(env) = Rc::try_unwrap(e) {
-                    let mut env = env;
-                    env.take_children(&mut stack);
+                Owned::Env(e) => {
+                    if let Ok(mut env) = Rc::try_unwrap(e) {
+                        env.take_children(self);
+                    }
                 }
+                _ => {}
             }
-            _ => {}
         }
     }
 }
@@ -869,7 +946,7 @@ impl Kind {
         }
     }
 
-    fn take_children(self, out: &mut Vec<Owned>) {
+    fn take_children(self, out: &mut Pending) {
         match self {
             Kind::Array(items) | Kind::Arguments(items) => out.extend(items.into_iter().map(Owned::Value)),
             Kind::Function(f) => f.take_children(out),
@@ -1130,7 +1207,7 @@ pub struct Bound {
 }
 
 impl Func {
-    fn take_children(self, out: &mut Vec<Owned>) {
+    fn take_children(self, out: &mut Pending) {
         match self {
             Func::Script(c) => {
                 if let Some(env) = c.env {
@@ -1166,7 +1243,7 @@ impl Func {
 /// An environment's slots: up to four kept inline (one allocation for
 /// the environment, not two), more in a Vec.
 #[derive(Clone)]
-pub(crate) enum Slots {
+pub enum Slots {
     Small(u8, [Value; 4]),
     Big(Vec<Value>),
 }
@@ -1177,27 +1254,64 @@ impl Default for Slots {
     }
 }
 
+impl core::ops::Deref for Slots {
+    type Target = [Value];
+    #[inline(always)]
+    fn deref(&self) -> &[Value] {
+        self.as_slice()
+    }
+}
+
+impl core::ops::DerefMut for Slots {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut [Value] {
+        self.as_mut_slice()
+    }
+}
+
 impl Slots {
+    /// Two values (a function's `length` and `name`).
+    pub fn two(a: Value, b: Value) -> Slots {
+        Slots::Small(2, [a, b, Value::Undefined, Value::Undefined])
+    }
+
+    #[inline]
+    pub fn push(&mut self, v: Value) {
+        match self {
+            Slots::Small(n, a) if (*n as usize) < 4 => {
+                a[*n as usize] = v;
+                *n += 1;
+            }
+            Slots::Small(..) => {
+                let mut list = Vec::with_capacity(8);
+                core::mem::take(self).each_owned(|old| list.push(old));
+                list.push(v);
+                *self = Slots::Big(list);
+            }
+            Slots::Big(list) => list.push(v),
+        }
+    }
+
     fn with_len(n: usize) -> Slots {
         if n <= 4 { Slots::Small(n as u8, [const { Value::Undefined }; 4]) } else { Slots::Big(alloc::vec![Value::Undefined; n]) }
     }
 
+    #[inline(always)]
     fn as_slice(&self) -> &[Value] {
         match self {
-            Slots::Small(n, a) => &a[..*n as usize],
+            // SAFETY: n is at most 4.
+            Slots::Small(n, a) => unsafe { a.get_unchecked(..*n as usize) },
             Slots::Big(v) => v,
         }
     }
 
+    #[inline(always)]
     fn as_mut_slice(&mut self) -> &mut [Value] {
         match self {
-            Slots::Small(n, a) => &mut a[..*n as usize],
+            // SAFETY: n is at most 4.
+            Slots::Small(n, a) => unsafe { a.get_unchecked_mut(..*n as usize) },
             Slots::Big(v) => v,
         }
-    }
-
-    fn len(&self) -> usize {
-        self.as_slice().len()
     }
 
     fn grow(&mut self, n: usize) {
@@ -1214,7 +1328,21 @@ impl Slots {
         }
     }
 
-    fn into_vec(self) -> Vec<Value> {
+    /// Each value, by value (without making a Vec of them).
+    pub fn each_owned(self, mut f: impl FnMut(Value)) {
+        match self {
+            Slots::Small(n, a) => {
+                for (i, v) in a.into_iter().enumerate() {
+                    if i < n as usize {
+                        f(v);
+                    }
+                }
+            }
+            Slots::Big(v) => v.into_iter().for_each(f),
+        }
+    }
+
+    pub fn into_vec(self) -> Vec<Value> {
         match self {
             Slots::Small(n, a) => a.into_iter().take(n as usize).collect(),
             Slots::Big(v) => v,
@@ -1256,7 +1384,7 @@ impl EnvData {
     }
 
     pub fn len(&self) -> usize {
-        unsafe { (*self.slots.get()).len() }
+        unsafe { (&*self.slots.get()).len() }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1273,8 +1401,8 @@ impl EnvData {
         unsafe { (*self.slots.get()).as_slice().iter().for_each(&mut visit) }
     }
 
-    pub(crate) fn take_children(&mut self, out: &mut Vec<Owned>) {
-        out.extend(core::mem::take(self.slots.get_mut()).into_vec().into_iter().map(Owned::Value));
+    pub(crate) fn take_children(&mut self, out: &mut Pending) {
+        core::mem::take(self.slots.get_mut()).each_owned(|v| out.push(Owned::Value(v)));
         if let Some(parent) = self.parent.take() {
             out.push(Owned::Env(parent));
         }
@@ -1287,12 +1415,13 @@ impl EnvData {
 
 impl Drop for EnvData {
     fn drop(&mut self) {
+        self.gc.untrack();
         let frees = self.parent.as_ref().is_some_and(|p| Rc::strong_count(p) == 1) || unsafe { (*self.slots.get()).as_slice().iter().any(|v| matches!(v, Value::Object(o) if Rc::strong_count(&o.0) == 1)) };
         if !frees {
             return;
         }
-        let mut stack = Vec::new();
+        let mut stack = Pending::new();
         self.take_children(&mut stack);
-        drop_all(stack);
+        stack.drain();
     }
 }

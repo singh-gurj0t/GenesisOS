@@ -56,6 +56,16 @@ pub struct Frame {
     pub flags: u8,
 }
 
+/// What `exec` asks the loop to do next.
+pub(crate) enum Flow {
+    /// Go on at this instruction.
+    Next(usize),
+    /// Go on in the frame on top (it changed).
+    Reload,
+    Throw(Value),
+    Exit(Exit),
+}
+
 /// How a run of the loop ended (when it didn't throw).
 pub enum Exit {
     Return(Value),
@@ -115,7 +125,7 @@ pub struct GenData {
 }
 
 impl GenData {
-    pub(crate) fn take_children(self, out: &mut Vec<Owned>) {
+    pub(crate) fn take_children(self, out: &mut Pending) {
         if let Some(saved) = self.saved {
             out.extend(saved.regs.into_iter().map(Owned::Value));
             let f = saved.frame;
@@ -202,6 +212,30 @@ fn target_of(f: &Obj) -> Target {
 
 const STRING_SHAPE: u64 = u64::MAX - 1;
 
+/// Whether an object and its prototypes have no enumerable string keys
+/// (only ordinary objects are looked at; anything else might).
+fn nothing_enumerable_from(o: &Obj) -> bool {
+    let mut current = Some(o.clone());
+    while let Some(c) = current {
+        let Ok(b) = c.0.try_borrow() else { return false };
+        let ordinary = match &b.kind {
+            Kind::Plain | Kind::Error | Kind::Function(_) | Kind::Date(_) | Kind::RegExp(_) | Kind::Map(_) | Kind::Set(_) | Kind::Promise(_) => true,
+            Kind::Array(items) => items.is_empty(),
+            _ => false,
+        };
+        if !ordinary {
+            return false;
+        }
+        let mut any = false;
+        b.props.each(|k, f, _| any |= f & shape::ENUMERABLE != 0 && !k.is_symbol());
+        if any {
+            return false;
+        }
+        current = b.proto.clone();
+    }
+    true
+}
+
 impl Interp {
     // Calls.
 
@@ -212,6 +246,30 @@ impl Interp {
             let what = self.display(callee);
             return self.type_error(format!("{what} is not a function"));
         };
+        // A script's plain function (the usual callback), quickly.
+        let plain = {
+            let b = f.borrow();
+            match &b.kind {
+                Kind::Function(Func::Script(c)) if c.code.flags & (CLASS_CONSTRUCTOR | GENERATOR | ASYNC) == 0 => {
+                    let (this, nt) = if c.code.is(ARROW) { (c.this.clone().unwrap_or(Value::Undefined), c.new_target().unwrap_or(Value::Undefined)) } else { (this.clone(), Value::Undefined) };
+                    Some((c.code.clone(), c.env.clone(), this, nt, c.home()))
+                }
+                _ => None,
+            }
+        };
+        if let Some((code, env, this, nt, home)) = plain {
+            if code.is(KEEPS_ARGS) {
+                let restore = self.stack.len();
+                self.stack.extend_from_slice(args);
+                self.push_frame(code, env, Some(f.clone()), Some(this), nt, home, restore, args.len(), NO_REG, F_ENTRY, restore)?;
+            } else {
+                self.push_frame_with(code, env, Some(f.clone()), Some(this), nt, home, args)?;
+            }
+            return match self.run_frames(None)? {
+                Exit::Return(v) => Ok(v),
+                _ => self.type_error("a function stopped where it can't"),
+            };
+        }
         match target_of(f) {
             Target::Script { code, env, this: arrow_this, new_target, home, .. } => {
                 if code.is(CLASS_CONSTRUCTOR) {
@@ -371,9 +429,20 @@ impl Interp {
                 // Usually an own data property, read directly.
                 let own = {
                     let b = f.borrow();
-                    match b.props.find(&self.names.prototype) {
-                        Some((slot, flags)) if flags & shape::ACCESSOR == 0 => Some(b.props.value(slot).clone()),
-                        _ => None,
+                    let id = b.props.shape_id();
+                    let (cached, slot) = self.names.prototype_slot.get();
+                    if id != 0 && id == cached {
+                        Some(b.props.value(slot as usize).clone())
+                    } else {
+                        match b.props.find(&self.names.prototype) {
+                            Some((slot, flags)) if flags & shape::ACCESSOR == 0 => {
+                                if id != 0 {
+                                    self.names.prototype_slot.set((id, slot as u32));
+                                }
+                                Some(b.props.value(slot).clone())
+                            }
+                            _ => None,
+                        }
                     }
                 };
                 let p = match own {
@@ -431,17 +500,113 @@ impl Interp {
         }
         let base = self.stack.len();
         let nregs = code.nregs as usize;
-        self.stack.resize(base + nregs, Value::Undefined);
-        let n = argc.min(code.nparams as usize);
-        for i in 0..n {
-            let v = self.stack[args_at + i].clone();
-            self.stack[base + i] = v;
+        let n = argc.min(code.nparams as usize).min(nregs);
+        self.stack.reserve(nregs);
+        // SAFETY: room for the registers was made just now; the arguments
+        // are below `base`.
+        unsafe {
+            let p = self.stack.as_mut_ptr();
+            for i in 0..n {
+                core::ptr::write(p.add(base + i), (*p.add(args_at + i)).clone());
+            }
+            for i in n..nregs {
+                core::ptr::write(p.add(base + i), Value::Undefined);
+            }
+            self.stack.set_len(base + nregs);
         }
         let args = if code.is(KEEPS_ARGS) { self.stack[args_at..args_at + argc].to_vec() } else { Vec::new() };
         // (Sloppy functions see the global object for a missing `this`, and
         // objects for primitives: `frame_this` converts it when first read.)
-        self.frames.push(Frame { code, pc: 0, base, restore, env, this, callee, new_target, home, args, handlers: Vec::new(), ret, flags });
+        // Each field is written where the frame goes (building the frame
+        // first and moving it there copies it twice).
+        self.frames.reserve(1);
+        // SAFETY: room for one more was made; every field is written before
+        // the length covers it.
+        unsafe {
+            let len = self.frames.len();
+            let f = self.frames.as_mut_ptr().add(len);
+            core::ptr::addr_of_mut!((*f).code).write(code);
+            core::ptr::addr_of_mut!((*f).pc).write(0);
+            core::ptr::addr_of_mut!((*f).base).write(base);
+            core::ptr::addr_of_mut!((*f).restore).write(restore);
+            core::ptr::addr_of_mut!((*f).env).write(env);
+            core::ptr::addr_of_mut!((*f).this).write(this);
+            core::ptr::addr_of_mut!((*f).callee).write(callee);
+            core::ptr::addr_of_mut!((*f).new_target).write(new_target);
+            core::ptr::addr_of_mut!((*f).home).write(home);
+            core::ptr::addr_of_mut!((*f).args).write(args);
+            core::ptr::addr_of_mut!((*f).handlers).write(Vec::new());
+            core::ptr::addr_of_mut!((*f).ret).write(ret);
+            core::ptr::addr_of_mut!((*f).flags).write(flags);
+            self.frames.set_len(len + 1);
+        }
         Ok(())
+    }
+
+    /// Pushes an entry frame for a script's function that doesn't keep its
+    /// arguments, called from native code: the arguments it names go
+    /// straight into its registers.
+    #[allow(clippy::too_many_arguments)]
+    fn push_frame_with(&mut self, code: Rc<FunctionCode>, env: Option<Env>, callee: Option<Obj>, this: Option<Value>, new_target: Value, home: Option<Obj>, args: &[Value]) -> Thrown<()> {
+        if self.frames.len() >= MAX_CALL_DEPTH {
+            return self.throw("RangeError", "Maximum call stack size exceeded");
+        }
+        let base = self.stack.len();
+        let nregs = code.nregs as usize;
+        let n = args.len().min(code.nparams as usize).min(nregs);
+        self.stack.reserve(nregs);
+        self.frames.reserve(1);
+        // SAFETY: room for the registers and the frame was made just now;
+        // each is written before a length covers it.
+        unsafe {
+            let p = self.stack.as_mut_ptr();
+            for (i, v) in args[..n].iter().enumerate() {
+                core::ptr::write(p.add(base + i), v.clone());
+            }
+            for i in n..nregs {
+                core::ptr::write(p.add(base + i), Value::Undefined);
+            }
+            self.stack.set_len(base + nregs);
+            let len = self.frames.len();
+            let f = self.frames.as_mut_ptr().add(len);
+            core::ptr::addr_of_mut!((*f).code).write(code);
+            core::ptr::addr_of_mut!((*f).pc).write(0);
+            core::ptr::addr_of_mut!((*f).base).write(base);
+            core::ptr::addr_of_mut!((*f).restore).write(base);
+            core::ptr::addr_of_mut!((*f).env).write(env);
+            core::ptr::addr_of_mut!((*f).this).write(this);
+            core::ptr::addr_of_mut!((*f).callee).write(callee);
+            core::ptr::addr_of_mut!((*f).new_target).write(new_target);
+            core::ptr::addr_of_mut!((*f).home).write(home);
+            core::ptr::addr_of_mut!((*f).args).write(Vec::new());
+            core::ptr::addr_of_mut!((*f).handlers).write(Vec::new());
+            core::ptr::addr_of_mut!((*f).ret).write(NO_REG);
+            core::ptr::addr_of_mut!((*f).flags).write(F_ENTRY);
+            self.frames.set_len(len + 1);
+        }
+        Ok(())
+    }
+
+    /// Shortens the stack to `len`, dropping what's above (numbers and the
+    /// like need no dropping).
+    #[inline(always)]
+    pub(crate) fn truncate_stack(&mut self, len: usize) {
+        let old = self.stack.len();
+        if len >= old {
+            return;
+        }
+        // SAFETY: the values above `len` are dropped once, after the length
+        // no longer covers them.
+        unsafe {
+            self.stack.set_len(len);
+            let p = self.stack.as_mut_ptr();
+            for i in len..old {
+                let v = &mut *p.add(i);
+                if v.is_heap() {
+                    drop_value(core::ptr::read(v));
+                }
+            }
+        }
     }
 
     /// Unwinds to the nearest handler for `exc`: in this frame or the
@@ -461,7 +626,7 @@ impl Interp {
                 return Ok(());
             }
             let frame = self.frames.pop().unwrap();
-            self.stack.truncate(frame.restore);
+            self.truncate_stack(frame.restore);
             if self.frames.len() == entry {
                 return Err(exc);
             }
@@ -547,6 +712,519 @@ impl Interp {
                 break 'dispatch exc;
             }};
         }
+        macro_rules! step {
+            () => {
+                self.steps += 1;
+                if self.steps > self.max_steps {
+                    throw!(self.error("RangeError", "the script ran for too long, so it was stopped"));
+                }
+                if self.gc.pending.get() {
+                    save!();
+                    self.collect_garbage();
+                }
+            };
+        }
+            debug_assert!(pc < code!().ops.len());
+            let op = ops.add(pc);
+            pc += 1;
+            // The common instructions, and the quick cases of a few more,
+            // are done here; the rest (and the slow cases) in `exec`, out
+            // of line, which keeps this loop small enough for the compiler
+            // to keep its state in registers.
+            macro_rules! slow {
+                () => {{
+                    match self.exec(op, pc, base, code_ptr) {
+                        Flow::Next(p) => pc = p,
+                        Flow::Reload => reload!(),
+                        Flow::Throw(e) => break 'dispatch e,
+                        Flow::Exit(x) => return Ok(x),
+                    }
+                }};
+            }
+            match *op {
+                Op::Mov { dst, src } => {
+                    let v = r!(src).clone();
+                    put(&mut r!(dst), v);
+                }
+                Op::Const { dst, idx } => {
+                    let v = code!().consts[idx as usize].clone();
+                    put(&mut r!(dst), v);
+                }
+                Op::Int { dst, value } => put(&mut r!(dst), Value::Number(value as f64)),
+                Op::Undef { dst } => put(&mut r!(dst), Value::Undefined),
+                Op::Bool { dst, value } => put(&mut r!(dst), Value::Bool(value)),
+                Op::GetEnv { dst, depth, slot } => {
+                    let v = {
+                        let f = self.frames.last().unwrap();
+                        let mut env = f.env.as_ref();
+                        for _ in 0..depth {
+                            env = env.and_then(|e| e.parent.as_ref());
+                        }
+                        env.map_or(Value::Undefined, |e| e.get(slot as usize))
+                    };
+                    put(&mut r!(dst), v);
+                }
+                Op::SetEnv { src, depth, slot } => {
+                    let v = r!(src).clone();
+                    let f = self.frames.last().unwrap();
+                    let mut env = f.env.as_ref();
+                    for _ in 0..depth {
+                        env = env.and_then(|e| e.parent.as_ref());
+                    }
+                    if let Some(e) = env {
+                        e.set(slot as usize, v);
+                    }
+                }
+                Op::GetLex { dst, slot } => {
+                    // SAFETY: the global scope is only ever borrowed for a
+                    // moment (as here), never across instructions.
+                    let v = match &(*self.global_lex.0.as_ptr()).props {
+                        Props::Shaped { values, .. } => match values.get(slot as usize) {
+                            Some(v) => v.clone(),
+                            None => Value::Undefined,
+                        },
+                        Props::Dict(_) => Value::Undefined,
+                    };
+                    put(&mut r!(dst), v);
+                }
+                Op::SetLex { src, slot } => {
+                    let v = r!(src).clone();
+                    // SAFETY: as for GetLex; what was there is dropped after.
+                    let old = match &mut (*self.global_lex.0.as_ptr()).props {
+                        Props::Shaped { values, .. } => values.get_mut(slot as usize).map(|s| core::mem::replace(s, v)),
+                        Props::Dict(_) => None,
+                    };
+                    drop(old);
+                }
+                Op::GetGlobal { dst, ic } => {
+                    let c = code!().ics[ic as usize].cache.get();
+                    let fast = if c.kind == CACHE_LEX {
+                        let lex = self.global_lex.borrow();
+                        (lex.props.shape_id() == c.lex_shape).then(|| lex.props.value(c.slot as usize).clone())
+                    } else if c.kind == CACHE_OWN {
+                        let lex_shape = self.global_lex.borrow().props.shape_id();
+                        let g = self.global.borrow();
+                        (c.lex_shape == lex_shape && g.props.shape_id() == c.shape).then(|| g.props.value(c.slot as usize).clone())
+                    } else {
+                        None
+                    };
+                    match fast {
+                        Some(v) => put(&mut r!(dst), v),
+                        None => slow!(),
+                    }
+                }
+                Op::GetProp { dst, obj, ic } => {
+                    let entry_ic = &code!().ics[ic as usize];
+                    let c = entry_ic.cache.get();
+                    let fast = match &r!(obj) {
+                        Value::Object(o) => match peek(o) {
+                            Some(b) => {
+                                if entry_ic.is_length && let Kind::Array(items) = &b.kind {
+                                    Some(Value::Number(items.len() as f64))
+                                } else if c.shape != 0 && b.props.shape_id() == c.shape {
+                                    match c.kind {
+                                        CACHE_OWN => Some(b.props.value(c.slot as usize).clone()),
+                                        CACHE_PROTO if c.epoch == PROTO_EPOCH.load(core::sync::atomic::Ordering::Relaxed) => {
+                                            let holder = entry_ic.holder.borrow();
+                                            holder.as_ref().and_then(|h| peek(h)).map(|h| h.props.value(c.slot as usize).clone())
+                                        }
+                                        _ => None,
+                                    }
+                                } else {
+                                    None
+                                }
+                            }
+                            None => None,
+                        },
+                        Value::String(s) if entry_ic.is_length => Some(Value::Number(s.len16() as f64)),
+                        _ => None,
+                    };
+                    match fast {
+                        Some(v) => put(&mut r!(dst), v),
+                        None => slow!(),
+                    }
+                }
+                Op::SetProp { obj, src, ic } => {
+                    let entry_ic = &code!().ics[ic as usize];
+                    let c = entry_ic.cache.get();
+                    let done = if let Value::Object(o) = &r!(obj) {
+                        let mut b = o.borrow_mut();
+                        if c.shape != 0 && b.props.shape_id() == c.shape && b.flags & (FROZEN | IS_PROTO) == 0 {
+                            match c.kind {
+                                CACHE_OWN => {
+                                    let v = r!(src).clone();
+                                    let old = core::mem::replace(b.props.value_mut(c.slot as usize), v);
+                                    drop(b);
+                                    drop(old);
+                                    true
+                                }
+                                CACHE_ADD if b.flags & EXTENSIBLE != 0 && c.epoch == PROTO_EPOCH.load(core::sync::atomic::Ordering::Relaxed) => {
+                                    let next = entry_ic.next.borrow().clone();
+                                    match (next, &mut b.props) {
+                                        (Some(next), Props::Shaped { shape, values }) => {
+                                            let v = r!(src).clone();
+                                            *shape = next;
+                                            values.push(v);
+                                            true
+                                        }
+                                        _ => false,
+                                    }
+                                }
+                                _ => false,
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if !done {
+                        slow!();
+                    }
+                }
+                Op::GetElem { dst, obj, key } => {
+                    let fast = match (&r!(obj), &r!(key)) {
+                        (Value::Object(o), Value::Number(n)) => {
+                            let i = *n as usize;
+                            if i as f64 == *n {
+                                match peek(o).map(|b| &b.kind) {
+                                    Some(Kind::Array(items)) if i < items.len() => Some(items[i].clone()),
+                                    Some(Kind::Typed(t)) if t.is_array() && i < t.len() => Some(t.get(i)),
+                                    Some(Kind::Arguments(items)) if i < items.len() => Some(items[i].clone()),
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    match fast {
+                        Some(v) => put(&mut r!(dst), v),
+                        None => slow!(),
+                    }
+                }
+                Op::SetElem { obj, key, src } => {
+                    let done = match (&r!(obj), &r!(key)) {
+                        (Value::Object(o), Value::Number(n)) => {
+                            let i = *n as usize;
+                            if i as f64 == *n {
+                                let mut b = o.borrow_mut();
+                                let frozen = b.flags & FROZEN != 0;
+                                let appendable = b.flags & EXTENSIBLE != 0 && b.props.is_empty();
+                                match &mut b.kind {
+                                    Kind::Array(items) if !frozen && i < items.len() => {
+                                        let v = r!(src).clone();
+                                        let old = core::mem::replace(&mut items[i], v);
+                                        drop(b);
+                                        drop(old);
+                                        true
+                                    }
+                                    Kind::Array(items) if !frozen && i == items.len() && appendable => {
+                                        let v = r!(src).clone();
+                                        items.push(v);
+                                        true
+                                    }
+                                    _ => false,
+                                }
+                            } else {
+                                false
+                            }
+                        }
+                        _ => false,
+                    };
+                    if !done {
+                        slow!();
+                    }
+                }
+                Op::Add { dst, a, b } => {
+                    if let (Value::Number(x), Value::Number(y)) = (&r!(a), &r!(b)) {
+                        let v = Value::Number(x + y);
+                        put(&mut r!(dst), v);
+                    } else {
+                        slow!();
+                    }
+                }
+                Op::AddInt { dst, a, value } => {
+                    if let Value::Number(x) = &r!(a) {
+                        let v = Value::Number(x + value as f64);
+                        put(&mut r!(dst), v);
+                    } else {
+                        slow!();
+                    }
+                }
+                Op::Sub { dst, a, b } => {
+                    if let (Value::Number(x), Value::Number(y)) = (&r!(a), &r!(b)) {
+                        let v = Value::Number(x - y);
+                        put(&mut r!(dst), v);
+                    } else {
+                        slow!();
+                    }
+                }
+                Op::Mul { dst, a, b } => {
+                    if let (Value::Number(x), Value::Number(y)) = (&r!(a), &r!(b)) {
+                        let v = Value::Number(x * y);
+                        put(&mut r!(dst), v);
+                    } else {
+                        slow!();
+                    }
+                }
+                Op::Div { dst, a, b } => {
+                    if let (Value::Number(x), Value::Number(y)) = (&r!(a), &r!(b)) {
+                        let v = Value::Number(x / y);
+                        put(&mut r!(dst), v);
+                    } else {
+                        slow!();
+                    }
+                }
+                Op::Mod { dst, a, b } => {
+                    if let (Value::Number(x), Value::Number(y)) = (&r!(a), &r!(b)) {
+                        let v = Value::Number(crate::number::modulo(*x, *y));
+                        put(&mut r!(dst), v);
+                    } else {
+                        slow!();
+                    }
+                }
+                Op::This { dst } => match self.frame_this() {
+                    Some(t) => put(&mut r!(dst), t),
+                    None => slow!(),
+                },
+                Op::Inc { dst, src } => {
+                    if let Value::Number(n) = &r!(src) {
+                        let v = Value::Number(n + 1.0);
+                        put(&mut r!(dst), v);
+                    } else {
+                        slow!();
+                    }
+                }
+                Op::Dec { dst, src } => {
+                    if let Value::Number(n) = &r!(src) {
+                        let v = Value::Number(n - 1.0);
+                        put(&mut r!(dst), v);
+                    } else {
+                        slow!();
+                    }
+                }
+                Op::StrictEq { dst, a, b } => {
+                    let v = strict_equals(&r!(a), &r!(b));
+                    put(&mut r!(dst), Value::Bool(v));
+                }
+                Op::StrictNe { dst, a, b } => {
+                    let v = strict_equals(&r!(a), &r!(b));
+                    put(&mut r!(dst), Value::Bool(!v));
+                }
+                Op::Not { dst, src } => {
+                    let v = !truthy(&r!(src));
+                    put(&mut r!(dst), Value::Bool(v));
+                }
+                Op::Compare { dst, a, b, cmp } => {
+                    if let (Value::Number(x), Value::Number(y)) = (&r!(a), &r!(b)) {
+                        let v = compare_numbers(*x, *y, cmp);
+                        put(&mut r!(dst), Value::Bool(v));
+                    } else {
+                        slow!();
+                    }
+                }
+                Op::Jump { to } => {
+                    if (to as usize) < pc {
+                        step!();
+                    }
+                    pc = to as usize;
+                }
+                Op::JumpIf { cond, to } => {
+                    if truthy(&r!(cond)) {
+                        if (to as usize) < pc {
+                            step!();
+                        }
+                        pc = to as usize;
+                    }
+                }
+                Op::JumpIfNot { cond, to } => {
+                    if !truthy(&r!(cond)) {
+                        if (to as usize) < pc {
+                            step!();
+                        }
+                        pc = to as usize;
+                    }
+                }
+                Op::JumpIfNotCompare { a, b, cmp, to } => {
+                    if let (Value::Number(x), Value::Number(y)) = (&r!(a), &r!(b)) {
+                        if !compare_numbers(*x, *y, cmp) {
+                            pc = to as usize;
+                        }
+                    } else {
+                        slow!();
+                    }
+                }
+                Op::JumpIfNotCompareInt { a, value, cmp, to } => {
+                    if let Value::Number(x) = &r!(a) {
+                        if !compare_numbers(*x, value as f64, cmp) {
+                            pc = to as usize;
+                        }
+                    } else {
+                        slow!();
+                    }
+                }
+                Op::JumpIfCompare { a, b, cmp, to } => {
+                    if let (Value::Number(x), Value::Number(y)) = (&r!(a), &r!(b)) {
+                        if compare_numbers(*x, *y, cmp) {
+                            if (to as usize) < pc {
+                                step!();
+                            }
+                            pc = to as usize;
+                        }
+                    } else {
+                        slow!();
+                    }
+                }
+                Op::JumpIfCompareInt { a, value, cmp, to } => {
+                    if let Value::Number(x) = &r!(a) {
+                        if compare_numbers(*x, value as f64, cmp) {
+                            if (to as usize) < pc {
+                                step!();
+                            }
+                            pc = to as usize;
+                        }
+                    } else {
+                        slow!();
+                    }
+                }
+                Op::In { dst, key, obj } => {
+                    let quick = match (&r!(key), &r!(obj)) {
+                        (Value::Number(n), Value::Object(o)) => match peek(o).map(|b| &b.kind) {
+                            Some(Kind::Array(items)) => *n >= 0.0 && (*n as usize) < items.len() && *n as usize as f64 == *n,
+                            _ => false,
+                        },
+                        _ => false,
+                    };
+                    if quick {
+                        put(&mut r!(dst), Value::Bool(true));
+                    } else {
+                        slow!();
+                    }
+                }
+                Op::Call { dst, func, this, args, argc } => {
+                    // A script's plain function: a new frame, here.
+                    let plain = match &r!(func) {
+                        Value::Object(fo) => {
+                            match peek(fo).map(|b| &b.kind) {
+                                Some(Kind::Function(Func::Script(c))) if c.code.flags & (CLASS_CONSTRUCTOR | GENERATOR | ASYNC) == 0 => {
+                                    let (this_v, nt) = if c.code.is(ARROW) {
+                                        (c.this.clone().unwrap_or(Value::Undefined), c.new_target().unwrap_or(Value::Undefined))
+                                    } else {
+                                        (if this == NO_REG { Value::Undefined } else { r!(this).clone() }, Value::Undefined)
+                                    };
+                                    Some((c.code.clone(), c.env.clone(), this_v, nt, c.home(), fo.clone()))
+                                }
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                    match plain {
+                        Some((callee_code, env, this_v, nt, home, fo)) => {
+                            step!();
+                            save!();
+                            let args_at = base + args as usize;
+                            let restore = self.stack.len();
+                            if let Err(e) = self.push_frame(callee_code, env, Some(fo), Some(this_v), nt, home, args_at, argc as usize, dst, 0, restore) {
+                                break 'dispatch e;
+                            }
+                            reload!();
+                        }
+                        None => slow!(),
+                    }
+                }
+                Op::Return { src } => {
+                    let mut value = core::mem::replace(&mut r!(src), Value::Undefined);
+                    let len = self.frames.len();
+                    let frame = self.frames.as_mut_ptr().add(len - 1);
+                    if (*frame).flags & F_CONSTRUCT != 0 && !value.is_object() {
+                        match &(*frame).this {
+                            Some(t) => value = t.clone(),
+                            None => throw!(self.error("ReferenceError", "Must call super constructor in derived class before accessing 'this' or returning from derived constructor")),
+                        }
+                    }
+                    let (restore, ret, flags) = ((*frame).restore, (*frame).ret, (*frame).flags);
+                    // The frame goes where it is (not moved out first).
+                    self.frames.set_len(len - 1);
+                    core::ptr::drop_in_place(frame);
+                    self.truncate_stack(restore);
+                    if flags & F_ENTRY != 0 {
+                        return Ok(Exit::Return(value));
+                    }
+                    reload!();
+                    if ret != NO_REG {
+                        put(&mut r!(ret), value);
+                    }
+                }
+                _ => slow!(),
+            }
+        };
+        match self.unwind(exc, entry) {
+            Ok(()) => reload!(),
+            Err(exc) => return Err(exc),
+        }
+        } }
+    }
+
+    /// The instructions the loop in `run_loop` leaves to this, and the
+    /// slow paths of those it does itself: out of line, so the loop stays
+    /// small enough for its state to stay in registers. `pc` is past the
+    /// instruction.
+    #[inline(never)]
+    #[allow(unused_assignments)]
+    unsafe fn exec(&mut self, op: *const Op, pc: usize, base: usize, code_ptr: *const FunctionCode) -> Flow {
+        let mut pc = pc;
+        let mut base = base;
+        let mut code_ptr = code_ptr;
+        // Whether the running frame changed (a call, a return).
+        let mut reloaded = false;
+        macro_rules! reload {
+            () => {{
+                let f = self.frames.last().unwrap();
+                code_ptr = Rc::as_ptr(&f.code);
+                pc = f.pc;
+                base = f.base;
+                reloaded = true;
+            }};
+        }
+        macro_rules! code {
+            () => {
+                (&*code_ptr)
+            };
+        }
+        macro_rules! save {
+            () => {
+                self.frames.last_mut().unwrap().pc = pc;
+            };
+        }
+        macro_rules! r {
+            ($r:expr) => {
+                *self.stack.as_mut_ptr().add({
+                    let at = base + $r as usize;
+                    debug_assert!(at < self.stack.len());
+                    at
+                })
+            };
+        }
+        macro_rules! finish {
+            () => {{
+                if reloaded {
+                    save!();
+                    Flow::Reload
+                } else {
+                    Flow::Next(pc)
+                }
+            }};
+        }
+        macro_rules! throw {
+            ($e:expr) => {{
+                let exc: Value = $e;
+                save!();
+                return Flow::Throw(exc);
+            }};
+        }
         macro_rules! tri {
             ($e:expr) => {
                 match $e {
@@ -567,45 +1245,45 @@ impl Interp {
                 }
             };
         }
-            debug_assert!(pc < code!().ops.len());
-            let op = *ops.add(pc);
-            pc += 1;
-            match op {
+        // SAFETY: as in `run_loop`.
+        #[allow(unused_unsafe)]
+        unsafe {
+            match *op {
                 Op::Mov { dst, src } => {
                     let v = r!(src).clone();
-                    r!(dst) = v;
+                    { let v__ = v; put(&mut r!(dst), v__); }
                 }
                 Op::Const { dst, idx } => {
-                    r!(dst) = code!().consts[idx as usize].clone();
+                    { let v__ = code!().consts[idx as usize].clone(); put(&mut r!(dst), v__); }
                 }
-                Op::Int { dst, value } => r!(dst) = Value::Number(value as f64),
-                Op::Undef { dst } => r!(dst) = Value::Undefined,
-                Op::Null { dst } => r!(dst) = Value::Null,
-                Op::Bool { dst, value } => r!(dst) = Value::Bool(value),
+                Op::Int { dst, value } => { let v__ = Value::Number(value as f64); put(&mut r!(dst), v__); }
+                Op::Undef { dst } => { let v__ = Value::Undefined; put(&mut r!(dst), v__); }
+                Op::Null { dst } => { let v__ = Value::Null; put(&mut r!(dst), v__); }
+                Op::Bool { dst, value } => { let v__ = Value::Bool(value); put(&mut r!(dst), v__); }
                 Op::This { dst } => {
                     let this = self.frame_this();
                     match this {
-                        Some(t) => r!(dst) = t,
+                        Some(t) => { let v__ = t; put(&mut r!(dst), v__); }
                         None => throw!(self.error("ReferenceError", "Must call super constructor in derived class before accessing 'this' or returning from derived constructor")),
                     }
                 }
                 Op::NewTarget { dst } => {
                     let nt = self.frames.last().unwrap().new_target.clone();
-                    r!(dst) = nt;
+                    { let v__ = nt; put(&mut r!(dst), v__); }
                 }
                 Op::Callee { dst } => {
                     let c = self.frames.last().unwrap().callee.clone();
-                    r!(dst) = c.map_or(Value::Undefined, Value::Object);
+                    { let v__ = c.map_or(Value::Undefined, Value::Object); put(&mut r!(dst), v__); }
                 }
                 Op::Arguments { dst } => {
                     let v = self.make_arguments();
-                    r!(dst) = v;
+                    { let v__ = v; put(&mut r!(dst), v__); }
                 }
                 Op::Rest { dst, from } => {
                     let rest: Vec<Value> = self.frames.last().unwrap().args.iter().skip(from as usize).cloned().collect();
-                    r!(dst) = self.array(rest);
+                    { let v__ = self.array(rest); put(&mut r!(dst), v__); }
                 }
-                Op::GlobalObject { dst } => r!(dst) = Value::Object(self.global.clone()),
+                Op::GlobalObject { dst } => { let v__ = Value::Object(self.global.clone()); put(&mut r!(dst), v__); }
 
                 Op::PushEnv { size } => {
                     let f = self.frames.last_mut().unwrap();
@@ -634,7 +1312,7 @@ impl Interp {
                         }
                         env.map_or(Value::Undefined, |e| e.get(slot as usize))
                     };
-                    r!(dst) = v;
+                    { let v__ = v; put(&mut r!(dst), v__); }
                 }
                 Op::SetEnv { src, depth, slot } => {
                     let v = r!(src).clone();
@@ -664,11 +1342,11 @@ impl Interp {
                         Some(v) => v,
                         None => tri!(self.get_global(code!(), ic, false)),
                     };
-                    r!(dst) = v;
+                    { let v__ = v; put(&mut r!(dst), v__); }
                 }
                 Op::TypeofGlobal { dst, ic } => {
                     let v = tri!(self.get_global(code!(), ic, true));
-                    r!(dst) = v;
+                    { let v__ = v; put(&mut r!(dst), v__); }
                 }
                 Op::SetGlobal { src, ic } => {
                     let c = code!().ics[ic as usize].cache.get();
@@ -677,7 +1355,7 @@ impl Interp {
                         if lex.props.shape_id() == c.lex_shape {
                             let v = self.stack[base + src as usize].clone();
                             *lex.props.value_mut(c.slot as usize) = v;
-                            continue;
+                            return finish!();
                         }
                     }
                     let v = r!(src).clone();
@@ -685,23 +1363,23 @@ impl Interp {
                     tri!(self.set_global(code!(), ic, v));
                 }
                 Op::GetLex { dst, slot } => {
-                    let v = {
-                        let lex = self.global_lex.borrow();
-                        match &lex.props {
-                            Props::Shaped { values, .. } => values.get(slot as usize).cloned().unwrap_or(Value::Undefined),
-                            Props::Dict(_) => Value::Undefined,
-                        }
+                    // SAFETY: the global scope is only ever borrowed for a
+                    // moment (as here), never across instructions.
+                    let v = match &(*self.global_lex.0.as_ptr()).props {
+                        Props::Shaped { values, .. } => match values.get(slot as usize) {
+                            Some(v) => v.clone(),
+                            None => Value::Undefined,
+                        },
+                        Props::Dict(_) => Value::Undefined,
                     };
-                    r!(dst) = v;
+                    put(&mut r!(dst), v);
                 }
                 Op::SetLex { src, slot } => {
                     let v = r!(src).clone();
-                    let old = {
-                        let mut lex = self.global_lex.borrow_mut();
-                        match &mut lex.props {
-                            Props::Shaped { values, .. } => values.get_mut(slot as usize).map(|s| core::mem::replace(s, v)),
-                            Props::Dict(_) => None,
-                        }
+                    // SAFETY: as for GetLex; what was there is dropped after.
+                    let old = match &mut (*self.global_lex.0.as_ptr()).props {
+                        Props::Shaped { values, .. } => values.get_mut(slot as usize).map(|s| core::mem::replace(s, v)),
+                        Props::Dict(_) => None,
                     };
                     drop(old);
                 }
@@ -768,12 +1446,12 @@ impl Interp {
                         _ => None,
                     };
                     match fast {
-                        Some(v) => r!(dst) = v,
+                        Some(v) => { let v__ = v; put(&mut r!(dst), v__); }
                         None => {
                             let target = r!(obj).clone();
                             save!();
                             let v = tri!(self.get_prop_slow(code!(), ic, &target));
-                            r!(dst) = v;
+                            { let v__ = v; put(&mut r!(dst), v__); }
                         }
                     }
                 }
@@ -822,7 +1500,7 @@ impl Interp {
                     let entry_ic = &code!().ics[ic as usize];
                     let c = entry_ic.cache.get();
                     let v = r!(src).clone();
-                    let Value::Object(o) = r!(obj).clone() else { continue };
+                    let Value::Object(o) = r!(obj).clone() else { return finish!() };
                     let mut b = o.borrow_mut();
                     let fast = c.kind == CACHE_ADD && b.props.shape_id() == c.shape;
                     if fast && let Some(next) = entry_ic.next.borrow().clone()
@@ -830,7 +1508,7 @@ impl Interp {
                     {
                         *shape = next;
                         values.push(v);
-                        continue;
+                        return finish!();
                     }
                     let before = b.props.shape_id();
                     b.define_own(entry_ic.key.clone(), v, shape::DEFAULT);
@@ -865,13 +1543,13 @@ impl Interp {
                         _ => None,
                     };
                     match fast {
-                        Some(v) => r!(dst) = v,
+                        Some(v) => { let v__ = v; put(&mut r!(dst), v__); }
                         None => {
                             let (target, k) = (r!(obj).clone(), r!(key).clone());
                             save!();
                             let key = tri!(self.to_property_key(&k));
                             let v = tri!(self.get_key(&target, &key));
-                            r!(dst) = v;
+                            { let v__ = v; put(&mut r!(dst), v__); }
                         }
                     }
                 }
@@ -923,14 +1601,14 @@ impl Interp {
                     let key = code!().ics[ic as usize].key.clone();
                     save!();
                     let ok = tri!(self.delete_value(&target, &key, code!().is(STRICT)));
-                    r!(dst) = Value::Bool(ok);
+                    { let v__ = Value::Bool(ok); put(&mut r!(dst), v__); }
                 }
                 Op::DeleteElem { dst, obj, key } => {
                     let (target, k) = (r!(obj).clone(), r!(key).clone());
                     save!();
                     let key = tri!(self.to_property_key(&k));
                     let ok = tri!(self.delete_value(&target, &key, code!().is(STRICT)));
-                    r!(dst) = Value::Bool(ok);
+                    { let v__ = Value::Bool(ok); put(&mut r!(dst), v__); }
                 }
                 Op::In { dst, key, obj } => {
                     // An array's index, quickly.
@@ -942,8 +1620,8 @@ impl Interp {
                         _ => false,
                     };
                     if quick {
-                        r!(dst) = Value::Bool(true);
-                        continue;
+                        { let v__ = Value::Bool(true); put(&mut r!(dst), v__); }
+                        return finish!();
                     }
                     let (k, target) = (r!(key).clone(), r!(obj).clone());
                     save!();
@@ -954,7 +1632,7 @@ impl Interp {
                     };
                     let key = tri!(self.to_property_key(&k));
                     let has = tri!(self.has_key(o, &key));
-                    r!(dst) = Value::Bool(has);
+                    { let v__ = Value::Bool(has); put(&mut r!(dst), v__); }
                 }
                 Op::DefineProp { obj, key, src, flags } => {
                     let (target, k, v) = (r!(obj).clone(), r!(key).clone(), r!(src).clone());
@@ -990,7 +1668,7 @@ impl Interp {
                     }
                     let o = self.object();
                     tri!(self.copy_data_properties(&o, &from, &excluded));
-                    r!(dst) = Value::Object(o);
+                    { let v__ = Value::Object(o); put(&mut r!(dst), v__); }
                 }
                 Op::SetProto { obj, proto } => {
                     let (target, p) = (r!(obj).clone(), r!(proto).clone());
@@ -1018,7 +1696,7 @@ impl Interp {
                         Some(p) => tri!(self.get_with(&p, &key, &this)),
                         None => Value::Undefined,
                     };
-                    r!(dst) = v;
+                    { let v__ = v; put(&mut r!(dst), v__); }
                 }
                 Op::SetSuper { key, src } => {
                     let (k, v) = (r!(key).clone(), r!(src).clone());
@@ -1038,7 +1716,7 @@ impl Interp {
                     let (target, n) = (r!(obj).clone(), r!(name).clone());
                     save!();
                     let v = tri!(self.private_get(&target, &n));
-                    r!(dst) = v;
+                    { let v__ = v; put(&mut r!(dst), v__); }
                 }
                 Op::SetPrivate { obj, name, src } => {
                     let (target, n, v) = (r!(obj).clone(), r!(name).clone(), r!(src).clone());
@@ -1060,14 +1738,14 @@ impl Interp {
                     let (target, n) = (r!(obj).clone(), r!(name).clone());
                     let Value::Object(o) = &target else { throw!(self.error("TypeError", "Cannot use 'in' operator to search for a private field in a non-object")) };
                     let has = matches!(&n, Value::Symbol(s) if o.borrow().props.find(&PropKey::Sym(s.clone())).is_some());
-                    r!(dst) = Value::Bool(has);
+                    { let v__ = Value::Bool(has); put(&mut r!(dst), v__); }
                 }
                 Op::NewPrivate { dst, idx } => {
                     let desc = match &code!().consts[idx as usize] {
                         Value::String(s) => JsStr::from_string(format!("#{s}")),
                         _ => JsStr::empty(),
                     };
-                    r!(dst) = Value::Symbol(Sym::private(desc));
+                    { let v__ = Value::Symbol(Sym::private(desc)); put(&mut r!(dst), v__); }
                 }
                 Op::DefinePrivateMethod { obj, name, func, kind } => {
                     let (target, n) = (r!(obj).clone(), r!(name).clone());
@@ -1086,7 +1764,7 @@ impl Interp {
                             tri!(self.add(&x, &y))
                         }
                     };
-                    r!(dst) = v;
+                    { let v__ = v; put(&mut r!(dst), v__); }
                 }
                 Op::AddInt { dst, a, value } => {
                     let v = match &r!(a) {
@@ -1097,7 +1775,7 @@ impl Interp {
                             tri!(self.add(&x, &Value::Number(value as f64)))
                         }
                     };
-                    r!(dst) = v;
+                    { let v__ = v; put(&mut r!(dst), v__); }
                 }
                 Op::Sub { dst, a, b } => arith!(self, r, a, b, dst, |x: f64, y: f64| x - y, save, throw, tri, "-"),
                 Op::Mul { dst, a, b } => arith!(self, r, a, b, dst, |x: f64, y: f64| x * y, save, throw, tri, "*"),
@@ -1119,7 +1797,7 @@ impl Interp {
                             tri!(self.loose_equals(&x, &y))
                         }
                     };
-                    r!(dst) = Value::Bool(v);
+                    { let v__ = Value::Bool(v); put(&mut r!(dst), v__); }
                 }
                 Op::Ne { dst, a, b } => {
                     let v = match (&r!(a), &r!(b)) {
@@ -1130,15 +1808,15 @@ impl Interp {
                             tri!(self.loose_equals(&x, &y))
                         }
                     };
-                    r!(dst) = Value::Bool(!v);
+                    { let v__ = Value::Bool(!v); put(&mut r!(dst), v__); }
                 }
                 Op::StrictEq { dst, a, b } => {
                     let v = strict_equals(&r!(a), &r!(b));
-                    r!(dst) = Value::Bool(v);
+                    { let v__ = Value::Bool(v); put(&mut r!(dst), v__); }
                 }
                 Op::StrictNe { dst, a, b } => {
                     let v = strict_equals(&r!(a), &r!(b));
-                    r!(dst) = Value::Bool(!v);
+                    { let v__ = Value::Bool(!v); put(&mut r!(dst), v__); }
                 }
                 Op::Compare { dst, a, b, cmp } => {
                     let v = match (&r!(a), &r!(b)) {
@@ -1149,13 +1827,13 @@ impl Interp {
                             tri!(self.compare(&x, &y, cmp))
                         }
                     };
-                    r!(dst) = Value::Bool(v);
+                    { let v__ = Value::Bool(v); put(&mut r!(dst), v__); }
                 }
                 Op::InstanceOf { dst, a, b } => {
                     let (x, y) = (r!(a).clone(), r!(b).clone());
                     save!();
                     let v = tri!(self.instance_of(&x, &y));
-                    r!(dst) = Value::Bool(v);
+                    { let v__ = Value::Bool(v); put(&mut r!(dst), v__); }
                 }
                 Op::Neg { dst, src } => {
                     let v = match &r!(src) {
@@ -1170,7 +1848,7 @@ impl Interp {
                             }
                         }
                     };
-                    r!(dst) = v;
+                    { let v__ = v; put(&mut r!(dst), v__); }
                 }
                 Op::Plus { dst, src } => {
                     let v = match &r!(src) {
@@ -1181,11 +1859,11 @@ impl Interp {
                             tri!(self.to_number(&x))
                         }
                     };
-                    r!(dst) = Value::Number(v);
+                    { let v__ = Value::Number(v); put(&mut r!(dst), v__); }
                 }
                 Op::Not { dst, src } => {
                     let v = !truthy(&r!(src));
-                    r!(dst) = Value::Bool(v);
+                    { let v__ = Value::Bool(v); put(&mut r!(dst), v__); }
                 }
                 Op::BitNot { dst, src } => {
                     let v = match &r!(src) {
@@ -1200,14 +1878,14 @@ impl Interp {
                             }
                         }
                     };
-                    r!(dst) = v;
+                    { let v__ = v; put(&mut r!(dst), v__); }
                 }
                 Op::Typeof { dst, src } => {
                     let t = type_of(&r!(src));
-                    r!(dst) = Value::String(self.type_name(t));
+                    { let v__ = Value::String(self.type_name(t)); put(&mut r!(dst), v__); }
                 }
                 Op::Inc { dst, src } | Op::Dec { dst, src } => {
-                    let delta = if matches!(op, Op::Inc { .. }) { 1.0 } else { -1.0 };
+                    let delta = if matches!(*op, Op::Inc { .. }) { 1.0 } else { -1.0 };
                     let v = match &r!(src) {
                         Value::Number(n) => Value::Number(n + delta),
                         x => {
@@ -1220,17 +1898,17 @@ impl Interp {
                             }
                         }
                     };
-                    r!(dst) = v;
+                    { let v__ = v; put(&mut r!(dst), v__); }
                 }
                 Op::ToNumeric { dst, src } => {
                     if !matches!(r!(src), Value::Number(_)) {
                         let x = r!(src).clone();
                         save!();
                         let v = tri!(self.to_numeric(&x));
-                        r!(dst) = v;
+                        { let v__ = v; put(&mut r!(dst), v__); }
                     } else if dst != src {
                         let v = r!(src).clone();
-                        r!(dst) = v;
+                        { let v__ = v; put(&mut r!(dst), v__); }
                     }
                 }
                 Op::ToPropertyKey { dst, src } => {
@@ -1238,9 +1916,9 @@ impl Interp {
                     if !matches!(x, Value::String(_) | Value::Symbol(_) | Value::Number(_)) {
                         save!();
                         let key = tri!(self.to_property_key(&x));
-                        r!(dst) = key.to_value();
+                        { let v__ = key.to_value(); put(&mut r!(dst), v__); }
                     } else if dst != src {
-                        r!(dst) = x;
+                        { let v__ = x; put(&mut r!(dst), v__); }
                     }
                 }
                 Op::Concat { dst, start, count } => {
@@ -1256,7 +1934,7 @@ impl Interp {
                             }
                         }
                     }
-                    r!(dst) = Value::String(JsStr::from_string(text));
+                    { let v__ = Value::String(JsStr::from_string(text)); put(&mut r!(dst), v__); }
                 }
 
                 Op::Jump { to } => {
@@ -1327,6 +2005,38 @@ impl Interp {
                         pc = to as usize;
                     }
                 }
+                Op::JumpIfCompare { a, b, cmp, to } => {
+                    let v = match (&r!(a), &r!(b)) {
+                        (Value::Number(x), Value::Number(y)) => compare_numbers(*x, *y, cmp),
+                        (x, y) => {
+                            let (x, y) = (x.clone(), y.clone());
+                            save!();
+                            tri!(self.compare(&x, &y, cmp))
+                        }
+                    };
+                    if v {
+                        if (to as usize) < pc {
+                            step!();
+                        }
+                        pc = to as usize;
+                    }
+                }
+                Op::JumpIfCompareInt { a, value, cmp, to } => {
+                    let v = match &r!(a) {
+                        Value::Number(x) => compare_numbers(*x, value as f64, cmp),
+                        x => {
+                            let x = x.clone();
+                            save!();
+                            tri!(self.compare(&x, &Value::Number(value as f64), cmp))
+                        }
+                    };
+                    if v {
+                        if (to as usize) < pc {
+                            step!();
+                        }
+                        pc = to as usize;
+                    }
+                }
                 Op::JumpIfInt { src, value, to } => {
                     if matches!(r!(src), Value::Number(n) if n == value as f64) {
                         pc = to as usize;
@@ -1335,6 +2045,32 @@ impl Interp {
 
                 Op::Call { dst, func, this, args, argc } => {
                     step!();
+                    // A script's plain function: a new frame, here.
+                    if let Value::Object(fo) = &r!(func) {
+                        let plain = {
+                            let b = fo.borrow();
+                            match &b.kind {
+                                Kind::Function(Func::Script(c)) if c.code.flags & (CLASS_CONSTRUCTOR | GENERATOR | ASYNC) == 0 => {
+                                    let (this_v, nt) = if c.code.is(ARROW) {
+                                        (c.this.clone().unwrap_or(Value::Undefined), c.new_target().unwrap_or(Value::Undefined))
+                                    } else {
+                                        (if this == NO_REG { Value::Undefined } else { r!(this).clone() }, Value::Undefined)
+                                    };
+                                    Some((c.code.clone(), c.env.clone(), this_v, nt, c.home()))
+                                }
+                                _ => None,
+                            }
+                        };
+                        if let Some((callee_code, env, this_v, nt, home)) = plain {
+                            let fo = fo.clone();
+                            save!();
+                            let args_at = base + args as usize;
+                            let restore = self.stack.len();
+                            tri!(self.push_frame(callee_code, env, Some(fo), Some(this_v), nt, home, args_at, argc as usize, dst, 0, restore));
+                            reload!();
+                            return finish!();
+                        }
+                    }
                     let callee = r!(func).clone();
                     let this_v = if this == NO_REG { Value::Undefined } else { r!(this).clone() };
                     save!();
@@ -1342,25 +2078,6 @@ impl Interp {
                         let what = self.callee_text(code!(), pc - 1, &callee);
                         throw!(self.error("TypeError", format!("{what} is not a function")));
                     };
-                    // A script's plain function: a new frame, here.
-                    let plain = {
-                        let b = fo.borrow();
-                        match &b.kind {
-                            Kind::Function(Func::Script(c)) if c.code.flags & (CLASS_CONSTRUCTOR | GENERATOR | ASYNC) == 0 => {
-                                let this = if c.code.is(ARROW) { c.this.clone().unwrap_or(Value::Undefined) } else { this_v.clone() };
-                                let nt = if c.code.is(ARROW) { c.new_target().unwrap_or(Value::Undefined) } else { Value::Undefined };
-                                Some((c.code.clone(), c.env.clone(), this, nt, c.home()))
-                            }
-                            _ => None,
-                        }
-                    };
-                    if let Some((callee_code, env, this, nt, home)) = plain {
-                        let args_at = base + args as usize;
-                        let restore = self.stack.len();
-                        tri!(self.push_frame(callee_code, env, Some(fo.clone()), Some(this), nt, home, args_at, argc as usize, dst, 0, restore));
-                        reload!();
-                        continue;
-                    }
                     // Function.prototype.call on a script's function: the
                     // arguments are in place, one register along.
                     if fo.same(&self.intrinsics.function_call) && argc > 0 {
@@ -1369,7 +2086,7 @@ impl Interp {
                         if let Some(done) = self.push_script_from(&target, new_this.clone(), base + args as usize + 1, argc as usize - 1, dst) {
                             tri!(done);
                             reload!();
-                            continue;
+                            return finish!();
                         }
                     }
                     // Function.prototype.call and apply, without recursion.
@@ -1389,14 +2106,14 @@ impl Interp {
                         if let Some(done) = self.try_push_script(&target, new_this.clone(), &list, dst) {
                             tri!(done);
                             reload!();
-                            continue;
+                            return finish!();
                         }
                         let v = tri!(self.call_function(&target, new_this, &list));
-                        r!(dst) = v;
-                        continue;
+                        { let v__ = v; put(&mut r!(dst), v__); }
+                        return finish!();
                     }
                     let v = tri!(self.call_from_regs(&callee, this_v, base + args as usize, argc as usize));
-                    r!(dst) = v;
+                    { let v__ = v; put(&mut r!(dst), v__); }
                 }
                 Op::CallSpread { dst, func, this, args } => {
                     step!();
@@ -1417,10 +2134,10 @@ impl Interp {
                     if let Some(done) = self.try_push_script(&callee, this_v.clone(), &list, dst) {
                         tri!(done);
                         reload!();
-                        continue;
+                        return finish!();
                     }
                     let v = tri!(self.call_function(&callee, this_v, &list));
-                    r!(dst) = v;
+                    { let v__ = v; put(&mut r!(dst), v__); }
                 }
                 Op::New { dst, func, args, argc } => {
                     step!();
@@ -1448,7 +2165,7 @@ impl Interp {
                         let restore = self.stack.len();
                         tri!(self.push_frame(ccode, env, Some(fo), this, callee.clone(), home, base + args as usize, argc as usize, dst, F_CONSTRUCT, restore));
                         reload!();
-                        continue;
+                        return finish!();
                     }
                     let list: Vec<Value> = (0..argc).map(|i| r!(args + i).clone()).collect();
                     if !self.is_constructor(&callee) {
@@ -1456,7 +2173,7 @@ impl Interp {
                         throw!(self.error("TypeError", format!("{what} is not a constructor")));
                     }
                     let v = tri!(self.construct_with(&callee, &list, &callee));
-                    r!(dst) = v;
+                    { let v__ = v; put(&mut r!(dst), v__); }
                 }
                 Op::NewSpread { dst, func, args } => {
                     step!();
@@ -1474,13 +2191,13 @@ impl Interp {
                         throw!(self.error("TypeError", format!("{what} is not a constructor")));
                     }
                     let v = tri!(self.construct_with(&callee, &list, &callee));
-                    r!(dst) = v;
+                    { let v__ = v; put(&mut r!(dst), v__); }
                 }
                 Op::SuperCall { dst, args, argc } => {
                     let list: Vec<Value> = (0..argc).map(|i| r!(args + i).clone()).collect();
                     save!();
                     let v = tri!(self.super_call(&list));
-                    r!(dst) = v;
+                    { let v__ = v; put(&mut r!(dst), v__); }
                 }
                 Op::SuperCallSpread { dst, args } => {
                     let list = match &r!(args) {
@@ -1492,27 +2209,29 @@ impl Interp {
                     };
                     save!();
                     let v = tri!(self.super_call(&list));
-                    r!(dst) = v;
+                    { let v__ = v; put(&mut r!(dst), v__); }
                 }
                 Op::Return { src } => {
-                    let mut value = r!(src).clone();
-                    let frame = self.frames.pop().unwrap();
-                    if frame.flags & F_CONSTRUCT != 0 && !value.is_object() {
-                        match frame.this {
-                            Some(t) => value = t,
-                            None => {
-                                self.frames.push(frame);
-                                throw!(self.error("ReferenceError", "Must call super constructor in derived class before accessing 'this' or returning from derived constructor"));
-                            }
+                    let mut value = core::mem::replace(&mut r!(src), Value::Undefined);
+                    let len = self.frames.len();
+                    let frame = self.frames.as_mut_ptr().add(len - 1);
+                    if (*frame).flags & F_CONSTRUCT != 0 && !value.is_object() {
+                        match &(*frame).this {
+                            Some(t) => value = t.clone(),
+                            None => throw!(self.error("ReferenceError", "Must call super constructor in derived class before accessing 'this' or returning from derived constructor")),
                         }
                     }
-                    self.stack.truncate(frame.restore);
-                    if frame.flags & F_ENTRY != 0 {
-                        return Ok(Exit::Return(value));
+                    let (restore, ret, flags) = ((*frame).restore, (*frame).ret, (*frame).flags);
+                    // The frame goes where it is (not moved out first).
+                    self.frames.set_len(len - 1);
+                    core::ptr::drop_in_place(frame);
+                    self.truncate_stack(restore);
+                    if flags & F_ENTRY != 0 {
+                        return Flow::Exit(Exit::Return(value));
                     }
                     reload!();
-                    if frame.ret != NO_REG {
-                        r!(frame.ret) = value;
+                    if ret != NO_REG {
+                        put(&mut r!(ret), value);
                     }
                 }
                 Op::Throw { src } => {
@@ -1531,13 +2250,13 @@ impl Interp {
                 Op::NewObject { dst } => {
                     let o = self.object();
                     self.gc_track(&o);
-                    r!(dst) = Value::Object(o);
+                    { let v__ = Value::Object(o); put(&mut r!(dst), v__); }
                 }
                 Op::NewArray { dst, start, count } => {
                     let items: Vec<Value> = (0..count).map(|i| r!(start + i).clone()).collect();
                     let a = self.array_obj(items);
                     self.gc_track(&a);
-                    r!(dst) = Value::Object(a);
+                    { let v__ = Value::Object(a); put(&mut r!(dst), v__); }
                 }
                 Op::ArrayPush { arr, src } => {
                     let v = r!(src).clone();
@@ -1566,14 +2285,14 @@ impl Interp {
                 }
                 Op::Closure { dst, func } => {
                     let f = self.make_closure(code!(), func);
-                    r!(dst) = Value::Object(f);
+                    { let v__ = Value::Object(f); put(&mut r!(dst), v__); }
                 }
                 Op::Class { dst, proto, func, parent } => {
                     let parent_v = if parent == NO_REG { None } else { Some(r!(parent).clone()) };
                     save!();
                     let (ctor, prototype) = tri!(self.make_class(code!(), func, parent_v));
-                    r!(dst) = Value::Object(ctor);
-                    r!(proto) = Value::Object(prototype);
+                    { let v__ = Value::Object(ctor); put(&mut r!(dst), v__); }
+                    { let v__ = Value::Object(prototype); put(&mut r!(proto), v__); }
                 }
                 Op::SetHome { func, home } => {
                     let h = r!(home).clone();
@@ -1615,19 +2334,19 @@ impl Interp {
                 }
                 Op::Regex { dst, idx } => {
                     let re = self.make_regexp(code!().regexes[idx as usize].clone());
-                    r!(dst) = Value::Object(re);
+                    { let v__ = Value::Object(re); put(&mut r!(dst), v__); }
                 }
                 Op::Template { dst, idx } => {
                     let t = self.template_object(code!(), idx);
-                    r!(dst) = Value::Object(t);
+                    { let v__ = Value::Object(t); put(&mut r!(dst), v__); }
                 }
 
                 Op::GetIter { dst, src, is_async } => {
                     let s = r!(src).clone();
                     save!();
                     let (a, b) = tri!(self.vm_get_iter(&s, is_async));
-                    r!(dst) = a;
-                    r!(dst + 1) = b;
+                    { let v__ = a; put(&mut r!(dst), v__); }
+                    { let v__ = b; put(&mut r!(dst + 1), v__); }
                 }
                 Op::IterNext { dst, iter, done } => {
                     // Arrays and strings, unchanged: by index.
@@ -1655,23 +2374,23 @@ impl Interp {
                             if let Value::Number(n) = &mut r!(iter + 1) {
                                 *n += step;
                             }
-                            r!(dst) = v;
+                            { let v__ = v; put(&mut r!(dst), v__); }
                         }
                         Some(None) => {
-                            r!(iter + 1) = Value::Undefined;
+                            { let v__ = Value::Undefined; put(&mut r!(iter + 1), v__); }
                             pc = done as usize;
                         }
                         None => {
                             let (it, next) = (r!(iter).clone(), r!(iter + 1).clone());
                             save!();
                             match self.iterator_step(&it, &next) {
-                                Ok(Some(v)) => r!(dst) = v,
+                                Ok(Some(v)) => { let v__ = v; put(&mut r!(dst), v__); }
                                 Ok(None) => {
-                                    r!(iter + 1) = Value::Undefined;
+                                    { let v__ = Value::Undefined; put(&mut r!(iter + 1), v__); }
                                     pc = done as usize;
                                 }
                                 Err(e) => {
-                                    r!(iter + 1) = Value::Undefined;
+                                    { let v__ = Value::Undefined; put(&mut r!(iter + 1), v__); }
                                     throw!(e);
                                 }
                             }
@@ -1682,11 +2401,11 @@ impl Interp {
                     let next = r!(iter + 1).clone();
                     if next.is_object() {
                         let it = r!(iter).clone();
-                        r!(iter + 1) = Value::Undefined;
+                        { let v__ = Value::Undefined; put(&mut r!(iter + 1), v__); }
                         save!();
                         tri!(self.iterator_close(&it));
                     } else {
-                        r!(iter + 1) = Value::Undefined;
+                        { let v__ = Value::Undefined; put(&mut r!(iter + 1), v__); }
                     }
                 }
                 Op::IterCall { dst, iter } => {
@@ -1701,18 +2420,18 @@ impl Interp {
                             };
                             match item {
                                 Some(v) => {
-                                    r!(iter + 1) = Value::Number(n + 1.0);
+                                    { let v__ = Value::Number(n + 1.0); put(&mut r!(iter + 1), v__); }
                                     self.iter_result(v, false)
                                 }
                                 None => {
-                                    r!(iter + 1) = Value::Undefined;
+                                    { let v__ = Value::Undefined; put(&mut r!(iter + 1), v__); }
                                     self.iter_result(Value::Undefined, true)
                                 }
                             }
                         }
                         _ => tri!(self.call_function(&next, it, &[])),
                     };
-                    r!(dst) = v;
+                    { let v__ = v; put(&mut r!(dst), v__); }
                 }
                 Op::IterResult { dst, src, done } => {
                     let result = r!(src).clone();
@@ -1726,32 +2445,32 @@ impl Interp {
                         pc = done as usize;
                     } else {
                         let v = tri!(self.get(&result, "value"));
-                        r!(dst) = v;
+                        { let v__ = v; put(&mut r!(dst), v__); }
                     }
                 }
                 Op::ForIn { dst, obj } => {
                     let o = r!(obj).clone();
                     save!();
                     let it = tri!(self.for_in_iterator(&o));
-                    r!(dst) = it;
+                    { let v__ = it; put(&mut r!(dst), v__); }
                 }
                 Op::ForInNext { dst, iter, done } => {
                     let it = r!(iter).clone();
                     save!();
                     match tri!(self.for_in_next(&it)) {
-                        Some(k) => r!(dst) = k,
+                        Some(k) => { let v__ = k; put(&mut r!(dst), v__); }
                         None => pc = done as usize,
                     }
                 }
 
                 Op::GeneratorStart => {
                     save!();
-                    return Ok(Exit::Start);
+                    return Flow::Exit(Exit::Start);
                 }
                 Op::Yield { src, .. } => {
                     let v = r!(src).clone();
                     save!();
-                    return Ok(Exit::Yield(v));
+                    return Flow::Exit(Exit::Yield(v));
                 }
                 Op::YieldStar { dst, iter, sent } => {
                     // An array or string read by index: switch to its real
@@ -1760,8 +2479,8 @@ impl Interp {
                         let v = r!(iter).clone();
                         save!();
                         let (i, n) = tri!(self.get_iterator(&v));
-                        r!(iter) = i;
-                        r!(iter + 1) = n;
+                        { let v__ = i; put(&mut r!(iter), v__); }
+                        { let v__ = n; put(&mut r!(iter + 1), v__); }
                     }
                     let (it, next, s) = (r!(iter).clone(), r!(iter + 1).clone(), r!(sent).clone());
                     let mode = core::mem::replace(&mut self.resume_mode, Resume::Next);
@@ -1792,30 +2511,30 @@ impl Interp {
                                         Resume::Return => 2.0,
                                     });
                                     self.frames.last_mut().unwrap().pc = pc - 1;
-                                    return Ok(Exit::Await(promise));
+                                    return Flow::Exit(Exit::Await(promise));
                                 }
                                 Err(step) => step,
                             }
                         };
                         match step {
-                            YieldStep::Done(v) => r!(dst) = v,
+                            YieldStep::Done(v) => { let v__ = v; put(&mut r!(dst), v__); }
                             YieldStep::Yield(v) => {
                                 self.frames.last_mut().unwrap().pc = pc - 1;
-                                return Ok(Exit::Yield(v));
+                                return Flow::Exit(Exit::Yield(v));
                             }
                             YieldStep::Return(v) => {
                                 self.set_return_value(v);
                                 throw!(Value::Symbol(self.intrinsics.return_signal.clone()));
                             }
                         }
-                        continue 'dispatch;
+                        return finish!();
                     }
                     match tri!(self.yield_star_step(&it, &next, s, mode, is_async)) {
-                        YieldStep::Done(v) => r!(dst) = v,
+                        YieldStep::Done(v) => { let v__ = v; put(&mut r!(dst), v__); }
                         YieldStep::Yield(v) => {
                             // Back to this instruction when resumed.
                             self.frames.last_mut().unwrap().pc = pc - 1;
-                            return Ok(Exit::Yield(v));
+                            return Flow::Exit(Exit::Yield(v));
                         }
                         YieldStep::Return(v) => {
                             // The inner iterator finished a `return()`:
@@ -1828,7 +2547,7 @@ impl Interp {
                 Op::Await { src, .. } => {
                     let v = r!(src).clone();
                     save!();
-                    return Ok(Exit::Await(v));
+                    return Flow::Exit(Exit::Await(v));
                 }
 
                 Op::TryStart { handler, exc, finally } => {
@@ -1853,33 +2572,29 @@ impl Interp {
 
                 Op::ImportMeta { dst } => {
                     let v = crate::module::import_meta(self, code!());
-                    r!(dst) = v;
+                    { let v__ = v; put(&mut r!(dst), v__); }
                 }
                 Op::DynamicImport { dst, src } => {
                     let s = r!(src).clone();
                     save!();
                     let v = crate::module::dynamic_import(self, code!(), &s);
-                    r!(dst) = v;
+                    { let v__ = v; put(&mut r!(dst), v__); }
                 }
                 Op::GetImport { dst, idx } => {
                     let v = crate::module::read_import(code!(), idx);
                     match v {
-                        Ok(v) => r!(dst) = v,
+                        Ok(v) => { let v__ = v; put(&mut r!(dst), v__); }
                         Err(name) => throw!(self.error("ReferenceError", format!("{name} is not defined"))),
                     }
                 }
                 Op::GetNamespace { dst, idx } => {
                     let v = crate::module::read_namespace(self, code!(), idx);
-                    r!(dst) = v;
+                    { let v__ = v; put(&mut r!(dst), v__); }
                 }
                 Op::Debugger | Op::Nop => {}
             }
-        };
-        match self.unwind(exc, entry) {
-            Ok(()) => reload!(),
-            Err(exc) => return Err(exc),
         }
-        } }
+        finish!()
     }
 
     /// The running frame's `this`: for sloppy functions, undefined and
@@ -2064,7 +2779,7 @@ impl Interp {
         // Functions all start with `length` and `name`: their shape is made
         // once (for each prototype a function may have).
         let shape = self.function_shape(&proto);
-        let o = Obj(Rc::new(core::cell::RefCell::new(Object::with_props(Some(proto), kind, Props::Shaped { shape, values: vec![Value::Number(length as f64), Value::String(name)] }))));
+        let o = Obj(Rc::new(core::cell::RefCell::new(Object::with_props(Some(proto), kind, Props::Shaped { shape, values: Slots::two(Value::Number(length as f64), Value::String(name)) }))));
         self.gc_track(&o);
         o
     }
@@ -2733,14 +3448,21 @@ impl Interp {
         // Keys met so far (enumerable or not: they hide the prototypes'),
         // only kept once a prototype has keys of its own to check.
         let mut seen: Vec<PropKey> = Vec::new();
+        // The first object's keys, until then.
+        let mut first_keys: Vec<(PropKey, bool)> = Vec::new();
         let mut first = true;
         let mut current = Some(object.clone());
         while let Some(o) = current {
+            // Prototypes with nothing enumerable (Object.prototype, most
+            // often) all the way up add nothing: stop.
+            if !first && nothing_enumerable_from(&o) {
+                break;
+            }
             // Ordinary objects' keys straight from their table.
             let quick = {
                 let b = o.borrow();
                 if matches!(b.kind, Kind::Plain | Kind::Error | Kind::Function(_) | Kind::Date(_) | Kind::RegExp(_) | Kind::Map(_) | Kind::Set(_) | Kind::Promise(_)) {
-                    let mut own: Vec<(PropKey, bool)> = Vec::new();
+                    let mut own: Vec<(PropKey, bool)> = Vec::with_capacity(b.props.len());
                     b.props.each(|k, f, _| {
                         if !k.is_symbol() {
                             own.push((k.clone(), f & shape::ENUMERABLE != 0));
@@ -2776,15 +3498,17 @@ impl Interp {
             };
             if first {
                 first = false;
+                keys.reserve(own.len());
                 for (k, enumerable) in &own {
                     if *enumerable {
                         keys.push(k.clone());
                     }
                 }
-                if !own.is_empty() {
-                    seen = own.into_iter().map(|(k, _)| k).collect();
-                }
+                first_keys = own;
             } else if !own.is_empty() {
+                if !first_keys.is_empty() {
+                    seen = core::mem::take(&mut first_keys).into_iter().map(|(k, _)| k).collect();
+                }
                 for (k, enumerable) in own {
                     if seen.contains(&k) {
                         continue;
@@ -2797,7 +3521,7 @@ impl Interp {
             }
             current = self.get_prototype_of(&o)?;
         }
-        let it = Obj::new(None, Kind::ForIn(Box::new(ForInData { object, keys, at: 0 })));
+        let it = Obj(Rc::new(core::cell::RefCell::new(Object::with_props(None, Kind::ForIn(Box::new(ForInData { object, keys, at: 0 })), Props::new(self.names.no_proto_shape.clone())))));
         Ok(Value::Object(it))
     }
 
@@ -3084,6 +3808,38 @@ fn compare_numbers(x: f64, y: f64, cmp: Cmp) -> bool {
     }
 }
 
+/// An object, to read between instructions (when nothing holds it borrowed
+/// to change it), without the borrow's count; None if something does.
+#[inline(always)]
+unsafe fn peek(o: &Obj) -> Option<&Object> {
+    // SAFETY: the reference is used only while no code runs that could
+    // change the object (the caller copies what it needs out).
+    unsafe { o.0.try_borrow_unguarded().ok() }
+}
+
+/// Writes a register. A value that holds nothing to free (a number, a
+/// boolean...) is overwritten without the call that dropping it takes.
+#[inline(always)]
+fn put(slot: &mut Value, v: Value) {
+    if slot.is_heap() {
+        let old = core::mem::replace(slot, v);
+        drop_value(old);
+    } else {
+        // SAFETY: the old value owns nothing, so not dropping it leaks nothing.
+        unsafe { core::ptr::write(slot, v) }
+    }
+}
+
+/// Drops a value, an object's count kept up here (the common case: only
+/// an object that goes needs the call).
+#[inline(always)]
+fn drop_value(v: Value) {
+    match v {
+        Value::Object(o) => drop(o),
+        other => drop(other),
+    }
+}
+
 macro_rules! arith {
     ($self:ident, $r:ident, $a:ident, $b:ident, $dst:ident, $f:expr, $save:ident, $throw:ident, $tri:ident, $name:expr) => {{
         let v = match (&$r!($a), &$r!($b)) {
@@ -3094,7 +3850,7 @@ macro_rules! arith {
                 $tri!($self.arith_slow(&x, &y, $name))
             }
         };
-        $r!($dst) = v;
+        put(&mut $r!($dst), v);
     }};
 }
 
@@ -3108,7 +3864,7 @@ macro_rules! int_op {
                 $tri!($self.arith_slow(&x, &y, $name))
             }
         };
-        $r!($dst) = v;
+        put(&mut $r!($dst), v);
     }};
 }
 

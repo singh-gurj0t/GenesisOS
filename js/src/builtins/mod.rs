@@ -4,7 +4,9 @@
 //! generators, and the global functions. Most are native (Rust); the
 //! array methods that call back into scripts (`map`, `forEach`, `sort`...)
 //! are written in JavaScript ([`prelude.js`](prelude.js)), so the calls
-//! they make don't nest on the program's stack.
+//! they make don't nest on the program's stack. The common ones first try
+//! a native loop (`array::prelude_loops`), which nests once per loop and
+//! declines when calls are nested deep already.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -158,6 +160,7 @@ fn run_prelude(interp: &mut Interp) {
     for (name, length, f) in defs {
         method(interp, &helpers, name, length, f);
     }
+    array::prelude_loops(interp, &helpers);
     let species = interp.native("arraySpeciesCreate", 2, |i, _, a| array::species_create(i, &arg(a, 0), &arg(a, 1)));
     helpers.define("arraySpeciesCreate", Value::Object(species), false);
     match interp.run_script(PRELUDE, "<builtins>") {
