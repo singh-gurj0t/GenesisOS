@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 
 #[allow(unused_imports)]
 use super::{Edges, Engine, Given, Id, Marks, Whole, capitalize};
-use crate::css::{Align, Kind, Style, Transform, VAlign};
+use crate::css::{Align, Kind, LineHeight, Style, Transform, VAlign};
 use crate::layout::{Decoration, Font, Piece, Role};
 use crate::measure::FontSpec;
 
@@ -68,13 +68,22 @@ impl Item<'_> {
 /// What collecting a line's items carries along.
 #[derive(Clone, Copy, Default)]
 struct Context {
-    /// A space is waiting (spaces run together).
+    /// A space is waiting (spaces run together), as wide as the text it's
+    /// in has it (not the next word: "The <code>x</code>" has the
+    /// paragraph's space, not the code's).
     space: bool,
+    space_width: f32,
     raise: f32,
     moved: (f32, f32),
 }
 
+/// A box in a right-to-left line, to move once the line's turned round:
+/// what it added (from, to), where it starts across and how wide it is, and
+/// how it's moved (across, and its top).
+type TurnedAtom = (Marks, Marks, f32, f32, (f32, f32));
+
 /// An inline element open in the line being placed: where its box began.
+#[derive(Clone, Copy)]
 struct Open<'s> {
     id: Id,
     frame: Option<usize>,
@@ -83,6 +92,9 @@ struct Open<'s> {
     left: f32,
     first: bool,
     raise: f32,
+    /// Nothing's in it yet (so the space before its first word goes
+    /// before its box).
+    bare: bool,
 }
 
 /// What a run of lines gives.
@@ -100,7 +112,7 @@ fn white(c: char) -> bool {
 
 impl<'a> Engine<'a> {
     /// The line-height a style's text takes above and below its baseline.
-    fn line_box(&self, style: &Style) -> (f32, f32, f32, f32) {
+    pub(super) fn line_box(&self, style: &Style) -> (f32, f32, f32, f32) {
         let spec = self.spec(style);
         let metrics = self.measure.metrics(&spec);
         let height = style.line_px().unwrap_or(metrics.line_height.max(metrics.ascent + metrics.descent));
@@ -163,7 +175,7 @@ impl<'a> Engine<'a> {
             items.push(Item::Float(id));
             return;
         }
-        let space = if context.space { self.space_width(self.parent(id).and_then(|p| self.style(p)).unwrap_or(style)) } else { 0.0 };
+        let space = if context.space { context.space_width } else { 0.0 };
         if self.replaced_block(id) {
             let edges = self.edges(style, width);
             let marks = self.marks();
@@ -175,8 +187,11 @@ impl<'a> Engine<'a> {
             let left_shift = self.page.frames.get(laid.record.frame.unwrap_or(usize::MAX)).map_or(0.0, |f| f.x);
             self.shift(marks, end, edges.margin[3] - left_shift, edges.margin[0]);
             let height = laid.height + edges.margin[0] + edges.margin[2];
+            // (Its baseline: its bottom, but a button the page styled has
+            // its words' baseline.)
+            let baseline = self.button_baseline(id, style, &edges, laid.height).map_or(height - edges.margin[2], |b| b + edges.margin[0]);
             let moved = self.inline_offset(style, width, context);
-            items.push(Item::Atom { space, wrap: self.wraps_here(id), width: w + edges.margins(), height, baseline: height - edges.margin[2], marks, end, valign: style.boxes.valign, raise: context.raise, moved });
+            items.push(Item::Atom { space, wrap: self.wraps_here(id), width: w + edges.margins(), height, baseline, marks, end, valign: style.boxes.valign, raise: context.raise, moved });
             context.space = false;
             return;
         }
@@ -236,8 +251,8 @@ impl<'a> Engine<'a> {
             self.collect(kid, width, cb_height, items, context);
         }
         items.push(Item::End { id, width: after });
-        let space = context.space;
-        *context = Context { space, ..saved };
+        let (space, space_width) = (context.space, context.space_width);
+        *context = Context { space, space_width, ..saved };
         self.link = saved_link;
     }
 
@@ -340,6 +355,16 @@ impl<'a> Engine<'a> {
                 let shown = if part.contains('\u{A0}') { Cow::Owned(part.replace('\u{A0}', " ")) } else { keep(part) };
                 let shown = if style.transform == Transform::Capitalize && k == 0 { Cow::Owned(capitalize(&shown)) } else { shown };
                 let width = measure(engine, &shown);
+                // A word in taller fonts (Devanagari, Arabic) makes its
+                // line taller where lines are as tall as their text
+                // (`line-height: normal`), as in Chrome.
+                let mut look = look;
+                if style.line_height == LineHeight::Normal {
+                    let m = engine.measure.text_metrics(&shown, &spec);
+                    let half_gap = (m.line_height - m.ascent - m.descent) / 2.0;
+                    look.above = look.above.max(m.ascent + half_gap);
+                    look.below = look.below.max(m.descent + half_gap);
+                }
                 items.push(Item::Word { text: shown, space: if k == 0 { space } else { 0.0 }, width, wrap: wraps && (k > 0 || space > 0.0), spec, font, look, kept: style.space.keeps_spaces() });
             }
         };
@@ -387,12 +412,13 @@ impl<'a> Engine<'a> {
             for part in line.split(white) {
                 if !first {
                     context.space = true;
+                    context.space_width = space_width;
                 }
                 first = false;
                 if part.is_empty() {
                     continue;
                 }
-                let space = if context.space { space_width } else { 0.0 };
+                let space = if context.space { context.space_width } else { 0.0 };
                 push(self, items, part, space);
                 context.space = false;
             }
@@ -619,7 +645,15 @@ impl<'a> Engine<'a> {
         let room = right - left;
         let ends_with_break = to > from && matches!(items[to - 1], Item::Break | Item::Cut);
         let gaps = items[from..to].iter().skip(1).filter(|i| matches!(i, Item::Word { space, .. } | Item::Atom { space, .. } if *space > 0.0)).count();
-        let (offset, stretch) = match style.align {
+        // Right to left, the line is laid out left to right and turned
+        // round at the end (`turn_line`): its alignment turned round too.
+        let rtl = style.rtl;
+        let align = match style.align {
+            Align::Start if rtl && !style.align_logical => Align::End,
+            Align::End if rtl && !style.align_logical => Align::Start,
+            a => a,
+        };
+        let (offset, stretch) = match align {
             _ if used >= room => (0.0, 0.0),
             Align::Start => (0.0, 0.0),
             Align::Center => ((room - used) / 2.0, 0.0),
@@ -636,6 +670,13 @@ impl<'a> Engine<'a> {
         let mut has = false;
         let mut cut = false;
         let group = self.group as u32;
+        // (Right to left: the words' and boxes' places, and whether
+        // they're left-to-right text; the boxes to move and the inline
+        // elements' parts to draw once the line's turned round.)
+        let first_piece = self.page.pieces.len();
+        let mut spans: Vec<(f32, f32, Option<bool>)> = Vec::new();
+        let mut atoms: Vec<TurnedAtom> = Vec::new();
+        let mut fragments: Vec<(Open<'a>, f32, f32, bool)> = Vec::new();
         for k in from..to {
             if cut {
                 break;
@@ -643,6 +684,7 @@ impl<'a> Engine<'a> {
             match &mut items[k] {
                 Item::Word { text, space, width, spec, font, look, kept, .. } => {
                     let space = if has || *kept && !style.space.wraps() { *space + if *space > 0.0 && has { stretch } else { 0.0 } } else { 0.0 };
+                    starts_after(open, space);
                     pen += space;
                     let mut text = core::mem::take(text);
                     let mut w = *width;
@@ -678,6 +720,9 @@ impl<'a> Engine<'a> {
                         pen += w;
                         continue;
                     }
+                    if rtl {
+                        spans.push((pen, pen + w, ltr_text(&text)));
+                    }
                     let metrics = self.measure.metrics(spec);
                     let piece_y = (baseline - look.raise - metrics.ascent + look.moved.1).round() as i32;
                     let px = (pen + look.moved.0).round() as i32;
@@ -691,7 +736,8 @@ impl<'a> Engine<'a> {
                     let node = look.node;
                     let merged = match self.page.pieces.last_mut() {
                         Some(last)
-                            if last_tag == Some(tag)
+                            if !rtl
+                                && last_tag == Some(tag)
                                 && last.y == piece_y
                                 && last.font == *font
                                 && last.spec == *spec
@@ -724,6 +770,7 @@ impl<'a> Engine<'a> {
                 }
                 Item::Atom { space, width, height, baseline: atom_baseline, marks, end, valign, raise, moved, .. } => {
                     let space = if has { *space + if *space > 0.0 { stretch } else { 0.0 } } else { 0.0 };
+                    starts_after(open, space);
                     pen += space;
                     let atom_top = match valign {
                         VAlign::Top => top,
@@ -734,7 +781,12 @@ impl<'a> Engine<'a> {
                         _ => baseline - *atom_baseline - *raise,
                     };
                     let (marks, end, moved) = (*marks, *end, *moved);
-                    self.shift(marks, end, pen + moved.0, atom_top + moved.1);
+                    if rtl {
+                        atoms.push((marks, end, pen, *width, (moved.0, atom_top + moved.1)));
+                        spans.push((pen, pen + *width, None));
+                    } else {
+                        self.shift(marks, end, pen + moved.0, atom_top + moved.1);
+                    }
                     pen += *width;
                     has = true;
                 }
@@ -742,7 +794,7 @@ impl<'a> Engine<'a> {
                     let (id, frame, s, edges, raise) = (*id, *frame, *s, *edges, *raise);
                     let w = *width;
                     // Its box starts after its left margin.
-                    open.push(Open { id, frame, style: s, edges, left: pen + edges.margin[3], first: true, raise });
+                    open.push(Open { id, frame, style: s, edges, left: pen + edges.margin[3], first: true, raise, bare: true });
                     pen += w;
                     if w > 0.0 {
                         has = true;
@@ -753,36 +805,90 @@ impl<'a> Engine<'a> {
                     if let Some(at) = open.iter().rposition(|o| o.id == id) {
                         let o = open.remove(at);
                         let right_edge = pen + o.edges.border[1] + o.edges.padding[1];
-                        self.fragment(&o, right_edge, baseline, true);
+                        if rtl {
+                            fragments.push((o, o.left, right_edge, true));
+                        } else {
+                            self.fragment(&o, o.left, right_edge, baseline, true, false);
+                        }
                     }
                     pen += w;
                 }
                 Item::Anchor(a) => {
                     let a = *a;
-                    self.wait_absolute(a, pen, top);
+                    self.wait_absolute(a, if rtl { left + right - pen } else { pen }, top);
                 }
                 Item::Float(_) | Item::Break | Item::Done | Item::Cut => {}
             }
         }
         // Elements going on past the line: their part in it.
         let line_end = pen;
-        let still: Vec<(usize, f32)> = open.iter().enumerate().map(|(i, _)| (i, line_end)).collect();
-        for (i, at) in still {
-            let o = Open { id: open[i].id, frame: open[i].frame, style: open[i].style, edges: open[i].edges, left: open[i].left, first: open[i].first, raise: open[i].raise };
-            self.fragment(&o, at, baseline, false);
+        for o in open.clone() {
+            if rtl {
+                fragments.push((o, o.left, line_end, false));
+            } else {
+                self.fragment(&o, o.left, line_end, baseline, false, false);
+            }
+        }
+        if rtl {
+            self.turn_line(first_piece, &spans, atoms, fragments, left + right, baseline);
         }
         height
     }
 
-    /// An inline element's box in one line, from `left` (its border box's
-    /// left) to `right`: its background and borders, and its frame.
-    fn fragment(&mut self, open: &Open, right: f32, baseline: f32, last: bool) {
+    /// Turns a line laid out left to right round, for right-to-left text:
+    /// what's in it is mirrored about `mirror` (its left and right edges
+    /// added), but runs of left-to-right words (and what's neither way
+    /// between them: numbers, punctuation) keep their order, as the Unicode
+    /// Bidirectional Algorithm has them.
+    fn turn_line(&mut self, first_piece: usize, spans: &[(f32, f32, Option<bool>)], atoms: Vec<TurnedAtom>, fragments: Vec<(Open<'a>, f32, f32, bool)>, mirror: f32, baseline: f32) {
+        let ltr: Vec<bool> = (0..spans.len())
+            .map(|i| match spans[i].2 {
+                Some(ltr) => ltr,
+                None => spans[..i].iter().rev().find_map(|s| s.2) == Some(true) && spans[i + 1..].iter().find_map(|s| s.2) == Some(true),
+            })
+            .collect();
+        let mut runs: Vec<(f32, f32)> = Vec::new();
+        let mut i = 0;
+        while i < spans.len() {
+            if ltr[i] {
+                let start = i;
+                while i + 1 < spans.len() && ltr[i + 1] {
+                    i += 1;
+                }
+                runs.push((spans[start].0, spans[i].1));
+            }
+            i += 1;
+        }
+        // Where something from `l` to `r` goes: its new left.
+        let turn = |l: f32, r: f32| match runs.iter().find(|&&(a, b)| l >= a - 0.5 && r <= b + 0.5) {
+            Some(&(a, b)) => mirror - b + (l - a),
+            None => mirror - r,
+        };
+        for piece in &mut self.page.pieces[first_piece..] {
+            let l = piece.x as f32;
+            piece.x = turn(l, l + piece.width as f32).round() as i32;
+        }
+        for (marks, end, x, width, moved) in atoms {
+            self.shift(marks, end, turn(x, x + width) + moved.0, moved.1);
+        }
+        for (o, l, r, last) in fragments {
+            let left = turn(l, r);
+            self.fragment(&o, left, left + (r - l), baseline, last, true);
+        }
+    }
+
+    /// An inline element's box in one line, from `left` to `right` (its
+    /// border box's sides): its background and borders, and its frame. Its
+    /// first part has its start's border, and its last its end's: on the
+    /// right and left if the line's been `turned` round.
+    #[allow(clippy::too_many_arguments)]
+    fn fragment(&mut self, open: &Open, left: f32, right: f32, baseline: f32, last: bool, turned: bool) {
         let style = open.style;
         let (_, _, ascent, descent) = self.line_box(style);
         let e = &open.edges;
         let top = baseline - open.raise - ascent - e.padding[0] - e.border[0];
         let bottom = baseline - open.raise + descent + e.padding[2] + e.border[2];
-        let left = open.left;
+        let (on_left, on_right) = if turned { (last, open.first) } else { (open.first, last) };
         if right <= left && !(open.first && last) {
             return;
         }
@@ -796,9 +902,9 @@ impl<'a> Engine<'a> {
             }
             let colors: [u32; 4] = core::array::from_fn(|i| style.boxes.border_color[i].or(style.color).unwrap_or(0));
             let [bt, br, bb, bl] = e.border.map(|b| b.round() as i32);
-            let sides = [(x, y, w, bt, 0), (x + w - br, y, if last { br } else { 0 }, h, 1), (x, y + h - bb, w, bb, 2), (x, y, if open.first { bl } else { 0 }, h, 3)];
+            let sides = [(x, y, w, bt, 0), (x + w - br, y, if on_right { br } else { 0 }, h, 1), (x, y + h - bb, w, bb, 2), (x, y, if on_left { bl } else { 0 }, h, 3)];
             for (sx, sy, sw, sh, i) in sides {
-                if sw > 0 && sh > 0 {
+                if sw > 0 && sh > 0 && !style.boxes.border_clear[i] {
                     self.push_decoration(Decoration::Fill { x: sx, y: sy, width: sw, height: sh, color: colors[i], radius: 0, alpha: 255 }, group, sequence);
                 }
             }
@@ -816,6 +922,26 @@ impl<'a> Engine<'a> {
             frame.padding = e.padding;
         }
     }
+}
+
+/// Something goes in the open elements, after `space`: the space goes
+/// before the boxes of those it's the first thing in, as in browsers.
+fn starts_after(open: &mut [Open], space: f32) {
+    for o in open.iter_mut().filter(|o| o.bare) {
+        o.left += space;
+        o.bare = false;
+    }
+}
+
+/// Which way a word's letters run: left to right (`Some(true)`), right to
+/// left (`Some(false)`), or neither (numbers, punctuation).
+fn ltr_text(text: &str) -> Option<bool> {
+    use genesis_text::unicode::{BidiClass, bidi_class};
+    text.chars().find_map(|c| match bidi_class(c) {
+        BidiClass::L => Some(true),
+        BidiClass::R | BidiClass::AL => Some(false),
+        _ => None,
+    })
 }
 
 fn height_of_line(above: f32, below: f32, tall: f32) -> f32 {

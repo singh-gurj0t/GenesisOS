@@ -558,6 +558,7 @@ impl Tree {
             Pseudo::Empty => self.children(id).iter().all(|&c| matches!(&self.nodes[c].data, Data::Text(t) if t.is_empty())),
             Pseudo::Checked => self.attribute(id, "checked").is_some() || (name == "option" && self.attribute(id, "selected").is_some()),
             Pseudo::Disabled => self.attribute(id, "disabled").is_some(),
+            Pseudo::Enabled => matches!(name, "button" | "input" | "select" | "textarea" | "option" | "optgroup" | "fieldset") && self.attribute(id, "disabled").is_none(),
             Pseudo::Root => self.parent(id) == Some(DOCUMENT),
             Pseudo::Nth { a, b, from_end, of_type } => nth(*a, *b, self.position(id, *from_end, *of_type)),
             Pseudo::Link => matches!(name, "a" | "area") && self.attribute(id, "href").is_some(),
@@ -962,6 +963,8 @@ enum Pseudo {
     Empty,
     Checked,
     Disabled,
+    /// A form's control that isn't disabled.
+    Enabled,
     Root,
     /// `:nth-child(an+b)` and its kin (`:first-child` is the first, from
     /// the end for `:last-child`, among those of its name for `-of-type`).
@@ -1327,6 +1330,7 @@ fn read_compound(chars: &[char], at: &mut usize, lenient: bool) -> Option<Compou
                     ("empty", false) => Pseudo::Empty,
                     ("checked", false) => Pseudo::Checked,
                     ("disabled", false) => Pseudo::Disabled,
+                    ("enabled", false) => Pseudo::Enabled,
                     ("root", false) => Pseudo::Root,
                     ("link" | "any-link", false) => Pseudo::Link,
                     ("not" | "is" | "where" | "matches" | "any" | "-webkit-any" | "-moz-any", true) => {
@@ -1477,7 +1481,12 @@ mod tests {
         assert_eq!(select("[data-k=v]").len(), 1);
         assert_eq!(select("li:nth-child(2n+1)"), ["<li class=\"a\">1</li>", "<li>3</li>"]);
         assert_eq!(select("li:not(.a)"), ["<li>3</li>"]);
+        // (MDN's breadcrumbs in a narrow window: all but the last two hidden.)
+        assert_eq!(select("li:not(:nth-last-child(-n+2))"), ["<li class=\"a\">1</li>"]);
         assert_eq!(select("ul + p, input:checked").len(), 2);
+        // (Wikipedia's quiet buttons: `.cdx-button:enabled.cdx-button--weight-quiet`.)
+        assert_eq!(select("input:enabled, li:enabled").len(), 1);
+        assert_eq!(select("input:disabled").len(), 0);
         assert_eq!(select("div span, ul ~ div > span"), ["<span>s</span>"]);
         assert_eq!(select("*").len(), tree.by_name(DOCUMENT, "*").len());
         assert!(Selector::parse("li::before").is_none());
