@@ -60,7 +60,7 @@ pub fn lookup(state: &State, path: &str, follow: bool) -> Option<Node> {
             return Some(Node::Folder(entries));
         }
         "stat" => format!(
-            "{} ({}) {} {} {} {} 0 -1 0 0 0 0 0 {} 0 0 0 20 0 1 0 {} {} {} 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 {} 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
+            "{} ({}) {} {} {} {} 0 -1 0 0 0 0 0 {} 0 0 0 20 0 {} 0 {} {} {} 18446744073709551615 0 0 0 0 0 0 0 0 0 0 0 0 17 {} 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
             entry.pid,
             seen.name,
             seen.state,
@@ -68,13 +68,14 @@ pub fn lookup(state: &State, path: &str, follow: bool) -> Option<Node> {
             entry.group,
             entry.session,
             seen.ticks / 10,
+            seen.threads,
             seen.started / 10,
             seen.memory,
             seen.memory / ram::PAGE_SIZE,
             seen.core
         ),
         "status" => format!(
-            "Name:\t{}\nState:\t{} ({})\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t{}\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\nVmSize:\t{} kB\nVmRSS:\t{} kB\nThreads:\t1\n",
+            "Name:\t{}\nState:\t{} ({})\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t{}\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\t1000\t1000\t1000\nVmSize:\t{} kB\nVmRSS:\t{} kB\nThreads:\t{}\n",
             seen.name,
             seen.state,
             match seen.state {
@@ -84,7 +85,8 @@ pub fn lookup(state: &State, path: &str, follow: bool) -> Option<Node> {
             },
             entry.parent,
             seen.memory / 1024,
-            seen.memory / 1024
+            seen.memory / 1024,
+            seen.threads
         ),
         "cmdline" => seen.command,
         "comm" => format!("{}\n", seen.name),
@@ -105,10 +107,12 @@ struct Seen {
     started: u64,
     memory: u64,
     core: usize,
+    threads: usize,
 }
 
 fn see(entry: &processes::Entry) -> Seen {
-    let mut seen = Seen { name: String::new(), exe: String::new(), command: String::new(), state: 'Z', ticks: 0, started: 0, memory: 0, core: 0 };
+    let threads = super::processes::slot_of(entry.pid).map_or(1, |slot| super::threads::count(slot).max(1));
+    let mut seen = Seen { name: String::new(), exe: String::new(), command: String::new(), state: 'Z', ticks: 0, started: 0, memory: 0, core: 0, threads };
     if entry.ended.is_some() {
         return seen;
     }

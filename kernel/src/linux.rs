@@ -12,10 +12,9 @@
 //! themselves and run other programs, and wait for them (`fork`, `execve`,
 //! `wait4`: see `processes`), signals (`signals`), pipes between them
 //! (`pipes`), network sockets (`sockets`), the terminal (`terminal`), time,
-//! futexes and thread-local storage. Not yet: threads (clone that shares
-//! memory). A call
-//! Genesis doesn't have answers ENOSYS, and the terminal says so once per
-//! call.
+//! futexes and thread-local storage, and threads that share a program's
+//! memory (`threads`). A call Genesis doesn't have answers ENOSYS, and the
+//! terminal says so once per call.
 
 mod memory;
 mod paths;
@@ -25,11 +24,21 @@ mod procfs;
 mod signals;
 mod sockets;
 mod terminal;
+mod threads;
 
 pub use memory::{PROT_READ, PROT_WRITE, prot_of_segment};
 pub use paths::{find_program, program_at, seen};
 pub use pipes::{PipeReader, PipeWriter};
 pub use sockets::Socket;
+
+/// A Linux thread about to start: its number, its process's place in the
+/// table, the signals it blocks, and the word to clear when it ends.
+pub struct NewThread {
+    pub tid: u32,
+    pub slot: usize,
+    pub blocked: u64,
+    pub clear_tid: u64,
+}
 
 use alloc::string::String;
 use alloc::vec;
@@ -72,6 +81,12 @@ pub struct State {
     /// The program it's to run instead (`execve`), loaded: it does once the
     /// call has let go of this one.
     exec: Mutex<Option<process::Exec>>,
+    /// Its first thread has ended (`exit`, others still running): the
+    /// process ends when the last of them does.
+    first_gone: core::sync::atomic::AtomicBool,
+    /// How many threads it has: counted as each is made (before it runs)
+    /// and as it ends.
+    threads: core::sync::atomic::AtomicUsize,
 }
 
 impl State {
@@ -88,7 +103,14 @@ impl State {
             ending: Mutex::new(None),
             signals: Mutex::new(signals),
             exec: Mutex::new(None),
+            first_gone: core::sync::atomic::AtomicBool::new(false),
+            threads: core::sync::atomic::AtomicUsize::new(1),
         }
+    }
+
+    /// How many threads the program has.
+    fn thread_count(&self) -> usize {
+        self.threads.load(core::sync::atomic::Ordering::SeqCst)
     }
 
     /// The state of a program Genesis's terminal (or a pipe of its) starts:
@@ -119,7 +141,10 @@ impl State {
 pub fn started(slot: usize, thread: Option<ThreadId>) {
     let pid = processes::entry(slot).pid;
     match thread {
-        Some(thread) => processes::set_thread(slot, pid, thread),
+        Some(thread) => {
+            processes::set_thread(slot, pid, thread);
+            threads::register(thread, pid, slot, 0, 0);
+        }
         None => {
             processes::forget(slot);
             terminal_back();
@@ -143,11 +168,63 @@ pub fn terminal_signal_key(key: u8) -> bool {
     terminal::signal_key(key)
 }
 
+/// A Linux thread starts: it notes itself (before running any of the
+/// program's code).
+pub fn thread_starts(thread: NewThread) {
+    threads::register(scheduler::current(), thread.tid, thread.slot, thread.blocked, thread.clear_tid);
+}
+
+/// A Linux program's thread is ending (`first`: its process's first
+/// thread, which the process ends with). One of several that ends by
+/// itself clears the word it was told to and wakes a thread waiting on it
+/// (`pthread_join`).
+pub fn thread_ending(code: i64, first: bool) {
+    let here = scheduler::current();
+    let me = &threads::THREADS[here];
+    let clear = me.clear_tid.swap(0, core::sync::atomic::Ordering::SeqCst);
+    let process = scheduler::current_process();
+    let ending = process.as_ref().is_none_or(|process| process.killed());
+    if clear != 0 && !first && !ending && put(clear, &0u32).is_ok() {
+        scheduler::futex_wake(clear, 1);
+    }
+    threads::forget(here);
+    let left = process.as_ref().and_then(|process| process.linux.as_ref()).map(|state| state.threads.fetch_sub(1, core::sync::atomic::Ordering::SeqCst) - 1);
+    if first {
+        drop(process);
+        ending_process(code);
+        return;
+    }
+    // The last of the threads, with the first gone: the process ends, with
+    // this one's code (the first is waiting for that).
+    if let Some(state) = process.as_ref().and_then(|process| process.linux.as_ref())
+        && state.first_gone.load(core::sync::atomic::Ordering::SeqCst)
+        && left.is_some_and(|left| left <= 1)
+    {
+        state.ending.lock().get_or_insert(((code as u32) & 0xFF) << 8);
+        let first = processes::entry(state.slot).thread;
+        drop(process);
+        let _ = scheduler::kill(first);
+    }
+}
+
+/// The running Linux thread is to end (its process runs another program,
+/// or is ending).
+pub fn thread_must_end() -> bool {
+    threads::current().must_end.load(core::sync::atomic::Ordering::SeqCst)
+}
+
+/// The code a Linux thread stopped from outside ends with: its process's,
+/// if it's ending as it said (another thread called `exit_group`), else
+/// killed.
+pub fn stop_code() -> i64 {
+    scheduler::current_process().and_then(|process| process.linux.as_ref().and_then(|state| *state.ending.lock())).map_or(-9, exit_code)
+}
+
 /// The running Linux program's process is ending (its first thread is):
 /// its open files go now (a pipe's other end hears), and its parent is
 /// told how it ended: as it said, or by the signal that ended it, or (ended
 /// from outside) killed.
-pub fn ending(code: i64) {
+fn ending_process(code: i64) {
     let Some(process) = scheduler::current_process() else { return };
     let Some(state) = &process.linux else { return };
     let status = state.ending.lock().take().unwrap_or(if code < 0 { signals::SIGKILL } else { ((code as u32) & 0xFF) << 8 });
@@ -292,6 +369,13 @@ pub fn call(number: u64, args: [u64; 6], registers: &mut Registers) -> u64 {
     let Some(state) = &process.linux else {
         return negated(ENOSYS);
     };
+    // One thread of several ends (`exit`; `exit_group` ends them all).
+    if number == nr::EXIT && state.thread_count() > 1 {
+        let first = !scheduler::current_info().worker;
+        let code = (args[0] & 0xFF) as i64;
+        drop(process);
+        end_thread(code, first);
+    }
     let mut result = match number {
         nr::RT_SIGRETURN => match signals::sigreturn(state, registers) {
             Outcome::Return(rax) => rax,
@@ -317,15 +401,46 @@ pub fn call(number: u64, args: [u64; 6], registers: &mut Registers) -> u64 {
     if let Some(status) = ending {
         scheduler::exit_program(exit_code(status));
     }
+    // Another thread runs another program, or ends the process: this one
+    // ends now.
+    if thread_must_end() {
+        scheduler::exit(-9);
+    }
     if let Some(exec) = exec {
         // The new program starts afresh: at its entry point, on its new
         // stack, every register but those zero.
         let (entry, stack) = process::finish_exec(exec);
         processes::execed(slot);
+        threads::current().clear_tid.store(0, core::sync::atomic::Ordering::SeqCst);
         *registers = Registers { rcx: entry, rsp: stack, r11: 0x202, ..Registers::default() };
         return 0;
     }
     result
+}
+
+/// Ends the running thread, one of its process's several (`exit`). The
+/// first thread waits instead (its process goes on until the last thread
+/// ends, as on Linux); the last to end, with the first gone, ends the
+/// process with its code.
+fn end_thread(code: i64, first: bool) -> ! {
+    if !first {
+        // (`thread_ending` sees whether it's the last.)
+        scheduler::exit(code);
+    }
+    let Some(process) = scheduler::current_process() else { scheduler::exit(code) };
+    let Some(state) = &process.linux else { scheduler::exit(code) };
+    state.first_gone.store(true, core::sync::atomic::Ordering::SeqCst);
+    // The others ended meanwhile: the process ends now.
+    if state.thread_count() <= 1 {
+        *state.ending.lock() = Some(((code as u32) & 0xFF) << 8);
+        drop(process);
+        scheduler::exit_program(code);
+    }
+    drop(process);
+    while !scheduler::should_stop() {
+        scheduler::block_for(None);
+    }
+    scheduler::exit(stop_code())
 }
 
 /// Ends the program, with wait status `status`, once the call has let go
@@ -517,6 +632,7 @@ mod nr {
     pub const PRLIMIT64: u64 = 302;
     pub const RENAMEAT2: u64 = 316;
     pub const GETRANDOM: u64 = 318;
+    pub const MEMBARRIER: u64 = 324;
     pub const EXECVEAT: u64 = 322;
     pub const STATX: u64 = 332;
     pub const RSEQ: u64 = 334;
@@ -698,7 +814,12 @@ fn answer(process: &Arc<Process>, state: &State, number: u64, [a1, a2, a3, a4, a
             _ => Err(EINVAL),
         },
         // One thread a process: its thread's number is the process's.
-        nr::SET_TID_ADDRESS | nr::GETTID | nr::GETPID => Ok(processes::entry(state.slot).pid as u64),
+        nr::GETPID => Ok(processes::entry(state.slot).pid as u64),
+        nr::GETTID => Ok(tid(state) as u64),
+        nr::SET_TID_ADDRESS => {
+            threads::current().clear_tid.store(a1, core::sync::atomic::Ordering::SeqCst);
+            Ok(tid(state) as u64)
+        }
         nr::GETPPID => Ok(processes::entry(state.slot).parent as u64),
         nr::GETPGRP => Ok(processes::entry(state.slot).group as u64),
         nr::GETPGID | nr::GETSID => {
@@ -747,8 +868,8 @@ fn answer(process: &Arc<Process>, state: &State, number: u64, [a1, a2, a3, a4, a
             };
             send(target, a2)
         }
-        nr::TKILL => send(processes::Target::Pid(a1 as u32), a2),
-        nr::TGKILL => send(processes::Target::Pid(a2 as u32), a3),
+        nr::TKILL => to_thread(0, a1, a2),
+        nr::TGKILL => to_thread(a1 as u32, a2, a3),
         nr::EXIT | nr::EXIT_GROUP => end(state, ((a1 & 0xFF) as u32) << 8),
 
         nr::UNAME => uname(a1),
@@ -784,7 +905,8 @@ fn answer(process: &Arc<Process>, state: &State, number: u64, [a1, a2, a3, a4, a
             random::secure(buffer);
             Ok(buffer.len() as u64)
         }
-        nr::FUTEX => futex(a1, a2, a3, a4),
+        nr::FUTEX => futex(state, a1, a2, a3, a4, a5, a6),
+        nr::MEMBARRIER => membarrier(a1),
 
         nr::TIME => {
             let now = rtc::now().seconds();
@@ -955,7 +1077,7 @@ fn path_at_with(process: &Process, folder: i64, address: u64, follow: bool) -> R
 /// Files Genesis makes up (/dev's, /proc's: see `procfs`), which aren't on
 /// any drive.
 fn is_special(path: &str) -> bool {
-    matches!(path, "/dev/null" | "/dev/tty" | "/proc") || path.starts_with("/proc/")
+    matches!(path, "/dev/null" | "/dev/tty" | "/dev/zero" | "/dev/urandom" | "/dev/random" | "/proc") || path.starts_with("/proc/")
 }
 
 /// What's at `path` in /proc, for `process` (a link at the end followed if
@@ -1134,6 +1256,22 @@ pub fn ring_alarms(now: u64) {
     processes::ring_alarms(now);
 }
 
+/// The running thread's number (its process's, for its first thread).
+fn tid(state: &State) -> u32 {
+    match threads::current().tid.load(core::sync::atomic::Ordering::SeqCst) {
+        0 => processes::entry(state.slot).pid,
+        tid => tid,
+    }
+}
+
+/// Sends a signal to one thread (`tgkill`: of process `pid`, or any).
+fn to_thread(pid: u32, tid: u64, signal: u64) -> Result<u64, Errno> {
+    if signal > signals::SIGNAL_COUNT as u64 || tid == 0 || tid > u32::MAX as u64 {
+        return Err(EINVAL);
+    }
+    processes::send_to_thread(pid, tid as u32, signal as u32).map(|()| 0)
+}
+
 /// Sends a signal (`kill`): EINVAL for one that isn't.
 fn send(target: processes::Target, signal: u64) -> Result<u64, Errno> {
     if signal > signals::SIGNAL_COUNT as u64 {
@@ -1148,6 +1286,7 @@ const CLONE_VFORK: u64 = 0x4000;
 const CLONE_THREAD: u64 = 0x10000;
 const CLONE_SETTLS: u64 = 0x80000;
 const CLONE_PARENT_SETTID: u64 = 0x100000;
+const CLONE_CHILD_CLEARTID: u64 = 0x200000;
 const CLONE_CHILD_SETTID: u64 = 0x1000000;
 
 /// `fork` (and `vfork`, and `clone` making a process): a copy of the
@@ -1157,8 +1296,7 @@ const CLONE_CHILD_SETTID: u64 = 0x1000000;
 /// parent waits for the child to run another program or end.
 fn fork(process: &Arc<Process>, state: &State, registers: &Registers, flags: u64, stack: u64, parent_tid: u64) -> Result<u64, Errno> {
     if flags & CLONE_THREAD != 0 {
-        tell(state, nr::CLONE);
-        return Err(ENOSYS);
+        return new_thread(process, state, registers, flags, stack, parent_tid);
     }
     let (slot, pid) = processes::add(Some(state.slot)).ok_or(EAGAIN)?;
     if flags & CLONE_PARENT_SETTID != 0
@@ -1182,7 +1320,10 @@ fn fork(process: &Arc<Process>, state: &State, registers: &Registers, flags: u64
     // (CLONE_CHILD_SETTID: the child's number goes into its own memory.)
     let child_tid = (flags & CLONE_CHILD_SETTID != 0 && registers.r10 != 0).then_some((registers.r10, pid));
     let files = process.files.lock().fork();
-    match process::fork_linux(process, state.fork(slot), files, copy, fs_base, child_tid) {
+    let blocked = threads::current().blocked.load(core::sync::atomic::Ordering::SeqCst);
+    let clear_tid = if flags & CLONE_CHILD_CLEARTID != 0 { registers.r10 } else { 0 };
+    let thread = NewThread { tid: pid, slot, blocked, clear_tid };
+    match process::fork_linux(process, state.fork(slot), files, copy, fs_base, child_tid, thread) {
         Ok(thread) => processes::set_thread(slot, pid, thread),
         Err(problem) => {
             processes::forget(slot);
@@ -1193,6 +1334,41 @@ fn fork(process: &Arc<Process>, state: &State, registers: &Registers, flags: u64
         scheduler::block_for(None);
     }
     Ok(pid as u64)
+}
+
+/// `clone` making a thread (CLONE_THREAD): another thread of the program, in
+/// its process, its memory, open files and handlers shared, going on from
+/// this call with 0 as its result, on `stack`, with its own FS base if
+/// asked (CLONE_SETTLS). Its number goes where CLONE_PARENT_SETTID and
+/// CLONE_CHILD_SETTID say, and is cleared (and a waiting thread woken) as
+/// it ends, if CLONE_CHILD_CLEARTID: how `pthread_join` waits. Returns its
+/// number.
+fn new_thread(process: &Arc<Process>, state: &State, registers: &Registers, flags: u64, stack: u64, parent_tid: u64) -> Result<u64, Errno> {
+    const CLONE_VM_SIGHAND: u64 = 0x100 | 0x800;
+    if flags & CLONE_VM_SIGHAND != CLONE_VM_SIGHAND || stack == 0 {
+        return Err(EINVAL);
+    }
+    let tid = processes::new_tid();
+    if flags & CLONE_PARENT_SETTID != 0 {
+        put(parent_tid, &tid)?;
+    }
+    let child_tid = registers.r10;
+    if flags & CLONE_CHILD_SETTID != 0 {
+        put(child_tid, &tid)?;
+    }
+    let mut copy = *registers;
+    copy.rax = 0;
+    copy.rsp = stack;
+    let fs_base = if flags & CLONE_SETTLS != 0 { registers.r8 } else { scheduler::fs_base() };
+    let blocked = threads::current().blocked.load(core::sync::atomic::Ordering::SeqCst);
+    let clear_tid = if flags & CLONE_CHILD_CLEARTID != 0 { child_tid } else { 0 };
+    // Counted before it runs (it may end before this call returns).
+    state.threads.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+    if let Err(problem) = process::start_linux_thread(process, copy, fs_base, NewThread { tid, slot: state.slot, blocked, clear_tid }) {
+        state.threads.fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
+        return Err(if problem.contains("memory") { ENOMEM } else { EAGAIN });
+    }
+    Ok(tid as u64)
 }
 
 /// The most arguments and environment variables a program is given, and
@@ -1228,6 +1404,26 @@ fn read_strings(address: u64) -> Result<Vec<String>, Errno> {
 /// interpreter, given the script. Nothing comes back if it works: the
 /// program goes on as the new one (once this call has let go of the old).
 fn execve(process: &Arc<Process>, state: &State, folder: i64, path: u64, argv: u64, envp: u64) -> Result<u64, Errno> {
+    // The process's other threads end first (as on Linux). Only its first
+    // thread can run another program while it has others.
+    if state.thread_count() > 1 {
+        if scheduler::current_info().worker {
+            return Err(EAGAIN);
+        }
+        let here = scheduler::current();
+        threads::each_of(state.slot, |thread| {
+            if thread != here {
+                threads::THREADS[thread].must_end.store(true, core::sync::atomic::Ordering::SeqCst);
+                scheduler::nudge(thread);
+            }
+        });
+        while state.thread_count() > 1 {
+            if scheduler::should_stop() {
+                return Err(EINTR);
+            }
+            scheduler::block_for(pipes::deadline(Some(2)));
+        }
+    }
     let mut asked = read_cstr(path)?;
     let mut place = path_at(process, folder, path)?;
     let mut arguments = read_strings(argv)?;
@@ -1411,6 +1607,8 @@ fn open(process: &Process, folder: i64, address: u64, flags: u64) -> Result<u64,
     let opened = match path.as_str() {
         _ if let Some(text) = resolv => OpenFile::Piped { data: text.into_bytes(), position: 0 },
         "/dev/null" => OpenFile::Nothing,
+        "/dev/zero" => OpenFile::Zero,
+        "/dev/urandom" | "/dev/random" => OpenFile::Random,
         _ if is_special(&path) && path.starts_with("/proc") => {
             if writing {
                 return Err(EACCES);
@@ -1478,7 +1676,7 @@ fn dot(name: &str, _folder: &str) -> fs::Listed {
 
 /// 0 if there's a file or folder at `path`.
 fn exists(process: &Process, path: &str) -> Result<u64, Errno> {
-    if fs::exists(path) || matches!(path, "/dev/null" | "/dev/tty") || proc_node(process, path, true).is_some() { Ok(0) } else { Err(ENOENT) }
+    if fs::exists(path) || (is_special(path) && path.starts_with("/dev/")) || proc_node(process, path, true).is_some() { Ok(0) } else { Err(ENOENT) }
 }
 
 fn make_dir(path: &str) -> Result<u64, Errno> {
@@ -1521,7 +1719,7 @@ fn rename(from: &str, to: &str) -> Result<u64, Errno> {
 
 fn access(process: &Process, folder: i64, address: u64, mode: u64) -> Result<u64, Errno> {
     let path = path_at(process, folder, address)?;
-    if matches!(path.as_str(), "/dev/null" | "/dev/tty") || proc_node(process, &path, true).is_some() {
+    if (is_special(&path) && path.starts_with("/dev/")) || proc_node(process, &path, true).is_some() {
         return Ok(0);
     }
     if !fs::exists(&path) {
@@ -1712,6 +1910,8 @@ fn stat_path(process: &Process, folder: i64, address: u64, buffer: u64, follow: 
     let path = path_at_with(process, folder, address, follow)?;
     let record = match path.as_str() {
         "/dev/null" => stat_record(0o020666, 0, 0, 3, 0x103),
+        "/dev/zero" => stat_record(0o020666, 0, 0, 8, 0x105),
+        "/dev/urandom" | "/dev/random" => stat_record(0o020666, 0, 0, 9, 0x109),
         _ if path.starts_with("/proc") => match proc_node(process, &path, follow).ok_or(ENOENT)? {
             procfs::Node::File(text) => stat_record(0o100444, text.len() as u64, 0, inode(&path), 0),
             procfs::Node::Folder(_) => stat_record(0o040555, 0, 0, inode(&path), 0),
@@ -1734,6 +1934,8 @@ fn fstat(process: &Process, descriptor: u64, buffer: u64) -> Result<u64, Errno> 
     let record = match &*file.lock() {
         OpenFile::Keyboard | OpenFile::Screen => stat_record(0o020620, 0, 0, 4, 0x8800),
         OpenFile::Nothing => stat_record(0o020666, 0, 0, 3, 0x103),
+        OpenFile::Zero => stat_record(0o020666, 0, 0, 8, 0x105),
+        OpenFile::Random => stat_record(0o020666, 0, 0, 9, 0x109),
         OpenFile::Piped { data, .. } => stat_record(0o010600, data.len() as u64, 0, 5, 0),
         OpenFile::Caught(_) => stat_record(0o010600, 0, 0, 6, 0),
         // (The same file has the same number, as a loader checks it hasn't
@@ -1853,7 +2055,31 @@ fn clock(which: u64) -> Result<(u64, u64), Errno> {
     }
 }
 
-fn futex(address: u64, operation: u64, value: u64, timeout: u64) -> Result<u64, Errno> {
+/// `membarrier`: every core running the program sees its memory as this
+/// thread left it, in order, before the call returns (a C library uses it
+/// rather than signalling each thread). Every other core takes an
+/// interrupt, which orders what it does around it.
+fn membarrier(command: u64) -> Result<u64, Errno> {
+    const QUERY: u64 = 0;
+    const GLOBAL: u64 = 1;
+    const PRIVATE_EXPEDITED: u64 = 8;
+    const REGISTER_PRIVATE_EXPEDITED: u64 = 16;
+    match command {
+        QUERY => Ok(GLOBAL | PRIVATE_EXPEDITED | REGISTER_PRIVATE_EXPEDITED),
+        REGISTER_PRIVATE_EXPEDITED => Ok(0),
+        GLOBAL | PRIVATE_EXPEDITED => {
+            ram::flush_everywhere(0, 0);
+            Ok(0)
+        }
+        _ => Err(EINVAL),
+    }
+}
+
+/// `futex`: waiting on a word in memory (until a value changes), and
+/// waking those waiting: what C libraries' locks, condition variables and
+/// `pthread_join` are made of.
+#[allow(clippy::too_many_arguments)]
+fn futex(state: &State, address: u64, operation: u64, value: u64, timeout: u64, other: u64, third: u64) -> Result<u64, Errno> {
     match operation & 0x7F {
         // FUTEX_WAIT, FUTEX_WAIT_BITSET
         0 | 9 => {
@@ -1872,11 +2098,65 @@ fn futex(address: u64, operation: u64, value: u64, timeout: u64) -> Result<u64, 
             match scheduler::futex_wait(address, value as u32, ms).map_err(errno)? {
                 scheduler::FutexWait::Woken => Ok(0),
                 scheduler::FutexWait::Changed => Err(EAGAIN),
+                // (Cut short by a signal: a wait with no time limit can be
+                // only that.)
+                scheduler::FutexWait::TimedOut if ms.is_none() || signals::interrupted(state.slot) => Err(EINTR),
                 scheduler::FutexWait::TimedOut => Err(ETIMEDOUT),
             }
         }
         // FUTEX_WAKE, FUTEX_WAKE_BITSET
         1 | 10 => Ok(scheduler::futex_wake(address, value)),
+        // FUTEX_REQUEUE, FUTEX_CMP_REQUEUE: wakes `value` waiters, and
+        // moves up to `timeout` (a count here) to the word at `other`. They
+        // aren't moved but woken too: waking more than asked is allowed (a
+        // condition variable's waiters look again).
+        3 | 4 => {
+            if operation & 0x7F == 4 && get::<u32>(address)? != third as u32 {
+                return Err(EAGAIN);
+            }
+            let _ = other;
+            Ok(scheduler::futex_wake(address, value.saturating_add(timeout.min(u32::MAX as u64))))
+        }
+        // FUTEX_WAKE_OP: changes the word at `other` as `third` says, wakes
+        // `value` waiters on `address`, and, if the word's old value passes
+        // `third`'s test, `timeout` (a count) on `other`.
+        5 => {
+            if !other.is_multiple_of(4) {
+                return Err(EINVAL);
+            }
+            let word = user_bytes_mut(other, 4).map_err(|_| EFAULT)?;
+            let cell = unsafe { &*(word.as_mut_ptr() as *const core::sync::atomic::AtomicU32) };
+            let (op, test) = ((third >> 28) & 0xF, (third >> 24) & 0xF);
+            let mut argument = ((third >> 12) & 0xFFF) as u32;
+            let against = (third & 0xFFF) as u32;
+            if op & 8 != 0 {
+                argument = 1 << argument.min(31);
+            }
+            let old = cell
+                .try_update(core::sync::atomic::Ordering::SeqCst, core::sync::atomic::Ordering::SeqCst, |old| {
+                    Some(match op & 7 {
+                        0 => argument,
+                        1 => old.wrapping_add(argument),
+                        2 => old | argument,
+                        3 => old & !argument,
+                        _ => old ^ argument,
+                    })
+                })
+                .unwrap_or(0);
+            let passes = match test {
+                0 => old == against,
+                1 => old != against,
+                2 => old < against,
+                3 => old <= against,
+                4 => old > against,
+                _ => old >= against,
+            };
+            let mut woken = scheduler::futex_wake(address, value);
+            if passes {
+                woken += scheduler::futex_wake(other, timeout.min(u32::MAX as u64));
+            }
+            Ok(woken)
+        }
         _ => Err(ENOSYS),
     }
 }

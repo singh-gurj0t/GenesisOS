@@ -6,12 +6,16 @@
 //! `rt_sigreturn`, which puts it all back. A signal the program does
 //! nothing about does what Linux does: ends it, or nothing.
 //!
-//! Sent signals are kept in the process table (see `processes`), so they
-//! can be sent from anywhere; what's done with each, here.
+//! Sent signals are kept in the process table (see `processes`), and
+//! those sent to one thread, and those each thread blocks, in the table of
+//! threads (`threads`), so they can be sent from anywhere; what's done
+//! with each, here. A signal sent to a process is taken by whichever of
+//! its threads doesn't block it, first.
 
 use core::sync::atomic::Ordering::SeqCst;
 
 use super::processes::{self, SIGNALS};
+use super::threads;
 use super::{EFAULT, EINVAL, ERESTART, Errno, State, get, put};
 use crate::process::USER_FLAGS_KEPT;
 use crate::syscall::{Registers, user_bytes, user_bytes_mut};
@@ -68,17 +72,15 @@ pub struct Action {
     pub mask: u64,
 }
 
-/// A program's actions, one per signal, and the mask `sigsuspend` put
-/// aside, to put back when its handler returns.
+/// A program's actions, one per signal (its threads share them).
 #[derive(Clone)]
 pub struct Handlers {
     actions: [Action; SIGNAL_COUNT as usize],
-    saved_mask: Option<u64>,
 }
 
 impl Handlers {
     pub fn new() -> Handlers {
-        Handlers { actions: [Action::default(); SIGNAL_COUNT as usize], saved_mask: None }
+        Handlers { actions: [Action::default(); SIGNAL_COUNT as usize] }
     }
 
     /// As a program that runs another (`execve`) leaves them: handlers are
@@ -140,12 +142,13 @@ pub fn sigaction(state: &State, signal: u64, new: u64, old: u64, size: u64) -> R
 }
 
 /// `rt_sigprocmask`: blocks (`how` 0), unblocks (1) or sets (2) the
-/// signals in the set at `set` (if given), and tells what was blocked.
-pub fn sigprocmask(state: &State, how: u64, set: u64, old: u64, size: u64) -> Result<u64, Errno> {
+/// signals in the set at `set` (if given), for the calling thread, and
+/// tells what it blocked.
+pub fn sigprocmask(_state: &State, how: u64, set: u64, old: u64, size: u64) -> Result<u64, Errno> {
     if size != 8 {
         return Err(EINVAL);
     }
-    let blocked = &SIGNALS[state.slot].blocked;
+    let blocked = &threads::current().blocked;
     let was = blocked.load(SeqCst);
     if set != 0 {
         let set: u64 = get::<u64>(set)? & !UNBLOCKABLE;
@@ -162,24 +165,33 @@ pub fn sigprocmask(state: &State, how: u64, set: u64, old: u64, size: u64) -> Re
     Ok(0)
 }
 
-/// Signals sent to the process at `slot` that are waiting while blocked.
+/// Signals sent to the process at `slot`, or to the calling thread, that
+/// are waiting while it blocks them.
 pub fn pending(slot: usize) -> u64 {
-    let these = &SIGNALS[slot];
-    these.pending.load(SeqCst) & these.blocked.load(SeqCst)
+    let me = threads::current();
+    (SIGNALS[slot].pending.load(SeqCst) | me.pending.load(SeqCst)) & me.blocked.load(SeqCst)
 }
 
-/// Whether a signal waits to be handled by the process at `slot`: a wait
-/// it's in should stop, for it.
+/// The signals waiting that the calling thread (of the process at `slot`)
+/// may take: sent to it or to its process, and not blocked (SIGKILL never
+/// is).
+fn waiting(slot: usize) -> u64 {
+    let me = threads::current();
+    (SIGNALS[slot].pending.load(SeqCst) | me.pending.load(SeqCst)) & (!me.blocked.load(SeqCst) | bit(SIGKILL))
+}
+
+/// Whether a signal waits to be handled by the calling thread (of the
+/// process at `slot`): a wait it's in should stop, for it. (Or its process
+/// is ending, or running another program.)
 pub fn interrupted(slot: usize) -> bool {
-    let these = &SIGNALS[slot];
-    these.pending.load(SeqCst) & (!these.blocked.load(SeqCst) | bit(SIGKILL)) != 0
+    waiting(slot) != 0 || threads::current().must_end.load(SeqCst)
 }
 
 /// A signal that will end the process at `slot` (it neither catches nor
-/// ignores it) is waiting, if any.
+/// ignores it) is waiting for the calling thread, if any.
 pub fn fatal(slot: usize) -> Option<u32> {
     let these = &SIGNALS[slot];
-    let waiting = these.pending.load(SeqCst) & (!these.blocked.load(SeqCst) | bit(SIGKILL));
+    let waiting = waiting(slot);
     if waiting & bit(SIGKILL) != 0 {
         return Some(SIGKILL);
     }
@@ -189,10 +201,12 @@ pub fn fatal(slot: usize) -> Option<u32> {
 
 /// `rt_sigsuspend`: blocks just the signals in the set at `set` until one
 /// that isn't comes; the old mask comes back when its handler returns.
-pub fn suspend_mask(state: &State, set: u64) -> Result<(), Errno> {
+pub fn suspend_mask(_state: &State, set: u64) -> Result<(), Errno> {
     let mask = get::<u64>(set)? & !UNBLOCKABLE;
-    let was = SIGNALS[state.slot].blocked.swap(mask, SeqCst);
-    state.signals.lock().saved_mask = Some(was);
+    let me = threads::current();
+    let was = me.blocked.swap(mask, SeqCst);
+    me.saved_mask.store(was, SeqCst);
+    me.has_saved_mask.store(true, SeqCst);
     Ok(())
 }
 
@@ -222,15 +236,20 @@ const RED_ZONE: u64 = 128;
 /// (ERESTART) starts again afterwards if the handler asked (SA_RESTART), or
 /// at once if no handler runs; else it says EINTR.
 pub fn deliver(state: &State, registers: &mut Registers, number: u64, result: u64) -> Outcome {
-    let these = &SIGNALS[state.slot];
+    let (these, me) = (&SIGNALS[state.slot], threads::current());
     let restart = result == (ERESTART as i64).wrapping_neg() as u64;
     loop {
-        let waiting = these.pending.load(SeqCst) & (!these.blocked.load(SeqCst) | bit(SIGKILL));
+        let waiting = waiting(state.slot);
         if waiting == 0 {
             break;
         }
         let signal = waiting.trailing_zeros() + 1;
-        these.pending.fetch_and(!bit(signal), SeqCst);
+        // The thread's own first; one sent to the process may be another
+        // thread's already, then look again.
+        let mine = me.pending.fetch_and(!bit(signal), SeqCst) & bit(signal) != 0;
+        if !mine && these.pending.fetch_and(!bit(signal), SeqCst) & bit(signal) == 0 {
+            continue;
+        }
         let action = state.signals.lock().actions[signal as usize - 1];
         match action.handler {
             _ if signal == SIGKILL => return Outcome::Die(signal),
@@ -258,14 +277,12 @@ pub fn deliver(state: &State, registers: &mut Registers, number: u64, result: u6
 /// registers (RAX as `rax`, going on at `rip`) and blocked signals, and
 /// sends it to the handler with the frame's parts as its arguments.
 fn run_handler(state: &State, registers: &mut Registers, signal: u32, handler: u64, action: Action, rax: u64, rip: u64) -> Outcome {
-    let these = &SIGNALS[state.slot];
-    let mut handlers = state.signals.lock();
-    let mask = handlers.saved_mask.take().unwrap_or(these.blocked.load(SeqCst));
+    let (these, me) = (&SIGNALS[state.slot], threads::current());
+    let mask = if me.has_saved_mask.swap(false, SeqCst) { me.saved_mask.load(SeqCst) } else { me.blocked.load(SeqCst) };
     if action.flags & SA_RESETHAND != 0 {
-        handlers.actions[signal as usize - 1] = Action::default();
+        state.signals.lock().actions[signal as usize - 1] = Action::default();
         these.caught.fetch_and(!bit(signal), SeqCst);
     }
-    drop(handlers);
 
     let r = *registers;
     let mut frame = [0u8; FRAME];
@@ -291,9 +308,9 @@ fn run_handler(state: &State, registers: &mut Registers, signal: u32, handler: u
         Err(_) => return Outcome::Die(SIGSEGV),
     }
     if action.flags & SA_NODEFER == 0 {
-        these.blocked.fetch_or(bit(signal), SeqCst);
+        me.blocked.fetch_or(bit(signal), SeqCst);
     }
-    these.blocked.fetch_or(action.mask, SeqCst);
+    me.blocked.fetch_or(action.mask, SeqCst);
     registers.rcx = handler;
     registers.rsp = sp;
     registers.rdi = signal as u64;
@@ -307,7 +324,7 @@ fn run_handler(state: &State, registers: &mut Registers, signal: u32, handler: u
 /// `rt_sigreturn`: a handler has returned; the program's registers and
 /// blocked signals come back from the frame (its stack pointer now just
 /// above where the handler returned to).
-pub fn sigreturn(state: &State, registers: &mut Registers) -> Outcome {
+pub fn sigreturn(_state: &State, registers: &mut Registers) -> Outcome {
     let Ok(context) = user_bytes(registers.rsp, 304) else { return Outcome::Die(SIGSEGV) };
     let word = |offset: usize| u64::from_le_bytes(context[offset..offset + 8].try_into().unwrap_or_default());
     let m = |i: usize| word(40 + i * 8);
@@ -336,7 +353,7 @@ pub fn sigreturn(state: &State, registers: &mut Registers) -> Outcome {
         rcx: rip,
         r11: (m(17) & USER_FLAGS_KEPT) | 0x202,
     };
-    SIGNALS[state.slot].blocked.store(word(296) & !UNBLOCKABLE, SeqCst);
+    threads::current().blocked.store(word(296) & !UNBLOCKABLE, SeqCst);
     Outcome::Return(rax)
 }
 

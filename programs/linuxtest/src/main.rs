@@ -12,8 +12,12 @@
 //! (handlers, blocking, ending a process, SIGCHLD, a wait cut short),
 //! process groups, vfork and poll; and sockets: TCP between two processes
 //! over the loopback, a refused connection, UDP both ways, a socket pair,
-//! a connection made without waiting, and /etc/resolv.conf. It ends with
-//! `linuxtest: PASS` or `linuxtest: FAIL`.
+//! a connection made without waiting, and /etc/resolv.conf; and threads:
+//! two sharing memory, each its own number, joined as a C library joins
+//! them; a futex between them; a signal to one thread; exit_group from a
+//! thread; a process going on after its first thread has ended; fork from
+//! a thread; exec while other threads run. It ends with `linuxtest: PASS`
+//! or `linuxtest: FAIL`.
 //!
 //! `linuxtest [words...]` prints its arguments too; `linuxtest child N`
 //! (what its exec check runs) just ends with code N.
@@ -57,6 +61,10 @@ const GETPPID: u64 = 110;
 const GETPGRP: u64 = 111;
 const RT_SIGPENDING: u64 = 127;
 const SETITIMER: u64 = 38;
+const CLONE: u64 = 56;
+const EXIT: u64 = 60;
+const GETTID: u64 = 186;
+const TGKILL: u64 = 234;
 const FLOCK: u64 = 73;
 const STATFS: u64 = 137;
 const SOCKET: u64 = 41;
@@ -217,6 +225,7 @@ extern "C" fn start(stack: *const u64) -> ! {
     processes();
     signals();
     sockets();
+    threads();
 
     let failed = unsafe { FAILED };
     say!("linuxtest: {}", if failed { "FAIL" } else { "PASS" });
@@ -827,6 +836,203 @@ fn sockets() {
     let text = core::str::from_utf8(&text[..read.max(0) as usize]).unwrap_or("");
     let server = text.lines().find_map(|line| line.strip_prefix("nameserver ")).unwrap_or("none");
     check(server != "none", format_args!("/etc/resolv.conf names the name server: {server}"));
+}
+
+/// Starts a thread running `f(arg)` on the stack whose top is `stack`, as
+/// a C library does: in the same memory, files and handlers; its number
+/// put at `tid`, which is cleared (and a futex waiter woken) when it ends.
+/// Returns its number.
+fn spawn(f: extern "C" fn(u64), arg: u64, stack: u64, tid: *mut u32) -> i64 {
+    // CLONE_VM, FS, FILES, SIGHAND, THREAD, SYSVSEM, PARENT_SETTID,
+    // CHILD_CLEARTID.
+    let flags: u64 = 0x100 | 0x200 | 0x400 | 0x800 | 0x10000 | 0x40000 | 0x100000 | 0x200000;
+    let result: i64;
+    unsafe {
+        asm!(
+            "syscall",
+            "test rax, rax",
+            "jnz 2f",
+            // The new thread, on its own stack: f(arg), then it ends.
+            "mov rdi, r12",
+            "call r13",
+            "mov eax, 60",
+            "xor edi, edi",
+            "syscall",
+            "ud2",
+            "2:",
+            inlateout("rax") CLONE as i64 => result,
+            in("rdi") flags,
+            in("rsi") stack,
+            in("rdx") tid,
+            in("r10") tid,
+            in("r8") 0u64,
+            in("r12") arg,
+            in("r13") f,
+            lateout("rcx") _,
+            lateout("r11") _,
+        );
+    }
+    result
+}
+
+/// A stack of 64 KiB for a thread: its top.
+fn stack() -> u64 {
+    let base = sys(MMAP, &[0, 64 << 10, 3, 0x22, u64::MAX, 0]);
+    base as u64 + (64 << 10)
+}
+
+/// Waits for the thread whose number is at `tid` to end (it's cleared).
+fn join(tid: *mut u32) {
+    loop {
+        let now = unsafe { core::ptr::read_volatile(tid) };
+        if now == 0 {
+            return;
+        }
+        sys(FUTEX, &[tid as u64, 0, now as u64, 0]);
+    }
+}
+
+/// What two threads that add share, and say about themselves.
+struct Shared {
+    count: core::sync::atomic::AtomicU64,
+    tids: [core::sync::atomic::AtomicU64; 2],
+    pids: [core::sync::atomic::AtomicU64; 2],
+    word: core::sync::atomic::AtomicU32,
+    done: core::sync::atomic::AtomicU32,
+}
+
+static SHARED: Shared = Shared {
+    count: core::sync::atomic::AtomicU64::new(0),
+    tids: [const { core::sync::atomic::AtomicU64::new(0) }; 2],
+    pids: [const { core::sync::atomic::AtomicU64::new(0) }; 2],
+    word: core::sync::atomic::AtomicU32::new(0),
+    done: core::sync::atomic::AtomicU32::new(0),
+};
+
+extern "C" fn adder(which: u64) {
+    use core::sync::atomic::Ordering::SeqCst;
+    for _ in 0..100_000 {
+        SHARED.count.fetch_add(1, SeqCst);
+    }
+    SHARED.tids[which as usize].store(sys(GETTID, &[]) as u64, SeqCst);
+    SHARED.pids[which as usize].store(sys(GETPID, &[]) as u64, SeqCst);
+}
+
+extern "C" fn waiter(_: u64) {
+    use core::sync::atomic::Ordering::SeqCst;
+    while SHARED.word.load(SeqCst) == 0 {
+        sys(FUTEX, &[SHARED.word.as_ptr() as u64, 0, 0, 0]);
+    }
+    SHARED.done.store(1, SeqCst);
+}
+
+/// The thread a signal's handler ran on.
+static HANDLED_ON: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+extern "C" fn note_thread(_: i32, _: *const u8, _: *const u8) {
+    HANDLED_ON.store(sys(GETTID, &[]) as u64, core::sync::atomic::Ordering::SeqCst);
+}
+
+extern "C" fn until_signalled(_: u64) {
+    while HANDLED_ON.load(core::sync::atomic::Ordering::SeqCst) == 0 {
+        nap(5);
+    }
+}
+
+extern "C" fn ends_all(code: u64) {
+    nap(10);
+    sys(EXIT_GROUP, &[code]);
+}
+
+extern "C" fn ends_last(code: u64) {
+    nap(50);
+    sys(EXIT, &[code]);
+}
+
+extern "C" fn sleeper(_: u64) {
+    loop {
+        nap(10);
+    }
+}
+
+extern "C" fn forker(_: u64) {
+    let pid = fork_with(|| 3);
+    let (_, status) = wait(pid);
+    SHARED.done.store(status, core::sync::atomic::Ordering::SeqCst);
+}
+
+fn threads() {
+    use core::sync::atomic::Ordering::SeqCst;
+    let me = sys(GETPID, &[]) as u64;
+    let mut tids = [0u32; 2];
+    let first = spawn(adder, 0, stack(), &raw mut tids[0]);
+    let second = spawn(adder, 1, stack(), &raw mut tids[1]);
+    join(&raw mut tids[0]);
+    join(&raw mut tids[1]);
+    let (a, b) = (SHARED.tids[0].load(SeqCst), SHARED.tids[1].load(SeqCst));
+    let ok = first > 0 && second > 0 && SHARED.count.load(SeqCst) == 200_000 && a == first as u64 && b == second as u64 && a != b && a != me && SHARED.pids[0].load(SeqCst) == me && SHARED.pids[1].load(SeqCst) == me;
+    check(ok, format_args!("two threads ({first}, {second}) add 100,000 each to shared memory: {}; one process ({me}); joined as pthread_join does", SHARED.count.load(SeqCst)));
+
+    let mut tid = 0u32;
+    spawn(waiter, 0, stack(), &raw mut tid);
+    nap(20);
+    let early = SHARED.done.load(SeqCst);
+    SHARED.word.store(1, SeqCst);
+    sys(FUTEX, &[SHARED.word.as_ptr() as u64, 1, 1]);
+    join(&raw mut tid);
+    check(early == 0 && SHARED.done.load(SeqCst) == 1, format_args!("a futex between threads: one waits, another wakes it"));
+
+    const SA_SIGINFO: u64 = 4;
+    const SA_RESTORER: u64 = 0x0400_0000;
+    let action = [note_thread as *const () as u64, SA_SIGINFO | SA_RESTORER, restorer as *const () as u64, 0];
+    sys(RT_SIGACTION, &[SIGUSR2, action.as_ptr() as u64, 0, 8]);
+    let mut tid = 0u32;
+    let target = spawn(until_signalled, 0, stack(), &raw mut tid);
+    nap(20);
+    let sent = sys(TGKILL, &[me, target as u64, SIGUSR2]);
+    join(&raw mut tid);
+    let on = HANDLED_ON.load(SeqCst);
+    check(sent == 0 && on == target as u64, format_args!("tgkill: the signal is handled on the thread it was sent to ({on})"));
+
+    let pid = fork_with(|| {
+        let mut tid = 0u32;
+        spawn(ends_all, 7, stack(), &raw mut tid);
+        loop {
+            sys(PAUSE, &[]);
+        }
+    });
+    let (_, status) = wait(pid);
+    check(status == 7 << 8, format_args!("exit_group from a thread ends the whole process ({status:#x})"));
+
+    let pid = fork_with(|| {
+        let mut tid = 0u32;
+        spawn(ends_last, 5, stack(), &raw mut tid);
+        sys(EXIT, &[0]);
+        unreachable!()
+    });
+    let (_, status) = wait(pid);
+    check(status == 5 << 8, format_args!("the first thread ends, the process goes on until the last does, with its code ({status:#x})"));
+
+    SHARED.done.store(0, SeqCst);
+    let mut tid = 0u32;
+    spawn(forker, 0, stack(), &raw mut tid);
+    join(&raw mut tid);
+    let status = SHARED.done.load(SeqCst);
+    check(status == 3 << 8, format_args!("fork from a thread: the copy has one thread, and the thread waits for it ({status:#x})"));
+
+    let mut exe = [0u8; 256];
+    sys(READLINK, &[c"/proc/self/exe".as_ptr() as u64, exe.as_mut_ptr() as u64, 255]);
+    let argv = [c"linuxtest".as_ptr() as u64, c"child".as_ptr() as u64, c"6".as_ptr() as u64, 0];
+    let envp = [0u64];
+    let pid = fork_with(|| {
+        let mut tid = 0u32;
+        spawn(sleeper, 0, stack(), &raw mut tid);
+        nap(10);
+        sys(EXECVE, &[exe.as_ptr() as u64, argv.as_ptr() as u64, envp.as_ptr() as u64]);
+        99
+    });
+    let (_, status) = wait(pid);
+    check(status == 6 << 8, format_args!("execve with another thread running: it ends first, then the program runs ({status:#x})"));
 }
 
 #[panic_handler]

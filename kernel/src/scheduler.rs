@@ -37,7 +37,7 @@ use crate::{cpu, gdt, interrupts, syscall};
 
 pub type ThreadId = usize;
 
-pub const MAX_THREADS: usize = 64;
+pub const MAX_THREADS: usize = 128;
 const NAME_LEN: usize = 16;
 /// Timer ticks a thread may run before others get a turn.
 /// How long a thread runs before the next gets a turn: 20 ms, in ticks.
@@ -612,6 +612,22 @@ pub fn block_for(until: Option<u64>) {
     });
 }
 
+/// Like `wake`, but also ends a futex wait with a time limit (a signal, or
+/// its program ending, cuts any wait short).
+pub fn nudge(id: ThreadId) {
+    cpu::without_interrupts(|| {
+        if let Some(thread) = SCHEDULER.lock().threads[id].as_deref_mut() {
+            let sleeping = matches!(thread.state, State::Sleeping { .. }) && (thread.interruptible || thread.futex.is_some());
+            if thread.state == State::Blocked || sleeping {
+                thread.state = State::Ready;
+                smp::current().reschedule.store(true, Relaxed);
+            } else {
+                thread.wake_pending = true;
+            }
+        }
+    });
+}
+
 pub fn wake(id: ThreadId) {
     cpu::without_interrupts(|| {
         if let Some(thread) = SCHEDULER.lock().threads[id].as_deref_mut() {
@@ -708,10 +724,11 @@ pub fn should_stop() -> bool {
 
 /// Ends the current thread.
 pub fn exit(code: i64) -> ! {
-    // A Linux program's process ends with its first thread: its parent is
-    // told, and its files are let go of now (a pipe's other end sees it).
-    if is_linux() && !current_info().worker {
-        crate::linux::ending(code);
+    // A Linux program's thread: forgotten, a thread waiting to join it
+    // woken; its process ends with its first thread (its parent is told,
+    // and its files are let go of now: a pipe's other end sees it).
+    if is_linux() {
+        crate::linux::thread_ending(code, !current_info().worker);
     }
     cpu::disable_interrupts();
     let switch = {

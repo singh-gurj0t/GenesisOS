@@ -189,6 +189,7 @@ Inside `kernel/src/`:
 | `linux/sockets.rs` | Network sockets for Linux programs over Genesis's own stack: TCP (made, or waited for: a server), UDP, connected pairs; `/etc/resolv.conf` as the network says |
 | `linux/terminal.rs` | The terminal as Linux programs see it: lines or single keys, shown or not, the keys' codes, Ctrl+C as a signal, its process group |
 | `linux/procfs.rs` | `/proc`, made up as it's read: a folder for each process, how busy the processors are |
+| `linux/threads.rs` | A Linux program's threads: each one's number, the signals it blocks and those sent to it alone, the word cleared when it ends |
 | `shell.rs` | The `genesis>` command line |
 
 ## How it boots
@@ -398,9 +399,24 @@ Linux program:
   opened (`firewall open`). `alarm` and `setitimer` send SIGALRM from the
   first core's timer. `statfs` tells a drive's free space: FAT's free
   clusters, counted once (a pass over the FAT) and kept up to date after.
+- **Threads** (since part 74; `linux/threads.rs`). `clone` with
+  CLONE_THREAD starts another of the scheduler's threads in the same
+  process (a worker, as Genesis's own programs start), on the stack the
+  program gave it, from the same registers (RAX 0), vector registers and
+  FS base (or the one it asked for), so its memory, open files and signal
+  handlers are shared. Each thread notes itself before running any of the
+  program's code: its number (from the same numbers as processes'), the
+  signals it blocks (Linux keeps them per thread), those sent to it alone
+  (`tgkill`), and the word to clear when it ends: cleared, and a futex
+  waiter woken, which is how `pthread_join` waits. `exit` ends one thread
+  (the first waits instead, while others run: the process ends with the
+  last), `exit_group` all of them; `execve` ends the others first. A
+  signal sent to the process wakes all its threads, and whichever doesn't
+  block it takes it. Futexes also requeue and `WAKE_OP`; `membarrier`
+  interrupts every other core.
 
 Tried in QEMU: `programs/linuxtest` (a Linux program of Genesis's own, made
-with no library and Linux's calls only) passes 61 checks, and BusyBox
+with no library and Linux's calls only) passes 68 checks, and BusyBox
 1.35's static build runs `ls`, `cat`, `cp`, `mv`, `rm`, `find`, `du`, `wc`,
 `sort`, `head`, `tail`, `grep`, `sed`, `awk`, `tr`, `seq`, `expr`,
 `md5sum`, `sha256sum` (the same as on the build machine), `gzip` and
@@ -418,6 +434,8 @@ process), Ctrl+C interrupting `sleep`, `ps`, and `vi` (editing and saving
 a file), `less` and `top` on their own screens. Since part 73, Linux
 programs reach the network: `wget` downloads, `nslookup` looks names up,
 and `apk update` and `apk add nano` install Alpine's packages over HTTPS.
+Since part 74, they start threads: `xz -T0` compresses with one per core,
+and the file comes back the same.
 
 ## Floating point in apps
 

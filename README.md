@@ -50,7 +50,7 @@ underneath. We wrote all of it ourselves:
 - **Linux programs** run as they are: static ones such as BusyBox, and a
   Linux system's own, which use shared libraries (Alpine's with musl,
   Debian's with glibc), its files unpacked in `/data/linux`. They start
-  other programs and pipe between them, so a Linux shell works in
+  threads and other programs and pipe between them, so a Linux shell works in
   Genesis's terminal, with its line editing, Ctrl+C and full-screen
   programs (`vi`, `less`, `top`), and they reach the network, so `apk add`
   installs Alpine's packages. Their system calls are answered by

@@ -264,6 +264,10 @@ fn stop_if_ended(frame: &InterruptFrame) {
     }
     if scheduler::should_stop() {
         cpu::enable_interrupts();
+        scheduler::exit(if scheduler::is_linux() { crate::linux::stop_code() } else { -9 });
+    }
+    if scheduler::is_linux() && crate::linux::thread_must_end() {
+        cpu::enable_interrupts();
         scheduler::exit(-9);
     }
     if scheduler::is_linux() && crate::linux::fatal_signal_pending() {

@@ -91,8 +91,11 @@ against test vectors at every boot.
   groups, `vfork`, `poll`, a timer's SIGALRM), `statfs` and `flock`,
   sockets (TCP between two
   processes over the loopback, a refused connection, a connection made
-  without waiting, UDP both ways, `socketpair`, `/etc/resolv.conf`), and
-  ends with `linuxtest: PASS`. For a real one,
+  without waiting, UDP both ways, `socketpair`, `/etc/resolv.conf`),
+  threads (two sharing memory, joined as `pthread_join` does, a futex
+  between them, `tgkill` to one, `exit_group` from one, a process going on
+  after its first thread ends, `fork` from a thread, `execve` with another
+  running), and ends with `linuxtest: PASS`. For a real one,
   BusyBox's static x86-64 build (from busybox.net; kept outside the
   repository, in `%LOCALAPPDATA%\genesis-os\linux`) can be served to
   QEMU and fetched onto the test disk (`fetch http://10.0.2.2:8077/busybox
@@ -115,6 +118,10 @@ against test vectors at every boot.
   of the static BusyBox from the build machine's server on 8077 (its hash
   checked), and `apk update` then `apk add nano` from Alpine's servers
   (the downloads OK'd beforehand), then `nano` (typing, Ctrl+O, Ctrl+X).
+- Threads in a real program: `apk add xz` (OK'd beforehand), then
+  `xz -T0 -1 -vv` compresses an 8 MB file with four threads in QEMU (its
+  bigger presets need more memory than a 512 MB guest lets it use for
+  more than one) and `xz -d` gives back the same hash.
 
 ## Headless runs
 

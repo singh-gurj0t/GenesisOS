@@ -213,7 +213,7 @@ extern "sysv64" fn dispatch(registers: &mut Registers) {
         // the kernel: a program can't be sent there (exec and signal
         // returns check, but should one slip through, the program ends).
         if registers.rcx >= USER_END || scheduler::should_stop() {
-            scheduler::exit(-9);
+            scheduler::exit(crate::linux::stop_code());
         }
         return;
     }

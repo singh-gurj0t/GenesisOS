@@ -47,6 +47,10 @@ pub enum OpenFile {
     Folder { path: alloc::string::String, entries: Vec<fs::Listed>, next: usize },
     /// Linux's /dev/null: reads nothing, writes go nowhere.
     Nothing,
+    /// Linux's /dev/zero (zeros) and /dev/urandom (random bytes, as good
+    /// as Genesis's keys'); what's written to them goes nowhere.
+    Zero,
+    Random,
     /// The ends of a Linux program's pipe (see linux/pipes.rs).
     PipeIn(crate::linux::PipeReader),
     PipeOut(crate::linux::PipeWriter),
@@ -86,6 +90,14 @@ impl OpenFile {
             }
             OpenFile::Writing(_) => Err("the file was opened for writing only"),
             OpenFile::Nothing => Ok(0),
+            OpenFile::Zero => {
+                buffer.fill(0);
+                Ok(buffer.len())
+            }
+            OpenFile::Random => {
+                crate::random::secure(buffer);
+                Ok(buffer.len())
+            }
             OpenFile::Folder { .. } => Err("that's a folder"),
             OpenFile::Screen | OpenFile::Caught(_) => Err("the screen can't be read"),
             OpenFile::Keyboard => Err("the keyboard is read with is_keyboard and read_key"),
@@ -105,7 +117,7 @@ impl OpenFile {
                 Ok(data.len())
             }
             OpenFile::Reading { .. } => Err("the file was opened for reading only"),
-            OpenFile::Nothing => Ok(data.len()),
+            OpenFile::Nothing | OpenFile::Zero | OpenFile::Random => Ok(data.len()),
             OpenFile::Folder { .. } => Err("that's a folder"),
             OpenFile::Caught(caught) => {
                 let mut caught = caught.lock();

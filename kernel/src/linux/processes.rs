@@ -12,9 +12,10 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
 use spin::Mutex;
 
 use super::signals::{self, SIGALRM, SIGCHLD, SIGKILL};
+use super::threads;
 use super::{EACCES, ECHILD, EPERM, ESRCH, Errno};
 use crate::cpu;
-use crate::scheduler::{self, ThreadId};
+use crate::scheduler::{self, MAX_THREADS, ThreadId};
 
 pub const MAX_PROCESSES: usize = 128;
 /// The process a Linux program started from Genesis's terminal is a child
@@ -48,11 +49,13 @@ const FREE: Entry = Entry { pid: 0, parent: 0, group: 0, session: 0, thread: 0, 
 static TABLE: Mutex<[Entry; MAX_PROCESSES]> = Mutex::new([FREE; MAX_PROCESSES]);
 static NEXT_PID: AtomicU32 = AtomicU32::new(2);
 
-/// A process's signals, one bit each (signal n is bit n - 1).
+/// A process's signals, one bit each (signal n is bit n - 1). (Those its
+/// threads block, and those sent to one thread, are each thread's: see
+/// `threads`.)
 pub struct Signals {
-    /// Sent, and not yet handled.
+    /// Sent to the process, and not yet handled (by whichever of its
+    /// threads doesn't block it).
     pub pending: AtomicU64,
-    pub blocked: AtomicU64,
     /// Those it has a handler of its own for, and those it ignores.
     pub caught: AtomicU64,
     pub ignored: AtomicU64,
@@ -60,7 +63,7 @@ pub struct Signals {
 
 /// Each process's signals, by its place in the table.
 pub static SIGNALS: [Signals; MAX_PROCESSES] = [const {
-    Signals { pending: AtomicU64::new(0), blocked: AtomicU64::new(0), caught: AtomicU64::new(0), ignored: AtomicU64::new(0) }
+    Signals { pending: AtomicU64::new(0), caught: AtomicU64::new(0), ignored: AtomicU64::new(0) }
 }; MAX_PROCESSES];
 
 /// Each process's alarm (`alarm`, `setitimer`): the tick SIGALRM is due at
@@ -108,7 +111,7 @@ pub fn ring_alarms(now: u64) {
                 let every = INTERVALS[slot].load(SeqCst);
                 let again = if every == 0 { 0 } else { now + every };
                 ALARMS[slot].store(again, SeqCst);
-                if post(slot, SIGALRM) {
+                if post(slot, SIGALRM) && count < MAX_PROCESSES {
                     woken[count] = entry.thread;
                     count += 1;
                 }
@@ -138,16 +141,7 @@ fn with<R>(f: impl FnOnce(&mut [Entry; MAX_PROCESSES]) -> R) -> R {
 pub fn add(parent: Option<usize>) -> Option<(usize, u32)> {
     let added = with(|table| {
         let slot = table.iter().position(|entry| entry.pid == 0)?;
-        let pid = loop {
-            let pid = NEXT_PID.fetch_add(1, SeqCst);
-            if pid >= MAX_PID {
-                NEXT_PID.store(2, SeqCst);
-                continue;
-            }
-            if !table.iter().any(|e| e.pid != 0 && (e.pid == pid || e.group == pid || e.session == pid)) {
-                break pid;
-            }
-        };
+        let pid = free_number(table);
         let (from, group, session) = match parent {
             Some(parent) => (table[parent].pid, table[parent].group, table[parent].session),
             None => (INIT, pid, pid),
@@ -163,17 +157,35 @@ pub fn add(parent: Option<usize>) -> Option<(usize, u32)> {
     match parent {
         Some(parent) => {
             let old = &SIGNALS[parent];
-            new.blocked.store(old.blocked.load(SeqCst), SeqCst);
             new.caught.store(old.caught.load(SeqCst), SeqCst);
             new.ignored.store(old.ignored.load(SeqCst), SeqCst);
         }
         None => {
-            new.blocked.store(0, SeqCst);
             new.caught.store(0, SeqCst);
             new.ignored.store(0, SeqCst);
         }
     }
     Some(added)
+}
+
+/// A number no process, group, session or thread has.
+fn free_number(table: &[Entry; MAX_PROCESSES]) -> u32 {
+    loop {
+        let number = NEXT_PID.fetch_add(1, SeqCst);
+        if number >= MAX_PID {
+            NEXT_PID.store(2, SeqCst);
+            continue;
+        }
+        let taken = table.iter().any(|e| e.pid != 0 && (e.pid == number || e.group == number || e.session == number)) || threads::tid_taken(number);
+        if !taken {
+            return number;
+        }
+    }
+}
+
+/// A number for a new thread (its TID).
+pub fn new_tid() -> u32 {
+    with(|table| free_number(table))
 }
 
 /// Notes the thread that runs process `pid`, at `slot`.
@@ -199,6 +211,11 @@ pub fn entry(slot: usize) -> Entry {
 pub fn all() -> alloc::vec::Vec<Entry> {
     let copy = with(|table| *table);
     copy.into_iter().filter(|entry| entry.pid != 0).collect()
+}
+
+/// The place in the table of the process numbered `pid`.
+pub fn slot_of(pid: u32) -> Option<usize> {
+    with(|table| table.iter().position(|entry| entry.pid == pid && pid != 0))
 }
 
 /// The process numbered `pid`, if there is one.
@@ -244,7 +261,8 @@ pub fn execed(slot: usize) {
 /// parent is sent SIGCHLD and woken (to collect it), or, if it doesn't ask
 /// (INIT, or a parent that ignores SIGCHLD), it's forgotten.
 pub fn end(slot: usize, status: u32) {
-    let mut woken: [Option<ThreadId>; 2] = [None; 2];
+    let mut woken = [0usize; MAX_THREADS];
+    let mut count = 0;
     with(|table| {
         let me = table[slot];
         if me.pid == 0 || me.ended.is_some() {
@@ -257,7 +275,10 @@ pub fn end(slot: usize, status: u32) {
                 entry.parent = INIT;
             }
         }
-        woken[0] = me.vfork_parent.checked_sub(1);
+        if let Some(thread) = me.vfork_parent.checked_sub(1) {
+            woken[count] = thread;
+            count += 1;
+        }
         table[slot].vfork_parent = 0;
         let parent = table.iter().position(|entry| entry.pid == me.parent && entry.pid != 0 && entry.ended.is_none());
         match parent {
@@ -268,12 +289,20 @@ pub fn end(slot: usize, status: u32) {
                     table[slot].ended = Some(status);
                 }
                 post(parent, SIGCHLD);
-                woken[1] = Some(table[parent].thread);
+                // (Whichever of its threads waits for it.)
+                let mut add = |thread: ThreadId| {
+                    if count < MAX_THREADS && !woken[..count].contains(&thread) {
+                        woken[count] = thread;
+                        count += 1;
+                    }
+                };
+                add(table[parent].thread);
+                threads::each_of(parent, add);
             }
             None => table[slot] = FREE,
         }
     });
-    for thread in woken.into_iter().flatten() {
+    for &thread in &woken[..count] {
         scheduler::wake(thread);
     }
 }
@@ -375,9 +404,10 @@ pub enum Target {
 }
 
 /// Sends `signal` to `target`: ESRCH if there's nobody there. Signal 0
-/// sends nothing, only checks.
+/// sends nothing, only checks. Every thread of a process it's sent to
+/// looks (whichever doesn't block it takes it).
 pub fn send(target: Target, signal: u32) -> Result<(), Errno> {
-    let mut woken = [0usize; MAX_PROCESSES];
+    let mut woken = [0usize; MAX_THREADS];
     let (found, count) = with(|table| {
         let (mut found, mut count) = (false, 0);
         for (i, entry) in table.iter().enumerate() {
@@ -392,27 +422,54 @@ pub fn send(target: Target, signal: u32) -> Result<(), Errno> {
             }
             found = true;
             if signal != 0 && entry.ended.is_none() && post(i, signal) {
-                woken[count] = entry.thread;
-                count += 1;
+                let mut add = |thread: ThreadId| {
+                    if count < MAX_THREADS && !woken[..count].contains(&thread) {
+                        woken[count] = thread;
+                        count += 1;
+                    }
+                };
+                add(entry.thread);
+                threads::each_of(i, add);
             }
         }
         (found, count)
     });
     for &thread in &woken[..count] {
-        scheduler::wake(thread);
+        scheduler::nudge(thread);
     }
     if found { Ok(()) } else { Err(ESRCH) }
 }
 
-/// Marks `signal` sent to the process at `slot`, unless it would ignore it.
-/// Returns whether it was (so its thread should look).
-fn post(slot: usize, signal: u32) -> bool {
+/// Sends `signal` to thread `tid` of the process numbered `pid` (any
+/// process's, if `pid` is 0): it's that thread's to take.
+pub fn send_to_thread(pid: u32, tid: u32, signal: u32) -> Result<(), Errno> {
+    let thread = threads::find(tid).ok_or(ESRCH)?;
+    let slot = threads::slot_of(thread).ok_or(ESRCH)?;
+    let ours = with(|table| table[slot].pid != 0 && (pid == 0 || table[slot].pid == pid));
+    if !ours {
+        return Err(ESRCH);
+    }
+    if signal != 0 && !ignores(slot, signal) {
+        threads::THREADS[thread].pending.fetch_or(signals::bit(signal), SeqCst);
+        scheduler::nudge(thread);
+    }
+    Ok(())
+}
+
+/// Whether the process at `slot` would ignore `signal`.
+fn ignores(slot: usize, signal: u32) -> bool {
     let bit = signals::bit(signal);
     let these = &SIGNALS[slot];
     let ignored = these.ignored.load(SeqCst) & bit != 0 || (signals::DEFAULT_IGNORED & bit != 0 && these.caught.load(SeqCst) & bit == 0);
-    if signal != SIGKILL && ignored {
+    signal != SIGKILL && ignored
+}
+
+/// Marks `signal` sent to the process at `slot`, unless it would ignore it.
+/// Returns whether it was (so its threads should look).
+fn post(slot: usize, signal: u32) -> bool {
+    if ignores(slot, signal) {
         return false;
     }
-    these.pending.fetch_or(bit, SeqCst);
+    SIGNALS[slot].pending.fetch_or(signals::bit(signal), SeqCst);
     true
 }

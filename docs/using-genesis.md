@@ -619,7 +619,8 @@ them, take each key as it's pressed, and draw anywhere on the screen.
   done`, a file starting `#!/bin/sh` run by its name;
 - jobs in the background: `sleep 9 &`, `jobs`, `wait`;
 - `tar xzf archive.tar.gz` and `tar czf` (they zip and unzip through a
-  pipe to another process), `ps`, `free`;
+  pipe to another process), `ps`, `free`; programs that use several
+  threads, such as `xz -T0` (one per core);
 - full-screen programs: `vi file.txt` (`i` to type, Esc, then `:wq` to save
   and leave), `less file.txt` (Space for the next page, `q` to leave),
   `top` (`q` to leave).

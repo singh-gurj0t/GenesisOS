@@ -1145,7 +1145,7 @@ fn start<T>(name: &str, tables: u64, process: Arc<Process>, entry: fn(usize), la
 /// FS base `fs_base` (and its number put where `child_tid` says, if it
 /// does). Nobody waits for the thread: the Linux program's parent hears
 /// when it ends (see linux/processes.rs). Returns the thread.
-pub fn fork_linux(parent: &Process, state: crate::linux::State, files: FileTable, registers: Registers, fs_base: u64, child_tid: Option<(u64, u32)>) -> Result<ThreadId, &'static str> {
+pub fn fork_linux(parent: &Process, state: crate::linux::State, files: FileTable, registers: Registers, fs_base: u64, child_tid: Option<(u64, u32)>, thread: crate::linux::NewThread) -> Result<ThreadId, &'static str> {
     let memory = parent.linux_fork_memory()?;
     let tables = memory.tables;
     let vectors = VectorState::new().ok_or(OUT_OF_MEMORY)?;
@@ -1153,8 +1153,30 @@ pub fn fork_linux(parent: &Process, state: crate::linux::State, files: FileTable
     // none of them.)
     unsafe { crate::vectors::save(vectors.as_ptr()) };
     let process = Arc::new(Process::new(&parent.name, memory, &parent.cwd(), Some(state), &parent.args, files));
-    let resume = Box::new(Resume { registers, fs_base, vectors: Some(vectors), child_tid });
+    let resume = Box::new(Resume { registers, fs_base, vectors: Some(vectors), child_tid, thread: Some(thread) });
     let id = start(&parent.name, tables, process, resume_user_mode, resume)?;
+    scheduler::detach(id);
+    Ok(id)
+}
+
+/// Starts another thread in the running Linux program (`clone` with
+/// CLONE_THREAD): in the same process, its memory and everything else
+/// shared, going on from `registers` (its own stack among them), the same
+/// vector registers, FS base `fs_base` (its thread-local storage), and
+/// `thread` as its Linux self. Nobody joins it: it says when it ends (see
+/// linux/threads.rs). Returns it.
+pub fn start_linux_thread(process: &Arc<Process>, registers: Registers, fs_base: u64, thread: crate::linux::NewThread) -> Result<ThreadId, &'static str> {
+    if process.killed() {
+        return Err("the program is ending");
+    }
+    let tables = process.memory.lock().tables;
+    let vectors = VectorState::new().ok_or(OUT_OF_MEMORY)?;
+    unsafe { crate::vectors::save(vectors.as_ptr()) };
+    let resume = Box::into_raw(Box::new(Resume { registers, fs_base, vectors: Some(vectors), child_tid: None, thread: Some(thread) })) as usize;
+    let id = scheduler::spawn_worker(process.clone(), tables, resume_user_mode, resume).ok_or_else(|| {
+        drop(unsafe { Box::from_raw(resume as *mut Resume) });
+        "no room for another thread"
+    })?;
     scheduler::detach(id);
     Ok(id)
 }
@@ -1211,12 +1233,17 @@ struct Resume {
     fs_base: u64,
     vectors: Option<VectorState>,
     child_tid: Option<(u64, u32)>,
+    /// Its Linux self, noted before it runs any of the program's code.
+    thread: Option<crate::linux::NewThread>,
 }
 
 /// Drops into a copy of a Linux program where the original was, every
 /// register as it was (`iretq` restores them all, RCX and R11 too).
 fn resume_user_mode(resume: usize) {
-    let Resume { registers: r, fs_base, vectors, child_tid } = *unsafe { Box::from_raw(resume as *mut Resume) };
+    let Resume { registers: r, fs_base, vectors, child_tid, thread } = *unsafe { Box::from_raw(resume as *mut Resume) };
+    if let Some(thread) = thread {
+        crate::linux::thread_starts(thread);
+    }
     if let Some(vectors) = vectors {
         crate::cpu::without_interrupts(|| unsafe { crate::vectors::restore(vectors.as_ptr()) });
     }

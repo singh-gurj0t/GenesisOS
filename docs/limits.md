@@ -222,10 +222,11 @@ picture.
 
 ## Linux programs
 
-- **Processes, but no threads.** Linux programs start others (`fork`,
-  `vfork`, `execve`), wait for them, pipe between them and send them
-  signals; but a program can't start a thread of its own (`clone` sharing
-  its memory), so programs that need threads don't run yet.
+- **Threads, with a few gaps.** Linux programs start threads (`clone`)
+  and other programs, but only a program's first thread can run another
+  program while others are running (`execve` from another says EAGAIN),
+  and a thread's name (`prctl`) isn't kept. Up to 128 threads run at once
+  on Genesis, its own among them.
 - **The network is IPv4, TCP and UDP.** IPv6 isn't there (programs fall
   back to IPv4), nor sockets named by files (AF_UNIX: only a connected
   pair, `socketpair`), raw sockets (so a Linux program's `ping` doesn't
