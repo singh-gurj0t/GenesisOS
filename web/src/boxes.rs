@@ -85,6 +85,13 @@ pub fn layout(tree: &Tree, styles: &Styles, document: &Document, width: i32, sho
 }
 
 /// [`layout`], with text measured by `measure`.
+/// A button the page styled itself (a background or border of its own,
+/// drawn with its boxes): only its words are drawn on that, and it's as
+/// big as they are, as in Chrome. Others look like Genesis's buttons.
+pub fn page_styled_button(style: &Style) -> bool {
+    style.background.is_some() || style.boxes.border.iter().any(|&b| b > 0.0)
+}
+
 pub fn layout_with(tree: &Tree, styles: &Styles, document: &Document, width: f32, measure: &dyn Measure, shown: &dyn Fn(usize) -> Shown) -> Page {
     // (Words are measured once each, however often layout asks.)
     let remembered = crate::measure::Remembered::new(measure);
@@ -695,13 +702,17 @@ impl<'a> Engine<'a> {
                 within.y += iy;
             }
         }
-        for float in &mut self.floats[from.floats..to.floats] {
+        // (Floats of a formatting context that has ended since the mark are
+        // gone from the list: only those left move.)
+        let floats = self.floats.len();
+        for float in &mut self.floats[from.floats.min(floats)..to.floats.min(floats)] {
             float.left += dx;
             float.right += dx;
             float.top += dy;
             float.bottom += dy;
         }
-        for anchor in &mut self.anchors[from.anchors..to.anchors] {
+        let anchors = self.anchors.len();
+        for anchor in &mut self.anchors[from.anchors.min(anchors)..to.anchors.min(anchors)] {
             anchor.0 += dx;
             anchor.1 += dy;
         }
@@ -1133,7 +1144,7 @@ impl<'a> Engine<'a> {
         self.paint(id, style, &edges, left, y, width, height, background_group as u32, sequence);
         let decorations_to = self.page.decorations.len();
         if b.kind == Kind::ListItem && !style.no_marker {
-            self.marker(id, style, content_x, content_y, flowed.first_baseline);
+            self.marker(id, style, (content_x, content_x + content_width), content_y, flowed.first_baseline);
         }
         if let Some(f) = frame {
             let record = &mut self.page.frames[f];
@@ -1774,9 +1785,30 @@ impl<'a> Engine<'a> {
             let field = &self.document.fields[index];
             let (w, h) = match field.control {
                 Control::Submit | Control::Button => {
-                    let label = Font::Bold.face().width(layout::button_label(field)) as f32 + 36.0;
+                    // (A button with no words shown, an icon's, is as big
+                    // as its style says: its icon isn't drawn.)
+                    // (One the page styled is as big as its words in its
+                    // font, as in Chrome; others are Genesis's buttons,
+                    // with room around a bold label.)
+                    let words = layout::button_label(field);
+                    let own = page_styled_button(style);
+                    let label = match () {
+                        _ if words.is_empty() => 0.0,
+                        _ if own => self.measure.width(words, &self.spec(style)) + edges.horizontal(),
+                        _ => Font::Bold.face().width(words) as f32 + 36.0,
+                    };
+                    let least = content_size(b.min_width, Some(container), edges.horizontal()).map_or(0.0, |w| w + edges.horizontal());
                     let set = css_w.map(|w| w + edges.horizontal());
-                    (set.unwrap_or(label).max(label.min(container.max(0.0))), css_h.map_or(FIELD_HEIGHT as f32, |h| (h + edges.vertical()).max(24.0)))
+                    let least_high = content_size(b.min_height, cb_height, edges.vertical());
+                    let high = match () {
+                        _ if words.is_empty() => css_h.or(least_high).map_or(0.0, |h| h + edges.vertical()),
+                        _ if own => {
+                            let (above, below, _, _) = self.line_box(style);
+                            css_h.unwrap_or(above + below).max(least_high.unwrap_or(0.0)) + edges.vertical()
+                        }
+                        _ => css_h.map_or(FIELD_HEIGHT as f32, |h| (h + edges.vertical()).max(24.0)),
+                    };
+                    (set.unwrap_or(label).max(label.min(container.max(0.0))).max(least), high)
                 }
                 Control::Text { .. } => {
                     let w = css_w.map(|w| w + edges.horizontal()).unwrap_or(if self.name(id) == "textarea" { 320.0 } else { 220.0 });
@@ -1816,6 +1848,19 @@ impl<'a> Engine<'a> {
         None
     }
 
+    /// Where a button the page styled has its baseline, from its border
+    /// box's top: its words', in the middle of it, as in Chrome.
+    fn button_baseline(&self, id: Id, style: &Style, edges: &Edges, height: f32) -> Option<f32> {
+        let index = self.fields.get(&id)?;
+        let field = &self.document.fields[index];
+        if !matches!(field.control, Control::Submit | Control::Button) || !page_styled_button(style) || layout::button_label(field).is_empty() {
+            return None;
+        }
+        let (above, below, _, _) = self.line_box(style);
+        let inside = height - edges.vertical();
+        Some(edges.border[0] + edges.padding[0] + (inside - above - below) / 2.0 + above)
+    }
+
     // Painting.
 
     /// A box's background and borders (drawn under what's in it, as they
@@ -1832,7 +1877,8 @@ impl<'a> Engine<'a> {
         let radius = style.boxes.radius.of(width.min(height)).unwrap_or(0.0).min(width.min(height) / 2.0).max(0.0).round() as i32;
         let [top, right, bottom, left] = edges.border.map(|b| b.round() as i32);
         let colors: [u32; 4] = core::array::from_fn(|i| style.boxes.border_color[i].or(style.color).unwrap_or(0x000000));
-        let uniform = top > 0 && top == right && top == bottom && top == left && colors.iter().all(|c| *c == colors[0]);
+        let clear = style.boxes.border_clear;
+        let uniform = top > 0 && top == right && top == bottom && top == left && colors.iter().all(|c| *c == colors[0]) && !clear.iter().any(|&c| c);
         if radius > 0 && uniform {
             // A rounded border: its colour, with the inside over it (the
             // background, or what's behind the box).
@@ -1845,7 +1891,7 @@ impl<'a> Engine<'a> {
             self.push_decoration(Decoration::Fill { x, y, width: w, height: h, color, radius, alpha: alpha(a) }, group, sequence);
         }
         for (i, (bx, by, bw, bh)) in [(x, y, w, top), (x + w - right, y, right, h), (x, y + h - bottom, w, bottom), (x, y, left, h)].into_iter().enumerate() {
-            if bw > 0 && bh > 0 {
+            if bw > 0 && bh > 0 && !clear[i] {
                 self.push_decoration(Decoration::Fill { x: bx, y: by, width: bw, height: bh, color: colors[i], radius: 0, alpha: alpha(255) }, group, sequence);
             }
         }
@@ -1870,7 +1916,7 @@ impl<'a> Engine<'a> {
     }
 
     /// A list item's marker, before its first line.
-    fn marker(&mut self, id: Id, style: &Style, content_x: f32, content_y: f32, baseline: Option<f32>) {
+    fn marker(&mut self, id: Id, style: &Style, (content_x, content_right): (f32, f32), content_y: f32, baseline: Option<f32>) {
         let parent = self.parent(id).filter(|&p| p < self.parts);
         let numbered = parent.and_then(|p| self.tree.name(p)) == Some("ol");
         let text = if numbered {
@@ -1886,8 +1932,11 @@ impl<'a> Engine<'a> {
         let metrics = self.measure.metrics(&spec);
         let baseline = baseline.unwrap_or(content_y + metrics.ascent);
         let color = style.color;
+        // (Before the item's start: on its right if its text runs right to
+        // left.)
+        let x = if style.rtl { content_right + 8.0 } else { content_x - width - 8.0 };
         let piece = Piece {
-            x: (content_x - width - 8.0).round() as i32,
+            x: x.round() as i32,
             y: (baseline - metrics.ascent).round() as i32,
             width: width.round() as i32,
             height: (metrics.ascent + metrics.descent).round() as i32 + 2,

@@ -60,6 +60,7 @@ use genesis_web::form;
 use genesis_web::html::{self, Block, Control, Document, Field, Kind, Run};
 use genesis_web::http::Response;
 use genesis_web::layout::{self, Decoration, Page, Role, Shown};
+use genesis_web::measure::{FontSpec, Measure, TextMeasure};
 use genesis_web::network::decode_text;
 use genesis_web::script::{self, Scripts};
 use genesis_web::url::{self, Url};
@@ -102,9 +103,11 @@ const NEW_TAB_BOOKMARKS: usize = 12;
 const NEW_TAB_RECENT: usize = 8;
 
 /// The most style sheets fetched for one page (with those they bring in),
-/// and the biggest.
-const MAX_SHEETS: usize = 16;
+/// the biggest, and the most text they may come to together (sheets past
+/// that are left out). Sites split their CSS finely: MDN links 18 sheets.
+const MAX_SHEETS: usize = 48;
 const MAX_SHEET_SIZE: usize = 2 << 20;
+const MAX_SHEETS_TOTAL: usize = 8 << 20;
 /// The biggest page read (a bigger one shows as far as this).
 const MAX_PAGE: usize = 16 << 20;
 
@@ -275,6 +278,8 @@ struct Load {
     /// when).
     whole: Option<(dom::Tree, u64)>,
     sheets: Vec<SheetLoad>,
+    /// How much style sheet text has come (up to `MAX_SHEETS_TOTAL`).
+    sheet_bytes: usize,
     scripts: Vec<ScriptLoad>,
     /// The page shown is this one now (rather than the one before).
     committed: bool,
@@ -385,6 +390,9 @@ struct Tab {
     styles: Option<Styles>,
     reader: bool,
     timings: Timings,
+    /// Its page was laid out with Genesis's fonts (so it's drawn with them;
+    /// otherwise in the desktop's faces).
+    text: bool,
 }
 
 /// Finding words on the page (Ctrl+F).
@@ -481,7 +489,15 @@ struct Browser {
     /// saved.
     drawn_at: u64,
     cache_saved_at: u64,
+    /// Genesis's fonts, to lay out and draw pages' text with (any size,
+    /// any script), read the first time a page needs them; and whether
+    /// they've been looked for.
+    text: Option<Rc<TextMeasure>>,
+    text_read: bool,
 }
+
+/// Where Genesis's fonts are.
+const FONTS: &str = "/boot/genesis/fonts";
 
 /// How long the window took to draw since last asked: every frame, the
 /// part of it spent laying the page out, and the part handing the picture
@@ -572,6 +588,8 @@ fn main() {
         timing: Timing::new(),
         drawn_at: 0,
         cache_saved_at: genesis::uptime_ms(),
+        text: None,
+        text_read: false,
     };
     let typed = genesis::args().trim();
     browser.open_tab(if typed.is_empty() { None } else { typed_target(typed) });
@@ -682,8 +700,14 @@ fn made_by_scripts(url: &Url, page: Document) -> Document {
 /// already), with Genesis's clock, the cookies, the network for their
 /// requests (answered later: see `scriptnet`), and the page's style
 /// sheets for what they measure.
-fn start_scripts(tree: dom::Tree, url: &Url, jar: &Rc<RefCell<Jar>>, loader: &Loader, fetched: &[ScriptLoad], sheets: &[(dom::NodeId, Sheet)], env: Env, pictures: &[(String, usize, usize)]) -> Scripts {
+#[allow(clippy::too_many_arguments)]
+fn start_scripts(tree: dom::Tree, url: &Url, jar: &Rc<RefCell<Jar>>, loader: &Loader, fetched: &[ScriptLoad], sheets: &[(dom::NodeId, Sheet)], env: Env, pictures: &[(String, usize, usize)], measure: Option<Rc<dyn Measure>>) -> Scripts {
     let mut scripts = Scripts::new(tree, &url.to_string());
+    // (What they measure is laid out as the page is: text in Genesis's
+    // fonts if the browser has them.)
+    if let Some(measure) = measure {
+        scripts.set_measure(measure);
+    }
     // (So what they measure is laid out with the page's style sheets, and
     // the pictures that came while it loaded at their sizes.)
     scripts.set_style_sheets(sheets, env);
@@ -778,6 +802,30 @@ fn new_box(field: &Field, secret: bool) -> TextField {
     let mut text = if secret { TextField::secret(&field.hint) } else { TextField::new(&field.hint) };
     text.set_text(&field.value);
     text
+}
+
+/// Whether `text` has letters the desktop's own faces don't (they have
+/// Latin-1 and common punctuation): it's drawn in Genesis's fonts then.
+fn beyond_desktop_faces(text: &str) -> bool {
+    text.chars().any(|c| c as u32 > 0xFF && !matches!(c as u32, 0x2010..=0x206F | 0x20AC | 0x20B9 | 0x2122 | 0x2190..=0x2193 | 0x2212 | 0x2713 | 0x0152 | 0x0153 | 0x0160 | 0x0161 | 0x0178 | 0x017D | 0x017E | 0x0192))
+}
+
+/// Text in the desktop's size (Noto Sans 14) in Genesis's fonts, cut short
+/// with "…" to fit `room`, drawn with its top at `y` centred in `h`.
+#[allow(clippy::too_many_arguments)]
+fn draw_wide_text(window: &mut Window, measure: &TextMeasure, x: i32, y: i32, h: i32, text: &str, room: i32, color: Color) {
+    let spec = FontSpec { size: 14.0, weight: 400, italic: false, mono: false };
+    let mut shown = String::from(text);
+    if measure.width(&shown, &spec) > room as f32 {
+        let dots = measure.width("…", &spec);
+        while !shown.is_empty() && measure.width(&shown, &spec) + dots > room as f32 {
+            shown.pop();
+        }
+        shown.push('…');
+    }
+    let m = measure.metrics(&spec);
+    let baseline = y as f32 + (h as f32 - m.ascent - m.descent) / 2.0 + m.ascent;
+    measure.draw(&shown, &spec, x * 64, (baseline * 64.0) as i32, |px, py, c| window.blend_pixel(px, py, color, c));
 }
 
 /// `text` made safe to put in HTML.
@@ -926,6 +974,7 @@ impl Tab {
             styles: None,
             reader: false,
             timings: Timings::default(),
+            text: false,
         }
     }
 
@@ -1250,6 +1299,21 @@ impl Browser {
         Rect::new(0, TOP, self.ui.width(), self.ui.height() - TOP - STATUS_BAR)
     }
 
+    /// Genesis's fonts, read from the boot drive the first time a page
+    /// needs them (`None` if they can't be: pages are then laid out and
+    /// drawn in the desktop's own faces, Latin only).
+    fn text(&mut self) -> Option<Rc<TextMeasure>> {
+        if !self.text_read {
+            self.text_read = true;
+            let started = genesis::cycles();
+            let mut fonts = genesis_text::Fonts::new();
+            let found = fonts.load_standard(|name| genesis::read_file(&format!("{FONTS}/{name}")).ok());
+            self.text = TextMeasure::new(fonts).map(Rc::new);
+            genesis::println!("browser-timing: {found} fonts read from {FONTS} in {} ms", (genesis::cycles() - started) / 2_688_000);
+        }
+        self.text.clone()
+    }
+
     /// Scrolls by `pixels`, gliding there.
     fn scroll_by(&mut self, pixels: i32) {
         let view = self.page_rect().h;
@@ -1372,6 +1436,7 @@ impl Browser {
                     preview: None,
                     whole: None,
                     sheets: Vec::new(),
+                    sheet_bytes: 0,
                     scripts: Vec::new(),
                     committed: false,
                     cached: false,
@@ -1591,7 +1656,9 @@ impl Browser {
                     E::Head { .. } => {
                         self.net.routes.insert(id, (uid, Route::Sheet(url)));
                     }
+                    E::Done(Some(body)) if load.sheet_bytes + body.len() > MAX_SHEETS_TOTAL => load.sheets[at].failed = true,
                     E::Done(Some(body)) => {
+                        load.sheet_bytes += body.len();
                         let sheet = css::parse(&decode_text(&body, "text/css"));
                         let base = Url::parse(&url);
                         let mut count = load.sheets.len() + load.sheets.iter().map(|s| s.imports.len()).sum::<usize>();
@@ -1628,6 +1695,8 @@ impl Browser {
                         self.net.routes.insert(id, (uid, Route::Import(sheet, url)));
                     }
                     E::Done(body) => {
+                        let body = body.filter(|b| load.sheet_bytes + b.len() <= MAX_SHEETS_TOTAL);
+                        load.sheet_bytes += body.as_ref().map_or(0, Vec::len);
                         import.sheet = body.map(|b| css::parse(&decode_text(&b, "text/css")));
                         import.done = true;
                     }
@@ -1844,6 +1913,7 @@ impl Browser {
         let env = self.tabs[index].env;
         let reader = self.tabs[index].reader;
         let jar = self.saved.jar.clone();
+        let measure = if reader { None } else { self.text().map(|text| text as Rc<dyn Measure>) };
         // The pictures that came while the page loaded, before its scripts
         // (which hear of later ones as they come).
         let tab = &self.tabs[index];
@@ -1871,7 +1941,7 @@ impl Browser {
         }
         let url = load.url.clone();
         if Scripts::wanted(&tree) && load.status < 400 {
-            let mut scripts = start_scripts(tree, &url, &jar, &self.net.loader, &load.scripts, &sheets, env, &pictures);
+            let mut scripts = start_scripts(tree, &url, &jar, &self.net.loader, &load.scripts, &sheets, env, &pictures, measure);
             load.mark("scripts-ran");
             // A page whose script sends the reader on.
             if let Some(next) = scripts.take_navigation().and_then(|target| Url::parse(&target)) {
@@ -2504,6 +2574,7 @@ impl Browser {
         let current = self.current;
 
         // The page, laid out for the window's width.
+        let text = if self.tabs[current].laid_out != width && self.tabs[current].styles.is_some() { self.text() } else { None };
         let tab = &mut self.tabs[current];
         if tab.laid_out != width {
             let started = genesis::cycles();
@@ -2513,15 +2584,20 @@ impl Browser {
                 Some(Slot::Waiting) => Shown::Waiting,
                 _ => Shown::Failed,
             };
-            // As boxes, in the page's own layout; or as a reader view.
+            // As boxes, in the page's own layout (its text measured in
+            // Genesis's fonts, if they could be read); or as a reader view.
             let boxed = tab.styles.as_ref().and_then(|styles| {
-                let laid = |tree: &dom::Tree| boxes::layout(tree, styles, &tab.document, width - SCROLLBAR, &shown);
+                let laid = |tree: &dom::Tree| match &text {
+                    Some(measure) => boxes::layout_with(tree, styles, &tab.document, (width - SCROLLBAR) as f32, &**measure, &shown),
+                    None => boxes::layout(tree, styles, &tab.document, width - SCROLLBAR, &shown),
+                };
                 match (&tab.scripts, &tab.tree) {
                     (Some(scripts), _) => Some(laid(&scripts.page.borrow().tree)),
                     (None, Some(tree)) => Some(laid(tree)),
                     (None, None) => None,
                 }
             });
+            tab.text = boxed.is_some() && text.is_some();
             // (Boxes that were scrolled stay scrolled.)
             let old = core::mem::replace(&mut tab.page, boxed.unwrap_or_else(|| layout::layout(&tab.document, width - SCROLLBAR, &shown)));
             tab.page.keep_scrolls(&old);
@@ -2568,6 +2644,8 @@ impl Browser {
         // black unless it says), as other browsers draw it; others in
         // Genesis's.
         let styled = tab.document.styled;
+        // Its text drawn in Genesis's fonts, if it was laid out in them.
+        let text = if tab.text { self.text.clone() } else { None };
         let rgb = |value: u32| Color((value >> 16) as u8, (value >> 8) as u8, value as u8);
         let page_background = if styled { rgb(tab.document.background.unwrap_or(0xFFFFFF)) } else { p.card };
         let page_text = if styled { rgb(tab.document.color.unwrap_or(0x000000)) } else { p.text };
@@ -2660,9 +2738,16 @@ impl Browser {
                     if y + piece.height < page.y || y > page.bottom() {
                         continue;
                     }
-                    let face = piece.font.face();
-                    let x = piece.x + face.width(&piece.text[..start]) as i32;
-                    let w = face.width(&piece.text[start..end]) as i32;
+                    let (x, w) = match &text {
+                        Some(measure) => {
+                            let before = measure.width(&piece.text[..start], &piece.spec);
+                            (piece.x + before as i32, (measure.width(&piece.text[..end], &piece.spec) - before) as i32)
+                        }
+                        None => {
+                            let face = piece.font.face();
+                            (piece.x + face.width(&piece.text[..start]) as i32, face.width(&piece.text[start..end]) as i32)
+                        }
+                    };
                     let (color, amount) = if n == self.find.current { (Color(255, 150, 0), 200) } else { (Color(255, 214, 10), 120) };
                     window.blend_rect(x - 1, y, w + 2, piece.height - 2, color, amount);
                 }
@@ -2673,6 +2758,17 @@ impl Browser {
                     continue;
                 }
                 let face = piece.font.face();
+                // Where its letters sit (the baseline), and lines under and
+                // through them go.
+                let (baseline, under, through) = match &text {
+                    Some(measure) => {
+                        let ascent = measure.metrics(&piece.spec).ascent;
+                        let size = piece.spec.size;
+                        let baseline = y as f32 + ascent;
+                        (baseline, (baseline + (size / 10.0).max(1.0)) as i32, (baseline - size * 0.3) as i32)
+                    }
+                    None => ((y + face.ascent as i32) as f32, y + face.ascent as i32 + 3, y + face.ascent as i32 * 2 / 3),
+                };
                 // The page's own colour for it, on a page drawn in its
                 // colours.
                 let own = piece.color.filter(|_| styled).map(rgb);
@@ -2688,17 +2784,22 @@ impl Browser {
                     Role::Link(link) => {
                         let color = own.unwrap_or(link_color);
                         if tab.hovered == Some(link) {
-                            window.fill_rect(piece.x, y + face.ascent as i32 + 3, piece.width, 1, color);
+                            window.fill_rect(piece.x, under, piece.width, 1, color);
                         }
                         color
                     }
                 };
-                window.draw_text_in(piece.x, y, &piece.text, face, color);
+                match &text {
+                    Some(measure) => measure.draw(&piece.text, &piece.spec, piece.x * 64, (baseline * 64.0) as i32, |px, py, c| window.blend_pixel(px, py, color, c)),
+                    None => {
+                        window.draw_text_in(piece.x, y, &piece.text, face, color);
+                    }
+                }
                 if styled && piece.underline {
-                    window.fill_rect(piece.x, y + face.ascent as i32 + 3, piece.width, 1, color);
+                    window.fill_rect(piece.x, under, piece.width, 1, color);
                 }
                 if styled && piece.strike {
-                    window.fill_rect(piece.x, y + face.ascent as i32 * 2 / 3, piece.width, 1, color);
+                    window.fill_rect(piece.x, through, piece.width, 1, color);
                 }
             }
         }
@@ -2725,7 +2826,42 @@ impl Browser {
             let (id, form) = (FIELD + placed.field as u32, field.form);
             if matches!(field.control, Control::Submit | Control::Button) {
                 let label = layout::button_label(field).to_string();
-                if whole {
+                // A button the page styled (a background or border of its
+                // own, drawn with the page's boxes): just its words on
+                // that, in its colour and font, as in Chrome. Others look
+                // like Genesis's buttons.
+                let own = placed
+                    .node
+                    .filter(|_| styled)
+                    .and_then(|node| tab.styles.as_ref()?.get(node))
+                    .filter(|s| boxes::page_styled_button(s))
+                    .map(|s| (s.color.map(rgb).unwrap_or(page_text), FontSpec { size: s.size, weight: s.weight, italic: s.italic, mono: s.mono }));
+                if label.is_empty() {
+                    // An icon's button (its words only for screen readers):
+                    // the icon isn't drawn, and clicks reach the page's
+                    // scripts through its element.
+                } else if let Some((color, spec)) = own {
+                    let window = self.ui.window();
+                    match &text {
+                        Some(measure) => {
+                            let (w, m) = (measure.width(&label, &spec), measure.metrics(&spec));
+                            let x = rect.x as f32 + (rect.w as f32 - w) / 2.0;
+                            let baseline = rect.y as f32 + (rect.h as f32 - m.ascent - m.descent) / 2.0 + m.ascent;
+                            measure.draw(&label, &spec, (x * 64.0) as i32, (baseline * 64.0) as i32, |px, py, c| window.blend_pixel(px, py, color, c));
+                        }
+                        None => {
+                            let face = &fonts::UI;
+                            window.draw_text_in(rect.x + (rect.w - face.width(&label) as i32) / 2, face.centered_top(rect.y, rect.h), &label, face, color);
+                        }
+                    }
+                    if whole && self.ui.area(id, rect) {
+                        if field.control == Control::Submit {
+                            send = Some((form, Some(placed.field)));
+                        } else {
+                            pressed = Some(placed.field);
+                        }
+                    }
+                } else if whole {
                     if self.ui.button(id, rect, &label, Style::Normal) {
                         if field.control == Control::Submit {
                             send = Some((form, Some(placed.field)));
@@ -2738,10 +2874,21 @@ impl Browser {
                     window.fill_round_rect(rect.x, rect.y, rect.w, rect.h, 8, p.field);
                     window.draw_text_in(rect.x + 18, fonts::UI.centered_top(rect.y, rect.h), &label, &fonts::UI, p.text);
                 }
-            } else if let Some(Some(text)) = tab.boxes.get_mut(placed.field) {
+            } else if let Some(Some(field_text)) = tab.boxes.get_mut(placed.field) {
                 if whole {
-                    if self.ui.text_field(id, rect, text).submitted {
+                    // (A placeholder in other scripts is drawn in Genesis's
+                    // fonts, over the empty box.)
+                    let wide = text.as_ref().filter(|_| field_text.text().is_empty() && beyond_desktop_faces(&field_text.placeholder));
+                    let hint = if wide.is_some() { core::mem::take(&mut field_text.placeholder) } else { String::new() };
+                    if self.ui.text_field(id, rect, field_text).submitted {
                         send = Some((form, None));
+                    }
+                    if let Some(measure) = wide {
+                        let window = self.ui.window();
+                        window.set_clip(rect.x + 1, rect.y + 1, rect.w - 2, rect.h - 2);
+                        draw_wide_text(window, measure, rect.x + 12, rect.y, rect.h, &hint, rect.w - 24, p.text_tertiary);
+                        window.set_clip(page.x, page.y, page.w, page.h);
+                        field_text.placeholder = hint;
                     }
                 } else {
                     self.ui.window().fill_round_rect(rect.x, rect.y, rect.w, rect.h, 8, p.field);
@@ -2979,6 +3126,9 @@ impl Browser {
         let width = self.ui.width();
         let names: Vec<(String, bool)> = self.tabs.iter().map(|t| (t.name(), t.loading())).collect();
         let (current, mouse) = (self.current, self.mouse);
+        // (Titles in other scripts are drawn in Genesis's fonts, if a page
+        // has needed them.)
+        let text = self.text.clone();
         let window = self.ui.window();
         window.fill_rect(0, 0, width, TABS, p.layer);
         let plus = 34;
@@ -3008,8 +3158,13 @@ impl Browser {
                 text_x += 16;
             }
             let text_w = (close.x - text_x - 4).max(8) as usize;
-            let name = genesis::gui::ellipsize(&fonts::UI, name, text_w);
-            window.draw_text_in(text_x, fonts::UI.centered_top(rect.y, rect.h), &name, &fonts::UI, color);
+            match &text {
+                Some(measure) if beyond_desktop_faces(name) => draw_wide_text(window, measure, text_x, rect.y, rect.h, name, text_w as i32, color),
+                _ => {
+                    let name = genesis::gui::ellipsize(&fonts::UI, name, text_w);
+                    window.draw_text_in(text_x, fonts::UI.centered_top(rect.y, rect.h), &name, &fonts::UI, color);
+                }
+            }
             if close.contains(mouse) {
                 window.fill_round_rect(close.x, close.y, close.w, close.h, 6, p.stroke);
             }

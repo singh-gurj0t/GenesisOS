@@ -132,6 +132,9 @@ pub struct Style {
     pub weight: u16,
     pub italic: bool,
     pub mono: bool,
+    /// The size is monospace's smaller default (13 pixels to 16): the
+    /// family is just `monospace` and the page didn't say a size.
+    mono_small: bool,
     /// The text's size, in CSS pixels.
     pub size: f32,
     /// The page set the text's size (here or above), rather than the
@@ -141,7 +144,12 @@ pub struct Style {
     pub color: Option<Rgb>,
     /// This element's own background colour, if it has one.
     pub background: Option<Rgb>,
+    /// Lines' alignment, and whether it's the text's start or end
+    /// (`start`, `end`, and the default) rather than left or right.
     pub align: Align,
+    pub align_logical: bool,
+    /// Text runs right to left (`direction: rtl`, `dir="rtl"`).
+    pub rtl: bool,
     pub underline: bool,
     pub strike: bool,
     /// Spaces and line breaks kept as they are.
@@ -492,6 +500,9 @@ pub struct Boxes {
     pub border: [f32; 4],
     /// Each border's colour (top, right, bottom, left), if set.
     pub border_color: [Option<Rgb>; 4],
+    /// Borders too faint to see (`transparent`): they take their room but
+    /// aren't drawn.
+    pub border_clear: [bool; 4],
     /// How round its corners are (a percentage is of its size).
     pub radius: Length,
     pub width: Length,
@@ -600,11 +611,14 @@ impl Style {
             weight: 400,
             italic: false,
             mono: false,
+            mono_small: false,
             size: 16.0,
             sized: false,
             color: None,
             background: None,
             align: Align::Start,
+            align_logical: true,
+            rtl: false,
             underline: false,
             strike: false,
             pre: false,
@@ -1501,6 +1515,12 @@ fn defaults(style: &mut Style, tree: &Tree, node: NodeId, name: &str) {
     // summary, aren't shown.
     let in_closed_details = name != "summary" && tree.parent(node).is_some_and(|p| tree.name(p) == Some("details") && tree.attribute(p, "open").is_none());
     let closed = name == "dialog" && tree.attribute(node, "open").is_none() || in_closed_details;
+    // Which way its text runs (`dir`), as browsers' own style sheet says.
+    match tree.attribute(node, "dir").map(|d| d.trim().to_ascii_lowercase()) {
+        Some(d) if d == "rtl" => style.rtl = true,
+        Some(d) if d == "ltr" => style.rtl = false,
+        _ => {}
+    }
     style.display = if NONE.contains(&name) || closed || tree.attribute(node, "hidden").is_some() {
         Display::None
     } else if name == "li" {
@@ -1523,14 +1543,16 @@ fn defaults(style: &mut Style, tree: &Tree, node: NodeId, name: &str) {
         "code" | "kbd" | "samp" | "tt" => {
             // Monospaced text comes smaller by default (13 pixels to 16),
             // as browsers have it.
-            if !style.mono {
+            if !style.mono_small && !style.sized {
                 style.size *= 13.0 / 16.0;
+                style.mono_small = true;
             }
             style.mono = true;
         }
         "pre" | "listing" | "xmp" | "plaintext" => {
-            if !style.mono {
+            if !style.mono_small && !style.sized {
                 style.size *= 13.0 / 16.0;
+                style.mono_small = true;
             }
             style.mono = true;
             style.pre = true;
@@ -1608,6 +1630,10 @@ fn defaults(style: &mut Style, tree: &Tree, node: NodeId, name: &str) {
             boxes.border_color = [Some(0xC0C0C0); 4];
         }
         "td" | "th" => boxes.padding = [Length::Px(1.0); 4],
+        // (Buttons' sizes include their padding and borders, as browsers
+        // have it.)
+        "button" => boxes.border_box = true,
+        "input" if tree.attribute(node, "type").is_some_and(|t| matches!(t.to_ascii_lowercase().as_str(), "button" | "submit" | "reset")) => boxes.border_box = true,
         "table" => boxes.spacing = Some(2.0),
         "fieldset" => {
             boxes.margin = [Length::Px(0.0), Length::Px(2.0), Length::Px(0.0), Length::Px(2.0)];
@@ -1628,7 +1654,7 @@ fn defaults(style: &mut Style, tree: &Tree, node: NodeId, name: &str) {
 fn presentational(style: &mut Style, tree: &Tree, node: NodeId, name: &str) {
     let attribute = |key: &str| tree.attribute(node, key);
     if name == "table" {
-        style.align = Align::Start;
+        (style.align, style.align_logical) = (Align::Start, true);
     }
     if let Some((rgb, _)) = attribute("bgcolor").and_then(|v| color(v, None)) {
         style.background = Some(rgb);
@@ -1662,10 +1688,11 @@ fn presentational(style: &mut Style, tree: &Tree, node: NodeId, name: &str) {
                 style.boxes.margin[3] = Length::Auto;
             }
             "td" | "th" | "tr" | "div" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "caption" | "thead" | "tbody" | "tfoot" => {
-                style.align = match align.as_str() {
-                    "center" | "middle" => Align::Center,
-                    "right" => Align::End,
-                    _ => Align::Start,
+                (style.align, style.align_logical) = match align.as_str() {
+                    "center" | "middle" => (Align::Center, false),
+                    "right" => (Align::End, false),
+                    "left" => (Align::Start, false),
+                    _ => (Align::Start, true),
                 };
             }
             _ => {}
@@ -1763,9 +1790,10 @@ fn four(value: &str, u: &Units) -> Option<[Length; 4]> {
 
 /// A border shorthand (`1px solid #ccc`): its width (0 for none) and
 /// colour.
-fn border(value: &str, u: &Units, current: Option<Rgb>) -> (Option<f32>, Option<Rgb>) {
+fn border(value: &str, u: &Units, current: Option<Rgb>) -> (Option<f32>, Option<Rgb>, bool) {
     let mut width = None;
     let mut colour = None;
+    let mut clear = false;
     let mut style_none = false;
     for part in split_values(value) {
         let lower = part.to_ascii_lowercase();
@@ -1783,14 +1811,15 @@ fn border(value: &str, u: &Units, current: Option<Rgb>) -> (Option<f32>, Option<
                 {
                     colour = Some(rgb);
                 } else if color(part, current).is_some() {
-                    // A colour too faint to see: no border drawn.
-                    style_none = true;
+                    // A colour too faint to see: the border takes its
+                    // room, but isn't drawn.
+                    clear = true;
                 }
             }
         }
     }
     if style_none {
-        return (Some(0.0), colour);
+        return (Some(0.0), colour, false);
     }
     // A style without a width is a medium border.
     let any_style = split_values(value).iter().any(|p| matches!(p.to_ascii_lowercase().as_str(), "solid" | "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset" | "outset"));
@@ -1801,7 +1830,7 @@ fn border(value: &str, u: &Units, current: Option<Rgb>) -> (Option<f32>, Option<
     if !any_style && width.is_some() {
         width = Some(0.0);
     }
-    (width, colour)
+    (width, colour, clear)
 }
 
 /// A grid's columns, from `grid-template-columns`.
@@ -2057,9 +2086,10 @@ fn apply_box(style: &mut Style, name: &str, value: &str, lower: &str, context: &
             }
         }
         "border" => {
-            let (width, colour) = border(value, &u, current);
+            let (width, colour, clear) = border(value, &u, current);
             boxes.border = [width.unwrap_or(0.0); 4];
             boxes.border_color = [colour.or(current); 4];
+            boxes.border_clear = [clear; 4];
         }
         "border-width" => {
             let parts: Vec<f32> = split_values(lower)
@@ -2081,14 +2111,20 @@ fn apply_box(style: &mut Style, name: &str, value: &str, lower: &str, context: &
             boxes.border = all;
         }
         "border-color" => {
-            let parts: Vec<Option<Rgb>> = split_values(value).into_iter().map(|p| color(p, current).map(|(rgb, _)| rgb)).collect();
-            boxes.border_color = match parts.as_slice() {
+            let parts: Vec<Option<(Rgb, f32)>> = split_values(value).into_iter().map(|p| color(p, current)).collect();
+            let all: [Option<(Rgb, f32)>; 4] = match parts.as_slice() {
                 [a] => [*a; 4],
                 [a, b] => [*a, *b, *a, *b],
                 [a, b, c] => [*a, *b, *c, *b],
                 [a, b, c, d, ..] => [*a, *b, *c, *d],
                 [] => return,
             };
+            for (i, part) in all.into_iter().enumerate() {
+                if let Some((rgb, alpha)) = part {
+                    boxes.border_color[i] = Some(rgb);
+                    boxes.border_clear[i] = alpha <= 0.15;
+                }
+            }
         }
         "border-style" => {
             let parts: Vec<&str> = split_values(lower);
@@ -2440,8 +2476,9 @@ fn apply_box(style: &mut Style, name: &str, value: &str, lower: &str, context: &
                     }
                 }
                 "border" if rest.ends_with("-color") => {
-                    if let Some((rgb, _)) = color(value, current) {
+                    if let Some((rgb, alpha)) = color(value, current) {
                         boxes.border_color[index] = Some(rgb);
+                        boxes.border_clear[index] = alpha <= 0.15;
                     }
                 }
                 "border" if rest.ends_with("-style") => {
@@ -2450,9 +2487,10 @@ fn apply_box(style: &mut Style, name: &str, value: &str, lower: &str, context: &
                     }
                 }
                 "border" if !rest.contains("radius") => {
-                    let (width, colour) = border(value, &u, current);
+                    let (width, colour, clear) = border(value, &u, current);
                     boxes.border[index] = width.unwrap_or(0.0);
                     boxes.border_color[index] = colour.or(current);
+                    boxes.border_clear[index] = clear;
                 }
                 _ => {}
             }
@@ -2593,7 +2631,22 @@ fn apply(style: &mut Style, hiding: &mut Hiding, declaration: &Declaration, cont
             style.bold = style.weight >= 600;
         }
         "font-style" => style.italic = lower.starts_with("italic") || lower.starts_with("oblique"),
-        "font-family" => style.mono = lower.contains("mono") || lower.contains("courier") || lower.contains("consolas"),
+        "font-family" => {
+            style.mono = lower.contains("mono") || lower.contains("courier") || lower.contains("consolas");
+            // Just `monospace` (not a list naming it twice, which pages use
+            // to get out of this) gives the smaller size browsers keep for
+            // it, where the page didn't say one; any other family, the
+            // usual size again.
+            if !style.sized {
+                let small = lower.trim() == "monospace";
+                if small && !style.mono_small {
+                    style.size *= 13.0 / 16.0;
+                } else if !small && style.mono_small {
+                    style.size *= 16.0 / 13.0;
+                }
+                style.mono_small = small;
+            }
+        }
         "font-size" => {
             if let Some(size) = font_size(&lower, parent.size, &Units { em: parent.size, ..units }) {
                 style.size = size;
@@ -2651,13 +2704,20 @@ fn apply(style: &mut Style, hiding: &mut Hiding, declaration: &Declaration, cont
             }
         }
         "text-align" => {
-            style.align = match lower.as_str() {
-                "center" | "-webkit-center" | "-moz-center" => Align::Center,
-                "right" | "end" | "-webkit-right" => Align::End,
-                "justify" => Align::Justify,
-                _ => Align::Start,
+            (style.align, style.align_logical) = match lower.as_str() {
+                "center" | "-webkit-center" | "-moz-center" => (Align::Center, false),
+                "right" | "-webkit-right" | "-moz-right" => (Align::End, false),
+                "left" | "-webkit-left" | "-moz-left" => (Align::Start, false),
+                "end" => (Align::End, true),
+                "justify" => (Align::Justify, false),
+                _ => (Align::Start, true),
             }
         }
+        "direction" => match lower.as_str() {
+            "rtl" => style.rtl = true,
+            "ltr" => style.rtl = false,
+            _ => {}
+        },
         "text-decoration" | "text-decoration-line" => {
             style.underline = lower.contains("underline");
             style.strike = lower.contains("line-through");
@@ -3176,6 +3236,24 @@ mod tests {
         assert_eq!(substitute("1px solid var(--a)", &vars, 0).as_deref(), Some("1px solid #222"));
         assert_eq!(substitute("var(--missing, var(--b))", &vars, 0).as_deref(), Some("#222"));
         assert_eq!(substitute("var(--missing)", &vars, 0), None);
+    }
+
+    #[test]
+    fn transparent_borders_take_room_unseen() {
+        // (Wikipedia's quiet buttons have `border: 1px solid transparent`:
+        // as wide as with a border, nothing drawn.)
+        let (tree, styles) = styled(
+            "<div id=a style='border:1px solid transparent'></div><div id=b style='border:2px solid red;border-color:transparent red'></div>\
+             <div id=c style='border:1px solid transparent;border-top-color:blue'></div><button id=d>x</button><input id=e type=submit><input id=f>",
+        );
+        let a = &of(&tree, &styles, "a").boxes;
+        assert_eq!((a.border, a.border_clear), ([1.0; 4], [true; 4]));
+        let b = &of(&tree, &styles, "b").boxes;
+        assert_eq!((b.border, b.border_clear), ([2.0; 4], [true, false, true, false]));
+        let c = &of(&tree, &styles, "c").boxes;
+        assert_eq!((c.border_clear, c.border_color[0]), ([false, true, true, true], Some(0x0000FF)));
+        // Buttons' sizes include their padding and borders; text boxes' don't.
+        assert!(of(&tree, &styles, "d").boxes.border_box && of(&tree, &styles, "e").boxes.border_box && !of(&tree, &styles, "f").boxes.border_box);
     }
 
     #[test]

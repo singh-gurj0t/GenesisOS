@@ -27,6 +27,7 @@ version = "0.3.0"
 dependencies = [
  "genesis",
  "genesis-image",
+ "genesis-text",
  "genesis-web",
 ]
 
@@ -187,6 +188,7 @@ version = "0.3.0"
 dependencies = [
  "genesis-fonts",
  "genesis-js",
+ "genesis-text",
 ]
 
 [[package]]

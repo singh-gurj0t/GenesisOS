@@ -133,8 +133,10 @@ fn inline_boxes_lists_and_hidden() {
 
 /// Lays out the pages in web/tests/layout as Edge did (its boxes in each
 /// NAME.edge, from web/tests/edge.py), and says where Genesis differs.
-/// Returns (boxes compared, differences).
-fn compare_with_edge(only: Option<&str>) -> (usize, Vec<String>) {
+/// With `fonts`, the text is in Genesis's fonts, as Browser draws it, and
+/// Edge's boxes are those it laid out in the same fonts (NAME.noto.edge,
+/// from `edge.py --noto`). Returns (boxes compared, differences).
+fn compare_with_edge(only: Option<&str>, fonts: Option<&crate::measure::TextMeasure>) -> (usize, Vec<String>) {
     extern crate std;
     use alloc::string::ToString;
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("layout");
@@ -147,14 +149,17 @@ fn compare_with_edge(only: Option<&str>) -> (usize, Vec<String>) {
         if only.is_some_and(|o| o != name) {
             continue;
         }
-        let Ok(edge) = std::fs::read_to_string(path.with_extension("edge")) else { continue };
+        let Ok(edge) = std::fs::read_to_string(path.with_extension(if fonts.is_some() { "noto.edge" } else { "edge" })) else { continue };
         let text = std::fs::read_to_string(&path).unwrap();
         let mut lines = edge.lines();
         let viewport: Vec<f32> = lines.next().unwrap().split_whitespace().skip(1).map(|v| v.parse().unwrap()).collect();
         let tree = dom::parse(&text);
         let styles = css::compute(&tree, &[], &Env { width: viewport[0], height: viewport[1], dark: false });
         let document = html::document_whole(&tree, &styles);
-        let mut page = layout(&tree, &styles, &document, viewport[0] as i32, &|_| Shown::Waiting);
+        let mut page = match fonts {
+            Some(fonts) => super::layout_with(&tree, &styles, &document, viewport[0], fonts, &|_| Shown::Waiting),
+            None => layout(&tree, &styles, &document, viewport[0] as i32, &|_| Shown::Waiting),
+        };
         // Scrolled down (as the page asked Edge to be): rects in the window.
         let scroll = viewport.get(2).copied().unwrap_or(0.0);
         page.set_scroll(scroll as i32);
@@ -187,8 +192,9 @@ fn compare_with_edge(only: Option<&str>) -> (usize, Vec<String>) {
                 None => [0.0; 4],
             };
             compared += 1;
-            // Text is in other fonts: boxes sized by it only roughly.
-            let tolerance = if id.ends_with("_t") { 6.0 } else { 1.01 };
+            // Text in Edge's own fonts: boxes sized by it only roughly
+            // (in Genesis's fonts, as closely as the rest).
+            let tolerance = if id.ends_with("_t") && fonts.is_none() { 6.0 } else { 1.01 };
             let off = (0..4).any(|k| (got[k] - want[k]).abs() > tolerance);
             if off {
                 differences.push(std::format!("{name} #{id}: Edge {:?}, Genesis {:?}", want, got));
@@ -202,11 +208,24 @@ fn compare_with_edge(only: Option<&str>) -> (usize, Vec<String>) {
 fn like_edge() {
     extern crate std;
     let only = std::env::var("LAYOUT_PAGE").ok();
-    let (compared, differences) = compare_with_edge(only.as_deref());
+    let (compared, differences) = compare_with_edge(only.as_deref(), None);
     for d in &differences {
         std::println!("{d}");
     }
     std::println!("{} of {compared} boxes where Edge puts them", compared - differences.len());
+    assert!(differences.is_empty(), "{} boxes differ from Edge's", differences.len());
+}
+
+#[test]
+fn like_edge_in_genesis_fonts() {
+    extern crate std;
+    let only = std::env::var("LAYOUT_PAGE").ok();
+    let fonts = crate::measure::tests::noto();
+    let (compared, differences) = compare_with_edge(only.as_deref(), Some(&fonts));
+    for d in &differences {
+        std::println!("{d}");
+    }
+    std::println!("{} of {compared} boxes where Edge puts them, in Genesis's fonts", compared - differences.len());
     assert!(differences.is_empty(), "{} boxes differ from Edge's", differences.len());
 }
 
@@ -455,6 +474,41 @@ fn equal_styles_are_kept_once() {
     assert!(core::ptr::eq(at("v1"), at("v2")));
     assert!(core::ptr::eq(at("d"), at("e")));
     assert_eq!((at("d").color, at("f").color), (Some(0xFF0000), Some(0x0000FF)));
+}
+
+#[test]
+fn floats_inside_boxes_moved_into_place() {
+    // (Found on hi.wikipedia.org: a table cell with a float in it, moved
+    // down to the middle of its row after its formatting context had
+    // dropped the float; moving that panicked. Boxes laid out at the origin
+    // and moved later, inline-blocks and flex items, likewise.)
+    let (tree, page) = laid_out(
+        "<style>body{margin:0}</style><table><tr><td><span style='float:left;width:20px'>f</span>x</td><td>a<br>b<br>c</td></tr></table>\
+         <p>Before <span id=ib style='display:inline-block'><span style='float:left;width:20px'>f</span>x</span> after</p>\
+         <div style='display:flex;align-items:center;height:80px'><div><span style='float:right'>g</span>y</div></div>",
+        600,
+    );
+    // (The short cell's text went down to the middle of the row.)
+    assert!(exact(&page, "x").y > exact(&page, "a").y + 5, "{:?} {:?}", exact(&page, "x"), exact(&page, "a"));
+    let ib = page.frame(tree.by_id(DOCUMENT, "ib").unwrap()).unwrap();
+    assert!(ib.x > 30.0 && ib.width >= 20.0, "{ib:?}");
+}
+
+#[test]
+fn right_to_left_lines() {
+    // (ar.wikipedia.org: lines read from the right, but English words in
+    // them from the left; list bullets go on the right.)
+    let (_, page) = laid_out(
+        "<style>body{margin:0}</style><div dir=rtl style='width:400px'>أول <b>ثاني</b> one two</div>         <ul dir=rtl style='width:400px;margin:0;padding:0 40px 0 0'><li>بند</li></ul><p dir=rtl style='text-align:left;width:400px'>يسار</p>",
+        800,
+    );
+    let (first, second) = (exact(&page, "أول"), exact(&page, "ثاني"));
+    assert!(first.x > second.x && first.x + first.width >= 399, "{first:?} {second:?}");
+    let (one, two) = (exact(&page, "one"), exact(&page, "two"));
+    assert!(one.x < two.x && two.x + two.width < second.x, "{one:?} {two:?} {second:?}");
+    let (bullet, item) = (exact(&page, "•"), exact(&page, "بند"));
+    assert!(bullet.x > item.x + item.width && item.x + item.width >= 359, "{bullet:?} {item:?}");
+    assert_eq!(exact(&page, "يسار").x, 0, "text-align: left is left");
 }
 
 #[test]

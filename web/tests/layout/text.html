@@ -1,0 +1,38 @@
+<!doctype html><html id=root><head><meta charset="utf-8"><meta name="window" content="800x600"><style>
+body{margin:0;font-family:sans-serif}
+.ib{display:inline-block;background:#eee}
+p{margin:0}
+</style></head><body>
+<!-- Boxes sized by their text: compared only in Genesis's fonts (text.noto.edge, from edge.py --noto). -->
+<span class=ib id=w16>Hello world</span><br>
+<span class=ib id=w24 style="font-size:24px">Typography office AVATAR</span><br>
+<span class=ib id=bold style="font-weight:bold">Bold text here</span><br>
+<span class=ib id=semi style="font-weight:600">Semibold text here</span><br>
+<span class=ib id=italic style="font-style:italic">Italic text here</span><br>
+<span class=ib id=mono style="font-family:monospace">fn main() { 0Oo1lI }</span><br>
+<span class=ib id=small style="font-size:11px">small eleven pixels</span><br>
+<span class=ib id=hindi lang=hi>हिन्दी भारत की राजभाषा है</span><br>
+<span class=ib id=conjunct lang=hi>क्षत्रिय श्री द्वार स्त्री</span><br>
+<span class=ib id=punjabi lang=pa>ਪੰਜਾਬੀ ਭਾਸ਼ਾ ਪੰਜਾਬ ਦੀ</span><br>
+<span class=ib id=arabic dir=rtl>اللغة العربية جميلة</span><br>
+<div id=wrap style="width:220px">The quick brown fox jumps over the lazy dog and keeps on running far away.</div>
+<div id=normal style="line-height:normal">One line</div>
+<div id=normal24 style="line-height:normal;font-size:24px">Bigger line</div>
+<p id=para style="width:300px;font-size:14px">Several lines of smaller text wrap within three hundred pixels, as the paragraph says it should.</p>
+<p id=hindipara lang=hi style="width:260px">हिन्दी भारत की राजभाषा है और यह कई राज्यों में बोली जाती है।</p>
+<!-- Buttons the page styled (as Wikipedia's Codex ones): as big as their words, padding and borders. -->
+<div><button id=btn style="font-size:14px;padding:5px 11px;border:1px solid #a2a9b1;border-radius:2px;background:#f8f9fa;min-height:32px">Search</button>
+<button id=quiet style="font-size:14px;font-weight:bold;padding:0 11px;border:1px solid transparent;background:transparent;min-height:32px">Hide</button>
+<input id=submit type=submit value="Send it" style="font-size:16px;padding:4px 8px;border:2px solid #36c;background:#fff;line-height:normal"></div>
+<p id=lpara style="width:420px">The <b id=lbold>bold run</b> and <a id=llink href="#x">a link</a> with <span id=lpad style="padding:0 6px;background:#def">padding</span> here.</p>
+<p id=lcodepara style="width:420px">The <code id=lcode style="font-family:monospace;font-size:16px;padding:2px 4px;background:#eee">float</code> CSS property</p>
+<!-- Right to left: words, links and bold runs in their order; English words and numbers kept in theirs. -->
+<p id=rtlpara dir=rtl lang=ar style="width:420px"><b id=rbold>بروتوكول التهيئة الآلية</b> هو <a id=rlink href="#x">بروتوكول</a> تطبيق يعمل <span id=rlatin>Hindi Wiki embassy</span> منذ <span id=rnum>2003</span> م.</p>
+<p id=rtlleft dir=rtl style="text-align:left;width:300px"><span id=rleft>مرحبا بكم</span></p>
+<p id=rtlend style="direction:rtl;text-align:end;width:300px"><span id=rend>مرحبا</span></p>
+<div id=rflex dir=rtl style="display:flex;gap:10px;width:400px"><div id=rf1 style="width:50px;height:10px;background:#fcc"></div><div id=rf2 style="width:80px;height:10px;background:#cfc;margin-right:auto"></div><div id=rf3 style="width:30px;height:10px;background:#ccf"></div></div>
+<div id=rflexwrap dir=rtl style="display:flex;flex-wrap:wrap;justify-content:center;width:200px"><div id=rw1 style="width:90px;height:10px"></div><div id=rw2 style="width:90px;height:10px"></div><div id=rw3 style="width:90px;height:10px"></div></div>
+<div id=rgrid dir=rtl style="display:grid;grid-template-columns:100px 60px;column-gap:10px;width:300px"><div id=rg1 style="height:10px"></div><div id=rg2 style="height:10px"></div><div id=rg3 style="height:10px"></div></div>
+<table id=rtable dir=rtl style="border-spacing:4px"><tr><td id=rt1 style="width:80px">أ</td><td id=rt2 style="width:40px">ب</td></tr></table>
+<div id=rtlbox dir=rtl style="width:300px"><span class=ib id=rbox>صندوق</span> كلمة <span id=rword style="padding:0 6px;background:#def">أخرى</span></div>
+</body></html>

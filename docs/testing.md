@@ -30,7 +30,7 @@ with `cargo test`:
 | [`audio/`](architecture.md#audio) | `cargo test -p genesis-audio --release` | The official Opus test vectors, with the RFC's own quality measure |
 | [`media/`](architecture.md#media) | `cargo test -p genesis-media --release` | See [below](#media) |
 | `calc/` | `cargo test -p genesis-calc` | |
-| [`web/`](browser.md#how-its-built) | `cargo test -p genesis-web` | |
+| [`web/`](browser.md#how-its-built) | `cargo test -p genesis-web` | Microsoft Edge's layout of the same pages, also with Genesis's own fonts (`web/tests/layout`, recorded by `web/tests/edge.py`) |
 | [`http/`](browser.md#how-its-built) | `cargo test -p genesis-http` | |
 | [`tls/`](networking.md#https) | `cargo test -p genesis-tls` | Published test vectors, signatures made by Windows, and values from OpenSSL (`tls/src/testdata/tls12.py`) |
 | [`js/`](browser.md#how-its-built) | `cargo test -p genesis-js` | lodash, Preact and React must give the same output as Node (`js/tests/libs`) |
