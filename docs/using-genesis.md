@@ -92,14 +92,16 @@ The Dynamic Island is the black pill at the top in the middle, showing the
 time. It grows smoothly into whatever it has to say:
 
 - point at it (or click it) for a glance at the time, the date, the
-  network, the volume and the open apps. Drag the volume slider (or
-  click along it) to set the volume, and click the speaker to mute; the
-  mouse wheel over the island or the speaker at the top right turns it
-  up and down too;
+  battery (how full, and how long it lasts or that it's charging), the
+  volume and the open apps. On a PC without a battery, Focus takes the
+  battery's place: click it to hold notices back, or let them through.
+  Drag the volume slider (or click along it) to set the volume, and
+  click the speaker to mute; the mouse wheel over the island or the
+  speaker at the top right turns it up and down too;
 - while an app opens, it says so, with a spinner until the window
-  appears; it also says when the network connects or its cable comes
-  out, when a drive is plugged in or taken out, and when the volume
-  changes;
+  appears; it also says when a drive is plugged in or taken out, when
+  the volume changes, and when Wi-Fi fails. The network itself shows in
+  the top bar (`net` in the terminal says more);
 - and it grows into the [launcher](#the-launcher).
 
 ![The Dynamic Island opened by pointing at it: the time, the network, the volume](island.png)
