@@ -150,10 +150,11 @@ pub const INVALIDATE_ALL: u32 = INVALIDATE_COMMANDS
     | INVALIDATE_STATE
     | STALL;
 
-/// Before a batch (`gen12_emit_flush_rcs`): what's drawn goes to memory,
-/// then every cache of what memory held goes, translations too.
+/// Before a batch (`gen12_emit_flush_rcs`): what's drawn goes to memory (the
+/// L3 isn't written out for this), then every cache of what memory held goes,
+/// translations too.
 pub fn render_invalidate() -> Vec<u32> {
-    let mut commands = Vec::from([PIPE_CONTROL | FLUSH_HDC_PIPELINE, FLUSH_ALL | STORE_IN_STATUS_PAGE | STORE_QWORD, STATUS_PAGE_SCRATCH, 0, 0, 0]);
+    let mut commands = Vec::from([PIPE_CONTROL | FLUSH_HDC_PIPELINE, FLUSH_ALL & !FLUSH_L3 | STORE_IN_STATUS_PAGE | STORE_QWORD, STATUS_PAGE_SCRATCH, 0, 0, 0]);
     commands.push(read_ahead(false));
     commands.extend([PIPE_CONTROL, INVALIDATE_ALL | STORE_IN_STATUS_PAGE | STORE_QWORD, STATUS_PAGE_SCRATCH, 0, 0, 0]);
     commands.extend(invalidate_aux(crate::regs::RENDER_AUX_INVALIDATE));
@@ -220,6 +221,29 @@ pub fn color_fill(address: u64, pitch: u32, (x1, y1): (u32, u32), (x2, y2): (u32
         color,
     ]
 }
+
+/// The blitter's XY_FAST_COPY_BLT: copies a rectangle of 32-bit pixels, up
+/// to but not including (`x2`, `y2`), from the picture at `from` to the
+/// same place in the one at `to` (both in the context's page tables, both
+/// `pitch` bytes a row). Rows must start at multiples of 16 bytes.
+pub fn copy(from: u64, to: u64, pitch: u32, (x1, y1): (u32, u32), (x2, y2): (u32, u32)) -> [u32; COPY_LENGTH] {
+    const XY_FAST_COPY_BLT: u32 = 2 << 29 | 0x42 << 22;
+    const DEPTH_32: u32 = 3 << 24;
+    [
+        XY_FAST_COPY_BLT | (COPY_LENGTH as u32 - 2),
+        DEPTH_32 | pitch,
+        y1 << 16 | x1,
+        y2 << 16 | x2,
+        to as u32,
+        (to >> 32) as u32,
+        y1 << 16 | x1,
+        pitch,
+        from as u32,
+        (from >> 32) as u32,
+    ]
+}
+
+pub const COPY_LENGTH: usize = 10;
 
 /// A command as the simulated chip goes over it: what it's called, and how
 /// many dwords it has.
@@ -313,6 +337,9 @@ mod tests {
         assert_eq!(wait_for_good(0x1000), [0x0E00_C002, 1, 0x1000, 0, MI_BATCH_BUFFER_END]);
         let fill = color_fill(0x1_0010_0000, 256, (0, 0), (64, 64), 0xFF33_6699);
         assert_eq!(fill, [0x5430_0005, 0x03F0_0100, 0, 0x0040_0040, 0x0010_0000, 1, 0xFF33_6699]);
+        // As i915's emit_copy.
+        let copy = copy(0x1_0010_0000, 0x20_0000, 4096, (16, 2), (32, 5));
+        assert_eq!(copy, [0x5080_0008, 0x0300_1000, 0x0002_0010, 0x0005_0020, 0x20_0000, 0, 0x0002_0010, 4096, 0x0010_0000, 1]);
     }
 
     #[test]

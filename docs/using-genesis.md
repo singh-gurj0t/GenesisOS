@@ -557,8 +557,12 @@ commands:
   (its fuses, clocks, power saving and what the display shows); `gpu
   blit` gives its blitter a first job, filling a test picture, and `gpu
   render` gives both its engines a few small jobs and one that never
-  ends, to see that they come back from it. Nothing else uses the GPU
-  yet: see [Graphics](architecture.md#graphics-the-gpu).
+  ends, to see that they come back from it. `gpu flip` shows a second
+  or two of pictures by it, and `gpu screen on` has it show the desktop, for 15
+  seconds unless `gpu screen keep` is typed; `gpu screen off` ends that,
+  and `gpu screen` says how it goes. Nothing uses the GPU otherwise: see
+  [Graphics](architecture.md#graphics-the-gpu), and [how to try
+  these](real-hardware.md#trying-the-graphics-commands) on a real PC.
   `gpu node on` shows Linux programs a *simulated* GPU, to see what their
   3D driver would ask of a real one (`gpu calls`): it draws nothing, so 3D
   programs show empty pictures until `gpu node off`.

@@ -42,7 +42,7 @@ What each folder holds. Most of them are also tested on the build machine
 | `wifi/` | Wi-Fi's hardware-free half | [Networking](networking.md#how-its-built) |
 | `bluetooth/` | Bluetooth's hardware-free half: HCI, and starting Intel's controllers | [Networking](networking.md#bluetooth) |
 | `firmware/` | Intel's Wi-Fi firmware for the AX211 (not in the repository: [`firmware/README.md`](../firmware/README.md) says where to get it) | [Networking](networking.md#how-its-built) |
-| `gpu/` | The GPU driver's hardware-free half: Intel's Gen12 graphics (registers, forcewake, the GGTT, context images, commands, running work on its engines, the driver's steps, and what the render node answers), tested against a simulated GPU | [Graphics](#graphics-the-gpu) |
+| `gpu/` | The GPU driver's hardware-free half: Intel's Gen12 graphics (registers, forcewake, the GGTT, context images, commands, running work on its engines, page flips, interrupts, the driver's steps, and what the render node answers), tested against a simulated GPU | [Graphics](#graphics-the-gpu) |
 | `hid/` | The touchpad driver's hardware-free half: HID report descriptors, touch gestures, and finding touchpads in the ACPI tables | |
 | `aml/` | An interpreter for AML, the bytecode in a PC's ACPI tables | [Below](#aml) |
 | `calc/` | Arithmetic for Search's answers: numbers, `+ - * / % ^`, brackets | |
@@ -180,7 +180,7 @@ Inside `kernel/src/`:
 | `e1000.rs` | Intel e1000 network card driver |
 | `rtl8168.rs` | Realtek RTL8111/8168 network card driver (the wired network in many laptops) |
 | `report.rs` | The hardware report saved to the GENESIS drive |
-| `gpu.rs` | Intel's own graphics: finding the chip, mapping its registers and GGTT, memory it reaches, and the `gpu` command (see [Graphics](#graphics-the-gpu)) |
+| `gpu.rs`, `gpu/screen.rs` | Intel's own graphics: finding the chip, mapping its registers and GGTT, memory it reaches, its interrupts, and the `gpu` command; the desktop's frames shown by it (see [Graphics](#graphics-the-gpu)) |
 | `net/` | TCP/IP: Ethernet, ARP, IPv4, ICMP, UDP (`mod.rs`, which also switches between a cable and a phone, and sends packets for this computer itself round again: the loopback), DHCP, DNS (answers kept for their lifetime, up to 5 minutes) and TCP with HTTP (GET and POST, and unpacking gzip), and waiting for connections for Linux programs' servers (`tcp.rs`); apps' streaming downloads and the connections kept open for them, up to 6 per server (`stream.rs`), which can also switch to a WebSocket and then carry bytes both ways |
 | `gui/lock.rs` | The lock screen (checking the password on a thread of its own), and making the account the first time |
 | `files.rs` | Each app's open files: keyboard, screen and files on disk, each with a lock of its own so a slow disk doesn't hold up the app's other files |
@@ -1183,16 +1183,16 @@ boot Genesis only reads the chip's PCI configuration.
    with `gpu render`): both engines set up as they'd run programs' work,
    and brought back from work that never ends: see
    [below](#running-work-on-the-engines).
-3. **2D for the desktop**: the desktop's surfaces in memory the GPU
-   reaches (in the GGTT or a PPGTT); fills and copies by the blitter
-   (`XY_COLOR_BLT`, `XY_SRC_COPY_BLT`, or `XY_FAST_COPY_BLT`); waiting by
-   interrupt (MSI) rather than polling; then showing frames by page
-   flips (writing `PLANE_SURF` at vertical blank) in the mode the firmware
-   set, so drawing never tears. The blitter doesn't blend, so frosted
-   glass and shadows stay on the processor until stage 4 (or a compute
-   kernel). Setting modes of Genesis's own (other resolutions, an
-   external screen) is a separate step: the display's power wells, PLLs
-   and eDP panel power, and the DMC firmware for low-power states.
+3. **2D for the desktop** (written, waiting for a laptop test; only with
+   `gpu flip` and `gpu screen on`): the desktop's frames copied by the
+   blitter and shown by page flips, in the mode the firmware set, so
+   nothing half drawn is seen: see
+   [below](#the-desktop-on-the-screen-by-the-gpu). The blitter doesn't
+   blend, so frosted glass and shadows stay on the processor until stage 4
+   (or a compute kernel). Setting modes of Genesis's own (other
+   resolutions, an external screen) is a separate step: the display's
+   power wells, PLLs and eDP panel power, and the DMC firmware for
+   low-power states.
 4. **3D and Vulkan.** The render engine is ready for it (stage 2); what's
    left is the 3D pipeline's state and a shader compiler for the EUs'
    instruction set. The realistic way: give Linux programs
@@ -1238,12 +1238,15 @@ simulated one.
   second for the driver's own, 50 ms for a context to be saved. A context
   that's late has its engine reset, alone, as i915 does it (stop the
   ring, wait for pending power messages, ask through `RING_RESET_CTL`,
-  then `GDRST`), and is made anew; the other engine goes on. If even the
-  reset fails, nothing more is run until restart, and memory the engine
-  could still reach isn't given back.
-- **Memory given back.** Before a buffer's pages are anyone else's, the
+  then `GDRST`), and is made anew; the other engine goes on. If the engine
+  doesn't say that it's ready, it isn't reset: i915 notes that a reset in
+  the middle of a batch can hang the computer on some chips. Then, or if
+  the reset fails, nothing more is run until restart, and memory the
+  engine could still reach isn't given back.
+- **Memory given back.** Before a buffer's or a context's pages are anyone
+  else's, they're taken out of the page tables or the GGTT, and the
   engine is told to forget its translations (`GEN12_GFX_TLB_INV_CR` and
-  the blitter's), and that's waited for too.
+  the blitter's). If it doesn't say it has within 4 ms, they're kept.
 
 **What may be written.** Every register the driver writes on a real chip
 is in a table ([`writes`](../gpu/src/writes.rs)), with i915's name for it,
@@ -1257,8 +1260,57 @@ anything: registers read as 0 without forcewake; memory is seen past the
 processor's caches, so a missing flush shows; addresses go through the
 GGTT and the program's own page tables, with translations held until
 they're invalidated; a context image, a ring or a command that isn't as
-the chip needs it is an error; a reset without the steps before it is
-too, and takes the engine's settings with it. It doesn't draw.
+the chip needs it is an error; so are a reset without the steps before it
+(it takes the engine's settings with it), and memory given back that an
+engine or the display may still look at. It doesn't draw.
+
+### The desktop on the screen by the GPU
+
+Without it, the desktop draws what changed straight into the framebuffer
+the firmware set up. With `gpu screen on` ([`screen`](../gpu/src/screen.rs),
+and `kernel/src/gpu/screen.rs`):
+
+- the desktop draws in a **picture** of its own in ordinary memory;
+- the blitter **copies** what changed of it (`XY_FAST_COPY_BLT`, up to 64
+  areas at once, more become one) to one of **two buffers**, the one that
+  isn't on the screen, along with what changed the time before, which that
+  buffer missed;
+- a **page flip** ([`display`](../gpu/src/display.rs)) shows that buffer:
+  one write, of its address to `PLANE_SURF`, which the plane goes over to
+  at its next vertical blank. `PLANE_SURFLIVE` says when it has, and only
+  then is the other buffer drawn in again. In the GGTT each buffer starts
+  at a multiple of 16 KiB and has 168 pages before and after it that are
+  there too, as the display may read ahead (i915 sees to both).
+
+**Only on a plain screen.** Before the first flip the driver reads how the
+firmware set the display up, and leaves it alone unless pipe A's plane 1
+shows plain rows of 32-bit pixels, as big as what Genesis draws and at the
+address it draws at, and neither compression (FBC) nor the panel's
+self-refresh (PSR) is on. Nothing of the display is ever written but
+that one address and its interrupt masks: not its power, clocks, links or
+mode.
+
+**Interrupts** ([`interrupts`](../gpu/src/interrupts.rs)) come by message
+(MSI) and only end a wait early. The kernel's handler turns all of the
+chip's off with one write and wakes the thread that waits; that thread
+finds out what it was, turns them on again, and looks at the fence in
+memory or at `PLANE_SURFLIVE` to see whether its wait is over. If three
+waits in a row end without one, or a hundred come for nothing, the driver
+gives them up and looks once a millisecond instead.
+
+**Going back.** The firmware's picture stays in place all the while, and
+the desktop goes back to drawing on it whenever anything goes wrong: a
+copy or a flip that takes longer than 100 ms, or an engine that has to be
+reset. So it does before the computer sleeps, restarts or turns off, and
+a crash puts it back first of all, so that its message can be read. The
+first 15 seconds are a trial: unless `gpu screen keep` is typed, the
+screen goes back by itself. Memory the chip may still be using (if a
+flip back never happened, or a reset failed) isn't given back till the
+restart.
+
+**Without the chip**, `gpu screen sim` does all this with the simulated
+one, whose screen is copied to the real one, and `gpu screen sim stuck`
+has its blitter get stuck after 60 frames, to see the desktop carry on.
 
 ### 3D drawn by the processor
 
@@ -1422,8 +1474,9 @@ drivers need neither the HuC (media) nor the DMC (display power).
   commands and draws nothing. On the laptop, once `gpu render` has worked
   there: the same node answering from the real chip; `eglinfo` names iris
   and a triangle draws.
-- **B4:** interrupts (MSI), dma-buf sharing with the desktop, timeouts
-  and resets per program, several programs at once.
+- **B4:** dma-buf sharing with the desktop, batches that run while their
+  program goes on (each call waits for its batch now), several programs'
+  at once. (Interrupts, time-outs and resets are there.)
 - **B5:** Vulkan: ANV (Alpine's `mesa-vulkan-intel`, a download that
   needs the user's OK) and Wine's Vulkan, which its own vkd3d turns
   Direct3D 12 into; Direct3D 9 to 11 on Vulkan rather than OpenGL needs

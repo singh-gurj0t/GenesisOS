@@ -151,8 +151,9 @@ const RENDER_SETTINGS: [Setting; 8] = [
     enable(ROW_CHICKEN2, DISABLE_EARLY_READ | PUSH_CONSTANT_DEREF_HOLD_DISABLE),
     // Wa_14010919138.
     change(FF_THREAD_MODE, 0, FF_TESSELLATION_DOP_GATE_DISABLE),
-    // Wa_1406941453.
-    enable(SAMPLER_MODE, ENABLE_SMALL_PL),
+    // Wa_1406941453, and border colours found from the dynamic state's base
+    // even for samplers that aren't bound, which Mesa relies on.
+    enable(SAMPLER_MODE, ENABLE_SMALL_PL | INDIRECT_STATE_BASE_OVERRIDE),
     // Wa_14010229206.
     enable(ROW_CHICKEN4, DISABLE_TDL_PUSH),
     // Wa_1607297627.

@@ -59,7 +59,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("touchpad", "Say how the touchpad was found (or why not)"),
     ("wifi", "Say which Wi-Fi card this PC has; 'wifi start' tries starting its firmware (AX211)"),
     ("bluetooth", "Say which Bluetooth controller this PC has; 'bluetooth start' loads its firmware and reads its version (Intel's, on USB)"),
-    ("gpu", "Say what Intel graphics this PC has, reading its registers; 'gpu blit' tries its blitter (an engine) on a test picture, 'gpu render' its render engine too; 'gpu node on' shows Linux programs a simulated one, 'gpu calls' what they asked it"),
+    ("gpu", "Say what Intel graphics this PC has, reading its registers; 'gpu blit' tries its blitter (an engine) on a test picture, 'gpu render' its render engine too, 'gpu flip' shows pictures by it for a moment, 'gpu screen on' the desktop, for 15 seconds unless 'gpu screen keep' follows; 'gpu node on' shows Linux programs a simulated one, 'gpu calls' what they asked it"),
     ("battery", "Show the battery and charger, and what the firmware's AML did (Fn keys, the power button, the lid, sleeping)"),
     ("standby", "Say how this PC sleeps; 'standby 10' sleeps now for 10 seconds, 'standby now' until the lid opens or the power button's pressed"),
     ("report", "Save the hardware report to the GENESIS drive"),
@@ -479,6 +479,26 @@ fn execute(line: &str, cwd: &mut String) {
         "gpu" if rest.trim() == "render" => {
             println!("Trying the GPU's render engine and blitter...");
             crate::gpu::render().iter().for_each(|line| println!("  {line}"));
+        }
+        "gpu" if rest.trim() == "flip" => {
+            println!("Showing pictures by the GPU for a second or two: a white line goes down the screen...");
+            crate::gpu::flip().iter().for_each(|line| println!("  {line}"));
+        }
+        "gpu" if rest.trim().starts_with("screen") => {
+            use crate::gpu::screen::Ask;
+            let what = match rest.trim()[6..].trim() {
+                "" => Ask::Say,
+                "on" => Ask::On,
+                "keep" => Ask::Keep,
+                "off" => Ask::Off,
+                "sim" => Ask::Simulated { stuck: false },
+                "sim stuck" => Ask::Simulated { stuck: true },
+                _ => {
+                    println!("Type 'gpu screen on', 'gpu screen keep', 'gpu screen off' or 'gpu screen'.");
+                    return;
+                }
+            };
+            crate::gpu::screen::ask(what).iter().for_each(|line| println!("  {line}"));
         }
         "gpu" if rest.trim().starts_with("node") => match rest.trim()[4..].trim() {
             "" => crate::linux::show_gpu(None).iter().for_each(|line| println!("  {line}")),

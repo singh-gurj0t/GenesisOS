@@ -749,6 +749,8 @@ pub fn print_in(color: Color, args: fmt::Arguments) {
 /// Only for use right before the kernel halts.
 pub fn emergency(args: fmt::Arguments) {
     crate::serial::write_fmt(args);
+    // The display shows this screen, if the GPU had it show another.
+    crate::gpu::give_screen_back();
     if CONSOLE.is_locked() {
         // Whoever held the lock will never run again.
         unsafe { CONSOLE.force_unlock() };

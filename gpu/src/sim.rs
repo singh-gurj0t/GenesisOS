@@ -18,10 +18,15 @@
 //! processor hasn't flushed, or the processor reading an old copy of what
 //! the GPU wrote. The kernel's is the computer's own.
 //!
+//! Its display shows a picture out of the GGTT, 60 times a second, and goes
+//! over to another at the vertical blank after it's told to; the engines
+//! and the display interrupt as the real chip's do.
+//!
 //! What a real chip would go wrong on, and mostly not tell of, is noted in
 //! [`Sim::errors`]: translations used that are no longer true, memory given
-//! back that an engine may still reach, a fence before what was drawn is
-//! out of the caches, workarounds not there. What it would stop on, it
+//! back that an engine or the display may still reach, a fence before what
+//! was drawn is out of the caches, drawing in the picture on the screen,
+//! workarounds not there. What it would stop on, it
 //! stops on, till it's reset. A program's own mistakes are in
 //! [`Sim::last`].
 
@@ -33,7 +38,7 @@ use alloc::vec::Vec;
 
 use crate::commands::{self, Command};
 use crate::forcewake::{self, Domain};
-use crate::info::Pci;
+use crate::info::{Pci, Screen};
 use crate::regs::*;
 use crate::{Hardware, context, ggtt, ppgtt, vm};
 
@@ -54,6 +59,21 @@ pub trait Ram {
     fn allocate(&mut self, pages: usize) -> Option<u64>;
     fn free(&mut self, address: u64, pages: usize);
     fn micros(&mut self) -> u64;
+    /// Lets `micros` microseconds go by.
+    fn rest(&mut self, micros: u64) {
+        let until = self.micros() + micros;
+        while self.micros() < until {
+            core::hint::spin_loop();
+        }
+    }
+    /// Whether the processor has written anything in the page at `address`
+    /// that's in its caches only, where that can be told.
+    fn unflushed(&mut self, _address: u64) -> bool {
+        false
+    }
+    /// The simulated chip interrupts (it hears of it by itself: this is for
+    /// whoever wants to).
+    fn interrupt(&mut self) {}
 }
 
 /// Memory for the tests, with the processor's cache in front of it.
@@ -178,6 +198,14 @@ impl Ram for CachedRam {
         self.time += 7;
         self.time
     }
+
+    fn rest(&mut self, micros: u64) {
+        self.time += micros;
+    }
+
+    fn unflushed(&mut self, address: u64) -> bool {
+        self.at(address).0.dirty != 0
+    }
 }
 
 /// What an engine has in it.
@@ -191,12 +219,14 @@ struct Engine {
     /// The translations it holds, by page table and page: the page's
     /// physical address, and its cache setting.
     held: BTreeMap<(u64, u64), (u64, u32)>,
-    /// Every page it went to for those, tables too, since it was last told
-    /// to forget them from outside: a flush in its own ring drops what it
+    /// Every page it went to for those, tables too, and in the GGTT, since it
+    /// was last told to forget them from outside: a flush in its own ring drops what it
     /// holds, but it reads ahead, so it may hold them again.
     reached: BTreeSet<u64>,
     /// It's on a command it can't get past.
     stuck: bool,
+    /// When it's ready for the reset it was told of.
+    ready: Option<u64>,
 }
 
 pub struct Sim<R: Ram> {
@@ -220,10 +250,29 @@ pub struct Sim<R: Ram> {
     pub hang: bool,
     /// Resets never finish.
     pub reset_dead: bool,
+    /// Engines never say they're ready for one.
+    pub never_ready: bool,
+    /// Engines never say they've forgotten their translations.
+    pub never_forgets: bool,
     /// The blitter refuses XY_COLOR_BLT.
     pub reject_blits: bool,
+    /// Pictures never change over: vertical blanks don't come.
+    pub no_blanks: bool,
+    /// Interrupts get lost on the way.
+    pub lose_interrupts: bool,
     pub runs: u32,
     pub resets: u32,
+    display: Display,
+    /// It interrupted, and nobody has heard yet; and how often it did.
+    interrupting: bool,
+    pub interrupts: u32,
+    /// Whether anything that interrupts is there, when last looked at (it's
+    /// sent when that begins).
+    waiting: bool,
+    /// The engines (bits, as in ENGINES_INTERRUPTING) that haven't said yet
+    /// what they interrupted for, and the last one asked.
+    untold: u32,
+    asked: u32,
     /// Every register the driver has written, itself or by commands in its
     /// rings (not a program's batches).
     pub wrote: BTreeSet<u32>,
@@ -233,6 +282,30 @@ pub struct Sim<R: Ram> {
     /// it wouldn't tell of).
     pub errors: Vec<String>,
 }
+
+/// What the simulated screen does.
+#[derive(Default)]
+struct Display {
+    /// When the next vertical blank is.
+    blank: u64,
+    /// The pages of the picture it shows, and of the one it's told to show
+    /// next.
+    shown: BTreeSet<u64>,
+    /// Those of the one before, which it may be reading the last of till the
+    /// blank after.
+    before: BTreeSet<u64>,
+    next: Option<(u32, BTreeSet<u64>)>,
+    /// How often it went over to another.
+    flips: u32,
+}
+
+/// Between two vertical blanks, in microseconds.
+const FRAME_US: u64 = 16_667;
+/// How long an engine takes to be ready for a reset, in microseconds.
+const READY_US: u64 = 20;
+/// How many pages before and after a picture the display may look at (i915's
+/// `vtd_guard`).
+const DISPLAY_READ_AHEAD: u64 = 168;
 
 /// Registers whose top half says which bits of the bottom one a write
 /// changes: by their offset from an engine, then in BAR0.
@@ -397,9 +470,19 @@ impl<R: Ram> Sim<R> {
             most_commands: MOST_COMMANDS,
             hang: false,
             reset_dead: false,
+            never_ready: false,
+            never_forgets: false,
             reject_blits: false,
+            no_blanks: false,
+            lose_interrupts: false,
             runs: 0,
             resets: 0,
+            display: Display::default(),
+            interrupting: false,
+            interrupts: 0,
+            waiting: false,
+            untold: 0,
+            asked: 0,
             wrote: BTreeSet::new(),
             last: None,
             errors: Vec::new(),
@@ -416,13 +499,19 @@ impl<R: Ram> Sim<R> {
             (VIDEO_DISABLE, 0b1010),
             (PIPE_A_CONFIG, 1 << 31),
             (PIPE_A_SOURCE, 1919 << 16 | 1079),
-            (PLANE_A_CONTROL, 1 << 31),
+            (PLANE_A_CONTROL, PLANE_ENABLE | PLANE_FORMAT_XRGB_8888),
+            (PLANE_A_SIZE, 1079 << 16 | 1919),
             (PLANE_A_STRIDE, 7680 / 64),
             (PLANE_A_SURFACE, 0),
             // Some of what the workarounds change.
             (MISCCPCTL, 0b11),
             (GARBCNTL, 0x4_0080),
             (WM_CHICKEN2, 0x8000),
+            // Interrupts the firmware may have left on, and kept out.
+            (0xC_400C, 0x200),
+            (PIPE_A_MASK, u32::MAX),
+            (RENDER_INTERRUPT_MASK, u32::MAX),
+            (BLITTER_INTERRUPT_MASK, u32::MAX),
         ] {
             sim.registers.insert(register, value);
         }
@@ -434,6 +523,152 @@ impl<R: Ram> Sim<R> {
 
     pub fn pci(&self) -> Pci {
         Pci { device: 0x46A3, revision: 0x0C, command: 0x7, bar0: 0x61_0200_0000, bar2: BAR2, gmch_control: 2 << 8 | 3 << 6, bdsm: STOLEN }
+    }
+
+    /// The screen, as the bootloader tells of it.
+    pub fn screen(&self) -> Screen {
+        let size = self.raw(PLANE_A_SIZE);
+        Screen { address: BAR2, width: (size & 0xFFFF) + 1, height: (size >> 16) + 1, pitch: self.raw(PLANE_A_STRIDE) * 64 }
+    }
+
+    /// Has the firmware set a screen `width` (a multiple of 16) by `height`
+    /// pixels.
+    pub fn set_screen(&mut self, width: u32, height: u32) {
+        for (register, value) in [(PIPE_A_SOURCE, (width - 1) << 16 | (height - 1)), (PLANE_A_SIZE, (height - 1) << 16 | (width - 1)), (PLANE_A_STRIDE, width * 4 / 64)] {
+            self.registers.insert(register, value);
+        }
+    }
+
+    /// Turns `bits` of a register over, as if the firmware had.
+    pub fn change(&mut self, register: u32, bits: u32) {
+        let value = self.raw(register);
+        self.registers.insert(register, value ^ bits);
+    }
+
+    /// Leaves an interrupt of the render engine's that nobody was told of, as
+    /// the firmware might.
+    pub fn leave_interrupt(&mut self) {
+        self.registers.insert(ENGINES_INTERRUPTING, 1 << RENDER_INTERRUPT_BIT);
+        self.untold = 1 << RENDER_INTERRUPT_BIT;
+    }
+
+    /// What's on the screen.
+    pub fn picture(&mut self) -> Vec<u32> {
+        let (surface, screen) = (self.raw(PLANE_A_SURFACE_LIVE) as u64, self.screen());
+        (0..(screen.pitch / 4 * screen.height) as u64)
+            .map(|n| match self.translate_ggtt(surface + n * 4) {
+                Some(address) => self.ram.gpu_read(address, false),
+                None => 0xBAD,
+            })
+            .collect()
+    }
+
+    /// Where in memory what's on the screen begins, if it isn't the
+    /// firmware's picture.
+    pub fn shown(&self) -> Option<u64> {
+        if self.display.flips == 0 { None } else { self.translate_ggtt(self.raw(PLANE_A_SURFACE_LIVE) as u64) }
+    }
+
+    /// How often the screen went over to another picture.
+    pub fn flips(&self) -> u32 {
+        self.display.flips
+    }
+
+    // Time, and interrupts.
+
+    /// Lets happen what has by now: vertical blanks.
+    fn pass(&mut self) -> u64 {
+        let now = self.ram.micros();
+        if self.display.blank == 0 {
+            self.display.blank = now + FRAME_US;
+        }
+        if now < self.display.blank || self.no_blanks {
+            return now;
+        }
+        let blanks = (now - self.display.blank) / FRAME_US + 1;
+        self.display.blank += blanks * FRAME_US;
+        let frames = self.raw(PIPE_A_FRAMES).wrapping_add(blanks as u32);
+        self.registers.insert(PIPE_A_FRAMES, frames);
+        let flips = self.display.next.is_some();
+        if let Some((surface, pages)) = self.display.next.take() {
+            self.registers.insert(PLANE_A_SURFACE_LIVE, surface);
+            self.display.before = core::mem::replace(&mut self.display.shown, pages);
+            self.display.flips += 1;
+            self.happened(PIPE_FLIP_DONE);
+        }
+        if blanks > flips as u64 {
+            self.display.before.clear();
+        }
+        self.tell();
+        now
+    }
+
+    fn happened(&mut self, what: u32) {
+        let (happened, mask) = (self.raw(PIPE_A_HAPPENED), self.raw(PIPE_A_MASK));
+        self.registers.insert(PIPE_A_HAPPENED, happened | what & !mask);
+    }
+
+    /// What there is that interrupts, as INTERRUPTS says.
+    fn interrupting(&self) -> u32 {
+        let display = self.raw(DISPLAY_INTERRUPTS) & DISPLAY_INTERRUPTS_ON != 0 && self.raw(PIPE_A_HAPPENED) & self.raw(PIPE_A_INTERRUPTS) != 0;
+        let others = OTHER_INTERRUPTS.iter().any(|&register| self.raw(register) != 0);
+        (self.raw(ENGINES_INTERRUPTING) != 0) as u32 | if display { INTERRUPTS_OF_DISPLAY } else { 0 } | if others { 1 << 30 } else { 0 }
+    }
+
+    /// Sends an interrupt if there's just begun to be something to send
+    /// one for.
+    fn tell(&mut self) {
+        let waiting = self.raw(INTERRUPTS) & INTERRUPTS_ON != 0 && self.interrupting() != 0;
+        if waiting && !self.waiting && !self.lose_interrupts {
+            self.interrupting = true;
+            self.interrupts += 1;
+            self.ram.interrupt();
+        }
+        self.waiting = waiting;
+    }
+
+    /// An engine came to an MI_USER_INTERRUPT.
+    fn user_interrupt(&mut self, base: u32) {
+        let (bit, mask) = if base == RENDER_BASE { (RENDER_INTERRUPT_BIT, RENDER_INTERRUPT_MASK) } else { (BLITTER_INTERRUPT_BIT, BLITTER_INTERRUPT_MASK) };
+        if self.raw(ENGINE_INTERRUPTS) & USER_INTERRUPT != 0 && self.raw(mask) & USER_INTERRUPT << 16 == 0 {
+            let engines = self.raw(ENGINES_INTERRUPTING);
+            self.registers.insert(ENGINES_INTERRUPTING, engines | 1 << bit);
+            self.untold |= 1 << bit;
+            self.tell();
+        }
+    }
+
+    /// The pages of the picture at GGTT address `surface`, told to the
+    /// display.
+    fn picture_pages(&mut self, surface: u32) -> BTreeSet<u64> {
+        let bytes = self.raw(PLANE_A_STRIDE) as u64 * 64 * ((self.raw(PLANE_A_SIZE) >> 16) + 1) as u64;
+        if surface % 0x4000 != 0 {
+            self.wrong(format!("the display is to show {surface:#x}, not a multiple of 16 KiB"));
+        }
+        let mut pages = BTreeSet::new();
+        for at in (surface as u64..surface as u64 + bytes).step_by(ggtt::PAGE as usize) {
+            let Some(page) = self.translate_ggtt(at) else {
+                self.wrong(format!("the display is to show {at:#x}, where nothing is"));
+                break;
+            };
+            if self.ram.unflushed(page) {
+                self.wrong(format!("the display is to show {at:#x}, which the processor hasn't flushed"));
+            }
+            pages.insert(page);
+        }
+        // (The firmware's, at 0, is the firmware's to have looked after.)
+        let (first, last) = (surface as u64 / ggtt::PAGE, (surface as u64 + bytes).div_ceil(ggtt::PAGE));
+        if surface != 0
+            && let Some(page) = (first.saturating_sub(DISPLAY_READ_AHEAD)..first).chain(last..last + DISPLAY_READ_AHEAD).find(|page| self.translate_ggtt(page * ggtt::PAGE).is_none())
+        {
+            self.wrong(format!("the display may read ahead to {:#x}, where nothing is", page * ggtt::PAGE));
+        }
+        pages
+    }
+
+    fn on_screen(&self, page: u64) -> bool {
+        let page = page & !0xFFF;
+        self.display.shown.contains(&page) || self.display.next.as_ref().is_some_and(|(_, pages)| pages.contains(&page))
     }
 
     fn awake(&self, domain: Domain) -> bool {
@@ -464,17 +699,18 @@ impl<R: Ram> Sim<R> {
         if base == RENDER_BASE { &mut self.render } else { &mut self.blitter }
     }
 
-    /// Turns `bits` of a register over, as if the firmware had.
-    pub fn change(&mut self, register: u32, bits: u32) {
-        let value = self.raw(register);
-        self.registers.insert(register, value ^ bits);
-    }
-
     // The GPU's side of memory.
 
     fn translate_ggtt(&self, address: u64) -> Option<u64> {
         let entry = self.ggtt.get(&((address / ggtt::PAGE) as u32)).copied().unwrap_or(0);
         (entry & ggtt::PRESENT != 0).then(|| (entry & !0xFFF) + address % ggtt::PAGE)
+    }
+
+    /// The same for the engine at `base`, which may hold on to it.
+    fn through_ggtt(&mut self, base: u32, address: u64) -> Option<u64> {
+        let physical = self.translate_ggtt(address)?;
+        self.engine(base).reached.insert(physical & !0xFFF);
+        Some(physical)
     }
 
     /// Where `address` goes in the page tables at `pml4`, as the GPU walks
@@ -549,11 +785,11 @@ impl<R: Ram> Sim<R> {
         let from = at + n as u64 * 4;
         match place {
             Place::Ring { start, size } => {
-                let address = self.translate_ggtt(start as u64 + from % size as u64).ok_or("the ring isn't in the GGTT")?;
+                let address = self.through_ggtt(run.base, start as u64 + from % size as u64).ok_or("the ring isn't in the GGTT")?;
                 Ok(self.ram.gpu_read(address, false))
             }
             Place::Ggtt => {
-                let address = self.translate_ggtt(from).ok_or("a batch isn't in the GGTT")?;
+                let address = self.through_ggtt(run.base, from).ok_or("a batch isn't in the GGTT")?;
                 Ok(self.ram.gpu_read(address, false))
             }
             Place::Program => {
@@ -577,7 +813,7 @@ impl<R: Ram> Sim<R> {
             if place == Place::Program {
                 return Err(format!("{name} uses the GGTT, which a program's batch may not"));
             }
-            return self.translate_ggtt(address & !3).map(|address| (address, false)).ok_or_else(|| format!("{name} reaches {address:#x} in the GGTT, where nothing is"));
+            return self.through_ggtt(run.base, address & !3).map(|address| (address, false)).ok_or_else(|| format!("{name} reaches {address:#x} in the GGTT, where nothing is"));
         }
         if let Some((physical, shared)) = self.look_up(run.base, run.pml4, address & !3) {
             return Ok((physical, shared));
@@ -780,8 +1016,36 @@ impl<R: Ram> Sim<R> {
         Ok((address, in_ggtt))
     }
 
-    /// A fill of the blitter's.
+    /// Counts a blit of `width` by `height` pixels: every 64 count as a
+    /// command, so there's an end to it.
+    fn count_pixels(&mut self, run: &mut Run, width: u32, height: u32) -> Result<(), String> {
+        run.ran.commands = run.ran.commands.saturating_add((width as u64 * height as u64 / 64) as u32);
+        if run.ran.commands > self.most_commands {
+            return Err(String::from("blits bigger than any picture"));
+        }
+        Ok(())
+    }
+
+    /// `count` pixels at `address`, up to the end of the page they're on:
+    /// where they are, and how many.
+    fn pixels(&mut self, run: &mut Run, what: &str, address: u64, count: u32) -> Result<(u64, bool, u32), String> {
+        let count = count.min(((ggtt::PAGE - address % ggtt::PAGE) / 4) as u32);
+        let (physical, shared) = self.reach(run, Place::Ggtt, what, address & 0xFFFF_FFFF_FFFF, false)?;
+        Ok((physical, shared, count))
+    }
+
+    /// Notes drawing in what the screen shows.
+    fn drawn(&mut self, physical: u64) {
+        if self.on_screen(physical) {
+            self.wrong(format!("the blitter drew at {physical:#x}, in the picture on the screen"));
+        }
+    }
+
+    /// A fill or a copy of the blitter's.
     fn blit(&mut self, run: &mut Run, dwords: [u32; 10]) -> Result<(), String> {
+        if dwords[0] >> 22 & 0x7F == 0x42 {
+            return self.copy(run, dwords);
+        }
         if dwords[0] >> 22 & 0x7F != 0x50 {
             return Err(format!("command {:#010x}", dwords[0]));
         }
@@ -795,15 +1059,44 @@ impl<R: Ram> Sim<R> {
         let pitch = (setup & 0xFFFF) as u64;
         let address = (dwords[4] as u64 | (dwords[5] as u64) << 32) & 0xFFFF_FFFF_FFFF;
         run.unflushed = true;
-        // (Every 64 pixels count as a command, so there's an end to it.)
-        let pixels = (bottom_right & 0xFFFF).saturating_sub(top_left & 0xFFFF) as u64 * (bottom_right >> 16).saturating_sub(top_left >> 16) as u64;
-        run.ran.commands = run.ran.commands.saturating_add((pixels / 64) as u32);
-        if run.ran.commands > self.most_commands {
-            return Err(String::from("fills bigger than any picture"));
-        }
+        self.count_pixels(run, (bottom_right & 0xFFFF).saturating_sub(top_left & 0xFFFF), (bottom_right >> 16).saturating_sub(top_left >> 16))?;
         for y in (top_left >> 16)..(bottom_right >> 16) {
-            for x in (top_left & 0xFFFF)..(bottom_right & 0xFFFF) {
-                self.store(run, Place::Ggtt, "a fill", (address + y as u64 * pitch + x as u64 * 4) & 0xFFFF_FFFF_FFFF, false, color)?;
+            let (mut x, end) = (top_left & 0xFFFF, bottom_right & 0xFFFF);
+            while x < end {
+                let (to, shared, count) = self.pixels(run, "a fill", address + y as u64 * pitch + x as u64 * 4, end - x)?;
+                self.drawn(to);
+                (0..count as u64).for_each(|n| self.ram.gpu_write(to + n * 4, color, shared));
+                x += count;
+            }
+        }
+        Ok(())
+    }
+
+    fn copy(&mut self, run: &mut Run, dwords: [u32; 10]) -> Result<(), String> {
+        let [head, setup, top_left, bottom_right, _, _, from_top_left, from_pitch, _, _] = dwords;
+        if head & 0xFF != 8 || head & (3 << 20 | 3 << 13) != 0 || setup >> 24 & 7 != 3 {
+            return Err(format!("a copy that isn't a plain one of rows of 32-bit pixels ({head:#010x}, {setup:#010x})"));
+        }
+        let address = |n: usize| (dwords[n] as u64 | (dwords[n + 1] as u64) << 32) & 0xFFFF_FFFF_FFFF;
+        let place = |address: u64, pitch: u32, corner: u32| address + (corner >> 16) as u64 * (pitch & 0xFFFF) as u64 + (corner & 0xFFFF) as u64 * 4;
+        let (to, from) = (place(address(4), setup, top_left), place(address(8), from_pitch, from_top_left));
+        if (to | from | setup as u64 & 0xFFFF | from_pitch as u64 & 0xFFFF) % 16 != 0 {
+            return Err(format!("a copy whose rows don't start at multiples of 16 bytes ({from:#x} to {to:#x})"));
+        }
+        run.unflushed = true;
+        let (width, height) = ((bottom_right & 0xFFFF).saturating_sub(top_left & 0xFFFF), (bottom_right >> 16).saturating_sub(top_left >> 16));
+        self.count_pixels(run, width, height)?;
+        for y in 0..height as u64 {
+            let mut x = 0;
+            while x < width {
+                let (source, source_shared, count) = self.pixels(run, "a copy", from + y * (from_pitch & 0xFFFF) as u64 + x as u64 * 4, width - x)?;
+                let (target, target_shared, count) = self.pixels(run, "a copy", to + y * (setup & 0xFFFF) as u64 + x as u64 * 4, count)?;
+                self.drawn(target);
+                for n in 0..count as u64 {
+                    let pixel = self.ram.gpu_read(source + n * 4, source_shared);
+                    self.ram.gpu_write(target + n * 4, pixel, target_shared);
+                }
+                x += count;
             }
         }
         Ok(())
@@ -853,7 +1146,7 @@ impl<R: Ram> Sim<R> {
         let slot = if written < 6 { RING_CSB_0 + written * 8 } else { RING_CSB_6 + (written - 6) * 8 };
         self.set(base, slot, low);
         self.set(base, slot + 4, high);
-        let Some(page) = self.translate_ggtt(self.of(base, RING_HWS_PGA) as u64) else {
+        let Some(page) = self.through_ggtt(base, self.of(base, RING_HWS_PGA) as u64) else {
             return self.wrong(String::from("the status page isn't in the GGTT"));
         };
         self.ram.gpu_write(page + (STATUS_PAGE_CSB + 2 * written) as u64 * 4, low, false);
@@ -951,9 +1244,9 @@ impl<R: Ram> Sim<R> {
         let status_page = descriptor as u32 & 0xFFFF_F000;
         let nowhere = || Some(String::from("the context isn't in the GGTT"));
         let pages = if render { context::RENDER_SAVED_PAGES } else { context::COPY_SAVED_PAGES } as u64;
-        let image = self.translate_ggtt(status_page as u64).ok_or_else(nowhere)?;
+        let image = self.through_ggtt(base, status_page as u64).ok_or_else(nowhere)?;
         for page in 0..pages {
-            check(self.translate_ggtt(status_page as u64 + page * ggtt::PAGE) == Some(image + page * ggtt::PAGE), "not all of the context is in the GGTT")?;
+            check(self.through_ggtt(base, status_page as u64 + page * ggtt::PAGE) == Some(image + page * ggtt::PAGE), "not all of the context is in the GGTT")?;
         }
         let state = image + ggtt::PAGE;
         let loaded = self.image_registers(base, state).map_err(Some)?;
@@ -1060,6 +1353,9 @@ impl<R: Ram> Sim<R> {
             self.ram.gpu_write(place + 12 + n as u64 * 8, value, false);
         }
         self.context_status(base, 0x7FF << 15, id << 15);
+        if run.interrupted {
+            self.user_interrupt(base);
+        }
         Ok(())
     }
 
@@ -1070,7 +1366,13 @@ impl<R: Ram> Sim<R> {
         if self.of(base, RING_MI_MODE) & STOP_RING == 0 {
             self.wrong(String::from("an engine reset while its ring runs"));
         }
-        *self.engine(base) = Engine::default();
+        let now = self.ram.micros();
+        if self.never_ready || self.engine(base).ready.is_none_or(|ready| now < ready) {
+            self.wrong(String::from("an engine reset before it was ready to be"));
+        }
+        // (A reset isn't said to drop translations.)
+        let reached = core::mem::take(&mut self.engine(base).reached);
+        *self.engine(base) = Engine { reached, ..Engine::default() };
         let render = base == RENDER_BASE;
         self.registers.retain(|&register, _| {
             let gone = register & !0xFFF == base || render && matches!(register, 0x5000..=0x7FFF | 0xB000..=0xB1FF | 0xE000..=0xEFFF);
@@ -1106,14 +1408,25 @@ impl<R: Ram> Hardware for Sim<R> {
                     0
                 }
             }
+            INTERRUPTS => self.raw(INTERRUPTS) & INTERRUPTS_ON | self.interrupting(),
+            DISPLAY_INTERRUPTS => {
+                let happened = self.raw(PIPE_A_HAPPENED) & self.raw(PIPE_A_INTERRUPTS) != 0;
+                self.raw(offset) | if happened { INTERRUPTS_OF_PIPE_A } else { 0 }
+            }
+            PLANE_A_SURFACE_LIVE | PIPE_A_FRAMES | PIPE_A_HAPPENED => {
+                self.pass();
+                self.raw(offset)
+            }
             _ if !self.reachable(offset) => 0,
             _ if matches!(offset, 0x2358 | 0x2_2358) => self.timestamp() as u32,
             _ if matches!(offset, 0x235C | 0x2_235C) => (self.timestamp() >> 32) as u32,
             _ if matches!(offset & !0xFFF, RENDER_BASE | BLITTER_BASE) => {
                 let value = self.raw(offset);
+                let now = self.ram.micros();
+                let ready = self.engine(offset & !0xFFF).ready.is_some_and(|ready| now >= ready);
                 match offset & 0xFFF {
                     RING_MI_MODE if value & STOP_RING != 0 => value | MODE_IDLE,
-                    RING_RESET_CTL if value & RESET_REQUEST != 0 => value | RESET_READY,
+                    RING_RESET_CTL if ready && !self.never_ready => value | RESET_READY,
                     _ => value,
                 }
             }
@@ -1155,18 +1468,53 @@ impl<R: Ram> Hardware for Sim<R> {
                 return;
             }
             RENDER_TLB_INVALIDATE | BLITTER_TLB_INVALIDATE => {
+                if self.never_forgets {
+                    self.registers.insert(offset, value);
+                    return;
+                }
                 let base = if offset == RENDER_TLB_INVALIDATE { RENDER_BASE } else { BLITTER_BASE };
                 self.drop_held(base);
                 self.engine(base).reached.clear();
                 return;
             }
             COUNTERS_TLB_INVALIDATE => return,
+            PLANE_A_SURFACE => {
+                self.pass();
+                if self.display.next.is_some() {
+                    self.wrong(String::from("the display told to show another picture before it showed the last"));
+                }
+                let pages = self.picture_pages(value);
+                self.display.next = Some((value, pages));
+            }
+            // Writing ones clears.
+            PIPE_A_HAPPENED | ENGINES_INTERRUPTING | INTERRUPT_IDENTITY => {
+                let before = self.raw(offset);
+                // (Not an engine's that hasn't been asked what for.)
+                let kept = if offset == ENGINES_INTERRUPTING { self.untold } else { 0 };
+                self.registers.insert(offset, if offset == INTERRUPT_IDENTITY { 0 } else { before & (!value | kept) });
+                if offset == INTERRUPT_IDENTITY {
+                    self.untold &= !self.asked;
+                }
+                return self.tell();
+            }
+            INTERRUPT_SELECTOR => {
+                let class = match value {
+                    0x1 => RENDER_ENGINE_CLASS,
+                    0x8000 => COPY_ENGINE_CLASS,
+                    _ => return self.wrong(format!("asked what engine {value:#x} wants")),
+                };
+                self.asked = value;
+                if self.untold & value != 0 {
+                    self.registers.insert(INTERRUPT_IDENTITY, IDENTITY_VALID | class << 16 | USER_INTERRUPT);
+                }
+                return;
+            }
             _ => {}
         }
         let (base, of_engine) = (offset & !0xFFF, offset & 0xFFF);
         if !matches!(base, RENDER_BASE | BLITTER_BASE) {
             self.registers.insert(offset, value);
-            return;
+            return self.tell();
         }
         match of_engine {
             // Writing ones clears.
@@ -1179,6 +1527,11 @@ impl<R: Ram> Hardware for Sim<R> {
                 self.engine(base).csb_write = value & 0xF;
             }
             RING_EXECLIST_CONTROL if value & EXECLIST_LOAD != 0 => self.submit(base),
+            RING_RESET_CTL => {
+                let ready = self.ram.micros() + READY_US;
+                self.engine(base).ready = (value & RESET_REQUEST != 0).then_some(ready);
+                self.registers.insert(offset, value);
+            }
             _ => {
                 self.registers.insert(offset, value);
             }
@@ -1190,11 +1543,35 @@ impl<R: Ram> Hardware for Sim<R> {
     }
 
     fn write_ggtt(&mut self, index: u32, entry: u64) {
-        self.ggtt.insert(index, entry);
+        let before = self.ggtt.insert(index, entry).unwrap_or(0);
+        let live = self.raw(PLANE_A_SURFACE_LIVE) / ggtt::PAGE as u32;
+        if before != entry && before & ggtt::PRESENT != 0 && self.on_screen(before) && (live..live + self.display.shown.len() as u32).contains(&index) {
+            self.wrong(format!("GGTT entry {index} changed, of the picture on the screen"));
+        }
     }
 
     fn micros(&mut self) -> u64 {
-        self.ram.micros()
+        self.pass()
+    }
+
+    fn rest(&mut self, micros: u64) {
+        self.ram.rest(micros);
+    }
+
+    fn wait_interrupt(&mut self, micros: u64) -> bool {
+        let until = self.pass() + micros;
+        loop {
+            if core::mem::take(&mut self.interrupting) {
+                // (As the kernel's handler does.)
+                self.write(INTERRUPTS, 0);
+                return true;
+            }
+            let now = self.pass();
+            if now >= until {
+                return false;
+            }
+            self.ram.rest(self.display.blank.saturating_sub(now).clamp(1, until - now));
+        }
     }
 
     fn allocate(&mut self, pages: usize) -> Option<u64> {
@@ -1206,6 +1583,9 @@ impl<R: Ram> Hardware for Sim<R> {
             let reached = [&self.render, &self.blitter].iter().any(|engine| engine.stuck || engine.reached.contains(&page));
             if reached {
                 self.wrong(format!("page {page:#x} given back, which an engine may still reach"));
+            }
+            if self.on_screen(page) || self.display.before.contains(&page) {
+                self.wrong(format!("page {page:#x} given back, which is on the screen"));
             }
         }
         self.ram.free(address, pages);

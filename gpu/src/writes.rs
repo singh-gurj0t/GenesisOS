@@ -18,6 +18,8 @@ pub enum Command {
     Blit,
     /// `gpu render`: the render engine and the blitter, run and reset.
     Engines,
+    /// `gpu flip` and `gpu screen on`: the blitter, and page flips.
+    Screen,
 }
 
 pub struct Write {
@@ -35,10 +37,11 @@ const fn write(register: u32, count: u32, name: &'static str, what: &'static str
 
 use Command::*;
 
-const ALL: &[Command] = &[Read, Blit, Engines];
-const WORK: &[Command] = &[Blit, Engines];
-const DRIVER: &[Command] = &[Engines];
+const ALL: &[Command] = &[Read, Blit, Engines, Screen];
+const WORK: &[Command] = &[Blit, Engines, Screen];
+const DRIVER: &[Command] = &[Engines, Screen];
 const RENDER: &[Command] = &[Engines];
+const SCREEN: &[Command] = &[Screen];
 
 pub const WRITES: &[Write] = &[
     // Awake or not.
@@ -100,6 +103,31 @@ pub const WRITES: &[Write] = &[
     write(COMMON_SLICE_CHICKEN3, 1, "GEN11_COMMON_SLICE_CHICKEN3", "a workaround", RENDER),
     write(FF_MODE2, 1, "GEN12_FF_MODE2", "a workaround", RENDER),
     write(WM_CHICKEN2, 1, "GEN8_WM_CHICKEN2", "a workaround", RENDER),
+    // The display's: where the picture it shows is, and nothing else of it.
+    write(PLANE_A_SURFACE, 1, "PLANE_SURF(PIPE_A, PLANE_1)", "which picture is shown", SCREEN),
+    // Interrupts, put back as they were at the end.
+    write(INTERRUPTS, 1, "GEN11_GFX_MSTR_IRQ", "all interrupts on or off", SCREEN),
+    write(ENGINES_INTERRUPTING, 1, "GEN11_GT_INTR_DW(0)", "takes what engines interrupted for", SCREEN),
+    write(INTERRUPT_SELECTOR, 1, "GEN11_IIR_REG_SELECTOR(0)", "asks an engine what it was", SCREEN),
+    write(INTERRUPT_IDENTITY, 1, "GEN11_INTR_IDENTITY_REG(0)", "takes the answer", SCREEN),
+    write(ENGINE_INTERRUPTS, 1, "GEN11_RENDER_COPY_INTR_ENABLE", "which the engines send", SCREEN),
+    write(RENDER_INTERRUPT_MASK, 1, "GEN11_RCS0_RSVD_INTR_MASK", "the same, for the render engine", SCREEN),
+    write(BLITTER_INTERRUPT_MASK, 1, "GEN11_BCS_RSVD_INTR_MASK", "the same, for the blitter", SCREEN),
+    write(DISPLAY_INTERRUPTS, 1, "GEN11_DISPLAY_INT_CTL", "the display's on or off", SCREEN),
+    write(PIPE_A_MASK, 1, "GEN8_DE_PIPE_IMR(PIPE_A)", "which of the display's are noted", SCREEN),
+    write(PIPE_A_HAPPENED, 1, "GEN8_DE_PIPE_IIR(PIPE_A)", "takes them", SCREEN),
+    write(PIPE_A_INTERRUPTS, 1, "GEN8_DE_PIPE_IER(PIPE_A)", "which it sends", SCREEN),
+    // Others', off meanwhile if the firmware left any on.
+    write(OTHER_INTERRUPTS[0], 1, "GEN8_DE_PORT_IER", "off meanwhile", SCREEN),
+    write(OTHER_INTERRUPTS[1], 1, "GEN8_DE_MISC_IER", "off meanwhile", SCREEN),
+    write(OTHER_INTERRUPTS[2], 1, "GEN11_DE_HPD_IER", "off meanwhile", SCREEN),
+    write(OTHER_INTERRUPTS[3], 1, "SDEIER", "off meanwhile", SCREEN),
+    write(OTHER_INTERRUPTS[4], 1, "GEN11_GU_MISC_IER", "off meanwhile", SCREEN),
+    write(OTHER_INTERRUPTS[5], 1, "GEN8_PCU_IER", "off meanwhile", SCREEN),
+    write(OTHER_INTERRUPTS[6], 1, "GEN11_VCS_VECS_INTR_ENABLE", "off meanwhile", SCREEN),
+    write(OTHER_INTERRUPTS[7], 1, "GEN11_GUC_SG_INTR_ENABLE", "off meanwhile", SCREEN),
+    write(OTHER_INTERRUPTS[8], 1, "GEN11_GPM_WGBOXPERF_INTR_ENABLE", "off meanwhile", SCREEN),
+    write(OTHER_INTERRUPTS[9], 1, "GEN11_CRYPTO_RSVD_INTR_ENABLE", "off meanwhile", SCREEN),
 ];
 
 /// Whether `command` may write `register`.
@@ -111,7 +139,7 @@ pub fn allowed(command: Command, register: u32) -> bool {
 mod tests {
     use super::*;
     use crate::sim::{CachedRam, Sim};
-    use crate::{blit, engine, ggtt, ids, info};
+    use crate::{Hardware, blit, engine, ggtt, ids, info, screen};
     use alloc::collections::BTreeSet;
     use alloc::vec::Vec;
 
@@ -123,8 +151,9 @@ mod tests {
         let mut all = BTreeSet::new();
         for (unsettled, hang) in [(false, false), (true, false), (false, true)] {
             let mut sim = Sim::new();
+            sim.set_screen(320, 100);
             if unsettled {
-                for register in [MCR_SELECTOR, GARBCNTL, RING_FAULT] {
+                for register in [MCR_SELECTOR, GARBCNTL, RING_FAULT].into_iter().chain(OTHER_INTERRUPTS) {
                     sim.change(register, u32::MAX);
                 }
             }
@@ -141,6 +170,10 @@ mod tests {
             Read => drop(info::read(sim, &pci, &ids::lookup(pci.device).unwrap(), None)),
             Blit => drop(blit::run(sim, ROOM, None)),
             Engines => drop(engine::try_out(sim, ROOM, &mut Vec::new())),
+            Screen => {
+                let (screen, picture) = (sim.screen(), sim.allocate(40).unwrap());
+                screen::try_out(sim, ROOM, &pci, &screen, picture, true, &mut Vec::new());
+            }
         }
     }
 

@@ -52,7 +52,8 @@ use super::surface::{BLACK, BODY_STRONG, SUBTITLE, Surface, UI, WHITE, corners, 
 use super::settings::{self, Settings};
 use super::theme::{self, Accent, Appearance, palette};
 use super::wallpaper::{self, Look, Scene, Scenery};
-use crate::{accounts, console, fs, interrupts, keyboard, mouse, net, power, process, rtc, scheduler};
+use crate::gpu::screen::Frames;
+use crate::{accounts, console, fs, gpu, interrupts, keyboard, mouse, net, power, process, rtc, scheduler};
 
 use dock::Dock;
 use island::{Island, Notice};
@@ -527,7 +528,10 @@ impl Power {
 }
 
 pub struct Desktop {
+    /// Where frames go: the screen itself, or while the GPU shows them
+    /// (`by_gpu`) a picture in memory.
     screen: Surface,
+    by_gpu: Option<Frames>,
     /// The frame being drawn.
     frame: Surface,
     /// Where the frame under the pointer gets the pointer drawn on it
@@ -670,6 +674,7 @@ impl Desktop {
             frame: Surface::new(screen.width, screen.height),
             pointer_patch: Surface::new((2 * CURSOR_REACH + 20) as usize, (2 * CURSOR_REACH + 20) as usize),
             screen,
+            by_gpu: None,
             wallpaper,
             glass,
             backdrop: None,
@@ -1208,6 +1213,7 @@ impl Desktop {
 
     /// The last thing on screen before the power goes.
     fn power_now(&mut self, power: Power) -> ! {
+        gpu::screen::end(&mut self.by_gpu, &mut self.screen, "the computer is turning off");
         let (cx, cy) = (self.width / 2, self.height / 2);
         let backdrop = self.backdrop.take().unwrap_or_else(|| wallpaper::backdrop(&self.wallpaper));
         let frame = &mut self.frame;
@@ -2554,6 +2560,9 @@ impl Desktop {
     /// slow on real PCs), and never shows the area without its pointer.
     fn present(&mut self, area: Rect) {
         let (x, y, w, h) = area;
+        if let Some(frames) = &mut self.by_gpu {
+            frames.changed(area);
+        }
         let size = 2 * CURSOR_REACH + 20;
         let pointer = (self.cursor.0 - CURSOR_REACH, self.cursor.1 - CURSOR_REACH, size, size);
         if !overlap(pointer, area) {
@@ -2932,10 +2941,14 @@ pub fn run(desktop: usize) {
         }
         if crate::sleep::asleep() {
             asleep = true;
+            gpu::screen::end(&mut desktop.by_gpu, &mut desktop.screen, "Genesis went to sleep");
             scheduler::sleep(100);
             continue;
         }
         if core::mem::take(&mut asleep) {
+            desktop.damage_all();
+        }
+        if gpu::screen::serve(&mut desktop.by_gpu, &mut desktop.screen) {
             desktop.damage_all();
         }
         if settings::take_changed() {
@@ -2967,6 +2980,9 @@ pub fn run(desktop: usize) {
         } else if desktop.cursor_moved {
             desktop.cursor_moved = false;
             desktop.show_cursor();
+        }
+        if gpu::screen::show(&mut desktop.by_gpu, &mut desktop.screen) {
+            desktop.damage_all();
         }
         scheduler::sleep(FRAME_MS);
     }

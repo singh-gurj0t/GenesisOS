@@ -20,6 +20,10 @@
 //!   it runs programs' work.
 //! - [`engine`]: running contexts, with batches in them, on the render
 //!   engine and the blitter, and resetting an engine that's stuck.
+//! - [`display`], [`interrupts`]: what's on the screen and showing another
+//!   picture, and the chip's interrupts.
+//! - [`screen`]: stage 3, the desktop's picture copied by the blitter and
+//!   shown by page flips.
 //! - [`node`]: the render node, `/dev/dri/renderD128`: the calls a Linux
 //!   program's 3D driver makes, as Linux's i915 answers them.
 //! - [`vm`]: a program's own GPU address space, its buffers bound where it
@@ -40,14 +44,17 @@ extern crate alloc;
 pub mod blit;
 pub mod commands;
 pub mod context;
+pub mod display;
 pub mod engine;
 pub mod forcewake;
 pub mod ggtt;
 pub mod ids;
 pub mod info;
+pub mod interrupts;
 pub mod node;
 pub mod ppgtt;
 pub mod regs;
+pub mod screen;
 pub mod settings;
 pub mod sim;
 pub mod vm;
@@ -93,6 +100,14 @@ pub trait Hardware {
     /// The same, where others may well run in the meantime.
     fn rest(&mut self, micros: u64) {
         self.delay(micros);
+    }
+
+    /// Waits for the chip to interrupt, for up to `micros` microseconds.
+    /// Whether it did; its interrupts are then off, till they're turned on
+    /// again (see [`interrupts`]).
+    fn wait_interrupt(&mut self, micros: u64) -> bool {
+        self.rest(micros);
+        false
     }
 
     /// What the last batch did, where the hardware can tell (the simulated

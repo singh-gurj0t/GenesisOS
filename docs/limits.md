@@ -335,6 +335,12 @@ picture.
     that use COM between processes may fail; and its list of network
     adapters is empty (there's no netlink), so programs that look for one
     find none.
+- **The GPU shows the desktop only when asked** (`gpu screen on`), which
+  hasn't been tried on a real chip. While it does, the chip never sleeps,
+  its speed stays what the firmware left, only the laptop's own panel (pipe
+  A) is shown, and a second screen the firmware mirrored it to keeps the
+  picture it had. It only copies finished frames: the drawing is still
+  the processor's. After sleep it stays off till asked for again.
 - **3D is drawn by the processor.** OpenGL (Linux and Windows programs)
   and Direct3D 9 (Windows programs) work through Mesa's llvmpipe, which
   does the GPU's work on the processor's cores. That's enough for small
@@ -344,7 +350,10 @@ picture.
   need the GPU, which Genesis doesn't draw 3D with yet; none was tried.
   (There's a [render node](architecture.md#the-render-node-devdrirenderd128)
   for Mesa's Intel driver, off unless asked for, but behind it is a
-  simulated chip that draws nothing.)
+  simulated chip that draws nothing. Behind it, too: each batch is run
+  before its call returns; buffers a program asks to have write-combined
+  are write-back; there are no fence files (syncobjs are there), no
+  buffers in a program's own memory (userptr), and no video engines.)
   There's no Vulkan (Alpine's `mesa-vulkan-swrast` and `vulkan-loader`
   aren't installed: a download). Frames that wait for the screen (swap
   interval 1, which Wine's OpenGL uses unless a program asks otherwise)

@@ -13,7 +13,7 @@ boot menu differ.
 
 | | |
 |---|---|
-| Screen | Works, at the panel's resolution, through the firmware's framebuffer (no graphics acceleration yet). The GPU driver's first steps are waiting to be tried: [three commands, in order](#trying-the-graphics-commands) |
+| Screen | Works, at the panel's resolution, through the firmware's framebuffer (no graphics acceleration yet). The GPU driver's first steps are waiting to be tried: [six commands, in order](#trying-the-graphics-commands) |
 | Built-in keyboard | Should work: laptop keyboards behave like PS/2 ones |
 | Touchpad | **Works** (2 Dec: the ELAN pad's touches came through, about 1,800 reports in one session). Tap to click (two fingers for a right click), two fingers to scroll, press the pad to click (on the right with two fingers, or in the bottom right corner). `touchpad` (and the hardware report) says how it went |
 | USB keyboard and mouse | Should work (xHCI), plugged into the laptop or into a USB hub |
@@ -223,22 +223,39 @@ since. In Genesis's terminal, too:
 The driver for the laptop's Intel graphics is tested against a simulated
 chip; it hasn't met a real one yet (QEMU has none). Nothing touches the
 chip at boot, only these commands, and nothing they do outlasts a restart.
-None of them changes what's on the screen, and
-[every register each one writes](gpu-registers.md) is listed. Do them in
-this order, stop at the first that goes wrong, and type `report` after
-each:
+[Every register each one writes](gpu-registers.md) is listed; none of the
+display's power, clocks or resolution is among them.
+
+Do them **in this order, and stop at the first that goes wrong**: each
+relies on what the one before showed. Save your work first, stay on the
+laptop's own screen (no external one plugged in), and type `report` after
+each, so what it said is on the stick even if the next one hangs.
 
 | | Type | What it does | What should appear |
 |---|---|---|---|
-| 1 | `gpu` | Only reads, after waking the chip | `Forcewake: woke ...`, 64 EUs (on the i7-12650H), and the screen on pipe A's plane 1, at the address Genesis draws at |
-| 2 | `gpu blit` | The blitter fills a small picture in memory | `The blitter works.` |
-| 3 | `gpu render` | The render engine and the blitter each run a small job, then one that never ends, are reset, and run the small one again | `Both engines work, and come back from work that never ends.` |
+| 1 | `gpu` | Only reads, after waking the chip | `Forcewake: woke ...`, 64 EUs (on the i7-12650H), and the screen on pipe A's plane 1, at the address Genesis draws at. The screen doesn't change |
+| 2 | `gpu blit` | The blitter fills a small picture in memory | `The blitter works.` The screen doesn't change |
+| 3 | `gpu render` | The render engine and the blitter each run a small job, then one that never ends, are reset, and run the small one again | `Both engines work, and come back from work that never ends.` The screen doesn't change |
+| 4 | `gpu flip` | Shows 120 pictures through the GPU, then goes back | A white line goes down the screen once, smoothly, in a second or two (120 pictures at the panel's speed); then `Page flips work.` and how many times the processor was interrupted (about 240; 0 means it managed without) |
+| 5 | `gpu screen on` | The desktop shown by the GPU, for 15 seconds | Everything looks as before. Move windows about: nothing tears or flickers. After 15 seconds it goes back by itself |
+| 6 | `gpu screen on`, then `gpu screen keep` | The same, till `gpu screen off` | The same, for as long as you like; `gpu screen` says how long copies and flips take. Then `gpu screen off` |
 
-If one says it failed, nothing's harmed: don't go on to the next. If it
-says to restart the computer, do that before trying again. If the laptop
-stops responding for half a minute, hold the power button, start it again,
-and say which command it was. Bring back `genesis\hardware-report.txt`:
-its "Graphics (the GPU)" section has what each found last.
+If something else happens:
+
+- **It says it failed.** The desktop should go on as before, drawn by the
+  processor. Type `report`, and don't go on to the next command. If it says to
+  restart the computer, do that before trying again.
+- **The picture is wrong, or black, in 4 or 5.** Wait: 4 goes back by
+  itself after a second or two, and 5 after 15. Then `report`.
+- **It says "Not touching the screen", with a reason.** The firmware set
+  the display up in a way the driver doesn't take on. That's worth a
+  `report`; 1 to 3 are still good.
+- **The laptop stops responding.** Give it half a minute, then hold the
+  power button till it's off, and start it again: the graphics chip
+  starts afresh. Say which command it was, as the report can't.
+
+Bring back `genesis\hardware-report.txt`: its "Graphics (the GPU)" section
+has what each command found last.
 
 ### Trying `wifi start`
 

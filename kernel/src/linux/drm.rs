@@ -25,15 +25,16 @@ use genesis_gpu::engine::Driver;
 use genesis_gpu::ggtt::Room;
 use genesis_gpu::info::Pci;
 use genesis_gpu::node::{self, Facts, Host, Node, Outcome};
-use genesis_gpu::sim::{Ram, Sim};
+use genesis_gpu::sim::Sim;
 
 use super::memfd::SharedMemory;
 use super::procfs::{self, Node as Made};
 use super::{Errno, Pages, pipes};
 use crate::files::OpenFile;
+use crate::gpu::Memory;
 use crate::process::Process;
 use crate::sync::Mutex;
-use crate::{cpu, interrupts, memory, usercopy};
+use crate::{interrupts, memory, usercopy};
 
 pub const FOLDER: &str = "/dev/dri";
 pub const NODE: &str = "/dev/dri/renderD128";
@@ -66,35 +67,6 @@ const TIMEOUT_US: u64 = 10_000;
 /// Where in the GGTT the driver's own pages go: past what the firmware uses
 /// on a real chip.
 const ROOM_FROM: u64 = 512 << 20;
-
-/// The computer's memory, as the simulated chip and the driver reach it.
-struct Memory;
-
-impl Ram for Memory {
-    fn gpu_read(&mut self, address: u64, _: bool) -> u32 {
-        self.read(address)
-    }
-    fn gpu_write(&mut self, address: u64, value: u32, _: bool) {
-        self.write(address, value);
-    }
-    fn read(&mut self, address: u64) -> u32 {
-        unsafe { (memory::phys_to_virt(address) as *const u32).read_volatile() }
-    }
-    fn write(&mut self, address: u64, value: u32) {
-        unsafe { (memory::phys_to_virt(address) as *mut u32).write_volatile(value) }
-    }
-    // (The simulated chip is the processor, so nothing is out of its sight.)
-    fn flush(&mut self, _: u64, _: usize) {}
-    fn allocate(&mut self, pages: usize) -> Option<u64> {
-        memory::allocate_contiguous(pages as u64)
-    }
-    fn free(&mut self, address: u64, pages: usize) {
-        memory::free_contiguous(address, pages as u64);
-    }
-    fn micros(&mut self) -> u64 {
-        cpu::cycles() / cpu::cycle_counter_mhz()
-    }
-}
 
 #[derive(Clone)]
 pub struct Buffer(Arc<SharedMemory>);

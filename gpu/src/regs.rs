@@ -149,6 +149,7 @@ pub const ROW_CHICKEN4: u32 = 0xE48C;
 pub const DISABLE_TDL_PUSH: u32 = 1 << 9;
 pub const SAMPLER_MODE: u32 = 0xE18C;
 pub const ENABLE_SMALL_PL: u32 = 1 << 15;
+pub const INDIRECT_STATE_BASE_OVERRIDE: u32 = 1 << 0;
 pub const CS_CHICKEN1: u32 = 0x2580;
 pub const PREEMPT_GPGPU_LEVEL: u32 = 0b11 << 1;
 pub const PREEMPT_GPGPU_THREAD_GROUP: u32 = 0b01 << 1;
@@ -166,7 +167,8 @@ pub const WM_CHICKEN2: u32 = 0x5584;
 pub const WAIT_ON_DEPTH_STALL_DONE_DISABLE: u32 = 1 << 5;
 pub const PS_INVOCATION_COUNT: u32 = 0x2348;
 
-// The display, read only (always on while the screen is lit).
+// The display (always on while the screen is lit). Of these, only
+// PLANE_A_SURFACE is ever written.
 
 /// TRANSCONF for pipe A (bit 31: on).
 pub const PIPE_A_CONFIG: u32 = 0x7_0008;
@@ -177,6 +179,77 @@ pub const PIPE_A_SOURCE: u32 = 0x6_001C;
 pub const PLANE_A_CONTROL: u32 = 0x7_0180;
 pub const PLANE_A_STRIDE: u32 = 0x7_0188;
 pub const PLANE_A_SURFACE: u32 = 0x7_019C;
+/// PLANE_CTL's fields: the pixels' format (32 bits, 8 a colour, is 4), how
+/// they're laid out (0: row after row), compressed, flips that don't wait
+/// for the vertical blank, turned round.
+pub const PLANE_ENABLE: u32 = 1 << 31;
+pub const PLANE_FORMAT: u32 = 0x1F << 23;
+pub const PLANE_FORMAT_XRGB_8888: u32 = 4 << 24;
+pub const PLANE_DECOMPRESSION: u32 = 1 << 15;
+pub const PLANE_TILING: u32 = 7 << 10;
+pub const PLANE_ASYNC_FLIP: u32 = 1 << 9;
+pub const PLANE_ROTATION: u32 = 3;
+/// PLANE_SIZE (as PIPESRC, but the height's on top), PLANE_OFFSET, and
+/// PLANE_SURFLIVE: the address it shows now, where PLANE_SURF is what it
+/// shows from the next vertical blank on.
+pub const PLANE_A_SIZE: u32 = 0x7_0190;
+pub const PLANE_A_OFFSET: u32 = 0x7_01A4;
+pub const PLANE_A_SURFACE_LIVE: u32 = 0x7_01AC;
+/// PIPE_FRMCOUNT_G4X: the pictures pipe A has shown.
+pub const PIPE_A_FRAMES: u32 = 0x7_0040;
+/// ILK_DPFC_CONTROL (bit 31: the picture's compressed as it's read, FBC),
+/// and EDP_PSR_CTL and EDP_PSR2_CTL (bit 31: the panel shows its own copy
+/// while nothing changes, PSR).
+pub const COMPRESSION_CONTROL: u32 = 0x4_3208;
+pub const PANEL_REFRESH_CONTROL: u32 = 0x6_0800;
+pub const PANEL_REFRESH_2_CONTROL: u32 = 0x6_0900;
+
+// Interrupts (all of these always answer).
+
+/// GEN11_GFX_MSTR_IRQ: bit 31 lets the chip interrupt; the rest say which
+/// part has something: 0 and 1 the engines, 16 the display.
+pub const INTERRUPTS: u32 = 0x19_0010;
+pub const INTERRUPTS_ON: u32 = 1 << 31;
+pub const INTERRUPTS_OF_DISPLAY: u32 = 1 << 16;
+/// GEN11_GT_INTR_DW(0): a bit for each engine (0: render, 15: the blitter)
+/// with an interrupt; writing ones clears.
+pub const ENGINES_INTERRUPTING: u32 = 0x19_0018;
+pub const RENDER_INTERRUPT_BIT: u32 = 0;
+pub const BLITTER_INTERRUPT_BIT: u32 = 15;
+/// GEN11_RENDER_COPY_INTR_ENABLE, and GEN11_RCS0_RSVD_INTR_MASK and
+/// GEN11_BCS_RSVD_INTR_MASK: which interrupts there are (in both halves of
+/// the first, in the upper of the others, where ones keep them out).
+pub const ENGINE_INTERRUPTS: u32 = 0x19_0030;
+pub const RENDER_INTERRUPT_MASK: u32 = 0x19_0090;
+pub const BLITTER_INTERRUPT_MASK: u32 = 0x19_00A0;
+/// GT_RENDER_USER_INTERRUPT: MI_USER_INTERRUPT's.
+pub const USER_INTERRUPT: u32 = 1;
+/// GEN11_IIR_REG_SELECTOR(0): writing an engine's bit asks what it wants,
+/// which GEN11_INTR_IDENTITY_REG(0) then says (bit 31: it's there; writing
+/// that takes it).
+pub const INTERRUPT_SELECTOR: u32 = 0x19_0070;
+pub const INTERRUPT_IDENTITY: u32 = 0x19_0060;
+pub const IDENTITY_VALID: u32 = 1 << 31;
+/// GEN11_DISPLAY_INT_CTL: bit 31 lets the display interrupt; bit 16 says
+/// pipe A has something.
+pub const DISPLAY_INTERRUPTS: u32 = 0x4_4200;
+pub const DISPLAY_INTERRUPTS_ON: u32 = 1 << 31;
+pub const INTERRUPTS_OF_PIPE_A: u32 = 1 << 16;
+/// GEN8_DE_PIPE_IMR, _IIR and _IER for pipe A: ones keep events out; what
+/// happened (writing ones clears); which of those interrupt.
+pub const PIPE_A_MASK: u32 = 0x4_4404;
+pub const PIPE_A_HAPPENED: u32 = 0x4_4408;
+pub const PIPE_A_INTERRUPTS: u32 = 0x4_440C;
+/// GEN9_PIPE_PLANE1_FLIP_DONE and GEN8_PIPE_FIFO_UNDERRUN: the plane shows
+/// what it was last told to; the display ran out of pixels to show.
+pub const PIPE_FLIP_DONE: u32 = 1 << 3;
+pub const PIPE_UNDERRUN: u32 = 1 << 31;
+/// The interrupts nobody here waits for, zero to have none: the IERs of the
+/// display's ports, its other units and hot plugging, of the other half of
+/// the chipset (SDE), GU_MISC and the PCU; and GEN11_VCS_VECS_INTR_ENABLE,
+/// GEN11_GUC_SG_INTR_ENABLE, GEN11_GPM_WGBOXPERF_INTR_ENABLE and
+/// GEN11_CRYPTO_RSVD_INTR_ENABLE.
+pub const OTHER_INTERRUPTS: [u32; 10] = [0x4_444C, 0x4_446C, 0x4_447C, 0xC_400C, 0x4_44FC, 0x4_44EC, 0x19_0034, 0x19_0038, 0x19_003C, 0x19_0040];
 
 // Engines: where each one's registers start.
 

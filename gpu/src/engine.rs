@@ -25,6 +25,7 @@ use alloc::vec::Vec;
 use crate::commands::{self, MI_NOOP};
 use crate::context::{self, Given, Ring, Status};
 use crate::ggtt::{PAGE, Room};
+use crate::interrupts::Interrupts;
 use crate::regs::*;
 use crate::vm::Vm;
 use crate::{Hardware, forcewake, ggtt, node, ppgtt, settings};
@@ -116,9 +117,11 @@ impl Reset {
         format!(
             "the ring {}, the {name} {} for a reset, and {}",
             if self.stopped { "stopped" } else { "didn't stop within 100 ms" },
-            if self.ready { "was ready" } else { "wasn't ready within 700 us (reset anyway)" },
+            if self.ready { "was ready" } else { "wasn't ready within 700 us" },
             if self.done {
                 format!("the reset finished: the {name} is as it was at power-on")
+            } else if !self.ready {
+                String::from("so it wasn't reset: restart the computer before trying the GPU again")
             } else {
                 String::from("the reset didn't finish within 2 ms: restart the computer before trying the GPU again")
             }
@@ -129,7 +132,10 @@ impl Reset {
 /// Stops an engine's ring and resets that engine alone: i915's
 /// `intel_engine_stop_cs`, `intel_engine_wait_for_pending_mi_fw`,
 /// `gen8_engine_reset_prepare` and `gen6_hw_domain_reset`, each wait with
-/// its time-out. The render and GT domains must be awake.
+/// its time-out. An engine that doesn't say it's ready isn't reset: i915 goes
+/// on to reset the whole chip then, and notes that a reset in the middle of a
+/// batch can hang the computer (on some chips). The render and GT domains
+/// must be awake.
 pub fn reset(hw: &mut impl Hardware, kind: Kind) -> Reset {
     let reg = |offset: u32| kind.base() + offset;
     hw.write(reg(RING_MI_MODE), masked_enable(STOP_RING));
@@ -156,12 +162,11 @@ pub fn reset(hw: &mut impl Hardware, kind: Kind) -> Reset {
     };
     // Twice, as i915 does before Meteor Lake.
     let bit = kind.reset_bit();
-    let mut done = true;
+    let mut done = ready;
     for _ in 0..2 {
-        hw.write(GDRST, bit);
-        if !hw.wait(GDRST, 2000, |value| value & bit == 0).1 {
-            done = false;
-            break;
+        if done {
+            hw.write(GDRST, bit);
+            done = hw.wait(GDRST, 2000, |value| value & bit == 0).1;
         }
     }
     hw.delay(50);
@@ -254,40 +259,55 @@ struct Window {
     taken: Vec<bool>,
 }
 
-/// 32 MiB of addresses: 450 render contexts.
+/// 32 MiB of addresses: 450 render contexts. (Pictures to show are
+/// besides.)
 const WINDOW_PAGES: u32 = 8192;
 
 impl Window {
-    fn open(hw: &mut impl Hardware, room: Room) -> Option<Window> {
-        let first = ggtt::find_unused(hw, room.from, room.size, WINDOW_PAGES)?;
-        Some(Window { first, before: hw.read_ggtt(first), taken: vec![false; WINDOW_PAGES as usize] })
+    fn open(hw: &mut impl Hardware, room: Room, pages: u32) -> Option<Window> {
+        let first = ggtt::find_unused(hw, room.from, room.size, pages)?;
+        Some(Window { first, before: hw.read_ggtt(first), taken: vec![false; pages as usize] })
     }
 
     /// Puts `pages` pages from `memory` in it; their GGTT address.
     fn put(&mut self, hw: &mut impl Hardware, memory: u64, pages: usize) -> Option<u32> {
-        let at = (0..=self.taken.len() - pages).find(|&at| !self.taken[at..at + pages].contains(&true))?;
+        self.put_each(hw, pages, 1, |page| memory + page as u64 * PAGE)
+    }
+
+    /// Puts the pages `page_at` says in it, one after another, the first at a
+    /// multiple of `align` pages.
+    fn put_each(&mut self, hw: &mut impl Hardware, pages: usize, align: usize, page_at: impl Fn(u32) -> u64) -> Option<u32> {
+        let from = (self.first as usize).next_multiple_of(align) - self.first as usize;
+        let at = (from..=self.taken.len().checked_sub(pages)?).step_by(align).find(|&at| !self.taken[at..at + pages].contains(&true))?;
         let first = self.first + at as u32;
         for page in 0..pages as u32 {
-            hw.write_ggtt(first + page, ggtt::entry(memory + page as u64 * PAGE));
+            hw.write_ggtt(first + page, ggtt::entry(page_at(page)));
         }
         self.taken[at..at + pages].fill(true);
         let address = first * PAGE as u32;
         // (Read back: the writes have arrived once the last is seen.)
-        let right = (0..pages as u32).all(|page| hw.read_ggtt(first + page) == ggtt::entry(memory + page as u64 * PAGE));
+        let right = (0..pages as u32).all(|page| hw.read_ggtt(first + page) == ggtt::entry(page_at(page)));
         if !right {
             self.remove(hw, address, pages);
+            self.untake(address, pages);
             return None;
         }
         Some(address)
     }
 
-    fn remove(&mut self, hw: &mut impl Hardware, address: u32, pages: usize) {
+    /// Has the entries say what they did before. An engine may hold what
+    /// they said till it's told to forget ([`Gt::forget`]).
+    fn remove(&self, hw: &mut impl Hardware, address: u32, pages: usize) {
         let first = address / PAGE as u32;
         for page in 0..pages as u32 {
             hw.write_ggtt(first + page, self.before);
         }
         hw.read_ggtt(first);
-        let at = (first - self.first) as usize;
+    }
+
+    /// Lets the entries be used again.
+    fn untake(&mut self, address: u32, pages: usize) {
+        let at = (address / PAGE as u32 - self.first) as usize;
         self.taken[at..at + pages].fill(false);
     }
 }
@@ -381,21 +401,39 @@ pub struct Gt {
     next_id: u32,
     /// Page tables with nothing in them.
     nothing: Vm,
+    /// To wait by, if they're on.
+    pub interrupts: Option<Interrupts>,
+    keep_pictures: bool,
     /// A reset failed: nothing more is run, or given back.
     dead: bool,
 }
+
+/// How far beyond a picture, on both sides, the display may read ahead (i915's
+/// `vtd_guard`, in pages): something must be there.
+const READ_AHEAD: usize = 168;
+/// What a picture's address there is a multiple of, in pages: i915 has seen
+/// page faults on this chip otherwise (`tgl_plane_min_alignment`).
+const PICTURE_ALIGN: usize = 4;
+const _: () = assert!(READ_AHEAD.is_multiple_of(PICTURE_ALIGN));
 
 impl Gt {
     /// Wakes the chip, sets it up as i915 does, and starts the `kinds` of
     /// engine. What it finds goes in `lines`. On failure all is as it was,
     /// but for the settings.
     pub fn start(hw: &mut impl Hardware, room: Room, kinds: &[Kind], lines: &mut Vec<String>) -> Option<Gt> {
+        Gt::start_with_pictures(hw, room, kinds, 0, lines)
+    }
+
+    /// The same, with room in the GGTT for pictures of `pages` pages in all
+    /// (see [`Gt::show`]).
+    pub fn start_with_pictures(hw: &mut impl Hardware, room: Room, kinds: &[Kind], pages: usize, lines: &mut Vec<String>) -> Option<Gt> {
         if let Err((domain, problem)) = forcewake::get_render_and_gt(hw) {
             lines.push(format!("Forcewake: the {} domain didn't wake: {}", domain.name(), problem.text()));
             return None;
         }
-        let Some(window) = Window::open(hw, room) else {
-            lines.push(format!("No {WINDOW_PAGES} unused GGTT entries in a row between {} MiB and {} MiB", room.from >> 20, room.size >> 20));
+        let window_pages = WINDOW_PAGES + pages as u32;
+        let Some(window) = Window::open(hw, room, window_pages) else {
+            lines.push(format!("No {window_pages} unused GGTT entries in a row between {} MiB and {} MiB", room.from >> 20, room.size >> 20));
             forcewake::put_render_and_gt(hw);
             return None;
         };
@@ -404,8 +442,8 @@ impl Gt {
             forcewake::put_render_and_gt(hw);
             return None;
         };
-        let mut gt = Gt { window, engines: Vec::new(), contexts: BTreeMap::new(), next: 1, next_id: 1, nothing, dead: false };
-        lines.push(format!("GGTT: {WINDOW_PAGES} unused entries from {:#x} (they said {:#x})", gt.window.first as u64 * PAGE, gt.window.before));
+        let mut gt = Gt { window, engines: Vec::new(), contexts: BTreeMap::new(), next: 1, next_id: 1, nothing, interrupts: None, keep_pictures: false, dead: false };
+        lines.push(format!("GGTT: {window_pages} unused entries from {:#x} (they said {:#x})", gt.window.first as u64 * PAGE, gt.window.before));
         if let Some(fault) = take_fault(hw) {
             lines.push(format!("There had been {fault}"));
         }
@@ -413,7 +451,7 @@ impl Gt {
         for &kind in kinds {
             if let Err(why) = gt.start_engine(hw, kind, lines) {
                 lines.push(format!("The {}: {why}", kind.name()));
-                gt.stop(hw, lines);
+                let _ = gt.stop(hw, lines);
                 return None;
             }
         }
@@ -477,9 +515,32 @@ impl Gt {
         }
     }
 
+    /// Puts a picture, `pages` pages from `memory`, where the display can
+    /// show it. Returns its GGTT address.
+    pub fn show(&mut self, hw: &mut impl Hardware, memory: u64, pages: usize) -> Option<u32> {
+        // (Its first and last pages again, on both sides.)
+        let page_at = |page: u32| memory + (page as usize).saturating_sub(READ_AHEAD).min(pages - 1) as u64 * PAGE;
+        let first = self.window.put_each(hw, pages + 2 * READ_AHEAD, PICTURE_ALIGN, page_at)?;
+        Some(first + (READ_AHEAD as u64 * PAGE) as u32)
+    }
+
+    /// Has [`Gt::stop`] leave the pictures where they are.
+    pub fn keep_pictures(&mut self) {
+        self.keep_pictures = true;
+    }
+
+    /// How much room a picture of `pages` pages needs there.
+    pub const fn picture_room(pages: usize) -> usize {
+        (pages + 2 * READ_AHEAD).next_multiple_of(PICTURE_ALIGN) + PICTURE_ALIGN
+    }
+
+    /// (If the engines don't say they've forgotten it, it's kept.)
     fn give_back(&mut self, hw: &mut impl Hardware, block: Block) {
         self.window.remove(hw, block.ggtt, block.pages);
-        hw.free(block.memory, block.pages);
+        if self.forget(hw) {
+            self.window.untake(block.ggtt, block.pages);
+            hw.free(block.memory, block.pages);
+        }
     }
 
     /// A new context for the `kind` of engine, its work seeing memory
@@ -597,6 +658,7 @@ impl Gt {
     fn finish(&mut self, hw: &mut impl Hardware, which: usize, context: &Context, timeout: u64) -> Result<u64, String> {
         let fence = context.memory(FENCE);
         let start = hw.micros();
+        let mut by_interrupt = None;
         let value = loop {
             hw.flush(fence, 64);
             let value = hw.read_memory(fence);
@@ -604,9 +666,15 @@ impl Gt {
             if value == context.fence || waited > timeout {
                 break value;
             }
-            // Often, at first; most work is done in no time.
-            hw.rest((waited / 8).clamp(2, 1000));
+            match &mut self.interrupts {
+                Some(interrupts) => by_interrupt = Some(interrupts.wait(hw, timeout - waited)),
+                // Often, at first; most work is done in no time.
+                None => hw.rest((waited / 8).clamp(2, 1000)),
+            }
         };
+        if let (Some(interrupts), Some(came), true) = (&mut self.interrupts, by_interrupt, value == context.fence) {
+            interrupts.over(came);
+        }
         let took = hw.micros() - start;
         let name = self.engines[which].kind.name();
         if value != context.fence {
@@ -629,7 +697,7 @@ impl Gt {
         let engine = &mut self.engines[which];
         let page = engine.status.memory;
         hw.flush(page, 256);
-        let written = hw.read_memory(page + STATUS_PAGE_CSB_WRITE as u64 * 4) % CSB_ENTRIES;
+        let written = (hw.read_memory(page + STATUS_PAGE_CSB_WRITE as u64 * 4) & 0xFF) % CSB_ENTRIES;
         let mut idle = false;
         while engine.read != written {
             let next = (engine.read + 1) % CSB_ENTRIES;
@@ -715,9 +783,14 @@ impl Gt {
         }
     }
 
-    /// Resets the engines, so that they know of no memory any more, gives
-    /// all back, and lets the chip sleep.
-    pub fn stop(mut self, hw: &mut impl Hardware, lines: &mut Vec<String>) {
+    /// Resets the engines, has them forget all memory, gives it back, and
+    /// lets the chip sleep. Whether the engines let go of it: if not, it's
+    /// kept, and whatever else they were given to use must be too.
+    #[must_use]
+    pub fn stop(mut self, hw: &mut impl Hardware, lines: &mut Vec<String>) -> bool {
+        if let Some(interrupts) = self.interrupts.take() {
+            interrupts.stop(hw);
+        }
         for engine in 0..self.engines.len() {
             let kind = self.engines[engine].kind;
             let how = reset(hw, kind);
@@ -727,16 +800,26 @@ impl Gt {
             }
         }
         if !self.dead {
-            self.forget(hw);
-            for (_, context) in core::mem::take(&mut self.contexts) {
-                self.give_back(hw, context.block);
+            let blocks: Vec<Block> = self.contexts.values().map(|context| context.block).chain(self.engines.iter().map(|engine| engine.status)).collect();
+            for block in &blocks {
+                self.window.remove(hw, block.ggtt, block.pages);
+                self.window.untake(block.ggtt, block.pages);
             }
-            for engine in core::mem::take(&mut self.engines) {
-                self.give_back(hw, engine.status);
+            // (Pictures, if there were any.)
+            for page in (0..self.window.taken.len()).filter(|&page| self.window.taken[page] && !self.keep_pictures) {
+                hw.write_ggtt(self.window.first + page as u32, self.window.before);
             }
-            self.nothing.free(hw);
+            hw.read_ggtt(self.window.first);
+            if self.forget(hw) {
+                blocks.iter().for_each(|block| hw.free(block.memory, block.pages));
+                self.nothing.free(hw);
+            } else {
+                self.dead = true;
+                lines.push(String::from("The engines didn't say that they forgot their memory: it's kept till the computer is restarted"));
+            }
         }
         forcewake::put_render_and_gt(hw);
+        !self.dead
     }
 }
 
@@ -810,7 +893,8 @@ impl<H: Hardware> Driver<H> {
 
     /// Stops the engines.
     pub fn stop(mut self, lines: &mut Vec<String>) -> H {
-        self.gt.stop(&mut self.chip, lines);
+        // (Programs' memory is the node's, which gives it back as they end.)
+        let _ = self.gt.stop(&mut self.chip, lines);
         self.chip
     }
 
@@ -856,6 +940,9 @@ impl<H: Hardware> Hardware for Driver<H> {
     }
     fn rest(&mut self, micros: u64) {
         self.chip.rest(micros);
+    }
+    fn wait_interrupt(&mut self, micros: u64) -> bool {
+        self.chip.wait_interrupt(micros)
     }
     fn what_ran(&mut self) -> Option<String> {
         self.chip.what_ran()
@@ -906,14 +993,12 @@ pub fn try_out(hw: &mut impl Hardware, room: Room, lines: &mut Vec<String>) -> b
             false
         }
     };
-    let dead = gt.dead();
-    gt.stop(hw, lines);
-    // (The engines have been reset, and know of none of it.)
-    if let (Some((vm, page)), false) = (memory, dead) {
+    let let_go = gt.stop(hw, lines);
+    if let (Some((vm, page)), true) = (memory, let_go) {
         vm.free(hw);
         hw.free(page, 1);
     }
-    good
+    good && let_go
 }
 
 /// Where the test's page is for the engines: its commands, and from half
@@ -1081,7 +1166,7 @@ mod tests {
             gt.end(&mut sim, context);
         }
         program.free(&mut sim, &mut gt);
-        gt.stop(&mut sim, &mut Vec::new());
+        assert!(gt.stop(&mut sim, &mut Vec::new()));
         nothing_wrong(&sim);
         // All is given back, the GGTT as it was, and the chip may sleep.
         assert_eq!(sim.ram.freed, sim.ram.given);
@@ -1227,8 +1312,52 @@ mod tests {
         // What the engine may still reach isn't given back.
         let freed = sim.ram.freed;
         gt.end(&mut sim, context);
-        gt.stop(&mut sim, &mut Vec::new());
+        assert!(!gt.stop(&mut sim, &mut Vec::new()));
         assert_eq!((sim.runs, sim.ram.freed), (runs, freed));
+        nothing_wrong(&sim);
+    }
+
+    #[test]
+    fn an_engine_that_isnt_ready_isnt_reset() {
+        let mut sim = Sim::new();
+        let mut gt = start(&mut sim);
+        let program = Program::new(&mut sim);
+        let context = gt.context(&mut sim, Kind::Blitter, program.vm.pml4).unwrap();
+        program.write(&mut sim, &commands::wait_for_good((BATCH + 2048) as u32));
+        let (resets, freed) = (sim.resets, sim.ram.freed);
+        sim.never_ready = true;
+        let stuck = gt.run(&mut sim, context, Work::Batch(BATCH), 10_000).unwrap_err();
+        assert!(!stuck.recovered && stuck.why.contains("so it wasn't reset"), "{}", stuck.why);
+        assert!(!gt.stop(&mut sim, &mut Vec::new()));
+        assert_eq!((sim.resets, sim.ram.freed), (resets, freed));
+        nothing_wrong(&sim);
+    }
+
+    #[test]
+    fn gives_back_only_what_the_engines_let_go_of() {
+        // They don't say that they've forgotten where it was.
+        let mut sim = Sim::new();
+        let mut gt = start(&mut sim);
+        let context = gt.context(&mut sim, Kind::Render, gt.nothing.pml4).unwrap();
+        gt.run(&mut sim, context, Work::Commands(&[MI_NOOP]), 10_000).unwrap();
+        let freed = sim.ram.freed;
+        sim.never_forgets = true;
+        gt.end(&mut sim, context);
+        assert_eq!(sim.ram.freed, freed);
+        let mut lines = Vec::new();
+        assert!(!gt.stop(&mut sim, &mut lines));
+        assert!(lines.join("\n").contains("it's kept"), "{lines:?}");
+        assert_eq!(sim.ram.freed, freed);
+        nothing_wrong(&sim);
+        // Only the last reset fails.
+        let mut sim = Sim::new();
+        let mut gt = start(&mut sim);
+        let context = gt.context(&mut sim, Kind::Render, gt.nothing.pml4).unwrap();
+        gt.run(&mut sim, context, Work::Commands(&[MI_NOOP]), 10_000).unwrap();
+        let freed = sim.ram.freed;
+        sim.reset_dead = true;
+        assert!(!gt.dead() && !gt.stop(&mut sim, &mut Vec::new()));
+        assert_eq!(sim.ram.freed, freed);
         nothing_wrong(&sim);
     }
 

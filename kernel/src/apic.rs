@@ -92,6 +92,12 @@ fn write(register: u32, value: u32) {
     }
 }
 
+/// Where a device writes an interrupt's vector to send it to the core with
+/// APIC ID `apic_id` (MSI); `None` for an ID past what fits there.
+pub fn message_address(apic_id: u32) -> Option<u32> {
+    (apic_id < 0xFF).then_some(0xFEE0_0000 | apic_id << 12)
+}
+
 /// Tells the local APIC the current interrupt has been handled.
 pub fn end_of_interrupt() {
     write(END_OF_INTERRUPT, 0);
