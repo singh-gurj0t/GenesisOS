@@ -17,7 +17,7 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
 
 use crate::sync::Mutex;
 use crate::{cpu, laptop, pci, scheduler};
@@ -220,7 +220,8 @@ pub fn processor_line() -> String {
         0 => String::from("no limit"),
         r => format!("at most {}.{} GHz (no turbo)", r / 10, r % 10),
     };
-    format!("Processor: energy-performance bias {bias}; speed {ratio}; Speed Shift off.")
+    let saver = if saver_active() { "Battery saver on. " } else { "" };
+    format!("{saver}Processor: energy-performance bias {bias}; speed {ratio}; Speed Shift off.")
 }
 
 /// Run on each core (its timer tick): applies what `processor_policy`
@@ -259,7 +260,41 @@ pub fn processor_on_this_core() {
 /// The charger came or went (or the battery was first read): what saves
 /// power is decided again.
 pub fn power_source_changed() {
-    processor_policy(on_battery(), false);
+    update_saver();
+    processor_policy(on_battery(), saver_active());
+}
+
+/// The battery saver: on battery, by hand or below a level (Settings,
+/// Power). It asks the processor for its most saving bias and no turbo,
+/// dims the screen sooner and turns it off when idle, and moves things
+/// straight to where they go instead of animating them.
+static SAVER: AtomicBool = AtomicBool::new(false);
+/// It went on or off since the desktop last looked.
+static SAVER_NEWS: AtomicBool = AtomicBool::new(false);
+
+pub fn saver_active() -> bool {
+    SAVER.load(Relaxed)
+}
+
+/// Whether the saver went on or off since this was last asked.
+pub fn take_saver_news() -> bool {
+    SAVER_NEWS.swap(false, Relaxed)
+}
+
+/// Decides again whether the battery saver is on (the battery or the
+/// setting changed), telling the processor if it changed.
+pub fn update_saver() {
+    use crate::gui::settings::Saver;
+    let battery = laptop::battery();
+    let on = match (battery, crate::gui::settings::current().saver) {
+        (Some(b), Saver::OnBattery) => !b.plugged_in,
+        (Some(b), Saver::Below(level)) => !b.plugged_in && b.percent <= level,
+        _ => false,
+    };
+    if SAVER.swap(on, SeqCst) != on {
+        SAVER_NEWS.store(true, Relaxed);
+        processor_policy(on_battery(), on);
+    }
 }
 
 /// Whether the PC runs on its battery now (not on the charger).

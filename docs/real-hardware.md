@@ -357,3 +357,42 @@ the panel shows the names of the devices around you; the report has no
 names, no addresses and nothing that was typed). If the laptop stops
 responding, hold the power button. Nothing here writes to Windows' drive,
 and the controller loses the firmware when it loses power.
+
+### Trying the battery savings
+
+None of this has run on the laptop yet, and every number below is an
+estimate until it has: `power` measures, and the point of this test is
+to replace the estimates with what it says. Under Windows, `nvidia-smi`
+showed the NVIDIA chip drawing about 12.5 W idle with no screen on it.
+Do it on battery, with the lid open, Wi-Fi joined, the brightness at
+about half, and nothing else running; let it sit for two minutes first.
+
+1. `power 60`. Write down the battery line (watts, time left), the
+   package's power and its idle states (PC2 to PC10), and the devices:
+   the NVIDIA chip (01:00.0) should say D0, and the NVMe drive whether it
+   takes APST ("as deep as PS4, after 2000 ms", say).
+2. `power gpu off`. It should say "powered off (D3cold)" with each step
+   (01:00.1 and 01:00.0 D3hot, the chip's and the port's `_PS3`, the
+   power resource's `_OFF`). If the laptop stops responding, hold the
+   power button: nothing was saved anywhere, and the next start is as
+   before. Then `power 60` again: expect a few watts less (perhaps 3 to
+   10, depending on what the chip drew without a driver), and 01:00.0
+   reading as not there. `power gpu on` should say "on again", and
+   01:00.0 should answer (D0) in `power`.
+3. `wifi`: its log should say "Power saving: on battery, it dozes between
+   beacons when idle". Open a web page to check Wi-Fi still works. Plug
+   the charger in: within a few seconds "on the charger, it stays awake".
+4. Unplug again. `power` should say "energy-performance bias 8 of 15"
+   on battery, and "as the firmware left it" on the charger.
+5. Settings, Power, Battery saver: Always. The island should say
+   "Battery saver on"; `power` should add "at most 2.x GHz (no turbo)"
+   and "bias 15 of 15". Leave it alone: after 30 seconds the screen dims,
+   after two minutes it goes dark; a key brings it back. Then `power 60`
+   once more, and set the saver back to "Below 20%".
+6. If all that went well: Settings, Power, "Turn the second graphics chip
+   off", then restart: 30 seconds after starting it should turn the chip
+   off by itself (the report's Power section says so).
+
+Bring back `genesis\hardware-report.txt` (its Power and Wi-Fi sections)
+and a photo of each `power 60`. The first step's numbers alone are worth
+having: nobody has measured what Genesis draws yet.

@@ -50,6 +50,7 @@ const STARTUP_SOUND: u32 = 80;
 const TEST_SOUND: u32 = 81;
 const LID_SLEEP: u32 = 90;
 const DISCRETE_OFF: u32 = 91;
+const SAVER: u32 = 92;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Section {
@@ -516,6 +517,17 @@ impl Settings {
         self.ui.text(page.x, page.y, "Power", &fonts::TITLE, p.text);
         let info = genesis::system_info();
         let mut y = page.y + 64;
+        if value(&info, "battery") == "yes" {
+            self.heading(page.x, y, "Battery saver", p);
+            self.ui.label(page.x, y + 24, "On battery: dims the screen sooner and turns it off when idle, slows the processor, and skips animations.", p.text_secondary);
+            y += 56;
+            let choices = ["off", "20", "50", "battery"];
+            let chosen = choices.iter().position(|&c| c == self.value("saver")).unwrap_or(1);
+            if let Some(choice) = self.ui.segmented(SAVER, Rect::new(page.x, y, 460, 40), &["Off", "Below 20%", "Below 50%", "Always"], chosen) {
+                self.set("saver", choices[choice]);
+            }
+            y += 72;
+        }
         self.heading(page.x, y, "Sleep", p);
         let how = format!("This PC sleeps by {}.", value(&info, "sleep"));
         self.ui.label(page.x, y + 24, &how, p.text_secondary);

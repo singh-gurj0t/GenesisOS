@@ -48,8 +48,10 @@ picture.
   savings are estimates until measured there (`power 60` measures).
   Wi-Fi dozes between beacons, NVMe drives enter their low-power states
   by themselves, the processor is biased towards saving power (its
-  energy-performance bias, not Speed Shift), and the second graphics chip
-  can be turned off (Settings, Power). Not yet: the sound card and codec
+  energy-performance bias, not Speed Shift), the second graphics chip can
+  be turned off, and the battery saver (Settings, Power) dims the screen
+  sooner, turns it off when idle, holds the processor below turbo and
+  skips animations. Not yet: the sound card and codec
   stay on when silent, PCI Express link power saving is left as the
   firmware set it (the Victus's FADT says the system mustn't change it),
   and a core's idle counters are read only on the core `power` runs on.

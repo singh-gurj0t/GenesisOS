@@ -287,8 +287,10 @@ knows how to set (so far HP's Victus 15, board 8A4F), it shows when the
 sound is muted (the volume at 0). After two minutes without a key or a
 move (and nothing playing), the screen dims to a third of its
 brightness, and two minutes later on the battery (eight on the charger)
-its light goes off; the first key or move brings it back. The battery shows along the
-top, and the island warns at 20%, 10% and 5%. The power button opens the
+its light goes off; the first key or move brings it back. The battery
+shows along the top, and the island warns at 20%, 10% and 5%. Its glance
+shows how long the battery lasts and, on battery, how fast it's draining
+(in watts, where the firmware says). The power button opens the
 launcher with **Shut down** ready to confirm; press it again to shut down.
 Locked, or at the sign-in screen, it shuts down at once, unless a program's
 window is open (it may hold unsaved work): then it does nothing. The
@@ -357,8 +359,13 @@ everywhere, apps included:
   [Security](security.md#encrypted-files)).
 - Sound: the volume and the startup chime.
 - Pointer and clock: how fast the pointer moves, and 24- or 12-hour time.
-- Power: how the PC sleeps, **Sleep when the lid closes** (laptops), and
-  **Turn the second graphics chip off** on PCs with one Genesis doesn't use
+- Power: the **Battery saver** (laptops: off, below 20%, below 50%, or
+  always on battery; below 20% to start with, as Windows has it): the
+  screen dims after 30 seconds idle and its backlight goes off after two,
+  the processor is asked for its most saving bias and no turbo, and things
+  move straight to where they go instead of animating (the island says
+  when it comes on or goes off). Then how the PC sleeps, **Sleep when the
+  lid closes**, and **Turn the second graphics chip off** on PCs with one Genesis doesn't use
   (NVIDIA's, on the Victus): it saves battery, and a screen on that chip's
   HDMI port stays dark, as it does in Genesis anyway. `power gpu off` tries
   it once (`power gpu on` turns it back on).

@@ -315,12 +315,19 @@ impl Desktop {
         let time = battery.minutes.filter(|&m| m > 0 && m < 24 * 60).map(super::duration);
         // The longest that fits beside the symbol (the row has no label).
         let room = (GLANCE.0 - 214 - 36 - 20) as usize;
-        let choices: [Option<String>; 3] = match (battery.charging, battery.plugged_in, time) {
-            (true, _, Some(time)) => [Some(format!("{percent}% · full in {time}")), Some(format!("{percent}% · charging")), None],
-            (true, _, None) => [Some(format!("{percent}% · charging")), None, None],
-            (false, true, _) => [Some(format!("{percent}% · plugged in")), None, None],
-            (false, false, Some(time)) => [Some(format!("{percent}% · {time} left")), Some(format!("{percent}% · {time}")), None],
-            (false, false, None) => [None, None, None],
+        // How fast it drains, on battery, when the firmware says.
+        let watts = battery.milliwatts.filter(|&mw| mw > 0 && !battery.plugged_in).map(|mw| format!("{}.{} W", mw / 1000, mw % 1000 / 100));
+        let choices: [Option<String>; 4] = match (battery.charging, battery.plugged_in, time) {
+            (true, _, Some(time)) => [Some(format!("{percent}% · full in {time}")), Some(format!("{percent}% · charging")), None, None],
+            (true, _, None) => [Some(format!("{percent}% · charging")), None, None, None],
+            (false, true, _) => [Some(format!("{percent}% · plugged in")), None, None, None],
+            (false, false, Some(time)) => [
+                watts.as_ref().map(|w| format!("{percent}% · {time} left · {w}")),
+                watts.as_ref().map(|w| format!("{percent}% · {time} · {w}")),
+                Some(format!("{percent}% · {time} left")),
+                Some(format!("{percent}% · {time}")),
+            ],
+            (false, false, None) => [watts.as_ref().map(|w| format!("{percent}% · {w}")), None, None, None],
         };
         let value = choices.into_iter().flatten().find(|text| UI.width(text) <= room).unwrap_or_else(|| format!("{percent}%"));
         let tint = match () {

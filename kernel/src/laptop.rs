@@ -357,9 +357,12 @@ impl Laptop {
             }
             changed
         };
-        // On battery or the charger now: what saves power changes.
+        // On battery or the charger now: what saves power changes. (And the
+        // battery saver may come on as the battery runs down.)
         if source_changed {
             crate::energy::power_source_changed();
+        } else {
+            crate::energy::update_saver();
         }
     }
 

@@ -690,6 +690,7 @@ impl Desktop {
         crate::audio::set_volume(settings.volume);
         crate::audio::set_system_sounds(settings.sounds);
         net::with(|net| net.firewall.answer_pings = settings.answer_pings);
+        crate::energy::update_saver();
         let Scenery { look, wallpaper, glass } = Scenery::render(settings.wallpaper, settings.appearance, settings.accent, screen.width, screen.height);
 
         let apps: Vec<Launcher> = pinned().into_iter().chain(other_apps()).collect();
@@ -1530,6 +1531,7 @@ impl Desktop {
         crate::audio::set_volume(settings.volume);
         crate::audio::set_system_sounds(settings.sounds);
         net::with(|net| net.firewall.answer_pings = settings.answer_pings);
+        crate::energy::update_saver();
         let scenery = settings.wallpaper != self.settings.wallpaper
             || settings.appearance != self.settings.appearance
             || settings.accent != self.settings.accent;
@@ -2156,25 +2158,27 @@ impl Desktop {
 
     /// After two minutes without a key or a move (and nothing playing, as
     /// a video would be), the screen dims to a third of its brightness; two
-    /// more on the battery, or eight on the charger, and it's off.
+    /// more on the battery, or eight on the charger, and it's off. (With
+    /// the battery saver on, after 30 seconds, and 90 more.)
     fn dim_when_idle(&mut self) {
-        const DIM_AFTER_MS: u64 = 120_000;
-        const OFF_AFTER_MS: u64 = 120_000;
-        const OFF_AFTER_CHARGING_MS: u64 = 480_000;
         if self.dark || !crate::backlight::available() || crate::audio::playing() {
             return;
         }
         let now = interrupts::ticks();
         let past = |since: u64, ms: u64| now.saturating_sub(since) * 1000 / interrupts::TIMER_HZ >= ms;
-        let on_battery = crate::laptop::battery().is_some_and(|battery| !battery.plugged_in);
+        let (dim_after, off_after) = match crate::energy::saver_active() {
+            true => (30_000, 90_000),
+            false if crate::energy::on_battery() => (120_000, 120_000),
+            false => (120_000, 480_000),
+        };
         match self.dimmed {
-            None if past(self.last_input, DIM_AFTER_MS) => {
+            None if past(self.last_input, dim_after) => {
                 if let Some(level) = crate::backlight::level() {
                     self.dimmed = Some((level, now));
                     crate::backlight::set((level / 3).max(1));
                 }
             }
-            Some((_, since)) if past(since, if on_battery { OFF_AFTER_MS } else { OFF_AFTER_CHARGING_MS }) => {
+            Some((_, since)) if past(since, off_after) => {
                 self.dark = true;
                 crate::backlight::off();
             }
@@ -2252,6 +2256,14 @@ impl Desktop {
     /// The battery: shown along the top, and, getting low, the island says
     /// so at 20%, 10% and 5%.
     fn watch_battery(&mut self) {
+        // The battery saver coming on or going off.
+        if crate::energy::take_saver_news() {
+            let on = crate::energy::saver_active();
+            let percent = self.battery.map_or(0, |b| b.percent);
+            let badge = island::Badge::Symbol(Symbol::Battery { percent, charging: false });
+            let detail = if on { "The screen dims sooner, and the processor saves power" } else { "Back to normal" };
+            self.notify(Notice::new(badge, String::from(if on { "Battery saver on" } else { "Battery saver off" }), String::from(detail)), 4000);
+        }
         if !crate::laptop::take_news() {
             return;
         }
@@ -2288,6 +2300,9 @@ impl Desktop {
             (false, false, Some(time)) => format!("On battery · about {time} left"),
             (false, false, None) => String::from("On battery"),
         };
+        let watts = battery.milliwatts.filter(|&mw| mw > 0 && !battery.plugged_in).map(|mw| format!(" · {}.{} W", mw / 1000, mw % 1000 / 100)).unwrap_or_default();
+        let saver = if crate::energy::saver_active() { " · battery saver" } else { "" };
+        let detail = format!("{detail}{watts}{saver}");
         let badge = island::Badge::Symbol(Symbol::Battery { percent: battery.percent, charging: battery.charging });
         self.notify(Notice::new(badge, format!("Battery {}%", battery.percent), detail), 4000);
     }
