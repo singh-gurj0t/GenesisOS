@@ -2,7 +2,7 @@
 
 Genesis has its own TCP/IP and its own TLS, and gets online through a
 network cable, a phone's USB tethering, or (new, on Intel's AX211) Wi-Fi.
-Bluetooth, on the same card, finds the devices around so far
+Bluetooth, on the same card, is for keyboards and mice so far
 ([Bluetooth](#bluetooth)).
 [Limits](limits.md#networking-and-tls) says what's basic about it so far,
 and [the firewall](security.md#the-firewall) what it lets in.
@@ -110,8 +110,8 @@ The passwords for saved networks are kept by the kernel's keychain
 
 ## Bluetooth
 
-Bluetooth's controller is found and started, and devices around are
-found. On the HP Victus it's the AX211's, a USB device of Intel's
+Bluetooth keyboards and mice, classic and Low Energy ones, can be paired
+and used. On the HP Victus it's the AX211's, a USB device of Intel's
 (8087:0033) on the laptop's internal port 10. `usb` lists it, and
 `bluetooth` names it and says what it's doing. `bluetooth start` turns it
 on, saying each step (in the hardware report too):
@@ -144,11 +144,14 @@ from an address made up for it, so it doesn't give the PC's own away.
 the device, or to compare with the one it shows (`bluetooth yes` or `no`).
 The key's kept in the keychain, and from then on the device comes back by
 itself: Genesis listens for paired Low Energy devices, and lets paired
-classic ones call. `bluetooth forget NAME` forgets one.
+classic ones call. What's typed goes where USB keyboards' keys go, and
+movements where USB mice's do. `bluetooth forget NAME` forgets one.
 [Security](security.md#bluetooth) says what's refused, and why.
 
 `bluetooth simulate` runs all of this on a simulated controller with
-simulated devices, for QEMU, which has no Bluetooth.
+simulated devices, for QEMU, which has no Bluetooth: there, `bluetooth type
+TEXT` types on its keyboards (the pairing number, or once one's paired,
+anything), and `bluetooth move X Y` moves its mouse.
 
 ### The plan
 
@@ -164,9 +167,9 @@ Each stage needs the laptop to try it on, so each is a part of its own.
 4. **Pairing** (written): classic Secure Simple Pairing and LE Secure
    Connections (both ECDH on P-256, which `tls/` has), with the keys kept
    in the keychain, so paired devices come back by themselves.
-5. **Keyboards and mice**: HID over L2CAP (classic) and HID over GATT
-   (LE: ATT and GATT first), into the same paths USB keyboards and mice
-   use.
+5. **Keyboards and mice** (written): HID over L2CAP (classic) and HID
+   over GATT (LE: ATT and GATT first), into the same paths USB keyboards
+   and mice use.
 6. **Headphones**: A2DP (AVDTP over L2CAP, with an SBC encoder) from the
    sound mixer; later the headset profile for microphones, and LE Audio.
 7. **The Bluetooth panel**: on and off in Control Center, devices around,
@@ -188,7 +191,8 @@ that between them (Wi-Fi's is told Bluetooth is there, `BT_CONFIG`).
 - **`bluetooth/src/sim.rs`** is a simulated controller, written from the
   specification rather than from `host`: it checks each command's length
   and values, that it comes when it's allowed, and notes what isn't. Its
-  devices have their own side of L2CAP, which checks what it's sent too.
+  devices have their own side of L2CAP, pairing, service discovery and
+  attributes, which check what they're sent too.
 - **Connections** (`host/links.rs`, `l2cap.rs`): one is made at a time,
   seven at most, and only by this PC. The controller has room for so many
   data packets of so many bytes, and says when some are sent; no more are
@@ -202,8 +206,17 @@ that between them (Wi-Fi's is told Bluetooth is there, `BT_CONFIG`).
   does it (`smp.rs`), with the key functions in `crypto.rs` (AES-CMAC and
   what's made of it, checked against the specification's sample data).
   What's kept of a paired device is a `Bond` (`bond.rs`): its address, its
-  key, whether a number was checked, and for one that changes its address
-  the key those are made with.
+  key, whether a number was checked, for one that changes its address the
+  key those are made with, and what it sends (so it's asked only once).
+- **Keyboards and mice** (`host/hid.rs`): once a new device's connection is
+  secure, it's asked for its report descriptor: on classic with service
+  discovery (`sdp.rs`), then HID's two channels are opened; on Low Energy
+  by looking through its attributes (`gatt.rs`), then asking for each
+  report to be sent. A classic one that comes back opens the channels
+  itself, which waits until it's shown it has its key. `input.rs` reads
+  the reports by their descriptor (with the `hid` crate, as touchpads'
+  are) and turns them into what a USB keyboard's boot report says, and
+  movements. A device that goes with a key down has it let go.
 - **The kernel's `usb.rs`** finds Bluetooth controllers (class E0/01/01)
   and carries their commands (class requests on endpoint 0), events (the
   interrupt endpoint) and data (the bulk ones, which in Intel's

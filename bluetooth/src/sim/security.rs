@@ -559,16 +559,6 @@ impl Peer {
     }
 }
 
-/// The devices' user's side of typing.
-impl Sim {
-    /// Types on a device: the passkey, if one's asked for.
-    pub fn press(&mut self, address: Address, text: &str) {
-        for key in text.chars() {
-            self.type_passkey(address, key);
-        }
-    }
-}
-
 /// What happened to a device while pairing: for tests.
 impl Peer {
     pub fn told(&self) -> Option<u8> {

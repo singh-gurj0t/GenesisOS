@@ -20,6 +20,7 @@ use super::{Host, Output, State};
 use crate::bond::Bond;
 use crate::bytes::{Address, Reader};
 use crate::devices::{Kind, Transport};
+use crate::gatt::Service;
 use crate::hci::{self, Advertisement, Event};
 use crate::l2cap;
 use crate::smp::{self, Action, Smp};
@@ -110,6 +111,15 @@ pub(super) struct Guard {
     key: Option<([u8; 16], u8)>,
     smp: Option<Smp>,
     pub secure: bool,
+    /// What the pairing made, until the device is ready to use.
+    made: Option<Bond>,
+}
+
+impl Guard {
+    /// It's a device that may turn out to be secure.
+    pub fn is_waiting(&self) -> bool {
+        !self.secure && (self.pairing || self.bond.is_some())
+    }
 }
 
 impl Host {
@@ -284,12 +294,13 @@ impl Host {
     /// A connection that can't be made secure is ended.
     pub(super) fn link_failed(&mut self, handle: u16, why: &str) {
         let Some(link) = self.link(handle) else { return };
-        let (pairing, bond, transport) = (link.guard.pairing, link.guard.bond, link.transport);
+        let guard = &link.guard;
+        let (pairing, bond, transport) = (guard.pairing && (!guard.secure || guard.made.is_some()), guard.bond, link.transport);
         self.end(handle);
         if pairing {
             self.pairing_failed(why);
         } else if let Some(bond) = bond {
-            self.log(format!("A paired device's connection wasn't secure, and was ended: {why}."));
+            self.log(format!("A paired device's connection was ended: {why}."));
             self.come_back_later(bond, transport);
         }
     }
@@ -325,7 +336,7 @@ impl Host {
 
     /// A connection ended before it was let go from here.
     pub(super) fn guard_ended(&mut self, guard: &Guard, transport: Transport, why: &str) {
-        if guard.pairing && !guard.secure {
+        if guard.pairing && (!guard.secure || guard.made.is_some()) {
             self.pairing_failed(why);
         } else if let Some(bond) = guard.bond
             && !guard.secure
@@ -347,6 +358,7 @@ impl Host {
                 self.link_failed(handle, "it took too long");
             } else {
                 self.smp_moved(handle);
+                self.hid_tick(handle);
             }
         }
         // A paired device to connect to, if nothing else is going on.
@@ -647,16 +659,24 @@ impl Host {
             return self.paired(handle, address, false, key, authenticated, strong, None);
         }
         guard.secure = true;
+        // (Its encryption key changed, no more; but it may have asked for a
+        // channel meanwhile.)
+        if link.hid.is_some() {
+            return self.channels_asked(handle);
+        }
+        let mut services = Vec::new();
         if let Some(bond) = guard.bond {
             let transport = link.transport;
             if let Some(known) = self.known.iter_mut().find(|k| k.bond.address == bond && k.bond.transport == transport) {
                 (known.failures, known.heard) = (0, None);
+                services = known.bond.services.clone();
             }
         }
-        self.log("A paired device is connected.".into());
+        self.hid_start(handle, services);
     }
 
-    /// Pairing worked.
+    /// Pairing worked: the device's keys are made. It's kept once it's
+    /// ready to use.
     #[allow(clippy::too_many_arguments)]
     fn paired(&mut self, handle: u16, address: Address, random: bool, key: [u8; 16], authenticated: bool, strong: bool, identity: Option<[u8; 16]>) {
         let accepted = core::mem::take(&mut self.accepted_unchecked);
@@ -673,17 +693,48 @@ impl Host {
             strong,
             may_type: authenticated || accepted,
             identity,
+            services: Vec::new(),
         };
-        pairing.step = Step::Done;
+        pairing.step = Step::Finishing;
         self.log(format!("Paired with a {} ({}).", bond.kind.name().to_lowercase(), if authenticated { "checked with a number" } else { "unchecked" }));
         if let Some(link) = self.link(handle) {
             link.guard.bond = Some(address);
             link.guard.secure = true;
+            link.guard.made = Some(bond);
         }
-        self.known.retain(|k| k.bond.address != address || k.bond.transport != transport);
-        self.known.push(Known { bond: bond.clone(), again: self.now, failures: 0, heard: None, call: false });
-        self.output.push_back(Output::Keep(bond));
+        self.hid_start(handle, Vec::new());
+    }
+
+    /// A device is ready to use; `services` are what it has, if that's news.
+    pub(super) fn usable(&mut self, handle: u16, services: Option<Vec<Service>>) {
+        let now = self.now;
+        let Some(link) = self.link(handle) else { return };
+        let (made, transport, address) = (link.guard.made.take(), link.transport, link.guard.bond);
+        // From here on it's a paired device like any other.
+        link.guard.pairing = false;
+        let bond = match made {
+            Some(bond) => {
+                self.set_step(Step::Done);
+                self.known.retain(|k| k.bond.address != bond.address || k.bond.transport != transport);
+                self.known.push(Known { bond, again: now, failures: 0, heard: None, call: false });
+                self.known.last_mut()
+            }
+            None => self.known.iter_mut().find(|k| Some(k.bond.address) == address && k.bond.transport == transport),
+        };
+        if let (Some(known), Some(services)) = (bond, services) {
+            known.bond.services = services;
+            let bond = known.bond.clone();
+            self.output.push_back(Output::Keep(bond));
+        }
+        self.log("A paired device is connected.".into());
         self.update_scan();
+    }
+
+    /// Whether what's typed on a device is taken.
+    pub(super) fn may_type(&mut self, handle: u16) -> bool {
+        let Some(link) = self.link(handle) else { return false };
+        let (secure, address, transport) = (link.guard.secure, link.guard.bond, link.transport);
+        secure && self.known.iter().any(|k| Some(k.bond.address) == address && k.bond.transport == transport && k.bond.may_type)
     }
 
     /// Whether this PC listens for classic devices calling, and whether it

@@ -58,12 +58,16 @@ picture.
 
 ## Networking and TLS
 
-- **Bluetooth finds and pairs devices, but doesn't use them yet**, and
-  hasn't met a real controller or device: it starts Intel's USB ones (TyP
-  to Magnetor: the AX211's is a Solar) and has run against a simulated
-  one. Paired devices come back only once you've signed in (their keys are
-  sealed with your password). Low Energy devices that only know the pairing
-  from before Secure Connections are refused.
+- **Bluetooth is for keyboards and mice**, and hasn't met a real controller
+  or device: it starts Intel's USB ones (TyP to Magnetor: the AX211's is a
+  Solar) and has run against a simulated one. Not yet: headphones,
+  touchpads' gestures and pens (one that also says it's a mouse is a
+  mouse), volume and media keys, the lights on a keyboard (Caps Lock's),
+  a device's battery level. Paired devices come back only once you've
+  signed in (their keys are sealed with your password), so signing in needs
+  the PC's own keyboard or a USB one. Low Energy devices that only know the
+  pairing from before Secure Connections are refused, and so are classic
+  keyboards that want a PIN.
 - **Networking is basic.** Intel e1000 cards, Realtek RTL8111/8168 ones
   (whose driver hasn't met a real chip yet: QEMU has no such card; `net`
   shows what it says), and phones' USB tethering (tested with QEMU's RNDIS

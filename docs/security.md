@@ -64,7 +64,8 @@ this computer, and from others still dropped without a word.
 Bluetooth reaches everyone nearby, so nothing that comes over it is
 trusted. It's off until you turn it on; the PC can't be found by others'
 searches; only paired devices can call it, and only while one of them isn't
-connected. Every packet is read with checks on each length and count
+connected. Every packet is read with checks on each length and count, and
+the tests send broken ones at random
 ([How it's built](networking.md#how-bluetooth-is-built)).
 
 A device counts for nothing until its connection is encrypted with a key
@@ -75,6 +76,8 @@ from pairing. These known attacks are guarded against:
 | Pairing by itself | A device pairs without being asked, then types | Pairing starts only from this PC, with the device you picked; any other that asks is told no |
 | Listening to an old pairing | A PIN, or Low Energy's pairing before Secure Connections: the key can be worked out from what's overheard | Refuses both. (So Low Energy devices from before Bluetooth 4.2, of 2014, and some made since, don't pair) |
 | Someone in between | Pairs with each side as if it were the other | A number typed on the keyboard, or compared. One that can do neither may point, not type; for a keyboard you're asked first |
+| A mouse that types | Pairs as a mouse, which can't be checked, then sends key presses | What it says it is was shown when you picked it: from a mouse paired without a check, only movements and buttons count |
+| Typing before it's checked | Sends key presses as soon as it's connected | Nothing but the connection's own signalling and pairing is read until it's encrypted with the right key |
 | KNOB (CVE-2019-9506) | Makes the encryption key 1 byte long | Asks the controller the size on every connection, and again when keys change: 16 bytes, or it's ended. That's what BLUFFS (CVE-2023-24023) needs as well |
 | BIAS (CVE-2020-10135) | Poses as a paired device by never being asked for its key, or by saying it only knows older security | Always asks for the key itself, whoever called; a device paired with P-256 has to use AES-CCM each time |
 | Invalid curve (CVE-2018-5383) | Sends a public key that isn't on the curve, to find ours | Such a key ends the pairing; the key pair's a new one each time. (On classic the controller's firmware does this exchange, and the check) |

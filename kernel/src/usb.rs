@@ -143,9 +143,8 @@ struct Device {
     /// The interrupt endpoint's context index, and its ring.
     endpoint: u8,
     ring: Ring,
-    /// The keyboard's last report, and the key held (for repeating it).
-    last: [u8; 8],
-    held: Option<(u8, u64)>,
+    /// A keyboard's keys.
+    keys: Keys,
     /// Reports received so far.
     reports: u64,
 }
@@ -999,7 +998,7 @@ impl Controller {
         put(e + 16, max_packet | max_packet << 16);
         self.command(input, 0, CONFIGURE_ENDPOINT << 10 | (slot as u32) << 24).ok_or("its endpoint couldn't be set up")?;
 
-        let mut device = Device { slot, place, kind, endpoint, ring, last: [0; 8], held: None, reports: 0 };
+        let mut device = Device { slot, place, kind, endpoint, ring, keys: Keys::new(), reports: 0 };
         // Each report lands in its own 64 bytes of the page.
         for i in 0..8u64 {
             device.ring.push(buffer + i * 64, max_packet.min(64), NORMAL << 10 | 1 << 5);
@@ -1772,15 +1771,7 @@ impl Controller {
             }
         }
         // Repeat a held key, as PS/2 keyboards do by themselves.
-        let now = interrupts::ticks();
-        for device in &mut self.devices {
-            if let Some((usage, at)) = device.held
-                && now >= at
-            {
-                keyboard::inject_scancodes(scancode(usage).0);
-                device.held = Some((usage, now + interrupts::TIMER_HZ / keyboard::REPEAT_RATE as u64));
-            }
-        }
+        self.devices.iter_mut().for_each(|device| device.keys.repeat());
     }
 
     /// A report from a keyboard or mouse; then the buffer goes back in.
@@ -1799,7 +1790,7 @@ impl Controller {
                 *byte = unsafe { data.add(i).read_volatile() };
             }
             match device.kind {
-                Kind::Keyboard => keyboard_report(device, report),
+                Kind::Keyboard => device.keys.report(report),
                 Kind::Mouse => {
                     let (dx, dy) = (report[1] as i8 as i32, report[2] as i8 as i32);
                     mouse::inject(dx, dy, -(report[3] as i8 as i32) * mouse::NOTCH_ROWS, report[0] & 0b111);
@@ -1872,38 +1863,62 @@ fn take_from_firmware(base: u64, capabilities: u32) {
     }
 }
 
-/// A boot keyboard report: modifier bits, then up to six keys held. Each
-/// change becomes the PS/2 scancodes for it.
-fn keyboard_report(device: &mut Device, report: [u8; 8]) {
-    const MODIFIERS: [&[u8]; 8] = [&[0x1D], &[0x2A], &[0x38], &[0xE0, 0x5B], &[0xE0, 0x1D], &[0x36], &[0xE0, 0x38], &[0xE0, 0x5C]];
-    let (old, new) = (device.last, report);
-    for (bit, codes) in MODIFIERS.iter().enumerate() {
-        let (was, is) = (old[0] & (1 << bit) != 0, new[0] & (1 << bit) != 0);
-        if was != is {
-            let mut bytes: Vec<u8> = codes.to_vec();
-            if !is {
-                *bytes.last_mut().unwrap() |= 0x80;
+/// The keys down on a USB (or Bluetooth) keyboard.
+pub struct Keys {
+    /// Its last report, and the key held (for repeating it).
+    last: [u8; 8],
+    held: Option<(u8, u64)>,
+}
+
+impl Keys {
+    pub const fn new() -> Keys {
+        Keys { last: [0; 8], held: None }
+    }
+
+    /// A boot keyboard report: modifier bits, then up to six keys held. Each
+    /// change becomes the PS/2 scancodes for it.
+    pub fn report(&mut self, new: [u8; 8]) {
+        const MODIFIERS: [&[u8]; 8] = [&[0x1D], &[0x2A], &[0x38], &[0xE0, 0x5B], &[0xE0, 0x1D], &[0x36], &[0xE0, 0x38], &[0xE0, 0x5C]];
+        let old = self.last;
+        for (bit, codes) in MODIFIERS.iter().enumerate() {
+            let (was, is) = (old[0] & (1 << bit) != 0, new[0] & (1 << bit) != 0);
+            if was != is {
+                let mut bytes: Vec<u8> = codes.to_vec();
+                if !is {
+                    *bytes.last_mut().unwrap() |= 0x80;
+                }
+                keyboard::inject_scancodes(&bytes);
             }
-            keyboard::inject_scancodes(&bytes);
+        }
+        // Released keys, then pressed ones.
+        for &usage in old[2..].iter().filter(|&&u| u > 3 && !new[2..].contains(&u)) {
+            let (codes, extended) = scancode(usage);
+            if let Some(&last) = codes.last() {
+                let mut bytes: Vec<u8> = if extended { alloc::vec![0xE0] } else { Vec::new() };
+                bytes.push(last | 0x80);
+                keyboard::inject_scancodes(&bytes);
+            }
+            if self.held.is_some_and(|(held, _)| held == usage) {
+                self.held = None;
+            }
+        }
+        for &usage in new[2..].iter().filter(|&&u| u > 3 && !old[2..].contains(&u)) {
+            keyboard::inject_scancodes(scancode(usage).0);
+            self.held = Some((usage, interrupts::ticks() + interrupts::TIMER_HZ * keyboard::REPEAT_DELAY_MS as u64 / 1000));
+        }
+        self.last = new;
+    }
+
+    /// Repeats a key that's held, as PS/2 keyboards do by themselves.
+    pub fn repeat(&mut self) {
+        let now = interrupts::ticks();
+        if let Some((usage, at)) = self.held
+            && now >= at
+        {
+            keyboard::inject_scancodes(scancode(usage).0);
+            self.held = Some((usage, now + interrupts::TIMER_HZ / keyboard::REPEAT_RATE as u64));
         }
     }
-    // Released keys, then pressed ones.
-    for &usage in old[2..].iter().filter(|&&u| u > 3 && !new[2..].contains(&u)) {
-        let (codes, extended) = scancode(usage);
-        if let Some(&last) = codes.last() {
-            let mut bytes: Vec<u8> = if extended { alloc::vec![0xE0] } else { Vec::new() };
-            bytes.push(last | 0x80);
-            keyboard::inject_scancodes(&bytes);
-        }
-        if device.held.is_some_and(|(held, _)| held == usage) {
-            device.held = None;
-        }
-    }
-    for &usage in new[2..].iter().filter(|&&u| u > 3 && !old[2..].contains(&u)) {
-        keyboard::inject_scancodes(scancode(usage).0);
-        device.held = Some((usage, interrupts::ticks() + interrupts::TIMER_HZ * keyboard::REPEAT_DELAY_MS as u64 / 1000));
-    }
-    device.last = report;
 }
 
 /// The PS/2 (set 1) scancode for a USB keyboard usage, and whether it's an

@@ -125,7 +125,7 @@ impl Sim {
                     }
                     return self.classic_connected(p[6], 0, address);
                 }
-                self.connect(address, Transport::Classic);
+                self.connect(address, Transport::Classic, true);
             }
             // LE Create Connection.
             0x200D => {
@@ -199,8 +199,8 @@ impl Sim {
         self.le_event(0, 0x01, &parameters);
     }
 
-    /// The connection is made.
-    fn connect(&mut self, address: Address, transport: Transport) {
+    /// The connection is made. `incoming`: the device asked for it.
+    fn connect(&mut self, address: Address, transport: Transport, incoming: bool) {
         let Some(device) = self.device(address, transport).cloned() else { return };
         self.handles += 1;
         let handle = self.handles + if transport == Transport::Classic { 0x0100 } else { 0x0E00 };
@@ -215,7 +215,7 @@ impl Sim {
             security: Security::default(),
             shows: None,
             typed: String::new(),
-            peer: Peer::new(device, self.address, self.now),
+            peer: Peer::new(device, self.address, incoming, self.now),
         });
         match transport {
             Transport::Classic => self.classic_connected(0, handle, address),
@@ -310,7 +310,7 @@ impl Sim {
             let there = self.device(address, transport).is_some_and(|d| d.answers && d.random == random);
             if there {
                 self.paging = None;
-                self.connect(address, transport);
+                self.connect(address, transport, false);
             } else if transport == Transport::Classic {
                 self.paging = None;
                 self.classic_connected(0x04, 0, address);
@@ -321,6 +321,7 @@ impl Sim {
             self.link_tick(at);
         }
         self.keep_keys();
+        self.give_typing();
         let over: Vec<(u16, u8)> = self.connections.iter().filter_map(|c| c.peer.over.map(|reason| (c.handle, reason))).collect();
         for (handle, reason) in over {
             self.end(handle, reason);

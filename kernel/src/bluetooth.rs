@@ -11,7 +11,9 @@
 //! simulated devices around it, for trying it where there's none (QEMU).
 //!
 //! Paired devices, with their keys, are kept in the keychain (the
-//! simulated ones aren't), so they come back once you've signed in.
+//! simulated ones aren't), so they come back once you've signed in. What's
+//! typed on them goes where USB keyboards' keys go, and movements where USB
+//! mice's do.
 //!
 //! The firmware files (`ibt-*.sfi` and `.ddc`) are Intel's, from
 //! linux-firmware, read from the boot drive's genesis\firmware folder (as
@@ -30,11 +32,12 @@ use genesis_bluetooth::bond::Bond;
 use genesis_bluetooth::devices::{Found, Kind, Transport};
 use genesis_bluetooth::hci::{self, Assembler, Event};
 use genesis_bluetooth::host::{self, Host, Output, Pairing, Step};
+use genesis_bluetooth::input::Movement;
 use genesis_bluetooth::intel::{self, VendorEvent};
 use genesis_bluetooth::sim::{Packet, Sim};
 
 use crate::sync::Mutex;
-use crate::{fs, interrupts, keychain, random, scheduler, usb};
+use crate::{fs, interrupts, keychain, mouse, random, scheduler, usb};
 
 /// Where firmware files go on the boot drive.
 const FOLDER: &str = "/boot/genesis/firmware";
@@ -75,8 +78,9 @@ pub enum Request {
     /// End the pairing, or put away how it went.
     StopPairing,
     Forget(Address, Transport),
-    /// Type on the simulated keyboard.
+    /// Type on the simulated keyboard, and move the simulated mouse.
     Type(String),
+    Move(i16, i16),
     Off,
 }
 
@@ -123,6 +127,45 @@ static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// newest.
 const LOG_START: usize = 16;
 const LOG_LINES: usize = 60;
+/// How often what Bluetooth's doing is made known (see [`View`]).
+const VIEW_MS: u64 = 50;
+
+/// What's down on Bluetooth keyboards and mice.
+#[derive(Default)]
+struct Inputs {
+    keyboards: Vec<(u16, usb::Keys)>,
+    buttons: u8,
+}
+
+impl Inputs {
+    fn keys(&mut self, device: u16, report: [u8; 8]) {
+        if !self.keyboards.iter().any(|(d, _)| *d == device) {
+            self.keyboards.push((device, usb::Keys::new()));
+        }
+        if let Some((_, keys)) = self.keyboards.iter_mut().find(|(d, _)| *d == device) {
+            keys.report(report);
+        }
+        // (One with nothing down needn't be known; it may be gone.)
+        if report == [0; 8] {
+            self.keyboards.retain(|(d, _)| *d != device);
+        }
+    }
+
+    fn moved(&mut self, movement: Movement) {
+        self.buttons = movement.buttons;
+        mouse::inject(movement.dx, movement.dy, -movement.wheel * mouse::NOTCH_ROWS, movement.buttons);
+    }
+
+    /// Bluetooth is off: nothing stays down.
+    fn let_go(&mut self) {
+        for (_, mut keys) in self.keyboards.drain(..) {
+            keys.report([0; 8]);
+        }
+        if self.buttons != 0 {
+            self.moved(Movement::default());
+        }
+    }
+}
 
 /// From the USB driver: what came from the controller's interrupt
 /// endpoint, or (`bulk`) its bulk one.
@@ -217,7 +260,10 @@ fn log(line: String) {
 /// Bluetooth's turned off or the controller stops.
 fn run(simulated: usize) {
     let mut sim = (simulated != 0).then(Sim::demo);
-    let end = match run_steps(&mut sim) {
+    let mut inputs = Inputs::default();
+    let end = run_steps(&mut sim, &mut inputs);
+    inputs.let_go();
+    let end = match end {
         Ok(()) => State::Off,
         Err(why) => {
             log(format!("Stopped: {why}."));
@@ -239,7 +285,7 @@ fn save_report() {
     crate::storage::flush_all();
 }
 
-fn run_steps(sim: &mut Option<Sim>) -> Result<(), String> {
+fn run_steps(sim: &mut Option<Sim>, inputs: &mut Inputs) -> Result<(), String> {
     GONE.store(false, SeqCst);
     RECEIVED.lock().clear();
     if sim.is_none() {
@@ -249,6 +295,7 @@ fn run_steps(sim: &mut Option<Sim>) -> Result<(), String> {
     }
     let mut host = Host::new(Box::new(random::secure));
     host.start(now_ms());
+    let mut shown = 0;
     loop {
         if GONE.load(SeqCst) && sim.is_none() {
             return Err(String::from("the controller was unplugged"));
@@ -257,7 +304,13 @@ fn run_steps(sim: &mut Option<Sim>) -> Result<(), String> {
             match request {
                 Request::Find => host.discover(),
                 Request::Pair(address, transport) => drop(host.pair(address, transport)),
-                Request::Confirm(yes) => host.confirm(yes),
+                Request::Confirm(yes) => {
+                    // (The simulated device's user says the same.)
+                    if let (Some(sim), Some(pairing)) = (sim.as_mut(), host.pairing()) {
+                        sim.agree(pairing.address, yes);
+                    }
+                    host.confirm(yes);
+                }
                 Request::StopPairing => host.stop_pairing(),
                 Request::Forget(address, transport) => {
                     host.forget(address, transport);
@@ -268,6 +321,12 @@ fn run_steps(sim: &mut Option<Sim>) -> Result<(), String> {
                 Request::Type(text) => {
                     if let Some(sim) = sim {
                         type_on(sim, &text);
+                    }
+                }
+                Request::Move(dx, dy) => {
+                    if let Some(sim) = sim {
+                        let mouse = sim.devices.iter().find(|d| d.transport == Transport::LowEnergy).map(|d| d.address);
+                        sim.move_mouse(mouse.unwrap_or_default(), dx, dy, 0, 0);
                     }
                 }
                 Request::Off => {
@@ -294,14 +353,16 @@ fn run_steps(sim: &mut Option<Sim>) -> Result<(), String> {
                 Some(Packet::Data(data)) => host.data(&data),
                 None => break,
             }
-            carry(&mut host, sim)?;
+            carry(&mut host, sim, inputs)?;
         }
         host.tick(now);
-        carry(&mut host, sim)?;
+        carry(&mut host, sim, inputs)?;
+        inputs.keyboards.iter_mut().for_each(|(_, keys)| keys.repeat());
         if let host::State::Failed(why) = host.state() {
             return Err(why.clone());
         }
-        {
+        if now >= shown + VIEW_MS {
+            shown = now;
             let mut around = host.around();
             around.retain(|found| !host.is_paired(found.address, found.random, found.transport));
             let paired = host.bonds().into_iter().map(|(bond, connected)| Paired {
@@ -350,7 +411,7 @@ fn type_on(sim: &mut Sim, text: &str) {
 }
 
 /// Does what the host wants done.
-fn carry(host: &mut Host, sim: &mut Option<Sim>) -> Result<(), String> {
+fn carry(host: &mut Host, sim: &mut Option<Sim>, inputs: &mut Inputs) -> Result<(), String> {
     while let Some(output) = host.output() {
         match output {
             Output::Command(packet) => match sim {
@@ -368,6 +429,8 @@ fn carry(host: &mut Host, sim: &mut Option<Sim>) -> Result<(), String> {
                     log(format!("The paired device couldn't be kept: {why}."));
                 }
             }
+            Output::Keys { device, report } => inputs.keys(device, report),
+            Output::Moved(movement) => inputs.moved(movement),
             Output::Log(line) => log(line),
         }
     }

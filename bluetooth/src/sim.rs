@@ -9,6 +9,7 @@
 //! [`Sim::violations`], and the tests want none. It sends only the events
 //! that were asked for.
 
+mod hid;
 mod links;
 mod peer;
 mod security;
@@ -54,6 +55,10 @@ pub enum Trouble {
     Silent,
     /// Paired with P-256, it says it only knows the older encryption.
     WeakerEncryption,
+    /// It sends key presses as soon as it's connected.
+    TypesEarly,
+    /// It doesn't say what its reports look like.
+    NoDescriptor,
 }
 
 /// A simulated device.
@@ -87,6 +92,12 @@ pub struct Device {
     /// It changes its address: its identity key and own address.
     pub identity: Option<([u8; 16], Address)>,
     pub trouble: Trouble,
+    /// Its report descriptor, and the number of its first report (0 if
+    /// they aren't numbered).
+    pub descriptor: Vec<u8>,
+    pub report_id: u8,
+    /// What's been typed on it, not sent yet.
+    pub waiting: String,
 }
 
 impl Device {
@@ -109,6 +120,9 @@ impl Device {
             key: None,
             identity: None,
             trouble: Trouble::None,
+            descriptor: hid::KEYBOARD.to_vec(),
+            report_id: 1,
+            waiting: String::new(),
         }
     }
 
@@ -119,7 +133,13 @@ impl Device {
 
     /// A Low Energy mouse.
     pub fn mouse() -> Device {
-        Device::new("c2:22:33:44:55:02", Transport::LowEnergy, "Travel Mouse", 0x03C2, -55)
+        let device = Device::new("c2:22:33:44:55:02", Transport::LowEnergy, "Travel Mouse", 0x03C2, -55);
+        Device { descriptor: hid::MOUSE.to_vec(), report_id: 0, ..device }
+    }
+
+    /// Whether it has keys.
+    fn types(&self) -> bool {
+        self.descriptor != hid::MOUSE
     }
 
     /// A Low Energy keyboard that changes its address.
@@ -127,7 +147,7 @@ impl Device {
         let key = [0xEC, 0x02, 0x34, 0xA3, 0x57, 0xC8, 0xAD, 0x05, 0x34, 0x10, 0x10, 0xA6, 0x0A, 0x39, 0x7D, 0x9B];
         // (An address made with that key: the specification's sample.)
         let device = Device::new("70:81:94:0d:fb:aa", Transport::LowEnergy, "Slim Keyboard", 0x03C1, -60);
-        Device { io: 2, identity: Some((key, Address::parse("c2:22:33:44:55:03").unwrap_or_default())), ..device }
+        Device { io: 2, descriptor: hid::BITS_KEYBOARD.to_vec(), identity: Some((key, Address::parse("c2:22:33:44:55:03").unwrap_or_default())), ..device }
     }
 
     /// Something Genesis can't use, which must be asked its name.
@@ -242,9 +262,13 @@ impl Sim {
         }
     }
 
-    /// The devices `bluetooth simulate` has around.
+    /// The devices `bluetooth simulate` has around: a mouse, keyboards that
+    /// are checked in each way there is (a number to type, one to compare,
+    /// none), and a phone.
     pub fn demo() -> Sim {
-        Sim::new(alloc::vec![Device::classic_keyboard(), Device::mouse(), Device::phone()])
+        let compares = Device { io: 1, ..Device::private_keyboard() };
+        let unchecked = Device { address: Address([0x05, 0x55, 0x44, 0x33, 0x22, 0x02]), name: "Example Keypad".into(), signal: -64, io: 3, ..Device::classic_keyboard() };
+        Sim::new(alloc::vec![Device::classic_keyboard(), Device::mouse(), compares, unchecked, Device::phone()])
     }
 
     fn violation(&mut self, what: String) {

@@ -11,3 +11,5 @@ edition.workspace = true
 [dependencies]
 # AES and P-256, for pairing's keys.
 genesis-tls = { path = "../tls" }
+# Report descriptors, for keyboards and mice.
+genesis-hid = { path = "../hid" }

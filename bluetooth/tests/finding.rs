@@ -8,9 +8,14 @@ use genesis_bluetooth::devices::{Kind, Transport};
 use genesis_bluetooth::host::State;
 use genesis_bluetooth::sim::{Device, Sim};
 
+/// A keyboard and a phone on classic, a mouse on Low Energy.
+fn three() -> Vec<Device> {
+    vec![Device::classic_keyboard(), Device::mouse(), Device::phone()]
+}
+
 #[test]
 fn sets_the_controller_up() {
-    let world = World::new(Sim::demo());
+    let world = World::new(Sim::new(three()));
     let local = world.host.local();
     assert!(local.classic && local.low_energy && local.secure_connections);
     assert_eq!(local.address.to_string(), "02:00:5e:00:53:01");
@@ -19,7 +24,7 @@ fn sets_the_controller_up() {
 
 #[test]
 fn a_dead_controller_is_noticed() {
-    let mut sim = Sim::demo();
+    let mut sim = Sim::new(three());
     sim.dead = true;
     let mut world = World::unstarted(sim);
     world.host.start(world.now);
@@ -34,7 +39,7 @@ fn a_dead_controller_is_noticed() {
 
 #[test]
 fn finds_what_is_around() {
-    let mut world = World::new(Sim::demo());
+    let mut world = World::new(Sim::new(three()));
     world.host.discover();
     assert!(world.host.discovering());
     world.run(3000);
@@ -66,7 +71,7 @@ fn a_device_that_does_not_give_its_name() {
 
 #[test]
 fn looking_again_forgets_what_left() {
-    let mut world = World::new(Sim::demo());
+    let mut world = World::new(Sim::new(three()));
     world.host.discover();
     world.until(30_000, |w| !w.host.discovering());
     world.sim.devices.retain(|d| d.transport == Transport::Classic);
@@ -79,7 +84,7 @@ fn looking_again_forgets_what_left() {
 
 #[test]
 fn stopping_early() {
-    let mut world = World::new(Sim::demo());
+    let mut world = World::new(Sim::new(three()));
     world.host.discover();
     world.run(1000);
     world.host.stop_discovering();

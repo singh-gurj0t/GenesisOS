@@ -7,6 +7,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use super::Device;
+use super::hid::{self, Attribute};
 use super::security::Responder;
 use crate::bytes::Address;
 use crate::devices::Transport;
@@ -33,8 +34,21 @@ pub struct Peer {
     pub device: Device,
     /// The PC's address.
     pub(super) controller: Address,
-    now: u64,
-    began: u64,
+    pub(super) now: u64,
+    pub(super) began: u64,
+    /// The device made the connection.
+    pub(super) incoming: bool,
+    pub(super) opened: bool,
+    /// Being typed; a key's down; when the next goes.
+    pub(super) typing: VecDeque<char>,
+    pub(super) key_down: bool,
+    pub(super) next_key: u64,
+    /// Low Energy: its attributes, the longest packet, whether the PC has
+    /// asked about that, and has asked for reports.
+    pub(super) attributes: Vec<Attribute>,
+    pub(super) att_mtu: usize,
+    pub(super) att_asked: bool,
+    pub(super) reports_on: bool,
     pub(super) violations: Vec<String>,
     pub(super) outgoing: VecDeque<(u16, Vec<u8>)>,
     pub(super) channels: Vec<Channel>,
@@ -64,12 +78,22 @@ fn words(words: &[u16]) -> Vec<u8> {
 }
 
 impl Peer {
-    pub(super) fn new(device: Device, controller: Address, now: u64) -> Peer {
+    pub(super) fn new(device: Device, controller: Address, incoming: bool, now: u64) -> Peer {
+        let attributes = if device.transport == Transport::LowEnergy { hid::attributes(&device.descriptor, device.report_id, &device.name) } else { Vec::new() };
         Peer {
             device,
             controller,
             now,
             began: now,
+            incoming,
+            opened: false,
+            typing: VecDeque::new(),
+            key_down: false,
+            next_key: 0,
+            attributes,
+            att_mtu: 23,
+            att_asked: false,
+            reports_on: false,
             violations: Vec::new(),
             outgoing: VecDeque::new(),
             channels: Vec::new(),
@@ -105,6 +129,7 @@ impl Peer {
             // 11.25 to 15 ms, a latency of 20, 3 s.
             self.signal(0x12, &words(&[9, 12, 20, 300]));
         }
+        self.hid_tick();
     }
 
     /// A whole L2CAP packet from the PC.
@@ -128,26 +153,23 @@ impl Peer {
                 }
                 self.signalled(payload[0], payload[1], &payload[4..]);
             }
+            (0x0004, Transport::LowEnergy) => self.attributes_asked(payload),
             (0x0006, Transport::LowEnergy) => self.smp_received(payload),
             (0x0040.., Transport::Classic) => {
                 let Some(channel) = self.channels.iter().find(|c| c.ours == cid) else {
                     return self.violation(format!("data on channel {cid:#x}, which isn't open"));
                 };
-                let (psm, open, most) = (channel.psm, channel.open(), channel.most);
+                let (psm, open, most, theirs) = (channel.psm, channel.open(), channel.most, channel.theirs);
                 if !open {
                     return self.violation(format!("data on channel {cid:#x} before it's set up"));
                 }
                 if payload.len() > most {
                     return self.violation(format!("{} bytes on a channel that takes {most}", payload.len()));
                 }
-                self.channel_data(psm, payload);
+                self.channel_data(psm, theirs, payload);
             }
             _ => self.violation(format!("data on channel {cid:#x}")),
         }
-    }
-
-    fn channel_data(&mut self, psm: u16, payload: &[u8]) {
-        self.violation(format!("{} bytes for service {psm:#x}", payload.len()));
     }
 
     fn answer(&mut self, code: u8, id: u8, data: &[u8]) {

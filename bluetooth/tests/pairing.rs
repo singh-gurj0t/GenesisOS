@@ -3,56 +3,10 @@
 
 mod common;
 
-use common::World;
-use genesis_bluetooth::Address;
+use common::{World, failure, is_connected, pair, step, world_with};
 use genesis_bluetooth::devices::{Kind, Transport};
 use genesis_bluetooth::host::{Output, Step};
 use genesis_bluetooth::sim::{Device, Sim, Trouble};
-
-/// A world with one device in it, found.
-fn world_with(device: Device) -> (World, Address, Transport) {
-    let (address, transport) = (device.address, device.transport);
-    let mut world = World::new(Sim::new(vec![device]));
-    world.host.discover();
-    world.run(1500);
-    (world, address, transport)
-}
-
-fn step(world: &World) -> Step {
-    world.host.pairing().map(|p| p.step.clone()).expect("no pairing")
-}
-
-fn failure(world: &World) -> String {
-    match step(world) {
-        Step::Failed(why) => why,
-        other => panic!("not failed: {other:?}"),
-    }
-}
-
-/// Pairs, typing the number or saying yes, whichever is asked.
-fn pair(world: &mut World, address: Address, transport: Transport) {
-    assert!(world.host.pair(address, transport));
-    for _ in 0..4 {
-        world.until(3000, |w| !matches!(step(w), Step::Connecting | Step::Finishing));
-        match step(world) {
-            Step::Type { number, .. } => world.sim.press(address, &format!("{number:06}\n")),
-            Step::Compare { .. } => {
-                world.sim.agree(address, true);
-                world.host.confirm(true);
-            }
-            Step::Unchecked => world.host.confirm(true),
-            Step::Done => break,
-            other => panic!("{other:?}"),
-        }
-        world.until(2000, |w| step(w) == Step::Done);
-    }
-    assert_eq!(step(world), Step::Done);
-    world.host.stop_pairing();
-}
-
-fn is_connected(world: &World) -> bool {
-    world.host.bonds().iter().any(|(_, connected)| *connected)
-}
 
 fn strong_keyboard() -> Device {
     Device { strong: true, io: 1, ..Device::classic_keyboard() }

@@ -19,6 +19,8 @@
 //!   on them, pairing, and paired devices coming back.
 //! - [`smp`]: pairing with Low Energy devices, and [`crypto`], the key
 //!   functions it uses; [`bond`], what's kept of a paired device.
+//! - [`sdp`] and [`gatt`]: asking a keyboard or mouse what its reports look
+//!   like, on classic and on Low Energy; [`input`], reading them.
 //! - [`sim`]: a simulated controller with simulated devices, for the tests
 //!   and for trying Bluetooth where there's none (QEMU).
 //!
@@ -33,10 +35,13 @@ pub mod bond;
 pub mod bytes;
 pub mod crypto;
 pub mod devices;
+pub mod gatt;
 pub mod hci;
 pub mod host;
+pub mod input;
 pub mod intel;
 pub mod l2cap;
+pub mod sdp;
 pub mod sim;
 pub mod smp;
 

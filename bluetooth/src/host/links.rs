@@ -6,6 +6,7 @@ use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::vec::Vec;
 
+use super::hid::Hid;
 use super::pairing::Guard;
 use super::{Host, Output, State};
 use crate::bytes::{Address, Reader};
@@ -49,7 +50,10 @@ pub(super) struct Link {
     pub address: Address,
     pub random: bool,
     pub mux: Mux,
+    /// This PC made the connection.
+    pub called: bool,
     pub guard: Guard,
+    pub hid: Option<Hid>,
     /// Data packets waiting for room in the controller, and how many it
     /// has now.
     waiting: VecDeque<Vec<u8>>,
@@ -147,6 +151,7 @@ impl Host {
     /// Ends a connection ("the user ended it").
     pub(super) fn end(&mut self, handle: u16) {
         let now = self.now;
+        self.let_go(handle);
         let Some(link) = self.link(handle) else { return };
         link.ending = Some(now);
         let [low, high] = handle.to_le_bytes();
@@ -220,7 +225,7 @@ impl Host {
             None => false,
         };
         let mux = Mux::new(transport == Transport::LowEnergy, super::SERVICES, self.now);
-        self.links.push(Link { handle, transport, address, random, mux, guard: Guard::default(), waiting: VecDeque::new(), in_flight: 0, ending: None });
+        self.links.push(Link { handle, transport, address, random, mux, called: !accepted, guard: Guard::default(), hid: None, waiting: VecDeque::new(), in_flight: 0, ending: None });
         self.guard(handle);
         self.update_scan();
         let now = self.now;
@@ -233,6 +238,7 @@ impl Host {
 
     /// A connection ended.
     pub(super) fn disconnected(&mut self, handle: u16, reason: u8) {
+        self.let_go(handle);
         let Some(at) = self.links.iter().position(|l| l.handle == handle) else { return };
         let link = self.links.remove(at);
         // What it hadn't sent of this connection's, it has room for again.
@@ -248,6 +254,20 @@ impl Host {
     fn pool(&mut self, transport: Transport) -> &mut Pool {
         // (A controller may share the classic ones.)
         if transport == Transport::LowEnergy && self.le_pool.total != 0 { &mut self.le_pool } else { &mut self.classic_pool }
+    }
+
+    /// What's down on a device that's going is let go.
+    pub(super) fn let_go(&mut self, handle: u16) {
+        let down = self.link(handle).and_then(|l| l.hid.as_mut()).map(Hid::let_go);
+        for changed in down.unwrap_or_default() {
+            // (Even if it may not type any more: it was just forgotten.)
+            if let Some(report) = changed.keys {
+                self.output.push_back(Output::Keys { device: handle, report });
+            }
+            if let Some(movement) = changed.movement {
+                self.output.push_back(Output::Moved(movement));
+            }
+        }
     }
 
     /// The controller sent some data packets.
@@ -335,11 +355,9 @@ impl Host {
 
     fn happened(&mut self, handle: u16, happened: Happened) {
         match happened {
-            Happened::Asked { cid, .. } => {
-                if let Some(link) = self.link(handle) {
-                    link.mux.refuse(cid, l2cap::SECURITY_BLOCK);
-                }
-            }
+            Happened::Asked { cid, psm } => self.channel_asked(handle, cid, psm),
+            Happened::Opened { cid, psm } => self.channel_opened(handle, cid, psm),
+            Happened::Closed { cid, .. } => self.channel_closed(handle, cid),
             Happened::Timing { least, most, latency, timeout } => {
                 let mut parameters = Vec::from(handle.to_le_bytes());
                 for word in [least, most, latency, timeout, 0, 0] {
@@ -348,7 +366,7 @@ impl Host {
                 self.command(hci::LE_CONNECTION_UPDATE, &parameters);
             }
             Happened::Data { cid: l2cap::SECURITY, payload } => self.smp_received(handle, &payload),
-            _ => {}
+            Happened::Data { cid, payload } => self.channel_data(handle, cid, &payload),
         }
     }
 }

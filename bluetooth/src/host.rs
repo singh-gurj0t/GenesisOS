@@ -11,6 +11,7 @@
 //! ([`State::Failed`]).
 
 mod discovery;
+mod hid;
 mod links;
 mod pairing;
 
@@ -24,6 +25,7 @@ use crate::bond::Bond;
 use crate::bytes::{Address, Reader};
 use crate::devices::{Around, Found, Transport};
 use crate::hci::{self, Event};
+use crate::input::Movement;
 use crate::l2cap;
 
 use discovery::{Discovery, Scan};
@@ -65,6 +67,11 @@ pub enum Output {
     Data(Vec<u8>),
     /// A device was paired: to be kept ([`Host::set_bonds`]).
     Keep(Bond),
+    /// The keys down on a keyboard now, as a USB one's boot report says
+    /// them (`device` tells keyboards apart).
+    Keys { device: u16, report: [u8; 8] },
+    /// A mouse moved, or its buttons changed.
+    Moved(Movement),
     /// A line for the log (no names or addresses in it: people share it).
     Log(String),
 }
@@ -223,6 +230,9 @@ impl Host {
         self.discovery = None;
         self.scan = Scan::Off;
         self.connecting = None;
+        for handle in self.links.iter().map(|l| l.handle).collect::<Vec<_>>() {
+            self.let_go(handle);
+        }
         self.links.clear();
         self.early.clear();
         self.accepting = None;

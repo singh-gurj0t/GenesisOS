@@ -108,6 +108,7 @@ dependencies = [
 name = "genesis-bluetooth"
 version = "0.3.0"
 dependencies = [
+ "genesis-hid",
  "genesis-tls",
 ]
 

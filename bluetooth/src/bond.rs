@@ -10,6 +10,7 @@ use core::fmt;
 use crate::bytes::{Address, clean_name};
 use crate::crypto;
 use crate::devices::{Kind, Transport};
+use crate::gatt::{Report, Service};
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Bond {
@@ -35,6 +36,9 @@ pub struct Bond {
     /// The key its private addresses are made with (most significant byte
     /// first).
     pub identity: Option<[u8; 16]>,
+    /// What it sends: its report descriptors, and on Low Energy where each
+    /// report is.
+    pub services: Vec<Service>,
 }
 
 /// (Without its keys: they don't belong in a log.)
@@ -76,6 +80,13 @@ impl Bond {
         if let Some(identity) = &self.identity {
             text.push_str(&format!("identity {}\n", to_hex(identity)));
         }
+        for service in &self.services {
+            text.push_str(&format!("service {}", to_hex(&service.descriptor)));
+            for Report { attribute, id, settings } in &service.reports {
+                text.push_str(&format!(" {attribute},{id},{settings}"));
+            }
+            text.push('\n');
+        }
         text
     }
 
@@ -98,6 +109,7 @@ impl Bond {
             strong: value("strong") == Some("yes"),
             may_type: value("types") == Some("yes"),
             identity: key("identity"),
+            services: text.lines().filter_map(|line| service(line.strip_prefix("service ")?)).take(8).collect(),
         })
     }
 
@@ -120,6 +132,19 @@ impl Bond {
     }
 }
 
+/// A service, as [`Bond::save`] writes it: its descriptor, then each
+/// report's numbers.
+fn service(line: &str) -> Option<Service> {
+    let mut words = line.split(' ');
+    let descriptor = from_hex(words.next()?)?;
+    let report = |word: &str| {
+        let mut numbers = word.split(',').map(|number| number.parse::<u16>().ok());
+        let (attribute, id, settings) = (numbers.next()??, numbers.next()??, numbers.next()??);
+        Some(Report { attribute, id: id as u8, settings })
+    };
+    Some(Service { descriptor, reports: words.filter_map(report).collect() })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -136,6 +161,10 @@ mod tests {
             strong: false,
             may_type: true,
             identity: Some([0xEC, 0x02, 0x34, 0xA3, 0x57, 0xC8, 0xAD, 0x05, 0x34, 0x10, 0x10, 0xA6, 0x0A, 0x39, 0x7D, 0x9B]),
+            services: Vec::from([
+                Service { descriptor: Vec::from([5, 1, 9, 6]), reports: Vec::from([Report { attribute: 20, id: 1, settings: 21 }, Report { attribute: 24, id: 2, settings: 25 }]) },
+                Service { descriptor: Vec::from([5, 7]), reports: Vec::new() },
+            ]),
         }
     }
 
