@@ -6,6 +6,7 @@
 //! files, command-line arguments and current folder. It may start more
 //! threads (`start_thread`), each with a stack of its own.
 
+use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -711,6 +712,7 @@ pub(crate) const STACK_SIZE: u64 = 1024 * 1024;
 const USER_FLAGS: u64 = 0x202;
 
 const OUT_OF_MEMORY: &str = "out of memory";
+const TRUNCATED: &str = "the program file is truncated";
 
 static PROGRAMS: Once<Vec<Module>> = Once::new();
 
@@ -1112,7 +1114,10 @@ fn place_segments(space: &mut AddressSpace, elf: &Elf, bias: u64, room: core::op
         if *total > MAX_PROGRAM {
             return Err("the program is too big (at most 256 MiB)");
         }
-        let data = elf.segment_data(&segment).ok_or("the program file is truncated")?;
+        let in_file = segment.offset.checked_add(segment.file_size).ok_or("the program is malformed")?;
+        if elf.segment_data(&segment).is_none() && cached.is_none_or(|cached| in_file > cached.size()) {
+            return Err(TRUNCATED);
+        }
         let first = start / PAGE_SIZE * PAGE_SIZE;
         // (Only where its place in memory and in the file are as far into
         // a page, as a linker puts them so a segment can be mapped.)
@@ -1135,18 +1140,36 @@ fn place_segments(space: &mut AddressSpace, elf: &Elf, bias: u64, room: core::op
             }
         }
         // What isn't shown is copied: before those pages, and after.
+        let copy = |from: u64, to: u64| -> Result<(), &'static str> {
+            let data = file_bytes(elf, cached, segment.offset + from, to - from)?;
+            space.write_below(start + from, &data, room.end).ok_or("the program is malformed")
+        };
         if shown.is_none() {
-            space.write_below(start, data, room.end).ok_or("the program is malformed")?;
+            copy(0, segment.file_size)?;
         } else {
-            let before = from.saturating_sub(start).min(data.len() as u64) as usize;
-            let after = (to - start).min(data.len() as u64) as usize;
-            space.write_below(start, &data[..before], room.end).ok_or("the program is malformed")?;
-            space.write_below(start + after as u64, &data[after..], room.end).ok_or("the program is malformed")?;
+            copy(0, from.saturating_sub(start).min(segment.file_size))?;
+            copy((to - start).min(segment.file_size), segment.file_size)?;
         }
         segments.push(Placed { start, end, flags: segment.flags, cached: shown });
         previous_end = end.next_multiple_of(PAGE_SIZE);
     }
     Ok(())
+}
+
+/// `count` bytes of a program's file from `offset` on: from what was read
+/// of it, or else from the page cache.
+fn file_bytes<'a>(elf: &Elf<'a>, cached: Option<&Arc<Mapped>>, offset: u64, count: u64) -> Result<Cow<'a, [u8]>, &'static str> {
+    if let Some(data) = elf.bytes(offset, count) {
+        return Ok(Cow::Borrowed(data));
+    }
+    let cached = cached.ok_or(TRUNCATED)?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(count as usize).map_err(|_| OUT_OF_MEMORY)?;
+    data.resize(count as usize, 0);
+    if cached.read_at(offset, &mut data)? != count as usize {
+        return Err(TRUNCATED);
+    }
+    Ok(Cow::Owned(data))
 }
 
 /// A program must start somewhere in its own code.
@@ -1177,9 +1200,12 @@ pub struct Program {
 /// Reads a program file only as far as a loader needs: its headers and
 /// segments, not the debug information that may follow (most of a
 /// development build). Through the page cache, if it can be: read once
-/// for every process that runs it.
+/// for every process that runs it. Of a Linux program in the cache, only
+/// the start is copied out: its pages are shown from there, and what's
+/// between them read from there too (see `file_bytes`).
 pub fn read_program(path: &str) -> Result<Program, &'static str> {
     const FIRST: u64 = 64 * 1024;
+    const START: u64 = PAGE_SIZE;
     let Some(cached) = crate::files::cached(path)? else {
         let mut bytes = crate::files::read_start(path, FIRST)?;
         let needed = Elf::parse(&bytes)?.loaded_size()?;
@@ -1200,8 +1226,23 @@ pub fn read_program(path: &str) -> Result<Program, &'static str> {
         }
         Ok(bytes)
     };
-    let mut bytes = read(FIRST)?;
-    let needed = Elf::parse(&bytes)?.loaded_size()?;
+    let mut bytes = read(START)?;
+    let mut described = Elf::parse(&bytes)?.described_size();
+    if described.is_err() {
+        // (The program headers mostly follow the file's own, but a tool that
+        // changes programs may have put them further on.)
+        bytes = read(FIRST)?;
+        described = Elf::parse(&bytes)?.described_size();
+    }
+    let described = described?;
+    if described > bytes.len() as u64 {
+        bytes = read(described)?;
+    }
+    let elf = Elf::parse(&bytes)?;
+    if !elf.has_note(b"Genesis") {
+        return Ok(Program { bytes, cached: Some(cached) });
+    }
+    let needed = elf.loaded_size()?;
     if needed <= bytes.len() as u64 {
         bytes.truncate(needed as usize);
     } else {

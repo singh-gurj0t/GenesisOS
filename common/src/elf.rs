@@ -152,6 +152,15 @@ impl<'a> Elf<'a> {
         self.segments().try_fold(headers, |end, segment| Ok(end.max(segment.offset.checked_add(segment.file_size).ok_or("malformed program headers")?)))
     }
 
+    /// How much of the file, from its start, holds what says how it's to be
+    /// loaded: the headers, the loader's name and the notes. (The segments'
+    /// bytes may be after that.) `Err` as for `loaded_size`.
+    pub fn described_size(&self) -> Result<u64, &'static str> {
+        self.loaded_size()?;
+        let headers = self.header.program_headers + self.header.program_header_count as u64 * size_of::<Segment>() as u64;
+        Ok(self.segments().filter(|s| s.kind == PT_INTERP || s.kind == PT_NOTE).fold(headers, |end, s| end.max(s.offset + s.file_size)))
+    }
+
     /// The segments that must be loaded into memory.
     pub fn loadable(&self) -> impl Iterator<Item = Segment> + '_ {
         self.segments().filter(|s| s.kind == PT_LOAD)
@@ -159,8 +168,14 @@ impl<'a> Elf<'a> {
 
     /// The bytes of `segment` that come from the file.
     pub fn segment_data(&self, segment: &Segment) -> Option<&'a [u8]> {
-        let start = segment.offset as usize;
-        self.data.get(start..start.checked_add(segment.file_size as usize)?)
+        self.bytes(segment.offset, segment.file_size)
+    }
+
+    /// `count` bytes of the file from `offset` on, if they're in the bytes
+    /// given.
+    pub fn bytes(&self, offset: u64, count: u64) -> Option<&'a [u8]> {
+        let start = offset as usize;
+        self.data.get(start..start.checked_add(count as usize)?)
     }
 
     /// Fixes up absolute addresses for a program loaded `bias` bytes above

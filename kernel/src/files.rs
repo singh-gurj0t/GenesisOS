@@ -506,6 +506,16 @@ pub fn cached(path: &str) -> Result<Option<Arc<fs::cache::Mapped>>> {
     Ok(mapped)
 }
 
+/// The same as `read_start`, through the page cache if it can be: for a
+/// file about to be run, whose start is read there anyway.
+pub fn read_start_cached(path: &str, most: u64) -> Result<Vec<u8>> {
+    let Some(cached) = cached(path)? else { return read_start(path, most) };
+    let mut data = vec![0; cached.size().min(most) as usize];
+    let read = cached.read_at(0, &mut data)?;
+    data.truncate(read);
+    Ok(data)
+}
+
 /// Whether a program has the file at `path` open, or mapped, to write to it.
 pub fn is_written(path: &str) -> bool {
     match fs::writer_of(path).and_then(live) {

@@ -1246,6 +1246,40 @@ fn nap(ms: u64) {
     sys(NANOSLEEP, &[[0u64, ms * 1_000_000].as_ptr() as u64, 0]);
 }
 
+/// A program whose program headers aren't in its first page, as a tool that
+/// changes programs may leave one: it only ends, with 7.
+fn far_headers() {
+    const TABLE: usize = 0x3000;
+    const CODE: usize = 0x80;
+    const BASE: u64 = 0x40_0000;
+    const LENGTH: usize = TABLE + 56;
+    let mut file = [0u8; LENGTH];
+    let mut put = |at: usize, bytes: &[u8]| file[at..at + bytes.len()].copy_from_slice(bytes);
+    // The file's header: 64-bit, x86, at a fixed address, one program header.
+    put(0, b"\x7fELF\x02\x01\x01");
+    put(16, &[2, 0, 62, 0, 1, 0, 0, 0]);
+    put(24, &(BASE + CODE as u64).to_le_bytes());
+    put(32, &(TABLE as u64).to_le_bytes());
+    put(52, &[64, 0, 56, 0, 1, 0]);
+    // mov eax, 60 (exit); mov edi, 7; syscall
+    put(CODE, &[0xB8, 60, 0, 0, 0, 0xBF, 7, 0, 0, 0, 0x0F, 0x05]);
+    // All of the file, to read and run.
+    put(TABLE, &[1, 0, 0, 0, 5, 0, 0, 0]);
+    for (at, value) in [(16, BASE), (24, BASE), (32, LENGTH as u64), (40, LENGTH as u64), (48, 0x1000)] {
+        put(TABLE + at, &u64::to_le_bytes(value));
+    }
+    let path = c"/data/linuxtest-far-headers".as_ptr() as u64;
+    // (O_WRONLY, O_CREAT and O_TRUNC.)
+    let made = sys(OPEN, &[path, 0o1101, 0o755]);
+    let wrote = sys(WRITE, &[made as u64, file.as_ptr() as u64, LENGTH as u64]);
+    sys(CLOSE, &[made as u64]);
+    let argv = [path, 0];
+    let pid = fork_with(|| sys(EXECVE, &[path, argv.as_ptr() as u64, argv[1..].as_ptr() as u64]).unsigned_abs());
+    let (_, status) = wait(pid);
+    sys(UNLINK, &[path]);
+    check(wrote == LENGTH as i64 && status == 7 << 8, format_args!("execve of a program whose program headers are {TABLE:#x} bytes into it ({status:#x})"));
+}
+
 fn processes() {
     let me = sys(GETPID, &[]);
     let mut value = 1u64;
@@ -1292,6 +1326,7 @@ fn processes() {
     let path = core::str::from_utf8(&exe[..len]).unwrap_or("?");
     check(status == 7 << 8, format_args!("execve runs {path} in the child, with its arguments ({status:#x})"));
     check(missing == -ENOENT, format_args!("execve of a file that isn't there: ENOENT ({missing})"));
+    far_headers();
 
     let pid = fork_with(|| (sys(SETPGID, &[0, 0]) == 0 && sys(GETPGRP, &[]) == sys(GETPID, &[])) as u64);
     let (_, status) = wait(pid);

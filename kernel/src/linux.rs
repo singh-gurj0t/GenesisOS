@@ -2384,7 +2384,7 @@ fn execve(process: &Arc<Process>, state: &State, folder: i64, path: u64, argv: u
         if files::is_written(&place) {
             return Err(ETXTBSY);
         }
-        let head = files::read_start(&place, 256).map_err(errno)?;
+        let head = files::read_start_cached(&place, 256).map_err(errno)?;
         let Some(line) = head.strip_prefix(b"#!") else { break };
         let line = line.split(|&b| b == b'\n').next().unwrap_or_default();
         let line = core::str::from_utf8(line).map_err(|_| ENOEXEC)?.trim();
