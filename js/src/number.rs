@@ -166,15 +166,65 @@ pub fn to_radix(n: f64, radix: u32) -> String {
     if negative { format!("-{text}") } else { text }
 }
 
+/// The part after the point (f64::fract, which core lacks).
+#[inline]
+pub fn fract(x: f64) -> f64 {
+    x - libm::trunc(x)
+}
+
 /// ToInt32: what bitwise operators work on.
+#[inline]
 pub fn to_int32(n: f64) -> i32 {
+    // Whole numbers in range, quickly.
+    if crate::number::fract(n) == 0.0 && n.abs() < 2_147_483_648.0 {
+        return n as i32;
+    }
+    to_uint32(n) as i32
+}
+
+/// ToUint32.
+pub fn to_uint32(n: f64) -> u32 {
     if !n.is_finite() {
         return 0;
+    }
+    if n >= 0.0 && n < 4_294_967_296.0 {
+        return n as u32;
     }
     let n = libm::trunc(n);
     let modulo = libm::fmod(n, 4_294_967_296.0);
     let modulo = if modulo < 0.0 { modulo + 4_294_967_296.0 } else { modulo };
-    modulo as u32 as i32
+    modulo as u32
+}
+
+/// `x % y` (the sign of x, as fmod).
+#[inline]
+pub fn modulo(x: f64, y: f64) -> f64 {
+    // Whole numbers quickly (the result has the dividend's sign, and -0
+    // stays -0).
+    if x >= 0.0 && x < 9.0e15 && y >= 1.0 && y < 9.0e15 {
+        let (a, b) = (x as u64, y as u64);
+        if a as f64 == x && b as f64 == y {
+            return (a % b) as f64;
+        }
+    }
+    if y.is_infinite() && x.is_finite() {
+        return x;
+    }
+    libm::fmod(x, y)
+}
+
+/// `x ** y`, with JavaScript's special cases.
+pub fn pow(x: f64, y: f64) -> f64 {
+    if y.is_nan() {
+        return f64::NAN;
+    }
+    if y == 0.0 {
+        return 1.0;
+    }
+    if (x == 1.0 || x == -1.0) && y.is_infinite() {
+        return f64::NAN;
+    }
+    libm::pow(x, y)
 }
 
 #[cfg(test)]

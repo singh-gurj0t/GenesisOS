@@ -246,7 +246,9 @@ fn promises_and_async() {
         Promise.any([Promise.reject(1), wait(4, 'any')]).then(v => log.push(v));
         setTimeout(() => console.log(log.join(' | ')), 100);
     ";
-    assert_eq!(run(source), "sync | then 1 | micro | caught nope | finally | async 42 | rejected,fulfilled | race fast | abc | timeout | any\n8");
+    // `await` suspends its function, as in browsers, so "async 42" comes
+    // when its timers are due (6 ms), not before the other promises.
+    assert_eq!(run(source), "sync | then 1 | micro | caught nope | finally | rejected,fulfilled | race fast | abc | any | async 42 | timeout\n7");
     let errors = "
         async function fails() { throw new TypeError('bad'); }
         fails().catch(e => console.log('caught', e.name));
