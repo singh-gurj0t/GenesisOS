@@ -222,12 +222,11 @@ picture.
 
 ## Linux programs
 
-- **Only static ones, one process each.** A Linux program built to use
-  shared libraries (most of a Linux distribution's) is refused: Genesis
-  has no loader for them yet. A program can't start another (no `fork`,
-  `exec` or `clone`), so shells run only their own commands, and there
-  are no threads, pipes between Linux programs' own processes, signals or
-  network sockets yet.
+- **One process each.** A program can't start another (no `fork`, `exec`
+  or `clone`), so shells run only their own commands (and `tar xz`, which
+  unzips through another process, needs `gunzip` first), and there are no
+  threads, pipes between Linux programs' own processes, signals or network
+  sockets yet.
 - **The terminal gives lines.** A program reads what's typed a line at a
   time (shown as it's typed, Backspace taking back a character), as a
   terminal usually does; one that asks for single keys (an editor, a
@@ -235,11 +234,20 @@ picture.
   (colours, moving the cursor) aren't understood by Genesis's terminal.
 - **Files are Genesis's.** A file opened for reading and writing at once
   is opened to write, a file is written from its start or its end (not in
-  the middle), and FAT has no owners, permissions or links: every file is
-  the user's, `chmod` changes nothing, `ln` fails. Times are the PC's
-  clock, taken as UTC.
+  the middle), and FAT has no owners or permissions: every file is the
+  user's, and `chmod` changes nothing. Symbolic links are kept as small
+  marked files (Linux programs follow them; to Genesis's own apps they're
+  files), and hard links (`ln` without `-s`) fail. A file deleted while
+  it's open goes once it's closed, its name staying until then. Times are
+  the PC's clock, taken as UTC.
+- **A file's memory is a copy.** A file mapped into memory (`mmap`, as
+  loaders do with libraries) is read in whole when it's mapped, not a page
+  at a time, and programs don't share it; changes to it stay in memory
+  (a shared, writable mapping is refused).
+- **No drive space**: `statfs` isn't there, so `df` doesn't work and `apk`
+  doesn't check for room.
 - **Only a little of /proc**: `meminfo`, `uptime`, `version`, `loadavg`
-  and `cpuinfo`, so `free` and `uptime` work but `ps` and `df` don't.
+  and `cpuinfo`, so `free` and `uptime` work but `ps` doesn't.
 
 ## Security
 

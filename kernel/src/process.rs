@@ -409,14 +409,6 @@ impl Process {
         Ok(address)
     }
 
-    /// The block of the program's own that `address` is in: where it
-    /// starts, and its size in bytes.
-    pub fn block_at(&self, address: u64) -> Option<(u64, u64)> {
-        let blocks = self.blocks.lock();
-        let (&start, block) = blocks.range(..=address).next_back()?;
-        (address < start + block.pages * PAGE_SIZE && !block.going).then_some((start, block.pages * PAGE_SIZE))
-    }
-
     /// Takes the pages of the block at `address` (of `pages`) from `keep`
     /// on out of the program and gives them back: once every core has
     /// forgotten them, so no thread of the program can reach them after.
@@ -456,6 +448,116 @@ impl Process {
     }
 }
 
+/// A Linux program's memory, a page at a time: linux/memory.rs keeps which
+/// areas it has and what may be done with each, and calls these.
+impl Process {
+    /// Puts `data` into the pages from `start` on, each with exactly
+    /// `flags`; the rest of the last page is zero. On failure the pages put
+    /// there stay, for the caller to take back.
+    pub(crate) fn linux_install(&self, start: u64, data: &[u8], flags: u64) -> Result<(), &'static str> {
+        let pages = (data.len() as u64).div_ceil(PAGE_SIZE);
+        self.may_have(pages)?;
+        let mut space = self.memory.lock();
+        let (mut changed, mut result) = (false, Ok(()));
+        for (i, piece) in data.chunks(PAGE_SIZE as usize).enumerate() {
+            let Some((frame, was)) = space.set_page(start + i as u64 * PAGE_SIZE, flags) else {
+                result = Err(OUT_OF_MEMORY);
+                break;
+            };
+            changed |= was;
+            let page = unsafe { core::slice::from_raw_parts_mut(memory::phys_to_virt(frame) as *mut u8, PAGE_SIZE as usize) };
+            page[..piece.len()].copy_from_slice(piece);
+            page[piece.len()..].fill(0);
+        }
+        self.own_pages.store(space.pages, Relaxed);
+        let tables = space.tables;
+        drop(space);
+        if changed {
+            memory::flush_program(tables, start, pages);
+        }
+        result
+    }
+
+    /// Takes the pages from `start` on (`pages` of them) out of the program
+    /// and gives them back.
+    pub(crate) fn linux_drop(&self, start: u64, pages: u64) {
+        let mut space = self.memory.lock();
+        let frames = space.take(start, pages);
+        self.own_pages.store(space.pages, Relaxed);
+        let tables = space.tables;
+        drop(space);
+        if !frames.is_empty() {
+            memory::flush_program(tables, start, pages);
+            frames.into_iter().for_each(memory::free_frame);
+        }
+    }
+
+    /// Gives the pages there are from `start` on (of `pages`) exactly `flags`.
+    pub(crate) fn linux_protect(&self, start: u64, pages: u64, flags: u64) {
+        let mut space = self.memory.lock();
+        let (end, mut at, mut changed) = (start + pages * PAGE_SIZE, start, false);
+        while let Some(page) = space.next_present(at, end) {
+            changed |= space.set_page(page, flags).is_some_and(|(_, was)| was);
+            at = page + PAGE_SIZE;
+        }
+        let tables = space.tables;
+        drop(space);
+        if changed {
+            memory::flush_program(tables, start, pages);
+        }
+    }
+
+    /// Puts a zero-filled page with `flags` at `page`, if there's none: the
+    /// program (or a system call for it) touched memory it has but hadn't
+    /// used yet. Returns whether there's a page there now.
+    pub(crate) fn linux_fill(&self, page: u64, flags: u64) -> bool {
+        if self.may_have(1).is_err() {
+            return false;
+        }
+        let mut space = self.memory.lock();
+        let there = paging::lookup(&KernelFrames, space.tables, page).is_some() || space.set_page(page, flags).is_some();
+        self.own_pages.store(space.pages, Relaxed);
+        there
+    }
+
+    /// Moves the pages there are from `from` on (of `pages`) to `to`, where
+    /// nothing is yet. All or nothing.
+    pub(crate) fn linux_move(&self, from: u64, to: u64, pages: u64) -> Result<(), &'static str> {
+        const KEPT: u64 = USER | WRITABLE | NO_EXECUTE;
+        let space = self.memory.lock();
+        let tables = space.tables;
+        let (end, mut at) = (from + pages * PAGE_SIZE, from);
+        let mut moved: Vec<(u64, u64)> = Vec::new();
+        let mut result = Ok(());
+        while let Some(page) = space.next_present(at, end) {
+            at = page + PAGE_SIZE;
+            let Some((frame, flags)) = paging::lookup(&KernelFrames, tables, page) else { continue };
+            paging::unmap(&KernelFrames, tables, page);
+            if paging::map(&mut KernelFrames, tables, to + (page - from), frame, flags & KEPT, false).is_none() {
+                // Out of memory for a page table: everything goes back
+                // (where page tables are, so that can't fail).
+                let _ = paging::map(&mut KernelFrames, tables, page, frame, flags & KEPT, false);
+                for &(back, flags) in &moved {
+                    if let Some(frame) = paging::unmap(&KernelFrames, tables, to + (back - from)) {
+                        let _ = paging::map(&mut KernelFrames, tables, back, frame, flags, false);
+                    }
+                }
+                result = Err(OUT_OF_MEMORY);
+                break;
+            }
+            moved.push((page, flags & KEPT));
+        }
+        drop(space);
+        if !moved.is_empty() {
+            memory::flush_program(tables, from, pages);
+            if result.is_err() {
+                memory::flush_program(tables, to, pages);
+            }
+        }
+        result
+    }
+}
+
 /// How many times `fill_hole` has filled a hole (for `mem`).
 pub static HOLES_FILLED: AtomicU64 = AtomicU64::new(0);
 
@@ -468,15 +570,18 @@ const MAX_HEAP: u64 = 1 << 30;
 /// The most memory a program's own segments may take.
 const MAX_PROGRAM: u64 = 256 << 20;
 /// Blocks of memory of a program's own (`Process::map`) are between these.
-const MAP_AREA: u64 = 0x2000_0000_0000;
-const MAP_AREA_END: u64 = 0x4000_0000_0000;
+pub(crate) const MAP_AREA: u64 = 0x2000_0000_0000;
+pub(crate) const MAP_AREA_END: u64 = 0x4000_0000_0000;
 /// Windows' pixels appear from here on in a program's memory, a slot each.
 const WINDOW_AREA: u64 = 0x5000_0000_0000;
 /// Room for the biggest window, 2048 by 2048 pixels, with space between.
 const WINDOW_SLOT: u64 = 32 * 1024 * 1024;
 const MAX_WINDOWS: usize = 16;
 /// Each program's stack ends here, just below the top of the lower half.
-const STACK_TOP: u64 = 0x7FFF_FFFF_0000;
+pub(crate) const STACK_TOP: u64 = 0x7FFF_FFFF_0000;
+/// A Linux program's stack: 8 MiB, as Linux gives, its pages given as it
+/// first touches them.
+pub(crate) const LINUX_STACK: u64 = 8 << 20;
 /// The stacks of threads a program starts: slot `n` ends at the top of
 /// the `n`th piece of this size from `THREAD_STACK_AREA` up, and what's
 /// below its stack in the piece stays unmapped.
@@ -572,19 +677,70 @@ impl AddressSpace {
     /// space and returns their frames, to be freed once every core has
     /// forgotten them. (Pages that aren't there are skipped.)
     fn take(&mut self, address: u64, pages: u64) -> Vec<u64> {
-        let mut frames = Vec::with_capacity(pages as usize);
-        for page in 0..pages {
-            let at = address + page * PAGE_SIZE;
-            match paging::lookup(&KernelFrames, self.tables, at) {
+        let mut frames = Vec::new();
+        let end = address + pages * PAGE_SIZE;
+        let mut at = address;
+        while let Some(page) = self.next_present(at, end) {
+            at = page + PAGE_SIZE;
+            match paging::lookup(&KernelFrames, self.tables, page) {
                 Some((_, flags)) if flags & BORROWED == 0 => {}
                 _ => continue,
             }
-            if let Some(frame) = paging::unmap(&KernelFrames, self.tables, at) {
+            if let Some(frame) = paging::unmap(&KernelFrames, self.tables, page) {
                 frames.push(frame);
                 self.pages -= 1;
             }
         }
         frames
+    }
+
+    /// The first page from `at` on, before `end`, that's mapped (skipping
+    /// what has no page tables a table at a time).
+    fn next_present(&self, mut at: u64, end: u64) -> Option<u64> {
+        while at < end {
+            let next = paging::skip_unmapped(&KernelFrames, self.tables, at);
+            if next > at {
+                at = next;
+                continue;
+            }
+            if paging::lookup(&KernelFrames, self.tables, at).is_some() {
+                return Some(at);
+            }
+            at += PAGE_SIZE;
+        }
+        None
+    }
+
+    /// Gives `page` exactly `flags` (USER among them if the program may
+    /// reach it at all; a Linux program's memory it may not touch is kept
+    /// without): a fresh zero-filled frame if there's none yet. Returns the
+    /// frame, and whether a page that was there changed (cores may still
+    /// remember it as it was).
+    fn set_page(&mut self, page: u64, flags: u64) -> Option<(u64, bool)> {
+        const KEPT: u64 = USER | WRITABLE | NO_EXECUTE;
+        let Some((frame, existing)) = paging::lookup(&KernelFrames, self.tables, page) else {
+            let frame = memory::allocate_zeroed_frame()?;
+            if paging::map(&mut KernelFrames, self.tables, page, frame, flags, false).is_none() {
+                memory::free_frame(frame);
+                return None;
+            }
+            self.pages += 1;
+            return Some((frame, false));
+        };
+        if existing & BORROWED != 0 {
+            return None;
+        }
+        if existing & KEPT == flags & KEPT {
+            return Some((frame, false));
+        }
+        paging::unmap(&KernelFrames, self.tables, page)?;
+        if paging::map(&mut KernelFrames, self.tables, page, frame, flags, false).is_none() {
+            // (Can't happen: its page tables are there.)
+            memory::free_frame(frame);
+            self.pages -= 1;
+            return None;
+        }
+        Some((frame, true))
     }
 
     /// Takes `pages` borrowed pages from `address` on out of the address
@@ -652,37 +808,116 @@ fn free_tables(entries: &[u64], level: u32) {
     }
 }
 
-/// Copies a program into a new address space. Returns the space, the
-/// program's entry point and its initial stack pointer. A Linux program
-/// (`linux`: its name and arguments) isn't relocated (one built to run
-/// anywhere relocates itself) and finds its arguments, environment and
-/// what it's told about itself on its stack, as Linux leaves them.
-fn load(file: &[u8], linux: Option<(&str, &str)>) -> Result<(AddressSpace, u64, u64), &'static str> {
+/// What `load` made: the program's memory, where its thread starts and its
+/// stack pointer, and (a Linux program's) the areas of memory it has, each
+/// with what may be done with it (see linux/memory.rs).
+struct Loaded {
+    space: AddressSpace,
+    entry: u64,
+    stack: u64,
+    areas: Vec<(u64, u64, u64)>,
+}
+
+/// Copies a program into a new address space. A Linux program (`linux`:
+/// its name and arguments) isn't relocated (one built to run anywhere
+/// relocates itself), and finds its arguments, environment and what it's
+/// told about itself on its stack, as Linux leaves them. One that uses
+/// shared libraries names its loader (Linux's "interpreter", such as
+/// "/lib/ld-musl-x86_64.so.1"): that's loaded too, and starts first, to
+/// load the libraries and then start the program.
+fn load(file: &[u8], linux: Option<(&str, &str)>) -> Result<Loaded, &'static str> {
     let elf = Elf::parse(file)?;
-    if linux.is_some() && elf.interpreter().is_some() {
-        return Err("it's a Linux program that uses shared libraries, which Genesis can't run yet (only Linux programs built as one file, statically, run)");
-    }
     let bias = if elf.is_position_independent() { PROGRAM_BASE } else { 0 };
     let mut space = AddressSpace::new().ok_or(OUT_OF_MEMORY)?;
 
-    // Where each segment went, and which hold code: relocations may only
-    // write inside the program's own segments, and it must start in code.
+    // Where each segment went, and how it may be used: relocations may
+    // only write inside the program's own segments, and it must start in
+    // code.
     let mut segments = Vec::new();
     let mut total = 0u64;
+    place_segments(&mut space, &elf, bias, PAGE_SIZE..HEAP_AREA, &mut segments, &mut total)?;
+
+    let Some((name, args)) = linux else {
+        let mut relocated = true;
+        elf.relocate(bias, |address, value| {
+            let inside = segments.iter().any(|&(start, end, _)| address >= start && address.checked_add(8).is_some_and(|last| last <= end));
+            relocated &= inside && space.write(address, &value.to_le_bytes()).is_some();
+        })?;
+        if !relocated {
+            return Err("the program has a relocation outside its memory");
+        }
+        // The stack, with an unmapped guard page below it.
+        for page in (STACK_TOP - STACK_SIZE..STACK_TOP).step_by(PAGE_SIZE as usize) {
+            space.page(page, WRITABLE | memory::no_execute()).ok_or(OUT_OF_MEMORY)?;
+        }
+        let entry = bias.checked_add(elf.entry()).ok_or("the program is malformed")?;
+        starts_in_code(&segments, entry)?;
+        // As if the entry point had been called: the ABI wants RSP + 8 to
+        // be 16-byte aligned at the start of a function.
+        return Ok(Loaded { space, entry, stack: STACK_TOP - 8, areas: Vec::new() });
+    };
+
+    let program_entry = bias.checked_add(elf.entry()).ok_or("the program is malformed")?;
+    let (mut entry, mut loader_base) = (program_entry, 0);
+    if let Some(path) = elf.interpreter() {
+        let file = crate::linux::read_loader(path)?;
+        let loader = Elf::parse(&file)?;
+        if !loader.is_position_independent() || loader.interpreter().is_some() {
+            return Err("the program's loader isn't one Genesis can start");
+        }
+        // At the start of the area for blocks of memory, before anything
+        // the program maps itself.
+        let low = loader.loadable().map(|s| s.vaddr / PAGE_SIZE * PAGE_SIZE).min().ok_or("the program's loader is malformed")?;
+        loader_base = MAP_AREA.checked_sub(low).ok_or("the program's loader is malformed")?;
+        place_segments(&mut space, &loader, loader_base, MAP_AREA..MAP_AREA_END, &mut segments, &mut total)?;
+        entry = loader_base.checked_add(loader.entry()).ok_or("the program's loader is malformed")?;
+    }
+    starts_in_code(&segments, entry)?;
+
+    // The stack: its pages come as the program touches them, besides those
+    // its arguments are put in now.
+    let (image, stack) = crate::linux::initial_stack(&elf, bias, program_entry, loader_base, name, args, STACK_TOP)?;
+    for page in (stack / PAGE_SIZE * PAGE_SIZE..STACK_TOP).step_by(PAGE_SIZE as usize) {
+        space.page(page, WRITABLE | memory::no_execute()).ok_or(OUT_OF_MEMORY)?;
+    }
+    space.write_stack(STACK_TOP - image.len() as u64, &image).ok_or("the program's arguments don't fit on its stack")?;
+
+    // Its areas: a page two segments share is in the first one's, which
+    // may then be used as both may.
+    let mut areas: Vec<(u64, u64, u64)> = Vec::new();
+    for &(start, end, flags) in &segments {
+        let prot = crate::linux::prot_of_segment(flags);
+        let (mut first, last) = (start / PAGE_SIZE * PAGE_SIZE, end.next_multiple_of(PAGE_SIZE));
+        if let Some(previous) = areas.last_mut().filter(|previous| previous.1 > first) {
+            previous.2 |= prot;
+            first = previous.1;
+        }
+        if first < last {
+            areas.push((first, last, prot));
+        }
+    }
+    areas.push((STACK_TOP - LINUX_STACK, STACK_TOP, crate::linux::PROT_READ | crate::linux::PROT_WRITE));
+    Ok(Loaded { space, entry, stack, areas })
+}
+
+/// Copies `elf`'s segments into `space`, `bias` bytes above where they
+/// were linked to run, which must be within `room`. Notes each one's
+/// start, end and flags in `segments`, and their size in `total`.
+fn place_segments(space: &mut AddressSpace, elf: &Elf, bias: u64, room: core::ops::Range<u64>, segments: &mut Vec<(u64, u64, u32)>, total: &mut u64) -> Result<(), &'static str> {
     for segment in elf.loadable() {
         let start = bias.checked_add(segment.vaddr).ok_or("the program is malformed")?;
         let end = start.checked_add(segment.mem_size).ok_or("the program is malformed")?;
-        if start < PAGE_SIZE || end > HEAP_AREA {
+        if start < room.start || end > room.end {
             return Err("the program wants memory outside the program area");
         }
         if segment.file_size > segment.mem_size {
             return Err("the program is malformed");
         }
-        total = total.saturating_add(segment.mem_size);
-        if total > MAX_PROGRAM {
+        *total = total.saturating_add(segment.mem_size);
+        if *total > MAX_PROGRAM {
             return Err("the program is too big (at most 256 MiB)");
         }
-        segments.push((start, end, segment.flags & PF_EXECUTE != 0));
+        segments.push((start, end, segment.flags));
         let mut flags = 0;
         if segment.flags & PF_WRITE != 0 {
             flags |= WRITABLE;
@@ -694,37 +929,18 @@ fn load(file: &[u8], linux: Option<(&str, &str)>) -> Result<(AddressSpace, u64, 
             space.page(page, flags).ok_or(OUT_OF_MEMORY)?;
         }
         let data = elf.segment_data(&segment).ok_or("the program file is truncated")?;
-        space.write(start, data).ok_or("the program is malformed")?;
+        space.write_below(start, data, room.end).ok_or("the program is malformed")?;
     }
+    Ok(())
+}
 
-    if linux.is_none() {
-        let mut relocated = true;
-        elf.relocate(bias, |address, value| {
-            let inside = segments.iter().any(|&(start, end, _)| address >= start && address.checked_add(8).is_some_and(|last| last <= end));
-            relocated &= inside && space.write(address, &value.to_le_bytes()).is_some();
-        })?;
-        if !relocated {
-            return Err("the program has a relocation outside its memory");
-        }
+/// A program must start somewhere in its own code.
+fn starts_in_code(segments: &[(u64, u64, u32)], entry: u64) -> Result<(), &'static str> {
+    if segments.iter().any(|&(start, end, flags)| flags & PF_EXECUTE != 0 && (start..end).contains(&entry)) {
+        Ok(())
+    } else {
+        Err("the program's starting point isn't in its code")
     }
-
-    // The stack, with an unmapped guard page below it.
-    for page in (STACK_TOP - STACK_SIZE..STACK_TOP).step_by(PAGE_SIZE as usize) {
-        space.page(page, WRITABLE | memory::no_execute()).ok_or(OUT_OF_MEMORY)?;
-    }
-    // It must start somewhere in its own code.
-    let entry = bias.checked_add(elf.entry()).ok_or("the program is malformed")?;
-    if !segments.iter().any(|&(start, end, code)| code && (start..end).contains(&entry)) {
-        return Err("the program's starting point isn't in its code");
-    }
-    if let Some((name, args)) = linux {
-        let (image, stack) = crate::linux::initial_stack(&elf, bias, entry, name, args, STACK_TOP)?;
-        space.write_stack(STACK_TOP - image.len() as u64, &image).ok_or("the program's arguments don't fit on its stack")?;
-        return Ok((space, entry, stack));
-    }
-    // As if the entry point had been called: the ABI wants RSP + 8 to be
-    // 16-byte aligned at the start of a function.
-    Ok((space, entry, STACK_TOP - 8))
 }
 
 /// Where a program's thread starts, before it drops into user mode, and
@@ -748,13 +964,13 @@ pub fn spawn(name: &str, file: &[u8], args: &str, cwd: &str) -> Result<ThreadId,
 /// program: it makes Linux's system calls, and starts as Linux starts one.
 pub fn spawn_with(name: &str, file: &[u8], args: &str, cwd: &str, files: FileTable) -> Result<ThreadId, &'static str> {
     let linux = !Elf::parse(file)?.has_note(b"Genesis");
-    let (memory, entry, stack) = load(file, linux.then_some((name, args)))?;
+    let Loaded { space: memory, entry, stack, areas } = load(file, linux.then_some((name, args)))?;
     let (tables, pages) = (memory.tables, memory.pages);
     let process = Arc::new(Process {
         name: String::from(name),
         memory: Mutex::new(memory),
         cwd: Mutex::new(String::from(cwd)),
-        linux: linux.then(|| crate::linux::State::new(name)),
+        linux: linux.then(|| crate::linux::State::new(name, &areas)),
         args: String::from(args),
         files: Mutex::new(files),
         windows: Mutex::new(Vec::new()),

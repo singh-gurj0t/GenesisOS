@@ -608,10 +608,12 @@ pub(crate) fn check_user_memory(address: u64, len: u64, write: bool) -> Result<(
     }
     let needed = PRESENT | USER | if write { WRITABLE } else { 0 };
     let tables = cpu::read_cr3();
+    let usable = |page| common::paging::lookup(&memory::KernelFrames, tables, page).is_some_and(|(_, flags)| flags & needed == needed);
     let mut page = address / memory::PAGE_SIZE * memory::PAGE_SIZE;
     while page < end {
-        let (_, flags) = common::paging::lookup(&memory::KernelFrames, tables, page).ok_or(BAD_ADDRESS)?;
-        if flags & needed != needed {
+        // A Linux program's memory gets its pages as they're first touched
+        // (see linux/memory.rs): by the call, here.
+        if !usable(page) && !(scheduler::is_linux() && crate::linux::fill_for_call(page, write) && usable(page)) {
             return Err(BAD_ADDRESS);
         }
         page += memory::PAGE_SIZE;

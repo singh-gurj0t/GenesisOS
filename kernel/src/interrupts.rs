@@ -191,6 +191,9 @@ extern "sysv64" fn dispatch(frame: &mut InterruptFrame) {
         // The kernel reaching a program's memory the program gave back
         // during the system call (see `Process::fill_hole`): go on.
         PAGE_FAULT if frame.cs & 3 == 0 && kernel_fault_is_hole() => {}
+        // A Linux program touching memory it has but hadn't used yet: the
+        // page is given now (see linux/memory.rs), and it goes on.
+        PAGE_FAULT if frame.cs & 3 == 3 && scheduler::is_linux() && linux_page_given(frame) => {}
         0..32 => exception(frame),
         TIMER => {
             // Every core has a timer; only the first one keeps the time.
@@ -231,6 +234,19 @@ extern "sysv64" fn dispatch(frame: &mut InterruptFrame) {
 fn kernel_fault_is_hole() -> bool {
     let address = cpu::read_cr2();
     address < common::layout::USER_END && scheduler::current_process().is_some_and(|process| process.fill_hole(address))
+}
+
+/// Whether a Linux program's page fault was at memory it has but hadn't
+/// used yet, now given a page.
+fn linux_page_given(frame: &InterruptFrame) -> bool {
+    let address = cpu::read_cr2();
+    // From user mode, the thread holds no kernel locks: it may wait for the
+    // program's with interrupts on (another of its threads, interrupted,
+    // may hold them). Off again before going back, for `swapgs`.
+    cpu::enable_interrupts();
+    let given = crate::linux::fill_on_fault(address, frame.error_code);
+    cpu::disable_interrupts();
+    given
 }
 
 /// A program that was ended ("End task") stops when an interrupt catches it

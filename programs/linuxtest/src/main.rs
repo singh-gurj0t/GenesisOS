@@ -2,9 +2,11 @@
 //! no Genesis library, only Linux's system calls, made directly. It checks
 //! what it finds on its stack at the start (arguments, environment, the
 //! auxiliary vector), that system calls keep its registers, thread-local
-//! storage through the FS register, memory (brk, mmap, mremap, munmap),
-//! files and folders (open, read, write, lseek, pread, stat, getdents64,
-//! mmap of a file, unlink), the current folder, the clock, sleeping,
+//! storage through the FS register, memory (brk, mmap, mremap, munmap;
+//! MAP_FIXED, mprotect, madvise, memory given as it's touched), files and
+//! folders (open, read, write, lseek, pread, stat, getdents64, mmap of a
+//! file, unlink), symbolic links, the Linux folder (/data/linux, seen at
+//! the top), the current folder, the clock, sleeping,
 //! random numbers, the terminal (ioctl), futexes, and a call Genesis
 //! doesn't have yet. It ends with `linuxtest: PASS` or `linuxtest: FAIL`.
 //!
@@ -28,21 +30,29 @@ const OPEN: u64 = 2;
 const CLOSE: u64 = 3;
 const STAT: u64 = 4;
 const FSTAT: u64 = 5;
+const LSTAT: u64 = 6;
 const LSEEK: u64 = 8;
 const MMAP: u64 = 9;
+const MPROTECT: u64 = 10;
 const MUNMAP: u64 = 11;
 const BRK: u64 = 12;
 const IOCTL: u64 = 16;
 const PREAD64: u64 = 17;
 const SCHED_YIELD: u64 = 24;
 const MREMAP: u64 = 25;
+const MADVISE: u64 = 28;
 const NANOSLEEP: u64 = 35;
 const GETPID: u64 = 39;
 const FORK: u64 = 57;
 const UNAME: u64 = 63;
 const GETCWD: u64 = 79;
 const CHDIR: u64 = 80;
+const MKDIR: u64 = 83;
+const RMDIR: u64 = 84;
 const UNLINK: u64 = 87;
+const SYMLINK: u64 = 88;
+const READLINK: u64 = 89;
+const SYSINFO: u64 = 99;
 const ARCH_PRCTL: u64 = 158;
 const FUTEX: u64 = 202;
 const GETDENTS64: u64 = 217;
@@ -52,6 +62,9 @@ const GETRANDOM: u64 = 318;
 
 const ENOENT: i64 = 2;
 const EAGAIN: i64 = 11;
+const ENOMEM: i64 = 12;
+const EEXIST: i64 = 17;
+const ELOOP: i64 = 40;
 const ENOSYS: i64 = 38;
 const ETIMEDOUT: i64 = 110;
 
@@ -158,6 +171,7 @@ extern "C" fn start(stack: *const u64) -> ! {
     registers();
     thread_local();
     memory();
+    more_memory();
     files();
     folders();
     the_rest();
@@ -233,6 +247,80 @@ fn memory() {
     check(sys(MUNMAP, &[moved as u64, 8 << 20]) == 0, format_args!("munmap gives it back"));
 }
 
+/// Free RAM, by sysinfo.
+fn free_ram() -> u64 {
+    let mut info = [0u64; 14];
+    sys(SYSINFO, &[info.as_mut_ptr() as u64]);
+    info[5]
+}
+
+/// What a loader (ld.so) does with memory, and memory given as it's
+/// touched.
+fn more_memory() {
+    const MIB: u64 = 1 << 20;
+    // A block, part of it replaced where it is (MAP_FIXED).
+    let block = sys(MMAP, &[0, 4 * MIB, 3, 0x22, u64::MAX, 0]) as u64;
+    unsafe { core::slice::from_raw_parts_mut(block as *mut u8, 4 * MIB as usize).fill(7) };
+    let fixed = sys(MMAP, &[block + MIB, MIB, 3, 0x32, u64::MAX, 0]) as u64;
+    let ok = fixed == block + MIB && unsafe {
+        let all = core::slice::from_raw_parts(block as *const u8, 4 * MIB as usize);
+        all[..MIB as usize].iter().all(|&b| b == 7) && all[MIB as usize..2 * MIB as usize].iter().all(|&b| b == 0) && all[2 * MIB as usize..].iter().all(|&b| b == 7)
+    };
+    check(ok, format_args!("MAP_FIXED replaces 1 MiB in the middle of a block with zeros"));
+    let taken = sys(MMAP, &[block, 4096, 3, 0x10_0022, u64::MAX, 0]);
+    check(taken == -EEXIST, format_args!("MAP_FIXED_NOREPLACE where there's memory: EEXIST ({taken})"));
+
+    // A hole in the middle, then filled again.
+    let hole = sys(MUNMAP, &[block + 2 * MIB, MIB]);
+    let refill = sys(MMAP, &[block + 2 * MIB, MIB, 3, 0x10_0022, u64::MAX, 0]) as u64;
+    let ok = hole == 0 && refill == block + 2 * MIB && unsafe { *((block + 3 * MIB) as *const u8) == 7 && *(refill as *const u8) == 0 };
+    check(ok, format_args!("munmap makes a hole in a block, and MAP_FIXED_NOREPLACE fills it"));
+
+    // Out of reach, and back, keeping what's there.
+    let none = sys(MPROTECT, &[block, MIB, 0]);
+    let back = sys(MPROTECT, &[block, MIB, 1]);
+    let ok = none == 0 && back == 0 && unsafe { *(block as *const u8) == 7 };
+    check(ok, format_args!("mprotect to PROT_NONE and back to reading keeps the memory"));
+    let missing = sys(MPROTECT, &[0x7000_0000, 4096, 3]);
+    check(missing == -ENOMEM, format_args!("mprotect where there's nothing: ENOMEM ({missing})"));
+    sys(MUNMAP, &[block, 4 * MIB]);
+
+    // A big reservation (as loaders and allocators make), a part of it
+    // opened up and used.
+    let reserved = sys(MMAP, &[0, 1 << 30, 0, 0x22, u64::MAX, 0]) as u64;
+    let opened = sys(MPROTECT, &[reserved + 512 * MIB, MIB, 3]);
+    let ok = reserved as i64 > 0 && opened == 0 && unsafe {
+        let part = core::slice::from_raw_parts_mut((reserved + 512 * MIB) as *mut u64, (MIB / 8) as usize);
+        part.iter_mut().enumerate().for_each(|(i, w)| *w = i as u64);
+        part.iter().enumerate().all(|(i, &w)| w == i as u64)
+    };
+    check(ok, format_args!("1 GiB reserved with PROT_NONE, 1 MiB of it opened with mprotect and used"));
+    sys(MUNMAP, &[reserved, 1 << 30]);
+
+    // Memory comes as it's touched: 512 MiB asked for, little used.
+    let before = free_ram();
+    let big = sys(MMAP, &[0, 512 * MIB, 3, 0x22, u64::MAX, 0]) as u64;
+    let after = free_ram();
+    let mut touched = 0u64;
+    for page in (0..512 * MIB).step_by(64 << 10) {
+        touched += unsafe { *((big + page) as *const u8) } as u64;
+        unsafe { *((big + page) as *mut u8) = 1 };
+    }
+    let used = free_ram();
+    let ok = big as i64 > 0 && touched == 0 && before.saturating_sub(after) < 4 * MIB && after.saturating_sub(used) >= 8192 * 4096 / 2;
+    check(ok, format_args!("512 MiB mapped takes {} KiB until touched; 8192 pages touched take {} KiB", before.saturating_sub(after) / 1024, after.saturating_sub(used) / 1024));
+    let advised = sys(MADVISE, &[big, 512 * MIB, 4]);
+    let ok = advised == 0 && unsafe { *(big as *const u8) } == 0 && free_ram() > used;
+    check(ok, format_args!("madvise(MADV_DONTNEED) gives it back, and it reads as zeros"));
+    sys(MUNMAP, &[big, 512 * MIB]);
+
+    // A system call writing into memory not touched yet.
+    let fresh = sys(MMAP, &[0, 64 << 10, 3, 0x22, u64::MAX, 0]) as u64;
+    let got = sys(GETRANDOM, &[fresh + 40000, 64, 0]);
+    check(got == 64, format_args!("a system call writes into memory the program hasn't touched yet"));
+    sys(MUNMAP, &[fresh, 64 << 10]);
+}
+
 const PATH: &[u8] = b"/data/linuxtest.txt\0";
 const LINE: &[u8] = b"Hello from a Linux program on Genesis.\n";
 
@@ -272,7 +360,45 @@ fn files() {
     sys(MUNMAP, &[mapped as u64, size as u64]);
     sys(CLOSE, &[fd as u64]);
 
+    // (Links to the file, before it goes.)
+    links();
     check(sys(UNLINK, &[PATH.as_ptr() as u64]) == 0 && sys(STAT, &[PATH.as_ptr() as u64, stat.as_mut_ptr() as u64]) == -ENOENT, format_args!("unlink, and it's gone (ENOENT)"));
+}
+
+/// Symbolic links, and the Linux folder.
+fn links() {
+    const LINK: &[u8] = b"/data/linuxtest.lnk\0";
+    sys(UNLINK, &[LINK.as_ptr() as u64]);
+    let made = sys(SYMLINK, &[c"linuxtest.txt".as_ptr() as u64, LINK.as_ptr() as u64]);
+    let mut target = [0u8; 64];
+    let len = sys(READLINK, &[LINK.as_ptr() as u64, target.as_mut_ptr() as u64, 64]);
+    check(made == 0 && len == 13 && &target[..13] == b"linuxtest.txt", format_args!("symlink, and readlink says where it points"));
+    let (mut link, mut file) = ([0u64; 18], [0u64; 18]);
+    let lstated = sys(LSTAT, &[LINK.as_ptr() as u64, link.as_mut_ptr() as u64]);
+    let stated = sys(STAT, &[LINK.as_ptr() as u64, file.as_mut_ptr() as u64]);
+    let ok = lstated == 0 && stated == 0 && link[3] as u32 & 0o170000 == 0o120000 && link[6] == 13 && file[3] as u32 & 0o170000 == 0o100000 && file[6] == (LINE.len() * 1000) as u64;
+    check(ok, format_args!("lstat sees the link, stat the file it points to ({} bytes)", file[6]));
+    let fd = sys(OPEN, &[LINK.as_ptr() as u64, 0, 0]);
+    let mut buffer = [0u8; 64];
+    let got = sys(READ, &[fd as u64, buffer.as_mut_ptr() as u64, LINE.len() as u64]);
+    sys(CLOSE, &[fd as u64]);
+    let refused = sys(OPEN, &[LINK.as_ptr() as u64, 0o400000, 0]);
+    check(got == LINE.len() as i64 && &buffer[..LINE.len()] == LINE && refused == -ELOOP, format_args!("open goes through the link (ELOOP with O_NOFOLLOW: {refused})"));
+    let removed = sys(UNLINK, &[LINK.as_ptr() as u64]);
+    let still = sys(STAT, &[PATH.as_ptr() as u64, file.as_mut_ptr() as u64]);
+    check(removed == 0 && still == 0, format_args!("unlink takes the link, not the file"));
+
+    // A folder at the top that isn't a drive's is in /data/linux.
+    sys(MKDIR, &[c"/data/linux".as_ptr() as u64, 0o755]);
+    let made = sys(MKDIR, &[c"/linuxtest-folder".as_ptr() as u64, 0o755]);
+    let there = sys(STAT, &[c"/data/linux/linuxtest-folder".as_ptr() as u64, file.as_mut_ptr() as u64]);
+    let fd = sys(OPEN, &[c"/".as_ptr() as u64, 0o200000, 0]);
+    let mut listing = [0u8; 4096];
+    let size = sys(GETDENTS64, &[fd as u64, listing.as_mut_ptr() as u64, 4096]);
+    sys(CLOSE, &[fd as u64]);
+    let seen = size > 0 && listing[..size as usize].windows(17).any(|w| w == b"linuxtest-folder\0");
+    let gone = sys(RMDIR, &[c"/linuxtest-folder".as_ptr() as u64]);
+    check(made == 0 && there == 0 && seen && gone == 0, format_args!("/linuxtest-folder is made in /data/linux, and listed at the top"));
 }
 
 fn folders() {

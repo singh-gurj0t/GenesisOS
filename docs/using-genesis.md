@@ -564,11 +564,12 @@ commands:
 ### Linux programs
 
 Genesis runs Linux programs too: ones built as a single file (statically
-linked), which is how many small Linux tools come. Put the file on the
-data drive and run it by its path, with arguments after it, as any
-program; quotes keep words together (`"two words"`). BusyBox, the set of
-Unix commands in one program, is a good first one (its static build for
-x86-64 is on busybox.net):
+linked), which is how many small Linux tools come, and a Linux system's
+own, which use shared libraries (see below). Put the file on the data
+drive and run it by its path, with arguments after it, as any program;
+quotes keep words together (`"two words"`). BusyBox, the set of Unix
+commands in one program, is a good first one (its static build for x86-64
+is on busybox.net):
 
 - `/data/busybox ls -l /data`, `/data/busybox sha256sum photo.jpg`
 - `/data/busybox awk "{ s += $1 } END { print s }" numbers.txt`
@@ -586,6 +587,28 @@ where Genesis has them (`/data`, `/boot`), your files belong to it, and
 yet (starting other programs, say), the terminal says so once and the
 program carries on as it would on a Linux without it. See
 [Known limits](limits.md#linux-programs) for what doesn't work yet.
+
+**A Linux system's programs.** Most Linux programs use shared libraries,
+which they find in the folders of the Linux system they're from (`/lib`,
+`/usr/lib`). A Linux program sees Genesis's drives where they are
+(`/data`, `/boot`), and every other folder at the top (`/bin`, `/lib`,
+`/usr`, `/etc`, `/tmp` ...) is in `/data/linux`: unpack a Linux system's
+files there, and its programs run. Alpine Linux's "mini root filesystem"
+(a 4 MB download from alpinelinux.org) is a small one to start with:
+
+- `mkdir /data/linux`
+- `/data/busybox gunzip /data/alpine-minirootfs-3.25.1-x86_64.tar.gz`
+- `/data/busybox tar xf /data/alpine-minirootfs-3.25.1-x86_64.tar -C /`
+
+Then its programs run by name (the shell looks in `/data/linux`'s
+`/usr/bin`, `/bin` and the rest for a program it doesn't know) or by their
+Linux path: `apk info` lists Alpine's packages, `/bin/ls -l /etc`,
+`getconf PAGESIZE`. Its BusyBox commands (`/bin/ls`, `/bin/tar`) are
+links to `/bin/busybox`; FAT has no links, so Genesis keeps each as a
+small file marked as one, and follows it. Programs from other systems can
+share the folder: Debian's, which use glibc, find their libraries in
+`/usr/lib/x86_64-linux-gnu`, given the link `/lib64` to `usr/lib64` that
+Debian has (`/bin/ln -s usr/lib64 /lib64`).
 
 `frames` and `gfxbench` measure the desktop's drawing: see
 [Smooth drawing](architecture.md#smooth-drawing). `diskbench /data 32` times

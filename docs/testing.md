@@ -82,12 +82,23 @@ against test vectors at every boot.
 - `programs/linuxtest` is a Linux program (no Genesis library, no Genesis
   note, Linux's system calls made directly): `linuxtest a "b c"` checks
   what Linux programs find on their stack at the start, that system calls
-  keep their registers, thread-local storage, memory, files, folders,
-  time, the terminal and futexes, and ends with `linuxtest: PASS`. For a
-  real one, BusyBox's static x86-64 build (from busybox.net; kept outside
-  the repository, in `%LOCALAPPDATA%\genesis-os\linux`) can be served
-  to QEMU and fetched onto the test disk (`fetch http://10.0.2.2:8077/busybox
+  keep their registers, thread-local storage, memory (`MAP_FIXED`,
+  `mprotect`, holes, a 1 GiB reservation, pages given as they're touched,
+  `madvise`), files, folders, symbolic links, the Linux folder, time, the
+  terminal and futexes, and ends with `linuxtest: PASS`. For a real one,
+  BusyBox's static x86-64 build (from busybox.net; kept outside the
+  repository, in `%LOCALAPPDATA%\genesis-os\linux`) can be served to
+  QEMU and fetched onto the test disk (`fetch http://10.0.2.2:8077/busybox
   /data/busybox`).
+- Shared libraries: Alpine's mini root filesystem and Debian's `libc6`
+  and `hello` packages (also kept outside the repository) are served the
+  same way, the Debian ones repacked on the build machine as one tar of
+  glibc's libraries and `hello`, with the `/lib64` link. On the test disk,
+  BusyBox unpacks Alpine into `/data/linux` (`gunzip`, then `tar xf ...
+  -C /`), then Alpine's `apk info`, `/bin/ls`, `getconf` and
+  `/lib/ld-musl-x86_64.so.1 --list /sbin/apk` run; Alpine's `tar` unpacks
+  the glibc tar, and `/usr/bin/hello` and
+  `/lib64/ld-linux-x86-64.so.2 --list /usr/bin/hello` run.
 
 ## Headless runs
 

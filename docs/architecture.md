@@ -180,6 +180,8 @@ Inside `kernel/src/`:
 | `process.rs` | Apps: address spaces, the program loader, entering user mode, apps' blocks of memory of their own (given back to the computer when freed, forgotten only by the cores running the app), and how much memory an app may have |
 | `syscall.rs` | System calls, the only way apps can reach the kernel (a Linux program's go to `linux.rs`) |
 | `linux.rs` | Linux programs: starting one as Linux does (its arguments, environment and auxiliary vector on its stack) and answering Linux's system calls with Genesis's files, memory, time and futexes (see [Linux programs](#linux-programs)) |
+| `linux/memory.rs` | A Linux program's memory: its areas (`mmap`, `munmap`, `mprotect`, `mremap`, `brk`), each page given when it's first touched |
+| `linux/paths.rs` | Where a Linux program's files are: Genesis's drives, and every other top folder in `/data/linux`; symbolic links followed |
 | `shell.rs` | The `genesis>` command line |
 
 ## How it boots
@@ -288,16 +290,39 @@ Linux program:
   anywhere relocates itself), and its stack holds the number of
   arguments, pointers to them and to the environment's variables, then
   the auxiliary vector: where its program headers are, the page size, its
-  entry point, 16 random bytes, its name. A program that names a loader
-  for shared libraries (`PT_INTERP`) is refused, for now.
+  entry point, 16 random bytes, its name. A program that uses shared
+  libraries names its loader (`PT_INTERP`, such as
+  `/lib/ld-musl-x86_64.so.1`): that's loaded too, at the start of the area
+  for blocks of memory, and starts first (told where it is, `AT_BASE`),
+  to load the libraries and then the program (glibc's and musl's work).
+  One built to run anywhere is loaded at 4 MiB.
 - **Linux's system calls.** Each thread says whether it runs a Linux
   program (each core keeps that for the thread it runs), and their calls
   go to `linux.rs`, which answers over 100 of Linux's x86-64 calls with
   Genesis's own: files and folders (with `getdents64`, `stat` and `ioctl`
-  for the terminal), memory (`mmap` of memory or of a file, `munmap`,
-  `mremap`, `brk`), time, futexes, `uname`, `getrandom`. Errors are
-  Linux's numbers. One Genesis doesn't have answers ENOSYS, and the
+  for the terminal), memory, time, futexes, `uname`, `getrandom`. Errors
+  are Linux's numbers. One Genesis doesn't have answers ENOSYS, and the
   terminal says so once.
+- **Its memory, in areas** (`linux/memory.rs`), each with what may be done
+  with it: made by `mmap` (anywhere, or where the program says,
+  `MAP_FIXED`, replacing what's there) and `brk`, changed by `mprotect`,
+  cut by `munmap` (a hole in the middle too), moved by `mremap` (its page
+  table entries, not its bytes). Memory that isn't a file's gets a page
+  only when it's first touched, by the program (the page fault fills it,
+  and it goes on) or by a system call (`check_user_memory` does), so
+  loaders' and allocators' big reservations cost nothing; `madvise`'s
+  `MADV_DONTNEED` gives pages back. Memory the program may do nothing
+  with (`PROT_NONE`) keeps its pages, out of its reach. A file's part is
+  read in when it's mapped. The stack is 8 MiB, as Linux's.
+- **Where its files are** (`linux/paths.rs`). Genesis's drives are where
+  they are (`/data`); every other top folder (`/bin`, `/lib`, `/usr`)
+  is in `/data/linux`, where a Linux system's files are unpacked (`/` lists
+  both). Symbolic links, which FAT doesn't have, are small files marked
+  with FAT's "system" attribute, holding `!<symlink>` and the target (as
+  Cygwin keeps them): a path is looked up whole first (a link can only be
+  its last part, as it's a file), and only if that fails, a part at a time
+  for a link on the way. An open file's inode comes from its path, as
+  loaders use it to tell whether they have a library already.
 - **What Linux keeps that Genesis didn't.** A system call now leaves the
   program's registers as they were, but for RAX (the result), RCX and R11,
   as Linux does (Genesis used to clear them), and passes a sixth argument.
@@ -305,12 +330,18 @@ Linux program:
   loaded on every switch.
 
 Tried in QEMU: `programs/linuxtest` (a Linux program of Genesis's own, made
-with no library and Linux's calls only) passes 28 checks, and BusyBox
+with no library and Linux's calls only) passes 42 checks, and BusyBox
 1.35's static build runs `ls`, `cat`, `cp`, `mv`, `rm`, `find`, `du`, `wc`,
 `sort`, `head`, `tail`, `grep`, `sed`, `awk`, `tr`, `seq`, `expr`,
 `md5sum`, `sha256sum` (the same as on the build machine), `gzip` and
 `gunzip` (the round trip gives the same file), `tar`, `hexdump`, `stat`,
 `touch`, `date`, `id`, `free`, `uptime` and `sh -c` scripts with loops.
+Since part 71, Alpine 3.25's mini root filesystem, unpacked into
+`/data/linux` by BusyBox's `tar` (340 links among its files), runs its own
+programs on musl: its BusyBox, `apk info` (with OpenSSL's and zlib's
+libraries), `getconf`, and musl's loader listing `apk`'s libraries; its
+`tar` unpacks Debian 13's glibc, whose loader runs GNU `hello` and lists
+its libraries.
 
 ## Floating point in apps
 

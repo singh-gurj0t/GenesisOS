@@ -31,7 +31,8 @@ const MAX_CAUGHT: usize = 16 * 1024 * 1024;
 pub enum OpenFile {
     Keyboard,
     Screen,
-    Reading { file: fs::FileReader, position: u64 },
+    /// A file opened to read, from `path`.
+    Reading { file: fs::FileReader, position: u64, path: alloc::string::String },
     Writing(fs::FileWriter),
     /// What the terminal piped in (`a | b`), read from the start.
     Piped { data: Vec<u8>, position: usize },
@@ -54,7 +55,7 @@ impl OpenFile {
     /// Opens the file at the absolute `path`.
     pub fn open(path: &str, mode: u64) -> Result<OpenFile> {
         match mode {
-            READ => Ok(OpenFile::Reading { file: fs::open_read(path)?, position: 0 }),
+            READ => Ok(OpenFile::Reading { file: fs::open_read(path)?, position: 0, path: alloc::string::String::from(path) }),
             WRITE | APPEND => Ok(OpenFile::Writing(fs::open_write(path, mode == APPEND)?)),
             _ => Err("unknown open mode"),
         }
@@ -64,7 +65,7 @@ impl OpenFile {
     /// the end of the file.
     pub fn read(&mut self, buffer: &mut [u8]) -> Result<usize> {
         match self {
-            OpenFile::Reading { file, position } => {
+            OpenFile::Reading { file, position, .. } => {
                 let count = file.read_at(*position, buffer)?;
                 *position += count as u64;
                 Ok(count)

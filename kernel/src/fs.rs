@@ -159,6 +159,11 @@ fn resolve_for_change(path: &str) -> Result<(Arc<Mount>, String)> {
     Ok((mount, inner))
 }
 
+/// Whether `name` is a drive's, as the top folder of a path ("data").
+pub fn is_drive(name: &str) -> bool {
+    MOUNTS.lock().iter().any(|m| m.name.eq_ignore_ascii_case(name))
+}
+
 fn is_root(path: &str) -> bool {
     path.trim_matches('/').is_empty()
 }
@@ -179,18 +184,21 @@ pub struct Listed {
     pub is_dir: bool,
     pub size: u64,
     pub modified: (u16, u16),
+    /// Marked as a symbolic link may be (see `make_link`): `link_target`
+    /// says whether it is one.
+    pub marked: bool,
 }
 
 impl From<&Entry> for Listed {
     fn from(entry: &Entry) -> Listed {
-        Listed { name: entry.name.clone(), is_dir: entry.is_dir, size: entry.size as u64, modified: entry.modified }
+        Listed { name: entry.name.clone(), is_dir: entry.is_dir, size: entry.size as u64, modified: entry.modified, marked: entry.system }
     }
 }
 
 /// The file or folder at `path`.
 pub fn stat(path: &str) -> Result<Listed> {
     if is_root(path) {
-        return Ok(Listed { name: String::new(), is_dir: true, size: 0, modified: (0, 0) });
+        return Ok(Listed { name: String::new(), is_dir: true, size: 0, modified: (0, 0), marked: false });
     }
     let (mount, inner) = resolve(path)?;
     let entry = mount.volume.stat(&inner)?;
@@ -237,8 +245,50 @@ pub struct Claim {
 
 impl Drop for Claim {
     fn drop(&mut self) {
-        IN_USE.lock().retain(|u| u.id != self.id);
+        let mut in_use = IN_USE.lock();
+        let Some(at) = in_use.iter().position(|u| u.id == self.id) else { return };
+        let key = in_use.remove(at).key;
+        if in_use.iter().any(|u| u.key == key) {
+            return;
+        }
+        drop(in_use);
+        // The last use of a file deleted while open: it goes now.
+        let going = {
+            let mut going = GOING.lock();
+            going.iter().position(|(k, _, _)| *k == key).map(|at| going.swap_remove(at))
+        };
+        if let Some((_, mount, inner)) = going
+            && let Ok(_changing) = claim(&mount, &inner, Use::Changing)
+        {
+            let _ = mount.volume.remove(&inner);
+        }
     }
+}
+
+/// Files deleted while open (see `remove_when_closed`): each one's key, its
+/// drive, and its path there.
+static GOING: Mutex<Vec<(String, Arc<Mount>, String)>> = Mutex::new(Vec::new());
+
+/// Deletes the file at `path`, as Linux does: now, if nothing has it open;
+/// else once the last program that has it open closes it (its name stays
+/// till then).
+pub fn remove_when_closed(path: &str) -> Result<()> {
+    let (mount, inner) = resolve_for_change(path)?;
+    if mount.volume.stat(&inner)?.is_dir {
+        return Err("that's a folder");
+    }
+    let key = use_key(&mount, &inner);
+    {
+        let in_use = IN_USE.lock();
+        if in_use.iter().any(|u| u.key == key) {
+            let mut going = GOING.lock();
+            if !going.iter().any(|(k, _, _)| *k == key) {
+                going.push((key, mount.clone(), inner));
+            }
+            return Ok(());
+        }
+    }
+    remove(path)
 }
 
 fn use_key(mount: &Mount, inner: &str) -> String {
@@ -572,6 +622,43 @@ pub fn is_private(path: &str) -> bool {
     let Ok((mount, inner)) = resolve(path) else { return false };
     let inner = inner.trim_matches('/');
     !mount.read_only && (inner.eq_ignore_ascii_case("genesis") || inner.len() > 8 && inner[..8].eq_ignore_ascii_case("genesis/"))
+}
+
+/// What a symbolic link's file starts with. FAT has no links, so one is
+/// kept as a small file marked with FAT's "system" attribute, holding this
+/// and then where it points, as Cygwin keeps them. Linux programs make and
+/// follow them (see linux/paths.rs); to the rest of Genesis they're files.
+const LINK_START: &[u8] = b"!<symlink>";
+/// The longest place a link may point to (Linux's PATH_MAX).
+const MAX_LINK: usize = 4096;
+
+/// Makes a symbolic link at `path` to `target`.
+pub fn make_link(path: &str, target: &str) -> Result<()> {
+    if target.is_empty() || target.len() >= MAX_LINK || target.contains('\0') {
+        return Err("that isn't a valid place for a link to point");
+    }
+    if exists(path) {
+        return Err("something with that name is already there");
+    }
+    let mut contents = Vec::from(LINK_START);
+    contents.extend_from_slice(target.as_bytes());
+    contents.push(0);
+    write(path, &contents)?;
+    let (mount, inner) = resolve_for_change(path)?;
+    mount.volume.mark_system(&inner).inspect_err(|_| {
+        let _ = remove(path);
+    })
+}
+
+/// Where the symbolic link at `path` points, if it's one (`entry` is what
+/// `stat` says of it).
+pub fn link_target(path: &str, entry: &Listed) -> Option<String> {
+    if !entry.marked || entry.size > (LINK_START.len() + MAX_LINK) as u64 {
+        return None;
+    }
+    let contents = read_prefix(path, LINK_START.len() + MAX_LINK).ok()?;
+    let target = contents.strip_prefix(LINK_START)?.split(|&b| b == 0).next()?;
+    core::str::from_utf8(target).ok().filter(|t| !t.is_empty()).map(String::from)
 }
 
 pub fn make_dir(path: &str) -> Result<()> {

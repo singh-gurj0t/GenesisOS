@@ -47,9 +47,11 @@ underneath. We wrote all of it ourselves:
   Genesis](docs/video.md), [Music](docs/using-genesis.md#music))
 - **Text** in any size, shaped for Devanagari, Gurmukhi and Arabic as well
   as Latin. ([Text and fonts](docs/text-and-fonts.md))
-- **Linux programs**: static Linux programs such as BusyBox run as they
-  are, their system calls answered by Genesis's own kernel (no Linux code
-  in it). ([Linux programs](docs/using-genesis.md#linux-programs))
+- **Linux programs** run as they are: static ones such as BusyBox, and a
+  Linux system's own, which use shared libraries (Alpine's with musl,
+  Debian's with glibc), its files unpacked in `/data/linux`. Their system
+  calls are answered by Genesis's own kernel (no Linux code in it).
+  ([Linux programs](docs/using-genesis.md#linux-programs))
 - **Real hardware**: it has run on one real PC so far, an HP Victus 15,
   with Secure Boot on. ([Genesis on a real PC](docs/real-hardware.md))
 

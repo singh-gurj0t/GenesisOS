@@ -26,6 +26,7 @@ const ENTRY_SIZE: usize = 32;
 const END_OF_DIRECTORY: u8 = 0x00;
 const DELETED: u8 = 0xE5;
 const LONG_NAME: u8 = 0x0F;
+const SYSTEM: u8 = 0x04;
 const VOLUME_LABEL: u8 = 0x08;
 const DIRECTORY: u8 = 0x10;
 const ARCHIVE: u8 = 0x20;
@@ -64,6 +65,9 @@ pub struct Entry {
     pub size: u32,
     /// When it was last changed: FAT's date and time (0 if never said).
     pub modified: (u16, u16),
+    /// A file marked as the system's (FAT's "system" attribute): how a
+    /// symbolic link is kept (see `fs::make_link`).
+    pub system: bool,
     first_cluster: u32,
     /// Byte offsets in the parent directory of the entry's first slot (a
     /// long name part, if any) and of its short entry.
@@ -73,7 +77,7 @@ pub struct Entry {
 impl Entry {
     /// A folder that isn't stored in any filesystem, such as a mount point.
     pub fn folder(name: &str) -> Entry {
-        Entry { name: String::from(name), is_dir: true, size: 0, modified: (0, 0), first_cluster: 0, slots: 0..0 }
+        Entry { name: String::from(name), is_dir: true, size: 0, modified: (0, 0), system: false, first_cluster: 0, slots: 0..0 }
     }
 
     /// When it was last changed, such as "29 Nov 2026 11:19".
@@ -621,6 +625,22 @@ impl Volume {
         self.device.flush()
     }
 
+    /// Marks the file at `path` as the system's (see `Entry::system`).
+    pub fn mark_system(&self, path: &str) -> Result<()> {
+        let (parent, name) = split_parent(path);
+        let mut state = self.state.lock();
+        let dir = self.find_dir(&mut state, parent)?;
+        let mut data = self.load_dir(&mut state, dir)?;
+        let entry = find_entry(&data, name).ok_or("no such file or folder")?;
+        if entry.is_dir {
+            return Err("that's a folder");
+        }
+        let short = entry.slots.end - ENTRY_SIZE;
+        data.bytes[short + 11] |= SYSTEM;
+        self.save_dir(&data, short..entry.slots.end)?;
+        self.device.flush()
+    }
+
     pub fn make_dir(&self, path: &str) -> Result<()> {
         let (parent, name) = split_parent(path);
         if !valid_name(name) {
@@ -817,6 +837,7 @@ fn entries(data: &DirData) -> Vec<Entry> {
             is_dir: attributes & DIRECTORY != 0,
             size: u32_at(slot, 28),
             modified: (u16_at(slot, 24), u16_at(slot, 22)),
+            system: attributes & (SYSTEM | DIRECTORY) == SYSTEM,
             first_cluster: (u16_at(slot, 20) as u32) << 16 | u16_at(slot, 26) as u32,
             slots: start.unwrap_or(offset)..offset + ENTRY_SIZE,
         });

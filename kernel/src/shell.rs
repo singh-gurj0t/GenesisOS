@@ -604,31 +604,37 @@ impl ProgramFile {
 /// name of one of Genesis's programs. Those run from the copies the
 /// bootloader loaded at startup, which (with Secure Boot) it checked
 /// against Genesis's signed list: never from the boot drive's files,
-/// which could have changed since. Returns its name and file.
+/// which could have changed since. Otherwise, a Linux program in the Linux
+/// folder's folders for programs ("apk"). A path may be a Linux program's
+/// ("/bin/ls", in the Linux folder), and a link to the program (named for
+/// what it does, as BusyBox's are) is followed. Returns its name and file.
 fn load_program(cwd: &str, target: &str) -> Result<(String, ProgramFile), &'static str> {
     if target.contains('/') || target.ends_with(".elf") {
         let path = fs::absolute(cwd, target);
         let name = path.rsplit('/').next().unwrap_or("").trim_end_matches(".elf");
-        return Ok((String::from(name), ProgramFile::Read(read_program(&path)?)));
+        let place = crate::linux::program_at(&path).unwrap_or_else(|| path.clone());
+        return Ok((String::from(name), ProgramFile::Read(read_program(&place)?)));
     }
-    let module = process::find(target).ok_or_else(|| {
-        if fs::exists(&format!("{PROGRAM_FOLDER}/{target}.elf")) {
-            "it wasn't loaded at startup (it doesn't match Genesis's signed list)"
-        } else {
-            "no such program; type 'programs' to see them"
-        }
-    })?;
-    Ok((String::from(target), ProgramFile::Loaded(process::module_file(module))))
+    if let Some(module) = process::find(target) {
+        return Ok((String::from(target), ProgramFile::Loaded(process::module_file(module))));
+    }
+    if let Some(place) = crate::linux::find_program(target) {
+        return Ok((String::from(target), ProgramFile::Read(read_program(&place)?)));
+    }
+    Err(if fs::exists(&format!("{PROGRAM_FOLDER}/{target}.elf")) {
+        "it wasn't loaded at startup (it doesn't match Genesis's signed list)"
+    } else {
+        "no such program; type 'programs' to see them"
+    })
 }
 
 /// Whether `target` names a program `load_program` would find, without
 /// reading it.
 fn program_exists(cwd: &str, target: &str) -> bool {
     if target.contains('/') || target.ends_with(".elf") {
-        let path = fs::absolute(cwd, target);
-        return fs::exists(&path) && !fs::is_dir(&path);
+        return crate::linux::program_at(&fs::absolute(cwd, target)).is_some();
     }
-    process::find(target).is_some()
+    process::find(target).is_some() || crate::linux::find_program(target).is_some()
 }
 
 /// Reads a program file only as far as a loader needs: its headers and

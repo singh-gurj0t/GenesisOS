@@ -5,11 +5,20 @@
 //! with Genesis's own files, memory, time and threads. Nothing of Linux
 //! is in Genesis: only the numbers and structures programs expect.
 //!
-//! So far: programs built as one file (statically, like BusyBox), that run
-//! as one process: files and folders, memory (mmap, brk), the terminal,
-//! time, futexes and thread-local storage. Not yet: shared libraries,
-//! fork and exec, pipes, signals, sockets, threads (clone). A call Genesis
-//! doesn't have answers ENOSYS, and the terminal says so once per call.
+//! So far: programs that run as one process, built as one file or using
+//! shared libraries (their loader, Linux's "interpreter", is loaded with
+//! them and loads the libraries): files, folders and symbolic links (see
+//! `paths`: a Linux system's own files are in /data/linux), memory (see
+//! `memory`), the terminal, time, futexes and thread-local storage. Not
+//! yet: fork and exec, pipes, signals, sockets, threads (clone). A call
+//! Genesis doesn't have answers ENOSYS, and the terminal says so once per
+//! call.
+
+mod memory;
+mod paths;
+
+pub use memory::{PROT_READ, PROT_WRITE, prot_of_segment};
+pub use paths::{find_program, program_at};
 
 use alloc::string::String;
 use alloc::vec;
@@ -24,15 +33,15 @@ use spin::Mutex;
 use crate::files::{self, OpenFile, Shared};
 use crate::process::{self, Process};
 use crate::syscall::{check_user_memory, user_bytes, user_bytes_mut};
-use crate::{console, cpu, fs, interrupts, keyboard, memory, random, rtc, scheduler};
+use crate::memory as ram;
+use crate::{console, cpu, fs, interrupts, keyboard, random, rtc, scheduler};
 
 /// A Linux program's state, besides what every program has.
 pub struct State {
     /// Its name (`argv[0]`).
     name: String,
-    /// Its break (`brk`): where it's asked its data to end, and where the
-    /// memory mapped for that ends.
-    brk: Mutex<(u64, u64)>,
+    /// Its memory's areas, and its break.
+    memory: Mutex<memory::Areas>,
     /// What was typed at the terminal and not read yet: a line at a time,
     /// as a terminal gives it.
     typed: Mutex<VecDeque<u8>>,
@@ -45,10 +54,12 @@ pub struct State {
 }
 
 impl State {
-    pub fn new(name: &str) -> State {
+    /// The state of the program `name`, which starts with the areas of
+    /// memory in `areas` (see `memory::Areas::new`).
+    pub fn new(name: &str, areas: &[(u64, u64, u64)]) -> State {
         State {
             name: String::from(name),
-            brk: Mutex::new((process::HEAP_AREA, process::HEAP_AREA)),
+            memory: Mutex::new(memory::Areas::new(areas)),
             typed: Mutex::new(VecDeque::new()),
             told: Mutex::new(Vec::new()),
             ending: Mutex::new(None),
@@ -82,6 +93,7 @@ const ENAMETOOLONG: Errno = 36;
 const ENOSYS: Errno = 38;
 const ENOTEMPTY: Errno = 39;
 const ENODEV: Errno = 19;
+const ELOOP: Errno = 40;
 const ETIMEDOUT: Errno = 110;
 
 /// The Linux error closest to one of Genesis's (which are sentences).
@@ -144,6 +156,42 @@ pub fn call(number: u64, args: [u64; 6]) -> u64 {
 fn end(state: &State, code: i64) -> Result<u64, Errno> {
     *state.ending.lock() = Some(code);
     Ok(0)
+}
+
+/// Reads the loader a Linux program names (its "interpreter", such as
+/// "/lib/ld-musl-x86_64.so.1"), from the Linux folder.
+pub fn read_loader(path: &[u8]) -> Result<Vec<u8>, &'static str> {
+    const MISSING: &str = "it's a Linux program that uses shared libraries, and its loader isn't in /data/linux (unpack the Linux system it's from there)";
+    const MOST: u64 = 16 << 20;
+    let path = core::str::from_utf8(path).ok().filter(|path| path.starts_with('/')).ok_or("the program's loader is malformed")?;
+    let place = paths::program_at(&fs::absolute("/", path)).ok_or(MISSING)?;
+    if fs::stat(&place)?.size > MOST {
+        return Err("the program's loader is too big");
+    }
+    fs::read(&place)
+}
+
+/// A Linux program touched memory at `address` that it has but hadn't used
+/// yet (the page fault's `error` code says how): its page is given now.
+/// Returns whether it was, for the program to go on.
+pub fn fill_on_fault(address: u64, error: u64) -> bool {
+    const THERE: u64 = 1;
+    const WRITE: u64 = 2;
+    const FETCH: u64 = 16;
+    if error & THERE != 0 {
+        return false;
+    }
+    let Some(process) = scheduler::current_process() else { return false };
+    let Some(state) = &process.linux else { return false };
+    memory::fill(&process, &state.memory, address, error & WRITE != 0, error & FETCH != 0)
+}
+
+/// The same, for a system call about to read (or `write`) the program's
+/// memory at `page`.
+pub fn fill_for_call(page: u64, write: bool) -> bool {
+    let Some(process) = scheduler::current_process() else { return false };
+    let Some(state) = &process.linux else { return false };
+    memory::fill(&process, &state.memory, page, write, false)
 }
 
 /// Linux's numbers for the system calls answered here (x86-64).
@@ -222,6 +270,7 @@ mod nr {
     pub const GETSID: u64 = 124;
     pub const RT_SIGSUSPEND: u64 = 130;
     pub const SIGALTSTACK: u64 = 131;
+    pub const PRCTL: u64 = 157;
     pub const ARCH_PRCTL: u64 = 158;
     pub const GETTID: u64 = 186;
     pub const TKILL: u64 = 200;
@@ -246,6 +295,7 @@ mod nr {
     pub const FCHMODAT: u64 = 268;
     pub const FACCESSAT: u64 = 269;
     pub const PPOLL: u64 = 271;
+    pub const UNSHARE: u64 = 272;
     pub const SET_ROBUST_LIST: u64 = 273;
     pub const UTIMENSAT: u64 = 280;
     pub const DUP3: u64 = 292;
@@ -307,13 +357,14 @@ fn answer(process: &Arc<Process>, number: u64, [a1, a2, a3, a4, a5, a6]: [u64; 6
                 Err(_) => Ok(0),
             }
         }
-        nr::STAT | nr::LSTAT => stat_path(process, AT_FDCWD, a1, a2),
+        nr::STAT => stat_path(process, AT_FDCWD, a1, a2, true),
+        nr::LSTAT => stat_path(process, AT_FDCWD, a1, a2, false),
         nr::NEWFSTATAT => {
             // AT_EMPTY_PATH with "": the descriptor itself.
             if a4 & 0x1000 != 0 && read_cstr(a2)?.is_empty() {
                 return fstat(process, a1, a3);
             }
-            stat_path(process, a1 as i64, a2, a3)
+            stat_path(process, a1 as i64, a2, a3, a4 & AT_SYMLINK_NOFOLLOW == 0)
         }
         nr::FSTAT => fstat(process, a1, a2),
         nr::LSEEK => lseek(process, a1, a2 as i64, a3),
@@ -336,7 +387,7 @@ fn answer(process: &Arc<Process>, number: u64, [a1, a2, a3, a4, a5, a6]: [u64; 6
         nr::ACCESS => access(process, AT_FDCWD, a1, a2),
         nr::FACCESSAT | nr::FACCESSAT2 => access(process, a1 as i64, a2, a3),
         nr::GETCWD => {
-            let mut cwd = process.cwd().into_bytes();
+            let mut cwd = paths::seen(&process.cwd()).into_bytes();
             cwd.push(0);
             if (cwd.len() as u64) > a2 {
                 return Err(ERANGE);
@@ -352,35 +403,59 @@ fn answer(process: &Arc<Process>, number: u64, [a1, a2, a3, a4, a5, a6]: [u64; 6
             let path = folder_of(process, a1)?;
             change_folder(process, path)
         }
-        nr::MKDIR => fs::make_dir(&path_at(process, AT_FDCWD, a1)?).map(|()| 0).map_err(errno),
-        nr::MKDIRAT => fs::make_dir(&path_at(process, a1 as i64, a2)?).map(|()| 0).map_err(errno),
-        nr::RMDIR => remove(&path_at(process, AT_FDCWD, a1)?, true),
-        nr::UNLINK => remove(&path_at(process, AT_FDCWD, a1)?, false),
-        nr::UNLINKAT => remove(&path_at(process, a1 as i64, a2)?, a3 & 0x200 != 0),
-        nr::RENAME => rename(&path_at(process, AT_FDCWD, a1)?, &path_at(process, AT_FDCWD, a2)?),
-        nr::RENAMEAT | nr::RENAMEAT2 => rename(&path_at(process, a1 as i64, a2)?, &path_at(process, a3 as i64, a4)?),
+        nr::MKDIR => make_dir(&link_at(process, AT_FDCWD, a1)?),
+        nr::MKDIRAT => make_dir(&link_at(process, a1 as i64, a2)?),
+        nr::RMDIR => remove(&link_at(process, AT_FDCWD, a1)?, true),
+        nr::UNLINK => remove(&link_at(process, AT_FDCWD, a1)?, false),
+        nr::UNLINKAT => remove(&link_at(process, a1 as i64, a2)?, a3 & 0x200 != 0),
+        nr::RENAME => rename(&link_at(process, AT_FDCWD, a1)?, &link_at(process, AT_FDCWD, a2)?),
+        nr::RENAMEAT | nr::RENAMEAT2 => rename(&link_at(process, a1 as i64, a2)?, &link_at(process, a3 as i64, a4)?),
         nr::READLINK => readlink(process, state, AT_FDCWD, a1, a2, a3),
         nr::READLINKAT => readlink(process, state, a1 as i64, a2, a3, a4),
         // FAT has no owners or permissions, and keeps no access times.
         nr::FCHMOD | nr::FCHOWN => file(process, a1).map(|_| 0),
-        nr::CHMOD | nr::CHOWN | nr::LCHOWN => exists(&path_at(process, AT_FDCWD, a1)?),
-        nr::FCHMODAT | nr::FCHOWNAT => exists(&path_at(process, a1 as i64, a2)?),
+        nr::CHMOD | nr::CHOWN => exists(&path_at(process, AT_FDCWD, a1)?),
+        nr::LCHOWN => exists(&link_at(process, AT_FDCWD, a1)?),
+        nr::FCHMODAT => exists(&path_at(process, a1 as i64, a2)?),
+        nr::FCHOWNAT => exists(&path_at_with(process, a1 as i64, a2, a5 & AT_SYMLINK_NOFOLLOW == 0)?),
         // (A program that sets a time on a file that isn't there, `touch`
         // say, then makes it.)
         nr::UTIMENSAT if a2 == 0 => file(process, a1).map(|_| 0),
-        nr::UTIMENSAT => exists(&path_at(process, a1 as i64, a2)?),
+        nr::UTIMENSAT => exists(&path_at_with(process, a1 as i64, a2, a4 & AT_SYMLINK_NOFOLLOW == 0)?),
         nr::UMASK => Ok(0o022),
         nr::FSYNC | nr::FDATASYNC | nr::FADVISE64 => Ok(0),
         nr::FTRUNCATE => Err(EINVAL),
-        // FAT has no links.
-        nr::LINK | nr::SYMLINK | nr::LINKAT | nr::SYMLINKAT => Err(EPERM),
+        nr::SYMLINK => symlink(process, a1, AT_FDCWD, a2),
+        nr::SYMLINKAT => symlink(process, a1, a2 as i64, a3),
+        // FAT has no hard links.
+        nr::LINK | nr::LINKAT => Err(EPERM),
 
-        nr::MMAP => mmap(process, a1, a2, a4, a5 as i64, a6),
-        nr::MUNMAP => munmap(process, a1, a2),
-        nr::MREMAP => mremap(process, a1, a2, a3, a4),
-        nr::BRK => Ok(brk(process, state, a1)),
-        nr::MPROTECT | nr::MADVISE | nr::MSYNC => Ok(0),
+        nr::MMAP => memory::mmap(process, &state.memory, a1, a2, a3, a4, a5 as i64, a6),
+        nr::MUNMAP => memory::munmap(process, &state.memory, a1, a2),
+        nr::MREMAP => memory::mremap(process, &state.memory, a1, a2, a3, a4),
+        nr::BRK => Ok(memory::brk(process, &state.memory, a1)),
+        nr::MPROTECT => memory::mprotect(process, &state.memory, a1, a2, a3),
+        nr::MADVISE => memory::madvise(process, &state.memory, a1, a2, a3),
+        nr::MSYNC => Ok(0),
 
+        // A thread's name, and settings a program makes to be safer, are
+        // taken; anything else isn't there.
+        nr::PRCTL => match a1 {
+            // PR_SET_DUMPABLE, PR_SET_NAME, PR_SET_NO_NEW_PRIVS
+            4 | 15 | 38 => Ok(0),
+            // PR_GET_DUMPABLE
+            3 => Ok(1),
+            // PR_GET_NAME: the program's, at most 15 bytes and a NUL.
+            16 => {
+                let mut name = [0u8; 16];
+                let count = state.name.len().min(15);
+                name[..count].copy_from_slice(&state.name.as_bytes()[..count]);
+                put(a2, &name).map(|()| 0)
+            }
+            _ => Err(EINVAL),
+        },
+        // No namespaces to make a program's own.
+        nr::UNSHARE => Err(EPERM),
         nr::ARCH_PRCTL => match a1 {
             0x1002 => {
                 scheduler::set_fs_base(a2);
@@ -544,6 +619,9 @@ fn name_of(number: u64) -> &'static str {
 const MAX_TRANSFER: u64 = 1 << 20;
 /// Linux's "relative to the current folder" for the `*at` calls.
 const AT_FDCWD: i64 = -100;
+/// The `*at` calls' flag for "a link at the end is the link, not where it
+/// points".
+const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
 /// The user programs run as (FAT has no owners; this one owns everything).
 const USER_ID: u64 = 1000;
 
@@ -568,7 +646,7 @@ fn read_cstr(address: u64) -> Result<String, Errno> {
     let mut bytes = Vec::new();
     let mut at = address;
     while (bytes.len() as u64) < MOST {
-        let page_left = memory::PAGE_SIZE - at % memory::PAGE_SIZE;
+        let page_left = ram::PAGE_SIZE - at % ram::PAGE_SIZE;
         check_user_memory(at, page_left, false).map_err(|_| EFAULT)?;
         let chunk = unsafe { core::slice::from_raw_parts(at as *const u8, page_left as usize) };
         match chunk.iter().position(|&b| b == 0) {
@@ -587,21 +665,41 @@ fn file(process: &Process, descriptor: u64) -> Result<Shared, Errno> {
     process.files.lock().get(descriptor).map_err(|_| EBADF)
 }
 
-/// The path a `*at` call names: `address`'s string, relative to the folder
-/// `folder` is open on (or the current one).
+/// Where what a `*at` call names is on Genesis's drives (see `paths`):
+/// `address`'s string, relative to the folder `folder` is open on (or the
+/// current one), links followed.
 fn path_at(process: &Process, folder: i64, address: u64) -> Result<String, Errno> {
+    path_at_with(process, folder, address, true)
+}
+
+/// The same, a link at the end not followed: for calls about the link
+/// itself (`lstat`, `unlink`, `rename` ...).
+fn link_at(process: &Process, folder: i64, address: u64) -> Result<String, Errno> {
+    path_at_with(process, folder, address, false)
+}
+
+fn path_at_with(process: &Process, folder: i64, address: u64, follow: bool) -> Result<String, Errno> {
     let path = read_cstr(address)?;
     if path.is_empty() {
         return Err(ENOENT);
     }
+    // (The current folder, and those descriptors are open on, are kept as
+    // places on Genesis's drives, which are paths a Linux program can use.)
     let from = if path.starts_with('/') || folder == AT_FDCWD { process.cwd() } else { folder_of(process, folder as u64)? };
-    let path = fs::absolute(&from, &path);
+    let place = paths::resolve(&fs::absolute(&from, &path), follow)?;
     // As for Genesis's programs: Genesis's own folder on a data drive (the
     // account, the keys) is out of reach.
-    if fs::is_private(&path) {
+    if fs::is_private(&place) {
         return Err(EACCES);
     }
-    Ok(path)
+    Ok(place)
+}
+
+/// Files Genesis makes up (/dev's, /proc's), which aren't on any drive.
+const PROC_FILES: [&str; 5] = ["/proc/meminfo", "/proc/uptime", "/proc/version", "/proc/loadavg", "/proc/cpuinfo"];
+
+fn is_special(path: &str) -> bool {
+    matches!(path, "/dev/null" | "/dev/tty" | "/proc/self/exe") || PROC_FILES.contains(&path)
 }
 
 /// The folder the descriptor is open on.
@@ -694,12 +792,20 @@ const O_EXCL: u64 = 0o200;
 const O_TRUNC: u64 = 0o1000;
 const O_APPEND: u64 = 0o2000;
 const O_DIRECTORY: u64 = 0o200000;
+const O_NOFOLLOW: u64 = 0o400000;
 
 /// Opens a file or folder. Genesis's files are read, or written from the
 /// start or the end, so one opened for reading and writing (O_RDWR) is
 /// opened to write.
 fn open(process: &Process, folder: i64, address: u64, flags: u64) -> Result<u64, Errno> {
-    let path = path_at(process, folder, address)?;
+    // A link at the end is followed, unless the program says not to, or
+    // asks for a new file (O_EXCL), which it then isn't.
+    let exclusive = flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL;
+    let follow = flags & O_NOFOLLOW == 0 && !exclusive;
+    let path = path_at_with(process, folder, address, follow)?;
+    if !follow && let Ok(entry) = fs::stat(&path) && fs::link_target(&path, &entry).is_some() {
+        return Err(if exclusive { EEXIST } else { ELOOP });
+    }
     let writing = flags & (O_WRONLY | O_RDWR) != 0;
     let opened = match path.as_str() {
         "/dev/null" => OpenFile::Nothing,
@@ -719,6 +825,12 @@ fn open(process: &Process, folder: i64, address: u64, flags: u64) -> Result<u64,
             // (Genesis's own folder on a data drive is out of reach, so it
             // isn't listed either.)
             entries.extend(fs::list(&path).map_err(errno)?.iter().filter(|e| !fs::is_private(&fs::absolute(&path, &e.name))).map(fs::Listed::from));
+            // At the top, Genesis's drives and the Linux folder's folders.
+            if path == "/"
+                && let Ok(linux) = fs::list(paths::LINUX_FOLDER)
+            {
+                entries.extend(linux.iter().filter(|e| !fs::is_drive(&e.name)).map(fs::Listed::from));
+            }
             OpenFile::Folder { path, entries, next: 0 }
         }
         _ if flags & O_DIRECTORY != 0 => return Err(if fs::exists(&path) { ENOTDIR } else { ENOENT }),
@@ -749,14 +861,14 @@ fn open(process: &Process, folder: i64, address: u64, flags: u64) -> Result<u64,
 /// What Linux's /proc tells about the computer, for the few files simple
 /// programs read (`free`, `uptime`).
 fn proc_file(path: &str) -> Option<String> {
-    let ram = memory::stats();
+    let stats = ram::stats();
     let ms = interrupts::ticks() * 1000 / interrupts::TIMER_HZ;
     Some(match path {
         "/proc/meminfo" => format!(
             "MemTotal:       {} kB\nMemFree:        {} kB\nMemAvailable:   {} kB\nBuffers:               0 kB\nCached:                0 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n",
-            ram.total / 1024,
-            ram.free / 1024,
-            ram.free / 1024
+            stats.total / 1024,
+            stats.free / 1024,
+            stats.free / 1024
         ),
         "/proc/uptime" => format!("{}.{:02} 0.00\n", ms / 1000, ms % 1000 / 10),
         "/proc/version" => format!("Linux version 6.6.0-genesis (Genesis OS {})\n", crate::OS_VERSION.trim_start_matches('v')),
@@ -771,7 +883,7 @@ fn proc_file(path: &str) -> Option<String> {
 
 /// "." or ".." in a folder's listing.
 fn dot(name: &str, _folder: &str) -> fs::Listed {
-    fs::Listed { name: String::from(name), is_dir: true, size: 0, modified: (0, 0) }
+    fs::Listed { name: String::from(name), is_dir: true, size: 0, modified: (0, 0), marked: false }
 }
 
 /// 0 if there's a file or folder at `path`.
@@ -779,6 +891,15 @@ fn exists(path: &str) -> Result<u64, Errno> {
     if fs::exists(path) || matches!(path, "/dev/null" | "/dev/tty") || proc_file(path).is_some() { Ok(0) } else { Err(ENOENT) }
 }
 
+fn make_dir(path: &str) -> Result<u64, Errno> {
+    if fs::exists(path) || is_special(path) {
+        return Err(EEXIST);
+    }
+    fs::make_dir(path).map(|()| 0).map_err(errno)
+}
+
+/// Deletes a file (as Linux does, one still open goes once it's closed)
+/// or an empty folder.
 fn remove(path: &str, folder: bool) -> Result<u64, Errno> {
     if !fs::exists(path) {
         return Err(ENOENT);
@@ -786,7 +907,8 @@ fn remove(path: &str, folder: bool) -> Result<u64, Errno> {
     match (folder, fs::is_dir(path)) {
         (true, false) => Err(ENOTDIR),
         (false, true) => Err(EISDIR),
-        _ => fs::remove(path).map(|()| 0).map_err(errno),
+        (false, false) => fs::remove_when_closed(path).map(|()| 0).map_err(errno),
+        (true, true) => fs::remove(path).map(|()| 0).map_err(errno),
     }
 }
 
@@ -823,15 +945,31 @@ fn access(process: &Process, folder: i64, address: u64, mode: u64) -> Result<u64
 }
 
 fn readlink(process: &Process, state: &State, folder: i64, address: u64, buffer: u64, size: u64) -> Result<u64, Errno> {
-    let path = path_at(process, folder, address)?;
+    let path = link_at(process, folder, address)?;
     let target = match path.as_str() {
         "/proc/self/exe" => state.name.clone(),
-        _ if fs::exists(&path) => return Err(EINVAL),
-        _ => return Err(ENOENT),
+        _ => {
+            let entry = fs::stat(&path).map_err(errno)?;
+            fs::link_target(&path, &entry).ok_or(EINVAL)?
+        }
     };
     let count = (target.len() as u64).min(size);
     user_bytes_mut(buffer, count).map_err(errno)?.copy_from_slice(&target.as_bytes()[..count as usize]);
     Ok(count)
+}
+
+/// Makes a symbolic link to `target` (any text: it's only looked at when
+/// it's followed).
+fn symlink(process: &Process, target: u64, folder: i64, address: u64) -> Result<u64, Errno> {
+    let target = read_cstr(target)?;
+    if target.is_empty() {
+        return Err(ENOENT);
+    }
+    let path = link_at(process, folder, address)?;
+    if fs::exists(&path) || is_special(&path) {
+        return Err(EEXIST);
+    }
+    fs::make_link(&path, &target).map(|()| 0).map_err(errno)
 }
 
 fn lseek(process: &Process, descriptor: u64, offset: i64, whence: u64) -> Result<u64, Errno> {
@@ -912,7 +1050,9 @@ fn getdents(process: &Process, descriptor: u64, address: u64, size: u64) -> Resu
         record[0..8].copy_from_slice(&inode(&fs::absolute(path, &entry.name)).to_le_bytes());
         record[8..16].copy_from_slice(&(*next as u64 + 1).to_le_bytes());
         record[16..18].copy_from_slice(&(length as u16).to_le_bytes());
-        record[18] = if entry.is_dir { 4 } else { 8 }; // DT_DIR, DT_REG
+        // DT_DIR, DT_REG; a file marked as a link may be one (DT_UNKNOWN:
+        // the program asks lstat).
+        record[18] = if entry.is_dir { 4 } else if entry.marked { 0 } else { 8 };
         record[19..19 + entry.name.len()].copy_from_slice(entry.name.as_bytes());
         used += length;
         *next += 1;
@@ -977,15 +1117,18 @@ fn mode_for(path: &str, is_dir: bool) -> u32 {
     if writable { base } else { base & !0o222 }
 }
 
-fn stat_path(process: &Process, folder: i64, address: u64, buffer: u64) -> Result<u64, Errno> {
-    let path = path_at(process, folder, address)?;
+fn stat_path(process: &Process, folder: i64, address: u64, buffer: u64, follow: bool) -> Result<u64, Errno> {
+    let path = path_at_with(process, folder, address, follow)?;
     let record = match path.as_str() {
         "/dev/null" => stat_record(0o020666, 0, 0, 3, 0x103),
         _ if proc_file(&path).is_some() => stat_record(0o100444, 0, 0, inode(&path), 0),
         "/dev/tty" => stat_record(0o020620, 0, 0, 4, 0x500),
         _ => {
             let entry = fs::stat(&path).map_err(errno)?;
-            stat_record(mode_for(&path, entry.is_dir), entry.size, fat_seconds(entry.modified), inode(&path), 0)
+            match (!follow).then(|| fs::link_target(&path, &entry)).flatten() {
+                Some(target) => stat_record(0o120777, target.len() as u64, fat_seconds(entry.modified), inode(&path), 0),
+                None => stat_record(mode_for(&path, entry.is_dir), entry.size, fat_seconds(entry.modified), inode(&path), 0),
+            }
         }
     };
     put(buffer, &record).map(|()| 0)
@@ -998,7 +1141,9 @@ fn fstat(process: &Process, descriptor: u64, buffer: u64) -> Result<u64, Errno> 
         OpenFile::Nothing => stat_record(0o020666, 0, 0, 3, 0x103),
         OpenFile::Piped { data, .. } => stat_record(0o010600, data.len() as u64, 0, 5, 0),
         OpenFile::Caught(_) => stat_record(0o010600, 0, 0, 6, 0),
-        OpenFile::Reading { file, .. } => stat_record(0o100644, file.size(), 0, 7 + descriptor, 0),
+        // (The same file has the same number, as a loader checks it hasn't
+        // loaded a library already.)
+        OpenFile::Reading { file, path, .. } => stat_record(mode_for(path, false), file.size(), 0, inode(path), 0),
         OpenFile::Writing(file) => stat_record(0o100644, file.size(), 0, 7 + descriptor, 0),
         OpenFile::Folder { path, .. } => stat_record(0o040755, 0, 0, inode(path), 0),
         OpenFile::Closed => return Err(EBADF),
@@ -1056,109 +1201,6 @@ fn fcntl(process: &Process, descriptor: u64, command: u64, argument: u64) -> Res
         1 | 2 | 4 | 5 | 6 | 7 => Ok(0),
         _ => Err(EINVAL),
     }
-}
-
-// Memory.
-
-const MAP_SHARED: u64 = 0x01;
-const MAP_FIXED: u64 = 0x10;
-const MAP_ANONYMOUS: u64 = 0x20;
-const MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
-
-/// Memory of its own (see `Process::map`), zero-filled, or holding a part
-/// of a file: a private copy (changes to it stay in memory). A place asked
-/// for is only a hint.
-fn mmap(process: &Process, _hint: u64, len: u64, flags: u64, descriptor: i64, offset: u64) -> Result<u64, Errno> {
-    if len == 0 {
-        return Err(EINVAL);
-    }
-    if flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0 {
-        return Err(ENOMEM);
-    }
-    let file = if flags & MAP_ANONYMOUS == 0 {
-        if descriptor < 0 {
-            return Err(EBADF);
-        }
-        Some(file(process, descriptor as u64)?)
-    } else {
-        None
-    };
-    let address = process.map(len).map_err(|_| ENOMEM)?;
-    if let Some(file) = file {
-        let mut file = file.lock();
-        let OpenFile::Reading { file: reader, .. } = &mut *file else {
-            drop(file);
-            let _ = process.unmap(address, len);
-            return Err(if flags & MAP_SHARED != 0 { ENODEV } else { EACCES });
-        };
-        let size = reader.size().saturating_sub(offset).min(len);
-        let mut done = 0;
-        while done < size {
-            let target = user_bytes_mut(address + done, (size - done).min(MAX_TRANSFER)).map_err(errno)?;
-            match reader.read_at(offset + done, target).map_err(errno)? {
-                0 => break,
-                count => done += count as u64,
-            }
-        }
-    }
-    Ok(address)
-}
-
-fn munmap(process: &Process, address: u64, len: u64) -> Result<u64, Errno> {
-    let pages = len.div_ceil(memory::PAGE_SIZE) * memory::PAGE_SIZE;
-    let Some((start, size)) = process.block_at(address) else {
-        return Ok(0);
-    };
-    if address == start && pages >= size {
-        process.unmap(start, size).map_err(errno)?;
-    } else if address > start && address + pages >= start + size {
-        // Its end: the block gets shorter.
-        process.resize(start, size, address - start).map_err(errno)?;
-    }
-    // (Anything else, a hole in the middle, stays until the block goes.)
-    Ok(0)
-}
-
-fn mremap(process: &Process, address: u64, old_len: u64, new_len: u64, flags: u64) -> Result<u64, Errno> {
-    const MAYMOVE: u64 = 1;
-    let Some((start, size)) = process.block_at(address) else {
-        return Err(EFAULT);
-    };
-    if start != address {
-        return Err(EINVAL);
-    }
-    if process.resize(start, size, new_len).is_ok() {
-        return Ok(start);
-    }
-    if flags & MAYMOVE == 0 {
-        return Err(ENOMEM);
-    }
-    let moved = process.map(new_len).map_err(|_| ENOMEM)?;
-    let count = old_len.min(new_len).min(size);
-    unsafe { core::ptr::copy_nonoverlapping(start as *const u8, moved as *mut u8, count as usize) };
-    process.unmap(start, size).map_err(errno)?;
-    Ok(moved)
-}
-
-/// Moves the program's break, mapping memory for it as it goes up. Linux
-/// answers with the break, which stays where it was if it can't move.
-fn brk(process: &Process, state: &State, wanted: u64) -> u64 {
-    let mut brk = state.brk.lock();
-    let (now, mapped) = *brk;
-    if wanted <= now || wanted < process::HEAP_AREA {
-        if wanted >= process::HEAP_AREA {
-            brk.0 = wanted;
-        }
-        return brk.0;
-    }
-    if wanted > mapped {
-        match process.grow_heap(wanted - mapped) {
-            Ok(start) if start == mapped => brk.1 = (wanted).next_multiple_of(memory::PAGE_SIZE),
-            _ => return now,
-        }
-    }
-    brk.0 = wanted;
-    wanted
 }
 
 // Time, and the rest.
@@ -1223,11 +1265,11 @@ fn uname(address: u64) -> Result<u64, Errno> {
 }
 
 fn sysinfo(address: u64) -> Result<u64, Errno> {
-    let ram = memory::stats();
+    let stats = ram::stats();
     let mut record = [0u8; 112];
     record[0..8].copy_from_slice(&(interrupts::ticks() / interrupts::TIMER_HZ).to_le_bytes());
-    record[32..40].copy_from_slice(&ram.total.to_le_bytes());
-    record[40..48].copy_from_slice(&ram.free.to_le_bytes());
+    record[32..40].copy_from_slice(&stats.total.to_le_bytes());
+    record[40..48].copy_from_slice(&stats.free.to_le_bytes());
     record[80..82].copy_from_slice(&1u16.to_le_bytes()); // procs
     record[104..108].copy_from_slice(&1u32.to_le_bytes()); // mem_unit
     put(address, &record).map(|()| 0)
@@ -1239,7 +1281,7 @@ fn rlimit(resource: u64, _new: u64, old: u64) -> Result<u64, Errno> {
         return Ok(0);
     }
     let limit = match resource {
-        3 => process::STACK_SIZE, // RLIMIT_STACK
+        3 => process::LINUX_STACK, // RLIMIT_STACK
         4 => 0,                   // RLIMIT_CORE
         7 => 16,                  // RLIMIT_NOFILE
         _ => u64::MAX,
@@ -1253,12 +1295,20 @@ fn rlimit(resource: u64, _new: u64, old: u64) -> Result<u64, Errno> {
 /// it (the System V ABI): the number of arguments, pointers to them and to
 /// the environment's variables, then the auxiliary vector (where its
 /// program headers are, the page size, its entry point, 16 random bytes
-/// and so on), above them the strings themselves. Returns the stack's top
-/// part, to go just below `top`, and the stack pointer to start with.
-pub fn initial_stack(elf: &Elf, bias: u64, entry: u64, name: &str, args: &str, top: u64) -> Result<(Vec<u8>, u64), &'static str> {
+/// and so on), above them the strings themselves. `loader`: where the
+/// program's loader is, if it has one. Returns the stack's top part, to go
+/// just below `top`, and the stack pointer to start with.
+pub fn initial_stack(elf: &Elf, bias: u64, entry: u64, loader: u64, name: &str, args: &str, top: u64) -> Result<(Vec<u8>, u64), &'static str> {
     let mut argv = vec![String::from(name)];
     argv.extend(split_arguments(args));
-    let environment = ["HOME=/data", "PATH=/data/bin:/data", "TERM=dumb", "USER=genesis", "LANG=C.UTF-8", "SHELL=/data/bin/sh"];
+    let environment = [
+        "HOME=/data",
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/data/bin:/data",
+        "TERM=dumb",
+        "USER=genesis",
+        "LANG=C.UTF-8",
+        "SHELL=/bin/sh",
+    ];
 
     // The strings, from the top down: what the pointers point at.
     let mut strings: Vec<u8> = Vec::new();
@@ -1282,8 +1332,8 @@ pub fn initial_stack(elf: &Elf, bias: u64, entry: u64, name: &str, args: &str, t
         (3, bias + phdr),            // AT_PHDR
         (4, 56),                     // AT_PHENT
         (5, phnum as u64),           // AT_PHNUM
-        (6, memory::PAGE_SIZE),      // AT_PAGESZ
-        (7, 0),                      // AT_BASE: no loader
+        (6, ram::PAGE_SIZE),      // AT_PAGESZ
+        (7, loader),                 // AT_BASE
         (8, 0),                      // AT_FLAGS
         (9, entry),                  // AT_ENTRY
         (11, USER_ID),               // AT_UID
