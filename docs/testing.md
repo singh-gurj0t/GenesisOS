@@ -1,0 +1,125 @@
+# Testing Genesis
+
+Genesis is tested two ways: the parts without hardware in them run as
+ordinary tests on the build machine, against other programs' results and
+published test data; and the whole OS runs headless in QEMU, typing,
+clicking and taking screenshots by itself.
+
+- [Tests on the build machine](#tests-on-the-build-machine)
+- [Trying real tables, servers and streams](#trying-real-tables-servers-and-streams)
+- [Headless runs](#headless-runs)
+- [Measuring the desktop's speed](#measuring-the-desktops-speed)
+- [Test data and where it comes from](#test-data-and-where-it-comes-from)
+
+## Tests on the build machine
+
+Each of these crates is tested on the build machine (Windows, not Genesis)
+with `cargo test`:
+
+| Crate | Command | Checked against |
+|---|---|---|
+| [`text/`](text-and-fonts.md#the-text-engine) | `cargo test -p genesis-text --release` | Glyphs against FreeType's, shaping against HarfBuzz's, and Unicode's own conformance tests when the data is present |
+| [`aml/`](architecture.md#aml) | `cargo test -p genesis-aml` | AML put together by hand |
+| [`gfx/`](architecture.md#gfx) | `cargo test -p genesis-gfx` | Itself: the plain Rust and the SSE2 assembly must give exactly the same pixels |
+| [`wifi/`](networking.md#how-its-built) | `cargo test -p genesis-wifi` | Python's crypto libraries, RFC 3394 and IEEE 802.11's examples, and the AX211's real files when they're in `firmware\iwlwifi` |
+| `hid/` | `cargo test -p genesis-hid` | |
+| [`image/`](architecture.md#image) | `cargo test -p genesis-image` | Pillow's decoding of the same files (`image/testdata/make.py` and `make_webp.py` make them); the PNGs it writes must read back exactly, by Pillow too |
+| [`svg/`](architecture.md#svg) | `cargo test -p genesis-svg --release` | Microsoft Edge's rendering of the same files (`svg/testdata`) |
+| [`video/`](architecture.md#video) | `cargo test -p genesis-video --release` | All 341 of libvpx's VP9 test vectors (every frame's MD5 must match), and 808 damaged packets it must refuse without crashing |
+| [`av1/`](architecture.md#av1) | `cargo test -p genesis-av1 --release` | libaom's 242 test vectors (every frame's MD5 must match) and, when present, the Argon conformance suite's 2,763 streams; damaged packets must be refused without crashing |
+| [`audio/`](architecture.md#audio) | `cargo test -p genesis-audio --release` | The official Opus test vectors, with the RFC's own quality measure |
+| [`media/`](architecture.md#media) | `cargo test -p genesis-media --release` | See [below](#media) |
+| `calc/` | `cargo test -p genesis-calc` | |
+| [`web/`](browser.md#how-its-built) | `cargo test -p genesis-web` | |
+| [`http/`](browser.md#how-its-built) | `cargo test -p genesis-http` | |
+| [`tls/`](networking.md#https) | `cargo test -p genesis-tls` | Published test vectors, signatures made by Windows, and values from OpenSSL (`tls/src/testdata/tls12.py`) |
+| [`js/`](browser.md#how-its-built) | `cargo test -p genesis-js` | lodash, Preact and React must give the same output as Node (`js/tests/libs`) |
+
+### `media/`
+
+Test clips cut into DASH-style segments (and rewritten as fragmented MP4)
+are appended in pieces of every size and must give back every frame;
+decoded through MSE they must match the clips decoded directly; 328 of
+libvpx's 331 WebM vectors must give libvpx's MD5s through MSE (the other 3
+can't start through MSE at all, and must fail in the expected way); and
+Chromium's own MSE test files (fetched separately) must buffer what
+Chromium's tests expect and play sound whose Chromium audio hash matches
+theirs.
+
+Inside Genesis, the kernel's `crypto.rs` checks SHA-256, HMAC and PBKDF2
+against test vectors at every boot.
+
+## Trying real tables, servers and streams
+
+- `cargo run -p genesis-aml --example battery -- dsdt.aml` runs a PC's own
+  ACPI tables (on Windows the DSDT is in the registry) with a pretend
+  embedded controller. [`aml/`](architecture.md#aml) says how the Victus's
+  went.
+- `cargo run -p genesis-tls --example get -- xkcd.com` tries the TLS client
+  against a real server.
+- `cargo run -p genesis-js --release --example test262`, driven by
+  `js/tools/test262.py`, runs test262's language and built-in tests on the
+  JavaScript engine (91% of those it runs pass: see
+  [`js/`](browser.md#how-its-built)); `js/bench/RESULTS.md` has its speed.
+- `programs/streamtest`, in Genesis, checks streaming downloads against a
+  server (`tests/stream-server.py` serves files with ranges): see
+  [Writing an app](writing-apps.md#what-the-library-offers).
+- `programs/simdtest` checks AVX2 on several threads, and that every YMM
+  register survives the thread being switched away: see [Threads and
+  SIMD](writing-apps.md#threads-and-simd).
+
+## Headless runs
+
+`.\run.ps1 -Headless` boots without a window; it prints the serial log and
+saves a screenshot. `.\run.ps1 -Headless -Type help,"run hello"` does the
+same, typing these commands into the OS first.
+
+For automated tests, `-Type` also takes these steps. A screenshot is saved
+as `target\name.png`.
+
+- mouse: `@move dx dy`, `@click`, `@doubleclick`, `@down`, `@up`,
+  `@wheel n`
+- keys: `@key name`, using QEMU's key names such as `pgup` or `alt-tab`
+- screenshots: `@shot name`
+- pauses: `@wait seconds`
+- QEMU monitor commands: `@monitor command` (the replies go to
+  `target\monitor.log`)
+
+Headless runs record the sound to `target\audio.wav`, and use a data disk
+of their own (`target\test-data.img`), so tests never touch your account or
+files. Tests that sign in use the account in `tests/test-account.txt`, which
+only ever exists on that test disk. That file isn't in the repository: on a
+fresh copy, make the account at the test disk's first boot and write its
+name and password there.
+
+If the OS shuts down or restarts during a test, QEMU closes and the test
+ends there.
+
+## Measuring the desktop's speed
+
+`.\tests\frames-bench.ps1` measures four everyday situations headless, and
+`frames` and `gfxbench` in the terminal measure the desktop's drawing: see
+[Smooth drawing](architecture.md#smooth-drawing) for what they show and the
+figures so far.
+
+## Test data and where it comes from
+
+In the repository:
+
+- `image/testdata`: pictures made by `image/testdata/make.py` and
+  `make_webp.py`, checked against Pillow.
+- `svg/testdata`: SVG files and Microsoft Edge's rendering of them.
+- `tls/src/testdata/tls12.py`: values from OpenSSL.
+
+Not in the repository:
+
+- The Argon conformance suite's AV1 streams, used when present.
+- Chromium's own MSE test files, fetched separately.
+- Unicode's conformance test data, used when present.
+- Intel's Wi-Fi firmware, used when it's in `firmware\iwlwifi`
+  ([`firmware/README.md`](../firmware/README.md) says where to get it).
+- `tests/test-account.txt`, the test disk's account, for tests that sign
+  in (see [Headless runs](#headless-runs)).
+
+[Video in Genesis](video.md) and [Video in web pages](media.md) say more
+about the video and sound test data, and what each test checks.
