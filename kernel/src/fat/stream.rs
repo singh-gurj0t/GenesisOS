@@ -18,11 +18,12 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::{ARCHIVE, ENTRY_SIZE, Result, SECTOR_SIZE, Volume, find_entry, now, put_u16, put_u32, set_entry_cluster, split_parent};
+use super::{ARCHIVE, ENTRY_SIZE, Entry, MAX_STARTS, Result, SECTOR_SIZE, START, Start, Volume, find_entry, now, put_u16, put_u32, set_entry_cluster, split_parent};
 
 /// Full clusters waiting in a writer are written once there are this many
 /// bytes of them.
 const WRITE_BATCH: usize = 1 << 20;
+const SHORT: &str = "the filesystem is damaged (a file is shorter than it says)";
 /// FAT keeps a file's size in 32 bits.
 const LARGEST_FILE: u64 = u32::MAX as u64;
 
@@ -37,11 +38,46 @@ pub struct Reader {
     found: u32,
     last: u32,
     first: u32,
+    /// What it starts with, if that was kept, or has been read since.
+    start: Option<Start>,
+    /// The volume's count of changes when the file was found.
+    seen: u64,
 }
 
 impl Reader {
     pub fn size(&self) -> u64 {
         self.size
+    }
+
+    /// Whether all of it is at hand, without reading the disk.
+    pub fn is_at_hand(&self) -> bool {
+        self.size == 0 || self.size <= START as u64 && self.start.is_some()
+    }
+
+    /// What the file starts with (see `Start`): read from the disk only if
+    /// nobody has lately.
+    fn start(&mut self) -> Result<Start> {
+        if let Some(start) = self.start {
+            return Ok(start);
+        }
+        if !self.volume.is_valid_cluster(self.first) {
+            return Err(SHORT);
+        }
+        let mut sector = [0; SECTOR_SIZE];
+        self.volume.device.read(self.volume.cluster_sector(self.first), &mut sector)?;
+        let mut start = [0; START];
+        start.copy_from_slice(&sector[..START]);
+        let mut state = self.volume.state.lock();
+        // (Else the cluster may be another file's by now, or the file may
+        // have been changed as this read it.)
+        if state.changes == self.seen {
+            if state.starts.len() >= MAX_STARTS {
+                state.starts.clear();
+            }
+            state.starts.insert(self.first, start);
+        }
+        self.start = Some(start);
+        Ok(start)
     }
 
     /// Reads from `offset` into `buffer`; returns how many bytes it read
@@ -51,6 +87,10 @@ impl Reader {
             return Ok(0);
         }
         let len = (buffer.len() as u64).min(self.size - offset) as usize;
+        if offset as usize + len <= START {
+            buffer[..len].copy_from_slice(&self.start()?[offset as usize..offset as usize + len]);
+            return Ok(len);
+        }
         let cluster_bytes = self.volume.cluster_bytes() as u64;
         let last_index = ((offset + len as u64 - 1) / cluster_bytes) as u32;
         self.find_up_to(last_index)?;
@@ -84,6 +124,14 @@ impl Reader {
     /// Writes `data`, whole sectors, over what's in the file from `offset`
     /// on, where a sector starts: up to the end of its last one, at most.
     pub(super) fn overwrite(&mut self, offset: u64, data: &[u8]) -> Result<()> {
+        let done = self.overwrite_now(offset, data);
+        // (Some of it may be written if it failed.)
+        self.start = None;
+        Volume::forget_start(&mut self.volume.state.lock(), self.first);
+        done
+    }
+
+    fn overwrite_now(&mut self, offset: u64, data: &[u8]) -> Result<()> {
         let cluster_bytes = self.volume.cluster_bytes();
         let mut done = 0;
         while done < data.len() {
@@ -116,7 +164,7 @@ impl Reader {
         while self.found <= index {
             let next = if self.found == 0 { self.first } else { self.volume.next_cluster(&mut state, self.last)? };
             if !self.volume.is_valid_cluster(next) || self.found >= needed {
-                return Err("the filesystem is damaged (a file is shorter than it says)");
+                return Err(SHORT);
             }
             match self.runs.last_mut() {
                 Some((_, start, count)) if *start + *count == next => *count += 1,
@@ -154,11 +202,25 @@ pub struct Writer {
 impl Volume {
     /// Opens the file at `path` to read a piece at a time.
     pub fn reader(self: &Arc<Volume>, path: &str) -> Result<Reader> {
-        let entry = self.stat(path)?;
-        if entry.is_dir {
-            return Err("that's a folder");
-        }
-        Ok(Reader { volume: self.clone(), size: entry.size as u64, runs: Vec::new(), found: 0, last: 0, first: entry.first_cluster })
+        self.open(path)?.1.ok_or("that's a folder")
+    }
+
+    /// Finds the file or folder at `path`, and opens it to read, if it's a
+    /// file.
+    pub fn open(self: &Arc<Volume>, path: &str) -> Result<(Entry, Option<Reader>)> {
+        let mut state = self.state.lock();
+        let entry = self.find(&mut state, path)?;
+        let reader = (!entry.is_dir).then(|| Reader {
+            volume: self.clone(),
+            size: entry.size as u64,
+            runs: Vec::new(),
+            found: 0,
+            last: 0,
+            first: entry.first_cluster,
+            start: state.starts.get(&entry.first_cluster).copied(),
+            seen: state.changes,
+        });
+        Ok((entry, reader))
     }
 
     /// Starts writing the file at `path`, which must exist: the first
@@ -191,7 +253,7 @@ impl Volume {
             let chain = self.chain_start(&mut state, entry.first_cluster, kept as usize + (partial > 0) as usize)?;
             drop(state);
             if chain.len() < kept as usize + (partial > 0) as usize {
-                return Err("the filesystem is damaged (a file is shorter than it says)");
+                return Err(SHORT);
             }
             if kept > 0 {
                 writer.kept_last = chain[kept as usize - 1];

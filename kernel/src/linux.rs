@@ -1676,7 +1676,7 @@ fn proc_node(process: &Process, path: &str, follow: bool) -> Option<procfs::Node
         let name = rest.trim_matches('/');
         if name.is_empty() {
             let open = (0..files.slots()).filter(|&descriptor| files.get(descriptor).is_ok());
-            return Some(procfs::Node::Folder(open.map(|descriptor| fs::Listed { name: format!("{descriptor}"), is_dir: false, size: 0, modified: (0, 0), marked: true }).collect()));
+            return Some(procfs::Node::Folder(open.map(|descriptor| fs::Listed { name: format!("{descriptor}"), is_dir: false, size: 0, modified: (0, 0), marked: true, holds: None }).collect()));
         }
         let file = files.get(name.parse().ok()?).ok()?;
         // (Followed, it isn't a place to open again yet.)
@@ -2630,7 +2630,7 @@ fn open_now(process: &Process, asked: &str, flags: u64) -> Result<Option<u64>, E
                 return Err(EISDIR);
             }
             let mut entries = vec![dot(".", &path), dot("..", &path)];
-            entries.extend(memfd::names().into_iter().map(|(name, size)| fs::Listed { name, is_dir: false, size, modified: (0, 0), marked: false }));
+            entries.extend(memfd::names().into_iter().map(|(name, size)| fs::Listed { name, is_dir: false, size, modified: (0, 0), marked: false, holds: None }));
             OpenFile::Folder { path, follows: None, entries, next: 0 }
         }
         _ if made_up(&path) => {
@@ -2659,7 +2659,7 @@ fn open_now(process: &Process, asked: &str, flags: u64) -> Result<Option<u64>, E
                 return Err(EISDIR);
             }
             let mut entries = vec![dot(".", &path), dot("..", &path)];
-            entries.extend(pty::numbers().into_iter().map(|name| fs::Listed { name, is_dir: false, size: 0, modified: (0, 0), marked: false }));
+            entries.extend(pty::numbers().into_iter().map(|name| fs::Listed { name, is_dir: false, size: 0, modified: (0, 0), marked: false, holds: None }));
             OpenFile::Folder { path, follows: None, entries, next: 0 }
         }
         // The sound card (see linux/sound.rs).
@@ -2668,7 +2668,7 @@ fn open_now(process: &Process, asked: &str, flags: u64) -> Result<Option<u64>, E
                 return Err(EISDIR);
             }
             let mut entries = vec![dot(".", &path), dot("..", &path)];
-            entries.extend(sound::names().iter().map(|name| fs::Listed { name: String::from(*name), is_dir: false, size: 0, modified: (0, 0), marked: false }));
+            entries.extend(sound::names().iter().map(|name| fs::Listed { name: String::from(*name), is_dir: false, size: 0, modified: (0, 0), marked: false, holds: None }));
             OpenFile::Folder { path, follows: None, entries, next: 0 }
         }
         _ if path.starts_with("/dev/snd") => sound::open(&path)?,
@@ -2677,7 +2677,7 @@ fn open_now(process: &Process, asked: &str, flags: u64) -> Result<Option<u64>, E
             if writing {
                 return Err(EISDIR);
             }
-            let entries = vec![dot(".", &path), dot("..", &path), fs::Listed { name: String::from(drm::NAME), is_dir: false, size: 0, modified: (0, 0), marked: false }];
+            let entries = vec![dot(".", &path), dot("..", &path), fs::Listed { name: String::from(drm::NAME), is_dir: false, size: 0, modified: (0, 0), marked: false, holds: None }];
             OpenFile::Folder { path, follows: None, entries, next: 0 }
         }
         drm::FOLDER => return Err(ENOENT),
@@ -2790,7 +2790,7 @@ fn add_opened(process: &Process, file: Shared, flags: u64) -> Result<u64, Errno>
 
 /// "." or ".." in a folder's listing.
 fn dot(name: &str, _folder: &str) -> fs::Listed {
-    fs::Listed { name: String::from(name), is_dir: true, size: 0, modified: (0, 0), marked: false }
+    fs::Listed { name: String::from(name), is_dir: true, size: 0, modified: (0, 0), marked: false, holds: None }
 }
 
 /// 0 if there's a file or folder at `path`.

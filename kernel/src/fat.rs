@@ -7,6 +7,7 @@
 //! Directories are files of 32-byte entries. A file's long name is stored in
 //! extra entries just before its short "8.3" entry.
 
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
@@ -151,11 +152,26 @@ struct State {
     /// from here rather than the disk each time (installing a program's
     /// thousands of files reads the same few folders over and over).
     dirs: Vec<DirData>,
+    /// What files start with (see `Start`), by their first cluster: of those
+    /// asked for last, till the cluster's free again or written over.
+    starts: BTreeMap<u32, Start>,
+    /// Counted up each time a cluster is freed or a file changed where it
+    /// is: what was read of a file found before that isn't kept.
+    changes: u64,
 }
 
 /// How many directories, and how many bytes of them, are kept.
 const MAX_DIRS: usize = 64;
 const MAX_DIR_BYTES: usize = 4 << 20;
+
+/// The first bytes of a file. Whoever asks how big a file is reads them (a
+/// sealed one's says so, and any may be sealed), and all of a symbolic
+/// link's: listing a folder of programs read the drive over a thousand
+/// times, one core at a time.
+type Start = [u8; START];
+const START: usize = 64;
+/// How many files' starts are kept: some 400 KiB of them.
+const MAX_STARTS: usize = 4096;
 
 fn u16_at(bytes: &[u8], offset: usize) -> u16 {
     u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
@@ -249,7 +265,7 @@ impl Volume {
             root_cluster: if kind == Kind::Fat32 { u32_at(&boot, 44) } else { 0 },
             data_start,
             clusters: clusters as u32,
-            state: Mutex::new(State { cached_sector: None, cache: [0; SECTOR_SIZE], dirty: false, next_free: FIRST_CLUSTER, full: Vec::new(), free: None, dirs: Vec::new() }),
+            state: Mutex::new(State { cached_sector: None, cache: [0; SECTOR_SIZE], dirty: false, next_free: FIRST_CLUSTER, full: Vec::new(), free: None, dirs: Vec::new(), starts: BTreeMap::new(), changes: 0 }),
             changing: Mutex::new(None),
             label: String::new(),
         };
@@ -360,12 +376,20 @@ impl Volume {
         }
         state.dirty = true;
         if next == FREE {
+            Self::forget_start(state, cluster);
             let at = (sector - self.fat_start) as usize;
             if let Some(bits) = state.full.get_mut(at / 64) {
                 *bits &= !(1 << (at % 64));
             }
         }
         Ok(())
+    }
+
+    /// What the file that starts at cluster `first` starts with isn't what
+    /// it was: it's been changed where it is, or deleted.
+    fn forget_start(state: &mut State, first: u32) {
+        state.starts.remove(&first);
+        state.changes += 1;
     }
 
     /// Every cluster of the chain starting at `first`.
@@ -760,13 +784,16 @@ impl Volume {
 
     /// Finds a file or folder.
     pub fn stat(&self, path: &str) -> Result<Entry> {
-        let mut state = self.state.lock();
+        self.find(&mut self.state.lock(), path)
+    }
+
+    fn find(&self, state: &mut State, path: &str) -> Result<Entry> {
         let (parent, name) = split_parent(path);
         if name.is_empty() {
             return Ok(Entry::folder(""));
         }
-        let dir = self.find_dir(&mut state, parent)?;
-        find_entry(&self.load_dir(&mut state, dir)?, name).ok_or("no such file or folder")
+        let dir = self.find_dir(state, parent)?;
+        find_entry(&self.load_dir(state, dir)?, name).ok_or("no such file or folder")
     }
 
     /// Creates the file at `path` holding `contents`, replacing any file

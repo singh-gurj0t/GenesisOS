@@ -29,7 +29,7 @@ const FILES: [&str; 7] = ["meminfo", "uptime", "version", "loadavg", "cpuinfo", 
 const PROCESS_FILES: [&str; 5] = ["stat", "status", "cmdline", "comm", "mounts"];
 
 pub fn listed(name: &str, is_dir: bool, marked: bool) -> fs::Listed {
-    fs::Listed { name: String::from(name), is_dir, size: 0, modified: (0, 0), marked }
+    fs::Listed { name: String::from(name), is_dir, size: 0, modified: (0, 0), marked, holds: None }
 }
 
 /// What's at `path` (in /proc, else nothing), for the process whose state

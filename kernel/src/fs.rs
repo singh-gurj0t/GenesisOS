@@ -224,25 +224,33 @@ pub struct Listed {
     /// Marked as a symbolic link may be (see `make_link`): `link_target`
     /// says whether it is one.
     pub marked: bool,
+    /// What a marked file holds, if that was at hand.
+    pub holds: Option<Vec<u8>>,
 }
 
 impl From<&Entry> for Listed {
     fn from(entry: &Entry) -> Listed {
-        Listed { name: entry.name.clone(), is_dir: entry.is_dir, size: entry.size as u64, modified: entry.modified, marked: entry.system }
+        Listed { name: entry.name.clone(), is_dir: entry.is_dir, size: entry.size as u64, modified: entry.modified, marked: entry.system, holds: None }
     }
 }
 
 /// The file or folder at `path`.
 pub fn stat(path: &str) -> Result<Listed> {
     if is_root(path) {
-        return Ok(Listed { name: String::new(), is_dir: true, size: 0, modified: (0, 0), marked: false });
+        return Ok(Listed { name: String::new(), is_dir: true, size: 0, modified: (0, 0), marked: false, holds: None });
     }
     let (mount, inner) = resolve(path)?;
-    let entry = mount.volume.stat(&inner)?;
+    let (entry, raw) = mount.volume.open(&inner)?;
     let mut listed = Listed::from(&entry);
-    // A sealed file's size is what it holds, opened.
-    if !listed.is_dir && vault::applies(&mount.name, &inner) && let Ok(reader) = reader_on(&mount, &inner) {
-        listed.size = reader.size();
+    if let Some(raw) = raw {
+        // (What a link holds is read as it was found, with nobody's leave
+        // to ask, or not here: it may be replaced meanwhile.)
+        let at_hand = entry.system && raw.is_at_hand();
+        // A sealed file's size is what it holds, opened.
+        if (at_hand || vault::applies(&mount.name, &inner)) && let Ok(mut reader) = opened(raw) {
+            listed.size = reader.size();
+            listed.holds = at_hand.then(|| reader.read_start(u64::MAX).ok()).flatten();
+        }
     }
     Ok(listed)
 }
@@ -653,7 +661,11 @@ fn open_claimed(claim: Claim, mount: &Arc<Mount>, inner: &str) -> Result<Option<
 }
 
 fn reader_on(mount: &Mount, inner: &str) -> Result<FileReader> {
-    let mut raw = mount.volume.reader(inner)?;
+    opened(mount.volume.reader(inner)?)
+}
+
+/// The file `raw` reads, as what it holds: opened, if it's sealed.
+fn opened(mut raw: fat::Reader) -> Result<FileReader> {
     let mut start = [0u8; vault::HEADER];
     let got = raw.read_at(0, &mut start)?;
     let (kind, size) = match vault::format(&start[..got], raw.size()) {
@@ -1702,9 +1714,13 @@ fn write_marked(path: &str, contents: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// The start of a marked file, once whoever is just replacing it has.
-fn read_marked(path: &str, most: usize) -> Option<Vec<u8>> {
-    patiently(&[path], || read_prefix(path, most)).ok()
+/// The start of the marked file at `path`, which `entry` is: read, if it
+/// wasn't at hand, once whoever is just replacing it has.
+fn held(path: &str, entry: &Listed, most: usize) -> Option<Vec<u8>> {
+    match &entry.holds {
+        Some(holds) => Some(holds.clone()),
+        None => patiently(&[path], || read_prefix(path, most)).ok(),
+    }
 }
 
 /// What a socket's file starts with: a Linux program names a socket by a
@@ -1728,14 +1744,14 @@ pub fn socket_id(path: &str, entry: &Listed) -> Option<u64> {
     if !entry.marked || entry.size != (SOCKET_START.len() + 8) as u64 {
         return None;
     }
-    let contents = read_marked(path, SOCKET_START.len() + 8)?;
+    let contents = held(path, entry, SOCKET_START.len() + 8)?;
     Some(u64::from_le_bytes(contents.strip_prefix(SOCKET_START)?.try_into().ok()?))
 }
 
 /// Where the symbolic link at `path` points, if it's one (`entry` is what
 /// `stat` says of it).
 pub fn link_target(path: &str, entry: &Listed) -> Option<String> {
-    may_be_link(entry).then(|| read_marked(path, LINK_START.len() + MAX_LINK)).flatten().and_then(|contents| target_in(&contents))
+    may_be_link(entry).then(|| held(path, entry, LINK_START.len() + MAX_LINK)).flatten().and_then(|contents| target_in(&contents))
 }
 
 fn may_be_link(entry: &Listed) -> bool {
