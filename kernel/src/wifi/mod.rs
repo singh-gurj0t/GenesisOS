@@ -26,7 +26,7 @@ use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 
 pub use card::Found;
 pub use genesis_wifi::ieee80211::{Network, Security};
@@ -221,7 +221,18 @@ pub fn present() -> bool {
 
 /// Turns Wi-Fi on: a thread of its own starts the card and scans. Returns
 /// whether it's on (or turning on): not without a card.
+/// The log of a run whose firmware stopped, carried into the next run's
+/// (so the report keeps it), and how often the card was started again.
+static CARRIED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static RESTARTS: AtomicUsize = AtomicUsize::new(0);
+
 pub fn turn_on() -> bool {
+    RESTARTS.store(0, SeqCst);
+    start_thread()
+}
+
+/// Starts Wi-Fi's thread, unless it's running.
+fn start_thread() -> bool {
     if CARD.lock().is_none() {
         return false;
     }
@@ -283,7 +294,7 @@ fn furthest(log: &[String]) -> String {
 
 /// Wi-Fi's thread: starts the card, scans, then does what it's asked.
 fn run(_: usize) {
-    let mut log = Vec::new();
+    let mut log = core::mem::take(&mut *CARRIED.lock());
     let running = boot(&mut log);
     let Some(mut running) = running else {
         keep(&log);
@@ -429,6 +440,17 @@ fn run(_: usize) {
                 old.link.alive.store(false, SeqCst);
             }
             running.stop(&mut log);
+            // As Linux does: start the card again (a few times at most),
+            // which scans and joins a known network again.
+            if RESTARTS.fetch_add(1, SeqCst) < 3 {
+                log.push(String::from("Starting the card again, as Linux does when its firmware stops."));
+                keep(&log);
+                *CARRIED.lock() = core::mem::take(&mut log);
+                RUNNING.store(false, SeqCst);
+                if start_thread() {
+                    return;
+                }
+            }
             keep(&log);
             tell("Wi-Fi stopped", String::from("its firmware reported an error"));
             set_state(State::Failed(String::from("its firmware reported an error")));

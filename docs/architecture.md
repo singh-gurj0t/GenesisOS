@@ -260,15 +260,14 @@ to 5 times faster, well inside the 6.9 ms a frame lasts at 144 Hz.
 - The PCI bus is scanned once, at startup (tens of thousands of slow
   port reads), so Task Manager opens at once instead of freezing the
   desktop for a tenth of a second.
-- Every core lets the processor choose its own speed, up to turbo
-  (Intel's Speed Shift, balanced between speed and power as Windows and
-  Linux have it): without it a core stays at whatever speed the firmware
-  left, often its base speed or less. The boot log says how fast the
-  first core ran when busy before and after, and the hardware report how
-  fast the core writing it runs.
+- The processor runs at the speed the firmware left it: on the Victus,
+  turbo (4.6 GHz busy). Turning on Intel's Speed Shift, balanced, held it
+  at 2.9 GHz, so Genesis leaves it off. The boot log and the hardware
+  report say how fast a core runs when busy.
 - The touchpad is read every 2 ms while a finger's on it: it sends about
   every 8 ms, and a report read a whole wait late moves the pointer
-  unevenly. The hardware report says how evenly its reports came.
+  unevenly. The hardware report says how evenly its reports came and how
+  long each read took.
 - `frames` in the terminal shows how long the desktop took to draw
   since you last asked, part by part (wallpaper, windows, shadows, the
   shelf, the island...), with the longest frame, how many took longer

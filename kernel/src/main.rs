@@ -203,18 +203,11 @@ extern "sysv64" fn _start(raw: *const BootInfo) -> ! {
         "" => console::warn(format_args!("This processor has no SMEP or UMIP protections to turn on")),
         on => ok(format_args!("Processor protections on: {on}")),
     }
-    // The processor's speed: up to turbo, with Speed Shift (the other
-    // cores do the same as they start).
-    let before = cpu::busy_speed_mhz(10);
-    match (cpu::enable_speed_shift(), before, cpu::busy_speed_mhz(10)) {
-        (Some((lowest, highest)), Some(before), Some(after)) => ok(format_args!(
-            "Processor speed: Speed Shift on, balanced (performance {lowest} to {highest}); busy, this core ran at {} and now runs at {}",
-            cpu::ghz_text(before),
-            cpu::ghz_text(after)
-        )),
-        (Some((lowest, highest)), _, _) => ok(format_args!("Processor speed: Speed Shift on, balanced (performance {lowest} to {highest})")),
-        (None, Some(speed), _) => ok(format_args!("Processor speed: {} when busy (no Speed Shift: the firmware's choice)", cpu::ghz_text(speed))),
-        (None, None, _) => {}
+    // The processor's speed, as the firmware left it. (Speed Shift,
+    // balanced, held the Victus's cores at 2.9 GHz; the firmware runs them
+    // at turbo, 4.6.)
+    if let Some(speed) = cpu::busy_speed_mhz(10) {
+        ok(format_args!("Processor speed: {} when busy", cpu::ghz_text(speed)));
     }
     process::init(boot_info.modules());
     ok(format_args!(

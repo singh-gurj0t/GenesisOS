@@ -379,17 +379,27 @@ static GAPS: AtomicU64 = AtomicU64::new(0);
 static GAP_TOTAL: AtomicU64 = AtomicU64::new(0);
 static GAP_LONGEST: AtomicU64 = AtomicU64::new(0);
 static GAPS_LONG: AtomicU64 = AtomicU64::new(0);
+/// Reads of the pad: how many, their time in all and the longest (in µs),
+/// and how many came back empty.
+static READS: AtomicU64 = AtomicU64::new(0);
+static READ_TOTAL: AtomicU64 = AtomicU64::new(0);
+static READ_LONGEST: AtomicU64 = AtomicU64::new(0);
+static EMPTY: AtomicU64 = AtomicU64::new(0);
 
 /// How evenly the pad's reports came while a finger was on it, for the
 /// hardware report.
 pub fn evenness() -> Option<alloc::string::String> {
     let count = GAPS.load(Ordering::Relaxed);
+    let reads = READS.load(Ordering::Relaxed).max(1);
     (count > 0).then(|| {
         format!(
-            "While touched: a report every {:.1} ms on average, the longest wait {} ms, {} waits over 12 ms (of {count})",
+            "While touched: a report every {:.1} ms on average, the longest wait {} ms, {} waits over 12 ms (of {count}). Reads: {} µs each on average, the longest {} µs; {} of {reads} empty",
             GAP_TOTAL.load(Ordering::Relaxed) as f32 / count as f32,
             GAP_LONGEST.load(Ordering::Relaxed),
-            GAPS_LONG.load(Ordering::Relaxed)
+            GAPS_LONG.load(Ordering::Relaxed),
+            READ_TOTAL.load(Ordering::Relaxed) / reads,
+            READ_LONGEST.load(Ordering::Relaxed),
+            EMPTY.load(Ordering::Relaxed)
         )
     })
 }
@@ -410,8 +420,17 @@ fn read_forever(mut device: Device, mode: Mode, mouse: Option<Mouse>, numbered: 
                 mouse::inject(event.dx, event.dy, event.wheel, event.buttons);
             }
         }
-        match device.input(&mut buffer) {
-            Ok(0) => failures = 0,
+        let read_from = crate::cpu::cycles();
+        let result = device.input(&mut buffer);
+        let read_us = crate::cpu::cycles().saturating_sub(read_from) / crate::cpu::cycle_counter_mhz().max(1);
+        READS.fetch_add(1, Ordering::Relaxed);
+        READ_TOTAL.fetch_add(read_us, Ordering::Relaxed);
+        READ_LONGEST.fetch_max(read_us, Ordering::Relaxed);
+        match result {
+            Ok(0) => {
+                failures = 0;
+                EMPTY.fetch_add(1, Ordering::Relaxed);
+            }
             Ok(length) => {
                 failures = 0;
                 // How evenly reports come while a finger moves.
