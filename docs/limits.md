@@ -59,10 +59,19 @@ picture.
   network and carries traffic (tried there on 2 Dec, on 2.4 GHz). Routers
   that keep TKIP for group frames ("WPA/WPA2" mixed mode) should work but
   haven't been tried. With a router that does Wi-Fi 4 (HT) and WMM, Genesis
-  joins as HT at 20 MHz (two streams, up to 144 Mb/s), unpacking A-MSDUs;
-  not yet aggregation (A-MPDU block acks), 40 MHz, or Wi-Fi 5 and 6
-  rates. A router that refuses HT is joined the older way (up to 54 Mb/s).
-  WPA3-only networks will need SAE.
+  joins as HT at 20 MHz on 2.4 GHz (two streams, up to 144 Mb/s),
+  unpacking A-MSDUs. On 5 GHz it joins as HT at 40 MHz or as Wi-Fi 5 (VHT,
+  MCS 0-9, two streams) at 80 MHz where the router and the country's rules
+  allow, which hasn't been tried on a real router yet; not yet aggregation
+  (A-MPDU block acks), 160 MHz, beamforming, Wi-Fi 6 rates or 6 GHz. A
+  router that refuses a wider channel is joined at 20 MHz, one that refuses
+  HT the older way (up to 54 Mb/s); a 5 GHz router that refuses us, or
+  gives no address within 30 seconds, is left for the same network's 2.4
+  GHz one. Genesis follows the rules the firmware gives for the country
+  (first the world's, then the country it learns from what it hears): it
+  probes only where they allow, listens elsewhere, and joins a radar (DFS)
+  channel only to a router heard there, leaving at once when the router
+  announces a channel switch. WPA3-only networks will need SAE.
 - **TCP is a simple client**: what arrives after a lost packet is kept until
   the gap is filled, but what we send that's lost is resent from the first
   byte not acknowledged, its window stops at 64 KB (no window scaling or

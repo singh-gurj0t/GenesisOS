@@ -200,6 +200,9 @@ mod tests {
             group_cipher: crate::ieee80211::Cipher::Ccmp,
             ht: None,
             wmm: false,
+            ht_operation: None,
+            vht: None,
+            width: crate::ieee80211::Width::Mhz20,
         }
     }
 

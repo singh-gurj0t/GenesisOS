@@ -25,6 +25,7 @@ use genesis_wifi::boot::{self, Layout};
 use genesis_wifi::firmware::{FRAGMENTED_PNVM, Firmware, Image, Part};
 use genesis_wifi::pnvm;
 use genesis_wifi::ieee80211::{self, Address, Cipher, Network, Security};
+use genesis_wifi::regulatory::{self, Rules};
 use genesis_wifi::{scan, setup, tx};
 use genesis_wifi::transport::{self, NOTIFICATION, Received};
 use spin::Mutex;
@@ -549,6 +550,9 @@ struct Driver {
     /// the other end, and not.
     acked: u32,
     unacked: u32,
+    /// The country the firmware said it learned (MCC_CHUB_UPDATE: its code
+    /// and source), for asking for its rules.
+    country_learned: Option<(u16, u8)>,
 }
 
 impl Driver {
@@ -572,6 +576,10 @@ impl Driver {
                     }
                     self.sent.push(sent);
                 }
+                continue;
+            }
+            if message.group <= 1 && message.command == regulatory::COUNTRY_LEARNED && message.sequence & NOTIFICATION != 0 {
+                self.country_learned = regulatory::country_learned(&message.data);
                 continue;
             }
             if (message.group, message.command) == RX_MPDU {
@@ -997,9 +1005,12 @@ pub fn start(device: &pci::Device, firmware: &Firmware, settings: Option<&[u8]>,
         sent: Vec::new(),
         acked: 0,
         unacked: 0,
+        country_learned: None,
     };
-    match set_up(&mut driver, subsystem, log) {
-        Some(own) => Some(Running { driver, own }),
+    // (Firmware with this capability answers MCC_UPDATE with version 4.)
+    let wide_answer = firmware.has_capability(MCC_UPDATE_11AX);
+    match set_up(&mut driver, subsystem, wide_answer, log) {
+        Some((own, rules)) => Some(Running { driver, own, rules, wide_answer }),
         None => {
             stop(&card, device, log);
             None
@@ -1098,7 +1109,7 @@ fn give_settings(
 /// Steps 7 and 8: the firmware finishes starting (and says what the card
 /// has), then it's set up as a station, ready to scan. Returns the card's
 /// address.
-fn set_up(driver: &mut Driver, subsystem: u16, log: &mut Vec<String>) -> Option<Address> {
+fn set_up(driver: &mut Driver, subsystem: u16, wide_answer: bool, log: &mut Vec<String>) -> Option<(Address, Option<Rules>)> {
     // 7. Its own setup, then what its NVM says.
     let begun = driver
         .command(setup::INIT_EXTENDED_CONFIG, &setup::init_extended_config())
@@ -1169,8 +1180,9 @@ fn set_up(driver: &mut Driver, subsystem: u16, log: &mut Vec<String>) -> Option<
         }
     }
     // The country: "the world" to start with; the firmware narrows it down
-    // from what it hears.
+    // from what it hears. Its answer lists what each channel allows.
     let mut country = String::from("set by the card");
+    let mut rules = None;
     if info.lar {
         match driver.command(scan::MCC_UPDATE, &scan::mcc_update()) {
             Ok(answer) => match scan::mcc_answer(&answer) {
@@ -1180,6 +1192,7 @@ fn set_up(driver: &mut Driver, subsystem: u16, log: &mut Vec<String>) -> Option<
                     } else {
                         format!("{}'s rules", String::from_utf8_lossy(&code))
                     };
+                    rules = regulatory::rules(&answer, wide_answer);
                 }
                 Some((status, _)) => {
                     log.push(format!("8. Setting the country's rules: the firmware said no (status {status})."));
@@ -1208,19 +1221,47 @@ fn set_up(driver: &mut Driver, subsystem: u16, log: &mut Vec<String>) -> Option<
         }
     }
     log.push(format!("8. Set up as a station ({country}{}).", if long_latency { ", the long-latency crystal" } else { "" }));
-    Some(own)
+    log.push(match &rules {
+        Some(rules) => format!("   {}.", rules.summary()),
+        None => String::from("   No channel list from the firmware: probing on 2.4 GHz's 1 to 11 only, listening elsewhere, joining at 20 MHz."),
+    });
+    Some((own, rules))
 }
+
+/// The firmware capability saying MCC_UPDATE's answer is version 4.
+const MCC_UPDATE_11AX: u32 = 89;
 
 /// A card that's running, set up as a station: Wi-Fi's thread keeps it.
 pub struct Running {
     driver: Driver,
     own: Address,
+    /// The country's rules the firmware gave (if it did).
+    rules: Option<Rules>,
+    wide_answer: bool,
 }
 
 impl Running {
     /// Scans for networks, saying how it went in `log`.
     pub fn scan(&mut self, log: &mut Vec<String>) -> Vec<Found> {
-        scan_for_networks(&mut self.driver, &self.own, log)
+        scan_for_networks(&mut self.driver, &self.own, self.rules.as_ref(), log)
+    }
+
+    /// If the firmware has learned the country (from what it heard), asks
+    /// for that country's rules, as Linux does, saying so in `log`.
+    pub fn country_update(&mut self, log: &mut Vec<String>) {
+        self.driver.pump();
+        let Some((code, source)) = self.driver.country_learned.take() else { return };
+        let name = String::from_utf8_lossy(&[(code >> 8) as u8, code as u8]).into_owned();
+        match self.driver.command(scan::MCC_UPDATE, &regulatory::mcc_update(code, source)) {
+            Ok(answer) => match regulatory::rules(&answer, self.wide_answer).filter(|r| r.status <= 1) {
+                Some(rules) => {
+                    log.push(format!("   The card learned the country ({name}): {}.", rules.summary()));
+                    self.rules = Some(rules);
+                }
+                None => log.push(format!("   The card learned the country ({name}), but its rules' answer ({} bytes) didn't read right.", answer.len())),
+            },
+            Err(why) => log.push(format!("   The card learned the country ({name}), but asking for its rules: {why}.")),
+        }
     }
 
     /// Whether the firmware has stopped (an error it reported).
@@ -1247,14 +1288,17 @@ pub struct Found {
     pub signal: i8,
 }
 
-/// Scans every channel for networks (`own` is the card's address), saying
-/// what it found in `log`.
-fn scan_for_networks(driver: &mut Driver, own: &Address, log: &mut Vec<String>) -> Vec<Found> {
-    let channels = scan::channels();
+/// Scans the channels the country's rules allow (`own` is the card's
+/// address), probing only where they let us, saying what it found in `log`.
+fn scan_for_networks(driver: &mut Driver, own: &Address, rules: Option<&Rules>, log: &mut Vec<String>) -> Vec<Found> {
+    let channels = match rules {
+        Some(rules) if !rules.scan_channels().is_empty() => rules.scan_channels(),
+        _ => scan::channels(),
+    };
     driver.frames.clear();
     driver.collecting = true;
     let started = interrupts::ticks();
-    if let Err(why) = driver.command(scan::SCAN_REQUEST, &scan::scan_request(own, &channels, true)) {
+    if let Err(why) = driver.command(scan::SCAN_REQUEST, &scan::scan_request(own, &channels)) {
         log.push(format!("9. The scan didn't start: {why}."));
         return Vec::new();
     }
@@ -1289,8 +1333,9 @@ fn scan_for_networks(driver: &mut Driver, own: &Address, log: &mut Vec<String>) 
             names.push(name);
         }
     }
+    let probed = channels.iter().filter(|&&(_, _, probe)| probe).count();
     log.push(format!(
-        "9. Scanned {} channels in {ms} ms ({how}): heard {heard} frames, {} routers, {} networks{}",
+        "9. Scanned {} channels ({probed} probed, the rest listened on) in {ms} ms ({how}): heard {heard} frames, {} routers, {} networks{}",
         channels.len(),
         found.len(),
         names.len(),
@@ -1301,7 +1346,16 @@ fn scan_for_networks(driver: &mut Driver, own: &Address, log: &mut Vec<String>) 
         let name = if f.network.ssid.is_empty() { String::from("(hidden)") } else { f.network.name() };
         // (A TKIP group cipher is a WPA/WPA2 mixed-mode router.)
         let group = if f.network.group_cipher == Cipher::Tkip && f.network.security != Security::Open { " (group frames TKIP)" } else { "" };
-        log.push(format!("   {name}: channel {} ({band}), {}{group}, {} dBm", f.network.channel, f.network.security.name(), f.signal));
+        // What it runs: Wi-Fi 5 or 4, and how wide.
+        let kind = if f.network.vht.is_some() && f.network.channel > 14 {
+            format!(", Wi-Fi 5 ({} MHz)", f.network.router_width().mhz())
+        } else if f.network.ht_in_use().is_some() {
+            format!(", Wi-Fi 4 ({} MHz)", f.network.router_width().mhz())
+        } else {
+            String::new()
+        };
+        let radar = if rules.is_some_and(|r| r.channel(f.network.channel).is_some_and(|c| c.radar())) { ", a radar channel" } else { "" };
+        log.push(format!("   {name}: channel {} ({band}{radar}), {}{group}{kind}, {} dBm", f.network.channel, f.network.security.name(), f.signal));
     }
     found
 }

@@ -5,6 +5,8 @@
 //! stack speaks.
 
 use alloc::string::String;
+
+pub use crate::regulatory::Width;
 use alloc::vec::Vec;
 
 pub type Address = [u8; 6];
@@ -19,6 +21,7 @@ pub const BEACON: u8 = 0x80;
 pub const DISASSOCIATION: u8 = 0xA0;
 pub const AUTHENTICATION: u8 = 0xB0;
 pub const DEAUTHENTICATION: u8 = 0xC0;
+pub const ACTION: u8 = 0xD0;
 pub const DATA: u8 = 0x08;
 pub const QOS_DATA: u8 = 0x88;
 // Its second byte: flags.
@@ -58,6 +61,10 @@ const HT_CAPABILITIES: u8 = 45;
 const RSN: u8 = 48;
 const EXTENDED_RATES: u8 = 50;
 const HT_OPERATION: u8 = 61;
+const CHANNEL_SWITCH: u8 = 37;
+const EXTENDED_CHANNEL_SWITCH: u8 = 60;
+const VHT_CAPABILITIES: u8 = 191;
+const VHT_OPERATION: u8 = 192;
 const VENDOR: u8 = 221;
 
 /// How a network is protected.
@@ -170,6 +177,48 @@ pub struct Network {
     pub ht: Option<HtCapabilities>,
     /// Whether it does WMM (QoS), which HT needs.
     pub wmm: bool,
+    /// What its HT operation element says, if it sent one.
+    pub ht_operation: Option<HtOperation>,
+    /// Its VHT (Wi-Fi 5) capabilities and operation, if it has them.
+    pub vht: Option<Vht>,
+    /// How wide a channel Genesis joins it on (set before joining, from
+    /// what it runs and what the country's rules allow; 20 MHz until
+    /// then). Wider than 20 MHz means HT's 40 MHz, or Wi-Fi 5 at 80.
+    pub width: Width,
+}
+
+/// What a router's HT operation element says, as far as Genesis uses it:
+/// where its second 20 MHz channel is (1 above the primary, 3 below, 0
+/// none), whether stations may use more than 20 MHz, and its protection
+/// mode (0 none; 1 and 3: there are stations that don't do HT; 2: some
+/// only do 20 MHz).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HtOperation {
+    pub secondary: u8,
+    pub any_width: bool,
+    pub protection: u8,
+}
+
+/// A router's VHT capabilities (their bits, and the MCS it can receive
+/// with each number of streams, two bits each) and its VHT operation's
+/// channel width (0: 20 or 40 MHz, as HT says; 1 and up: 80 MHz or more).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Vht {
+    pub info: u32,
+    pub rx_mcs: u16,
+    pub width: u8,
+}
+
+impl Vht {
+    /// The highest MCS it takes with `streams` streams (7, 8 or 9), if any.
+    pub fn highest_mcs(&self, streams: u8) -> Option<u8> {
+        match (self.rx_mcs >> (2 * (streams - 1))) & 3 {
+            0 => Some(7),
+            1 => Some(8),
+            2 => Some(9),
+            _ => None,
+        }
+    }
 }
 
 /// A router's HT capabilities element, as far as Genesis uses it: its
@@ -195,6 +244,34 @@ impl Network {
     /// (an HT station is a QoS one).
     pub fn ht_in_use(&self) -> Option<HtCapabilities> {
         self.ht.filter(|_| self.wmm)
+    }
+
+    /// Its VHT capabilities, if Genesis joins it as Wi-Fi 5: only at 80
+    /// MHz (narrower, it's joined as HT), so on 5 GHz with HT in use.
+    pub fn vht_in_use(&self) -> Option<Vht> {
+        self.vht.filter(|_| self.channel > 14 && self.width == Width::Mhz80 && self.ht_in_use().is_some())
+    }
+
+    /// The widest channel it runs: 80 MHz (Wi-Fi 5 announced, with an
+    /// 80 MHz or wider operation), 40 (HT with a second channel, letting
+    /// stations use it), or 20. Only on 5 GHz: on 2.4 GHz Genesis keeps
+    /// to 20 MHz.
+    pub fn router_width(&self) -> Width {
+        let Some(operation) = self.ht_operation.filter(|_| self.channel > 14 && self.ht_in_use().is_some()) else {
+            return Width::Mhz20;
+        };
+        if self.vht.is_some_and(|v| v.width >= 1) {
+            return Width::Mhz80;
+        }
+        // The second channel where the standard 40 MHz pairs have it (36
+        // with 40, 44 with 48, ...; 149 with 153, ...).
+        let base = if self.channel >= 149 { 149 } else { 36 };
+        let above = (self.channel.wrapping_sub(base) / 4) % 2 == 0;
+        match operation.secondary {
+            1 if operation.any_width && above => Width::Mhz40,
+            3 if operation.any_width && !above => Width::Mhz40,
+            _ => Width::Mhz20,
+        }
     }
 
     /// Its name as text (hidden networks have none).
@@ -225,7 +302,11 @@ pub fn network(frame: &[u8]) -> Option<Network> {
         group_cipher: Cipher::Ccmp,
         ht: None,
         wmm: false,
+        ht_operation: None,
+        vht: None,
+        width: Width::Mhz20,
     };
+    let mut vht_width = 0;
     for (id, data) in elements(&frame[36..]) {
         match id {
             SSID => network.ssid = data.iter().copied().take_while(|&b| b != 0).collect(),
@@ -233,7 +314,17 @@ pub fn network(frame: &[u8]) -> Option<Network> {
             EXTENDED_RATES => network.extended_rates = data.to_vec(),
             DS_PARAMETERS if !data.is_empty() => network.channel = data[0],
             TIM if data.len() >= 2 && data[1] > 0 => network.dtim_period = data[1],
+            HT_OPERATION if data.len() >= 4 => {
+                if network.channel == 0 {
+                    network.channel = data[0];
+                }
+                network.ht_operation = Some(HtOperation { secondary: data[1] & 3, any_width: data[1] & 4 != 0, protection: data[2] & 3 });
+            }
             HT_OPERATION if !data.is_empty() && network.channel == 0 => network.channel = data[0],
+            VHT_CAPABILITIES if data.len() >= 12 => {
+                network.vht = Some(Vht { info: u32::from_le_bytes(data[..4].try_into().unwrap()), rx_mcs: u16::from_le_bytes([data[4], data[5]]), width: 0 });
+            }
+            VHT_OPERATION if data.len() >= 3 => vht_width = data[0],
             HT_CAPABILITIES if data.len() >= 26 => {
                 network.ht = Some(HtCapabilities { info: u16::from_le_bytes([data[0], data[1]]), ampdu: data[2], rx_mcs: [data[3], data[4]] });
             }
@@ -251,7 +342,37 @@ pub fn network(frame: &[u8]) -> Option<Network> {
             _ => {}
         }
     }
+    if let Some(vht) = network.vht.as_mut() {
+        vht.width = vht_width;
+    }
     Some(network)
+}
+
+/// The channel a router says it's moving to, if `frame` (a beacon, or an
+/// action frame) announces a channel switch: its channel switch element
+/// (or the extended one), or a spectrum management or public action frame
+/// carrying one. (On a radar channel, a router that hears radar leaves it
+/// this way, and stations must stop sending.)
+pub fn channel_switch(frame: &[u8]) -> Option<u8> {
+    let from_elements = |body: &[u8]| {
+        elements(body).find_map(|(id, data)| match id {
+            CHANNEL_SWITCH if data.len() >= 3 => Some(data[1]),
+            EXTENDED_CHANNEL_SWITCH if data.len() >= 4 => Some(data[2]),
+            _ => None,
+        })
+    };
+    match kind(frame)? {
+        BEACON | PROBE_RESPONSE if frame.len() > 36 => from_elements(&frame[36..]),
+        ACTION if frame.len() >= 26 => match (frame[24], frame[25]) {
+            // Spectrum management: a channel switch announcement (its
+            // element follows).
+            (0, 4) => from_elements(&frame[26..]),
+            // Public: an extended one (mode, class, channel, count).
+            (4, 4) if frame.len() >= 30 => Some(frame[28]),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// A management frame's header: to `to`, from `from`, in network `bssid`.
@@ -296,13 +417,35 @@ pub fn association_request(own: &Address, network: &Network, rsn: Option<&[u8]>)
     if let Some(rsn) = rsn {
         frame.extend_from_slice(rsn);
     }
-    // Wi-Fi 4 where the router does it: our HT capabilities, and WMM.
+    // Wi-Fi 4 where the router does it: our HT capabilities (with 40 MHz
+    // if joining wider than 20), Wi-Fi 5's at 80 MHz, and WMM.
     if network.ht_in_use().is_some() {
-        frame.extend_from_slice(&OWN_HT);
+        frame.extend_from_slice(&own_ht(network.width >= Width::Mhz40));
+        if network.vht_in_use().is_some() {
+            frame.extend_from_slice(&OWN_VHT);
+        }
         frame.extend_from_slice(&WMM_INFORMATION);
     }
     frame
 }
+
+/// Our HT capabilities element: `OWN_HT`, and with `wide` 40 MHz too (the
+/// supported channel width bit, and short guard interval at 40 MHz), as
+/// mac80211 sends it when the channel allows 40 MHz.
+pub fn own_ht(wide: bool) -> [u8; 28] {
+    let mut element = OWN_HT;
+    if wide {
+        element[2] |= 0x02 | 0x40;
+    }
+    element
+}
+
+/// Genesis's VHT capabilities element, from what iwlwifi gives the AX211:
+/// short guard interval at 80 MHz, LDPC, sending STBC and taking one STBC
+/// stream, A-MPDUs up to 1 MiB (exponent 7), MPDUs up to 3895 bytes (what
+/// fits its 4 KiB receive buffers); no 160 MHz, no beamforming; VHT MCS 0
+/// to 9 with one and two streams, both ways.
+pub const OWN_VHT: [u8; 14] = [VHT_CAPABILITIES, 12, 0xB0, 0x01, 0x80, 0x03, 0xFA, 0xFF, 0, 0, 0xFA, 0xFF, 0, 0];
 
 /// Genesis's HT capabilities element, as iwlwifi gives the AX211's at 20
 /// MHz: LDPC, spatial multiplexing power save off, short guard interval at
@@ -486,6 +629,64 @@ mod tests {
         assert!(!association_request(&US, &plain, None).windows(2).any(|w| w == [HT_CAPABILITIES, 26]));
         // A router that's SM power save "static" takes one stream.
         assert!(!HtCapabilities { info: 0x0100, ampdu: 0, rx_mcs: [0xFF, 0xFF] }.two_streams());
+    }
+
+    #[test]
+    fn wifi_5() {
+        // A router on channel 44, 80 MHz (36-48), HT with its second
+        // channel above (44 pairs with 48), VHT MCS 0-9 with two streams,
+        // protection mode 3 (stations without HT).
+        let mut frame = beacon(b"Fast", 44, Some(&crate::wpa::rsn_element(Cipher::Ccmp)));
+        let mut ht = alloc::vec![HT_CAPABILITIES, 26, 0x6F, 0x01, 0x17, 0xFF, 0xFF];
+        ht.resize(28, 0);
+        frame.extend_from_slice(&ht);
+        frame.extend_from_slice(&[HT_OPERATION, 22, 44, 0x05, 0x03, 0]);
+        frame.extend_from_slice(&[0; 18]);
+        frame.extend_from_slice(&[VHT_CAPABILITIES, 12, 0xB2, 0x01, 0x80, 0x0F, 0xFA, 0xFF, 0, 0, 0xFA, 0xFF, 0, 0]);
+        frame.extend_from_slice(&[VHT_OPERATION, 5, 1, 42, 0, 0xFC, 0xFF]);
+        frame.extend_from_slice(&[VENDOR, 24, 0x00, 0x50, 0xF2, 2, 1, 1]);
+        frame.extend_from_slice(&[0; 18]);
+        let mut found = network(&frame).unwrap();
+        assert_eq!(found.ht_operation, Some(HtOperation { secondary: 1, any_width: true, protection: 3 }));
+        let vht = found.vht.unwrap();
+        assert_eq!((vht.info, vht.rx_mcs, vht.width), (0x0F8001B2, 0xFFFA, 1));
+        assert_eq!((vht.highest_mcs(1), vht.highest_mcs(2)), (Some(9), Some(9)));
+        assert_eq!(found.router_width(), Width::Mhz80);
+        // Joined at 20 MHz until the width is set: HT only.
+        assert_eq!(found.vht_in_use(), None);
+        let request = association_request(&US, &found, None);
+        assert!(request.windows(28).any(|w| w == OWN_HT));
+        assert!(!request.windows(2).any(|w| w == [VHT_CAPABILITIES, 12]));
+        // At 80 MHz: 40 MHz in the HT element, and the VHT element.
+        found.width = Width::Mhz80;
+        assert!(found.vht_in_use().is_some());
+        let request = association_request(&US, &found, None);
+        assert!(request.windows(28).any(|w| w == own_ht(true)));
+        assert_eq!(own_ht(true)[2], 0xEF);
+        assert!(request.windows(14).any(|w| w == OWN_VHT));
+        // Only 40 MHz: a router without VHT, its second channel above 44.
+        let mut forty = Network { vht: None, width: Width::Mhz20, ..found.clone() };
+        assert_eq!(forty.router_width(), Width::Mhz40);
+        // ... but its second channel on the wrong side, or stations kept to
+        // 20 MHz: 20.
+        forty.ht_operation = Some(HtOperation { secondary: 3, any_width: true, protection: 0 });
+        assert_eq!(forty.router_width(), Width::Mhz20);
+        forty.ht_operation = Some(HtOperation { secondary: 1, any_width: false, protection: 0 });
+        assert_eq!(forty.router_width(), Width::Mhz20);
+        // 2.4 GHz stays at 20.
+        let low = Network { channel: 6, ..found.clone() };
+        assert_eq!(low.router_width(), Width::Mhz20);
+        // Its channel switch: in a beacon (to 100), and as an action frame.
+        let mut moving = frame.clone();
+        moving.extend_from_slice(&[CHANNEL_SWITCH, 3, 1, 100, 5]);
+        assert_eq!(channel_switch(&moving), Some(100));
+        assert_eq!(channel_switch(&frame), None);
+        let mut action = management(ACTION, &US, &ROUTER, &ROUTER);
+        action.extend_from_slice(&[0, 4, CHANNEL_SWITCH, 3, 1, 149, 2]);
+        assert_eq!(channel_switch(&action), Some(149));
+        let mut public = management(ACTION, &BROADCAST, &ROUTER, &ROUTER);
+        public.extend_from_slice(&[4, 4, 1, 128, 36, 3]);
+        assert_eq!(channel_switch(&public), Some(36));
     }
 
     #[test]
