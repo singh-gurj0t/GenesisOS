@@ -70,10 +70,10 @@ pub struct Entry {
     /// A file marked as the system's (FAT's "system" attribute): how a
     /// symbolic link is kept (see `fs::make_link`).
     pub system: bool,
-    first_cluster: u32,
+    pub(crate) first_cluster: u32,
     /// Byte offsets in the parent directory of the entry's first slot (a
     /// long name part, if any) and of its short entry.
-    slots: Range<usize>,
+    pub(crate) slots: Range<usize>,
 }
 
 impl Entry {
@@ -134,6 +134,10 @@ struct State {
     dirty: bool,
     /// Where to start looking for a free cluster.
     next_free: u32,
+    /// The FAT's sectors that were seen to have no free cluster in them, a
+    /// bit each: looking for one passes them by, unread, until a cluster in
+    /// them is freed (`set_next_cluster`).
+    full: Vec<u64>,
     /// How many clusters are free: counted the first time it's asked
     /// (`free_space`), kept up to date after.
     free: Option<u32>,
@@ -240,7 +244,7 @@ impl Volume {
             root_cluster: if kind == Kind::Fat32 { u32_at(&boot, 44) } else { 0 },
             data_start,
             clusters: clusters as u32,
-            state: Mutex::new(State { cached_sector: None, cache: [0; SECTOR_SIZE], dirty: false, next_free: FIRST_CLUSTER, free: None, dirs: Vec::new() }),
+            state: Mutex::new(State { cached_sector: None, cache: [0; SECTOR_SIZE], dirty: false, next_free: FIRST_CLUSTER, full: Vec::new(), free: None, dirs: Vec::new() }),
             label: String::new(),
         };
         volume.label = volume.read_label(&boot);
@@ -303,6 +307,8 @@ impl Volume {
     fn load_fat_sector(&self, state: &mut State, sector: u64) -> Result<()> {
         if state.cached_sector != Some(sector) {
             self.flush_fat(state)?;
+            // (If it can't be read, what's in the cache is no sector's.)
+            state.cached_sector = None;
             self.device.read(sector, &mut state.cache)?;
             state.cached_sector = Some(sector);
         }
@@ -347,6 +353,12 @@ impl Volume {
             }
         }
         state.dirty = true;
+        if next == FREE {
+            let at = (sector - self.fat_start) as usize;
+            if let Some(bits) = state.full.get_mut(at / 64) {
+                *bits &= !(1 << (at % 64));
+            }
+        }
         Ok(())
     }
 
@@ -390,31 +402,60 @@ impl Volume {
         (MAX_FOLDER_BYTES / self.cluster_bytes()).max(1)
     }
 
-    /// Allocates `count` clusters, linked into a chain.
+    /// Allocates `count` clusters, linked into a chain: the first free ones
+    /// from `next_free` on, a FAT sector at a time.
     fn allocate_chain(&self, state: &mut State, count: usize) -> Result<Vec<u32>> {
         let mut chain: Vec<u32> = Vec::with_capacity(count);
         let mut candidate = state.next_free;
         let mut checked = 0;
         while chain.len() < count {
-            if checked == self.clusters {
+            if checked >= self.clusters {
                 self.free_clusters(state, &chain)?;
                 return Err("the disk is full");
             }
             if !self.is_valid_cluster(candidate) {
                 candidate = FIRST_CLUSTER;
             }
-            if self.next_cluster(state, candidate)? == FREE {
-                self.set_next_cluster(state, candidate, self.end_of_chain())?;
-                if let Some(free) = &mut state.free {
-                    *free = free.saturating_sub(1);
-                }
-                if let Some(&previous) = chain.last() {
-                    self.set_next_cluster(state, previous, candidate)?;
-                }
-                chain.push(candidate);
+            // The clusters whose entries are in the same sector.
+            let entries = (SECTOR_SIZE / if self.kind == Kind::Fat16 { 2 } else { 4 }) as u32;
+            let at = candidate / entries;
+            let first = (at * entries).max(FIRST_CLUSTER);
+            let end = ((at + 1) * entries).min(self.clusters + FIRST_CLUSTER);
+            let (word, bit) = (at as usize / 64, 1 << (at % 64));
+            if state.full.get(word).is_some_and(|bits| bits & bit != 0) {
+                checked += end - candidate;
+                candidate = end;
+                continue;
             }
-            candidate += 1;
-            checked += 1;
+            while candidate < end && chain.len() < count {
+                if self.next_cluster(state, candidate)? == FREE {
+                    self.set_next_cluster(state, candidate, self.end_of_chain())?;
+                    if let Some(free) = &mut state.free {
+                        *free = free.saturating_sub(1);
+                    }
+                    if let Some(&previous) = chain.last() {
+                        self.set_next_cluster(state, previous, candidate)?;
+                    }
+                    chain.push(candidate);
+                }
+                candidate += 1;
+                checked += 1;
+            }
+            if candidate < end {
+                break;
+            }
+            // Gone through to its end: nothing's left in it, unless it's
+            // before where this started.
+            let mut left = false;
+            for cluster in first..end {
+                left |= self.next_cluster(state, cluster)? == FREE;
+            }
+            if !left {
+                if state.full.len() <= word {
+                    state.full.resize(word + 1, 0);
+                }
+                state.full[word] |= bit;
+            }
         }
         state.next_free = candidate;
         self.flush_fat(state)?;
@@ -998,12 +1039,80 @@ fn set_entry_cluster(slot: &mut [u8], cluster: u32) {
     put_u16(slot, 26, cluster as u16);
 }
 
-/// Reads every file and folder in a directory, skipping "." and "..".
-fn entries(data: &DirData) -> Vec<Entry> {
-    let mut found = Vec::new();
+/// An entry's name as the directory keeps it: a long name's UTF-16 (to
+/// its end), or the short entry ("README  TXT").
+enum RawName<'a> {
+    Long(&'a [u16]),
+    Short(&'a [u8]),
+}
+
+impl RawName<'_> {
+    fn to_string(&self) -> String {
+        match self {
+            RawName::Long(units) => String::from_utf16_lossy(units),
+            RawName::Short(slot) => short_display_name(slot),
+        }
+    }
+
+    /// Whether it's `name`, case aside (as `str::eq_ignore_ascii_case`
+    /// would say of `to_string`), without making it.
+    fn is(&self, name: &str) -> bool {
+        match self {
+            RawName::Long(units) => {
+                let mut wanted = name.chars();
+                char::decode_utf16(units.iter().copied())
+                    .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+                    .all(|c| wanted.next().is_some_and(|w| w.eq_ignore_ascii_case(&c)))
+                    && wanted.next().is_none()
+            }
+            RawName::Short(slot) => match short_ascii(slot) {
+                Some((base, extension)) => {
+                    let name = name.as_bytes();
+                    if extension.is_empty() {
+                        name.eq_ignore_ascii_case(base)
+                    } else {
+                        name.len() == base.len() + 1 + extension.len()
+                            && name[..base.len()].eq_ignore_ascii_case(base)
+                            && name[base.len()] == b'.'
+                            && name[base.len() + 1..].eq_ignore_ascii_case(extension)
+                    }
+                }
+                None => short_display_name(slot).eq_ignore_ascii_case(name),
+            },
+        }
+    }
+}
+
+/// A short entry's base and extension, without the spaces after them, if
+/// they're ASCII (else None: see `short_display_name`).
+fn short_ascii(slot: &[u8]) -> Option<(&[u8], &[u8])> {
+    fn trim(bytes: &[u8]) -> &[u8] {
+        let end = bytes.iter().rposition(|&b| !(b as char).is_whitespace()).map_or(0, |at| at + 1);
+        &bytes[..end]
+    }
+    slot[..11].is_ascii().then(|| (trim(&slot[..8]), trim(&slot[8..11])))
+}
+
+/// Whether a short entry is "." or "..".
+fn is_dot(slot: &[u8]) -> bool {
+    match short_ascii(slot) {
+        Some((base, extension)) => extension.is_empty() && (base == b"." || base == b".."),
+        None => {
+            let short = short_display_name(slot);
+            short == "." || short == ".."
+        }
+    }
+}
+
+/// Goes through the files and folders in a directory's slots (skipping "."
+/// and ".."), giving `visit` each one's name as kept, its short entry, and
+/// its slots (see `Entry`); stops once `visit` says true.
+fn each_entry(bytes: &[u8], mut visit: impl FnMut(RawName<'_>, &[u8], Range<usize>) -> bool) {
+    // (One buffer for every long name: a fresh one for each made a lookup
+    // in a big folder thousands of allocations.)
     let mut long_name: Vec<u16> = Vec::new();
     let mut long_start = None;
-    for (index, slot) in data.bytes.chunks(ENTRY_SIZE).enumerate() {
+    for (index, slot) in bytes.chunks(ENTRY_SIZE).enumerate() {
         let offset = index * ENTRY_SIZE;
         match slot[0] {
             END_OF_DIRECTORY => break,
@@ -1017,7 +1126,8 @@ fn entries(data: &DirData) -> Vec<Entry> {
         if attributes == LONG_NAME {
             let part = (slot[0] & 0x1F) as usize;
             if slot[0] & LAST_LONG_ENTRY != 0 {
-                long_name = vec![0; part * CHARS_PER_LONG_ENTRY];
+                long_name.clear();
+                long_name.resize(part * CHARS_PER_LONG_ENTRY, 0);
                 long_start = Some(offset);
             }
             if long_start.is_some() && (1..=long_name.len() / CHARS_PER_LONG_ENTRY).contains(&part) {
@@ -1028,41 +1138,74 @@ fn entries(data: &DirData) -> Vec<Entry> {
             continue;
         }
         let start = long_start.take();
-        if attributes & VOLUME_LABEL != 0 {
-            continue;
-        }
-        let short = short_display_name(slot);
-        if short == "." || short == ".." {
+        if attributes & VOLUME_LABEL != 0 || is_dot(slot) {
             continue;
         }
         let name = match start {
             Some(_) => {
                 let len = long_name.iter().position(|&u| u == 0 || u == 0xFFFF).unwrap_or(long_name.len());
-                String::from_utf16_lossy(&long_name[..len])
+                RawName::Long(&long_name[..len])
             }
-            None => short,
+            None => RawName::Short(slot),
         };
-        // A name no file can really have ("..", "/data", empty) is a crafted
-        // disk trying to reach outside the folder: skip it.
-        if !valid_name(&name) {
-            continue;
+        if visit(name, slot, start.unwrap_or(offset)..offset + ENTRY_SIZE) {
+            return;
         }
-        found.push(Entry {
-            name,
-            is_dir: attributes & DIRECTORY != 0,
-            size: u32_at(slot, 28),
-            modified: (u16_at(slot, 24), u16_at(slot, 22)),
-            system: attributes & (SYSTEM | DIRECTORY) == SYSTEM,
-            first_cluster: (u16_at(slot, 20) as u32) << 16 | u16_at(slot, 26) as u32,
-            slots: start.unwrap_or(offset)..offset + ENTRY_SIZE,
-        });
     }
+}
+
+/// The entry for a short entry `slot` named `name`, unless the name is one
+/// no file can really have ("..", "/data", empty): a crafted disk trying
+/// to reach outside the folder.
+fn make_entry(name: String, slot: &[u8], slots: Range<usize>) -> Option<Entry> {
+    if !valid_name(&name) {
+        return None;
+    }
+    let attributes = slot[11];
+    Some(Entry {
+        name,
+        is_dir: attributes & DIRECTORY != 0,
+        size: u32_at(slot, 28),
+        modified: (u16_at(slot, 24), u16_at(slot, 22)),
+        system: attributes & (SYSTEM | DIRECTORY) == SYSTEM,
+        first_cluster: (u16_at(slot, 20) as u32) << 16 | u16_at(slot, 26) as u32,
+        slots,
+    })
+}
+
+/// Reads every file and folder in a directory, skipping "." and "..".
+fn entries(data: &DirData) -> Vec<Entry> {
+    entries_in(&data.bytes)
+}
+
+/// The same, from a directory's slots (also for tests/fat-lookup).
+pub(crate) fn entries_in(bytes: &[u8]) -> Vec<Entry> {
+    let mut found = Vec::new();
+    each_entry(bytes, |name, slot, slots| {
+        found.extend(make_entry(name.to_string(), slot, slots));
+        false
+    });
     found
 }
 
-/// Names are compared without regard to case, as on Windows.
+/// Names are compared without regard to case, as on Windows: where they
+/// are, the entry made only for the one found (making every entry of a
+/// folder to find one made Wine's new prefix half a billion allocations).
 fn find_entry(data: &DirData, name: &str) -> Option<Entry> {
-    entries(data).into_iter().find(|e| e.name.eq_ignore_ascii_case(name))
+    find_in(&data.bytes, name)
+}
+
+/// The same, in a directory's slots (also for tests/fat-lookup).
+pub(crate) fn find_in(bytes: &[u8], name: &str) -> Option<Entry> {
+    let mut found = None;
+    each_entry(bytes, |raw, slot, slots| {
+        if !raw.is(name) {
+            return false;
+        }
+        found = make_entry(raw.to_string(), slot, slots);
+        found.is_some()
+    });
+    found
 }
 
 /// "README  TXT" becomes "README.TXT" (or "readme.txt" if flagged lowercase).

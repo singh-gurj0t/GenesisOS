@@ -51,6 +51,43 @@ at the new name, and all as it was if the rename said it failed:
 cargo run --release --manifest-path tests/fat-rename/Cargo.toml
 ```
 
+### `tests/fat-lookup`
+
+Name lookups as before (since part 95): `tests/fat-lookup` takes the
+kernel's own `fat.rs` and the lookup from before it compared names in
+place (kept in the test), makes folders slot by slot (long names over
+several slots, short names with each case flag, names differing only in
+case, deleted slots, long names left without their short entry or with
+parts missing, out of order or a wrong checksum, non-ASCII names and lone
+surrogates, the volume label, a long name across a cluster's end, full
+folders with no end, and random ones: 3,850 folders, 35,481 entries), and
+asks each for every name in it, in other cases, near misses and names it
+hasn't (452,972 in all). The entry found, or none, must be the same both
+ways, its slots and first cluster too (which deleting, renaming, moving,
+replacing and resizing use), and so must the whole listing:
+
+```powershell
+cargo run --release --manifest-path tests/fat-lookup/Cargo.toml
+```
+
+### `tests/fat-space`
+
+Finding free room: `tests/fat-space` takes the kernel's own `fat.rs` and
+drives in memory. It saves a small file 200 times on a drive where a big
+one comes right after it, and counts the reads (399; before the FAT's
+full sectors were passed by, 91,380). Then it writes, replaces, adds to
+and deletes files at random on FAT16 and FAT32 drives kept full or
+nearly, with and without reads that fail, and looks at the FAT itself:
+every file holds what was put in it, no cluster is in two files or in use
+and marked free, none is lost (unless a read failed), and the drive is
+only said to be full when it is. The sums it prints are of what's on the
+drives: a change that isn't meant to choose other clusters leaves those
+without failing reads as they were:
+
+```powershell
+cargo run --release --manifest-path tests/fat-space/Cargo.toml
+```
+
 ### `media/`
 
 Test clips cut into DASH-style segments (and rewritten as fragmented MP4)
