@@ -486,6 +486,10 @@ pub struct Desktop {
     cursor: (i32, i32),
     buttons: u8,
     dragging: Option<Drag>,
+    /// When the last key or mouse movement came (in ticks), and the
+    /// brightness to go back to if the screen was dimmed since.
+    last_input: u64,
+    dimmed_from: Option<u8>,
     /// The window whose title bar was clicked last, and when.
     last_title_click: Option<(usize, u64)>,
     start: Start,
@@ -601,6 +605,8 @@ impl Desktop {
             cursor: (width / 2, height / 2),
             buttons: 0,
             dragging: None,
+            last_input: 0,
+            dimmed_from: None,
             last_title_click: None,
             start: Start::new(),
             island: Island::new(),
@@ -1163,6 +1169,7 @@ impl Desktop {
 
     fn handle_keys(&mut self) {
         while let Some(key) = keyboard::next_desktop_key() {
+            self.input_seen();
             // The volume, brightness and power keys work whatever's in front,
             // even locked.
             match key {
@@ -1373,6 +1380,7 @@ impl Desktop {
 
     fn handle_mouse(&mut self) {
         while let Some(event) = mouse::next_event() {
+            self.input_seen();
             let (dx, dy) = self.pointer_step(event.dx, event.dy);
             let x = (self.cursor.0 + dx).clamp(0, self.width - 1);
             let y = (self.cursor.1 + dy).clamp(0, self.height - 1);
@@ -1682,6 +1690,7 @@ impl Desktop {
             }
             self.update_clock();
             self.watch_devices();
+            self.dim_when_idle();
             self.rescan_shelf();
         }
         for index in 0..self.windows.len() {
@@ -1737,6 +1746,30 @@ impl Desktop {
                 self.damage(self.bar_reach());
                 self.damage(self.island_reach());
             }
+        }
+    }
+
+    /// After two minutes without a key or a move (and nothing playing, as
+    /// a video would be), the screen dims to a third of its brightness.
+    fn dim_when_idle(&mut self) {
+        const DIM_AFTER_MS: u64 = 120_000;
+        if self.dimmed_from.is_some() || !crate::backlight::available() || crate::audio::playing() {
+            return;
+        }
+        let idle_ms = interrupts::ticks().saturating_sub(self.last_input) * 1000 / interrupts::TIMER_HZ;
+        if idle_ms >= DIM_AFTER_MS
+            && let Some(level) = crate::backlight::level()
+        {
+            self.dimmed_from = Some(level);
+            crate::backlight::set((level / 3).max(1));
+        }
+    }
+
+    /// A key or a move: the screen comes back if it was dimmed.
+    fn input_seen(&mut self) {
+        self.last_input = interrupts::ticks();
+        if let Some(level) = self.dimmed_from.take() {
+            crate::backlight::set(level);
         }
     }
 

@@ -409,9 +409,14 @@ pub fn data(ethernet: &[u8], bssid: &Address) -> Option<Vec<u8>> {
 }
 
 /// The same, as QoS data (best effort, TID 0): what a station that agreed
-/// WMM with the router sends.
-pub fn qos_data(ethernet: &[u8], bssid: &Address) -> Option<Vec<u8>> {
-    data_frame(ethernet, bssid, true)
+/// WMM with the router sends, numbered `sequence` (0-4095). QoS data is
+/// numbered by the sender's driver, per TID, not the card (as Linux's
+/// mac80211 does): frames all numbered alike are taken for repeats once
+/// one is sent again, and dropped.
+pub fn qos_data(ethernet: &[u8], bssid: &Address, sequence: u16) -> Option<Vec<u8>> {
+    let mut frame = data_frame(ethernet, bssid, true)?;
+    frame[22..24].copy_from_slice(&((sequence & 0x0FFF) << 4).to_le_bytes());
+    Some(frame)
 }
 
 fn data_frame(ethernet: &[u8], bssid: &Address, qos: bool) -> Option<Vec<u8>> {
@@ -515,10 +520,13 @@ mod tests {
         assert_eq!(amsdu(&frame, 0), None);
         // QoS data out: the same, with a QoS control field (TID 0).
         let ethernet = [US.as_slice(), &[1; 6], &[0x08, 0x00, 7]].concat();
-        let qos = qos_data(&ethernet, &ROUTER).unwrap();
+        let qos = qos_data(&ethernet, &ROUTER, 0x123).unwrap();
         let plain = data(&ethernet, &ROUTER).unwrap();
         assert_eq!((qos[0], qos.len(), &qos[24..26]), (QOS_DATA, plain.len() + 2, &[0u8, 0][..]));
         assert_eq!(&qos[26..], &plain[24..]);
+        // Numbered: sequence 0x123 in the top 12 bits of sequence control.
+        assert_eq!(u16::from_le_bytes([qos[22], qos[23]]), 0x1230);
+        assert_eq!(u16::from_le_bytes([qos_data(&ethernet, &ROUTER, 4096).unwrap()[22], 0]), 0);
     }
 
     #[test]

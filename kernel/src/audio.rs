@@ -103,6 +103,12 @@ pub fn set_volume(percent: u8) {
     VOLUME.store(percent.min(100), Relaxed);
 }
 
+/// Whether anything is being played (a program's sound waiting to be
+/// heard).
+pub fn playing() -> bool {
+    QUEUES.lock().iter().any(|q| !q.samples.is_empty() || !q.in_ring.is_empty())
+}
+
 /// Whether Genesis plays its own sounds (the startup chime).
 pub fn set_system_sounds(on: bool) {
     SYSTEM_SOUNDS.store(on, Relaxed);

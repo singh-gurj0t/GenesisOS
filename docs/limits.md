@@ -160,6 +160,10 @@ picture.
 - **A sleeping core can be slow to wake.** When a thread becomes ready, an
   idle core only notices at its next timer tick, up to 1 ms later. A
   wake-up interrupt would fix that.
+- **Idle cores still tick 1,000 times a second**, so they can't sleep in
+  the processor's deep states (C6 and below) for long, which costs battery
+  life. Waking them less ("tickless" idle) comes first; deep states and
+  waking a core at once with an interrupt are only worth it after.
 - **One lock for all scheduling.** That's fine for a handful of cores; many
   cores would want a run queue per core.
 - **Open files live in memory.** A file is read whole when opened and

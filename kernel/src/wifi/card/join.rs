@@ -9,6 +9,15 @@ use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+
+/// The next sequence number for our QoS data (best effort): numbered here,
+/// as Linux numbers it per TID, since the card leaves QoS data's numbers
+/// to the driver.
+static SEQUENCE: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
+
+fn next_sequence() -> u16 {
+    SEQUENCE.fetch_add(1, core::sync::atomic::Ordering::Relaxed) & 0x0FFF
+}
 use core::sync::atomic::Ordering::Relaxed;
 
 use genesis_wifi::ieee80211::{self, Address, Cipher, Network, PROTECTED, Security};
@@ -208,7 +217,7 @@ impl Running {
                     match step {
                         Step::SendEapol(reply) => {
                             let qos = joined.network.ht_in_use().is_some();
-                            if let Some(mut data) = if qos { ieee80211::qos_data(&reply, &router) } else { ieee80211::data(&reply, &router) } {
+                            if let Some(mut data) = if qos { ieee80211::qos_data(&reply, &router, next_sequence()) } else { ieee80211::data(&reply, &router) } {
                                 data[1] |= PROTECTED;
                                 let _ = driver.send(tx::DATA_TID, &data, None, true);
                             }
@@ -231,7 +240,7 @@ impl Running {
         loop {
             let next = joined.link.to_send.lock().pop_front();
             let Some(ethernet) = next else { break };
-            let made = if joined.network.ht_in_use().is_some() { ieee80211::qos_data(&ethernet, &router) } else { ieee80211::data(&ethernet, &router) };
+            let made = if joined.network.ht_in_use().is_some() { ieee80211::qos_data(&ethernet, &router, next_sequence()) } else { ieee80211::data(&ethernet, &router) };
             let Some(mut data) = made else { continue };
             if joined.protected {
                 data[1] |= PROTECTED;
@@ -332,7 +341,7 @@ fn join_network(driver: &mut Driver, own: &Address, network: &Network, pmk: Opti
                     deadline = now_ms() + ANSWER_MS;
                 }
                 Step::SendEapol(ethernet) => {
-                    let made = if network.ht_in_use().is_some() { ieee80211::qos_data(&ethernet, &network.bssid) } else { ieee80211::data(&ethernet, &network.bssid) };
+                    let made = if network.ht_in_use().is_some() { ieee80211::qos_data(&ethernet, &network.bssid, next_sequence()) } else { ieee80211::data(&ethernet, &network.bssid) };
                     let frame = made.ok_or("an EAPOL frame that didn't fit")?;
                     driver.send(tx::DATA_TID, &frame, Some(rate), false)?;
                     tally.sent += 1;

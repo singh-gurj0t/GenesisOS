@@ -256,7 +256,9 @@ The volume keys (and mute) and the brightness keys work wherever you are,
 even locked, and the island shows the level. Caps Lock's light comes on
 with Caps Lock, and on laptops whose mute key has a light that Genesis
 knows how to set (so far HP's Victus 15, board 8A4F), it shows when the
-sound is muted (the volume at 0). The battery shows along the
+sound is muted (the volume at 0). After two minutes without a key or a
+move (and nothing playing), the screen dims to a third of its
+brightness; the first key or move brings it back. The battery shows along the
 top, and the island warns at 20%, 10% and 5%. The power button opens the
 launcher with **Shut down** ready to confirm; press it again to shut down.
 Locked, or at the sign-in screen, it shuts down at once, unless a program's
