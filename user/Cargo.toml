@@ -5,3 +5,4 @@ edition.workspace = true
 
 [dependencies]
 genesis-fonts = { path = "../fonts" }
+genesis-text = { path = "../text" }

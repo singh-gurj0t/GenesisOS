@@ -94,6 +94,7 @@ mod mem;
 pub mod sync;
 pub mod thread;
 pub mod ui;
+pub mod world;
 pub use gui::{Color, Event, Key, Window};
 
 #[global_allocator]

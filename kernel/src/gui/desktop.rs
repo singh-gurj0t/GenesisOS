@@ -918,6 +918,20 @@ impl Desktop {
         let terminal_in_front = self.focused().is_some_and(|i| self.windows[i].kind == Some(Kind::Terminal));
         let ours = self.lock.is_some() || self.start.open || self.popup_open() || self.overview_open() || self.carried.is_some();
         keyboard::send_to_desktop(ours || !terminal_in_front);
+        // Hindi and Punjabi letters only go to programs, which can show them.
+        keyboard::wants_text(!ours && self.focused().is_some_and(|i| self.windows[i].app.is_program()));
+    }
+
+    /// The next keyboard layout (Win+Space, or the menu bar's label): says
+    /// which in the island.
+    fn switch_layout(&mut self) {
+        let layout = keyboard::next_layout();
+        let detail = match layout {
+            keyboard::Layout::English => String::from("Win+Space switches"),
+            _ => String::from("In apps; Win+Space switches"),
+        };
+        self.notify(Notice::new(island::Badge::Symbol(Symbol::Search), format!("Typing in {}", layout.name()), detail), 1500);
+        self.damage(self.bar_reach());
     }
 
     /// Locks the computer (Win+L, or Lock in Control Center).
@@ -1178,8 +1192,24 @@ impl Desktop {
     }
 
     fn handle_keys(&mut self) {
-        while let Some(key) = keyboard::next_desktop_key() {
+        while let Some(input) = keyboard::next_desktop_input() {
+            // (A key that opened Start, say, changes where the next ones go.)
+            self.route_keyboard();
             self.input_seen();
+            let key = match input {
+                keyboard::Input::Key(key) => key,
+                keyboard::Input::Text(c) => {
+                    // (Start's search and the menus take English letters only.)
+                    let ours = self.lock.is_some() || self.start.open || self.popup_open() || self.overview_open();
+                    if !ours
+                        && let Some(index) = self.focused()
+                    {
+                        let action = self.windows[index].app.text(c);
+                        self.apply(index, action);
+                    }
+                    continue;
+                }
+            };
             // The volume, brightness and power keys work whatever's in front,
             // even locked.
             match key {
@@ -1217,6 +1247,10 @@ impl Desktop {
             match key {
                 keyboard::WIN_TAB => {
                     self.toggle_overview();
+                    continue;
+                }
+                keyboard::WIN_SPACE => {
+                    self.switch_layout();
                     continue;
                 }
                 keyboard::PRINT_SCREEN | keyboard::PRINT_WINDOW => {

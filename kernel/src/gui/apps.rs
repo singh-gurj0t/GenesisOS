@@ -59,6 +59,12 @@ pub trait App: Send {
         Action::Nothing
     }
 
+    /// A character was typed in a layout like Hindi's (only to programs'
+    /// windows: see `keyboard::wants_text`).
+    fn text(&mut self, _c: char) -> Action {
+        Action::Nothing
+    }
+
     /// The mouse wheel turned over the window: positive `rows` scroll down.
     fn scroll(&mut self, _rows: i32) -> Action {
         Action::Nothing

@@ -133,6 +133,10 @@ pub enum Event {
     /// A file was dropped on the window at (x, y) (see
     /// `Window::take_files`): `Window::dropped` says which.
     Drop { x: i32, y: i32 },
+    /// A character typed in a layout like Hindi's or Punjabi's (Win+Space
+    /// switches): insert it as it is. Keys typing English letters come as
+    /// `Key`.
+    Text(char),
 }
 
 /// An event as the kernel hands it over; it must match kernel/src/gui/client.rs.
@@ -161,6 +165,7 @@ impl RawEvent {
             7 => Event::SettingsChanged,
             8 => Event::Resize { width: x.max(1) as usize, height: y.max(1) as usize },
             9 => Event::Drop { x, y },
+            10 => Event::Text(char::from_u32(self.key)?),
             _ => return None,
         })
     }

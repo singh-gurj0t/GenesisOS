@@ -213,6 +213,9 @@ pub struct Ui {
     double_click: bool,
     /// The key pressed with this event, until a control takes it.
     key: Option<Key>,
+    /// A character typed in a layout like Hindi's, until a text control
+    /// takes it.
+    typed: Option<char>,
     /// Rows the mouse wheel turned with this event.
     scroll: i32,
     /// When and where the last click was, for double clicks.
@@ -240,6 +243,7 @@ impl Ui {
             held: false,
             double_click: false,
             key: None,
+            typed: None,
             scroll: 0,
             last_click: (0, 0, 0),
             focus: None,
@@ -282,7 +286,7 @@ impl Ui {
     }
 
     fn take(&mut self, event: Event) {
-        (self.pressed, self.released, self.double_click, self.key, self.scroll) = (false, false, false, None, 0);
+        (self.pressed, self.released, self.double_click, self.key, self.scroll, self.typed) = (false, false, false, None, 0, None);
         match event {
             Event::MouseDown { x, y } => {
                 self.mouse = (x, y);
@@ -299,6 +303,7 @@ impl Ui {
                 (self.released, self.held) = (true, false);
             }
             Event::Key(key) => self.key = Some(key),
+            Event::Text(c) => self.typed = Some(c),
             Event::Scroll(rows) => self.scroll = rows,
             Event::SettingsChanged => self.palette = theme::system(),
             Event::Close | Event::Resize { .. } | Event::Drop { .. } => {}
@@ -309,7 +314,7 @@ impl Ui {
     /// be drawn again at once (when drawing it changed something) without
     /// the event acting twice.
     pub fn forget_event(&mut self) {
-        (self.pressed, self.released, self.double_click, self.key, self.scroll) = (false, false, false, None, 0);
+        (self.pressed, self.released, self.double_click, self.key, self.scroll, self.typed) = (false, false, false, None, 0, None);
     }
 
     /// Shows what's been drawn. Call it once everything is drawn.
@@ -573,10 +578,14 @@ impl Ui {
                 let n = ((x + dot / 2) / dot.max(1)).max(0) as usize;
                 text.char_indices().nth(n).map_or(text.len(), |(i, _)| i)
             } else {
-                index_at(face, field.buffer.text(), x)
+                index_at_x(face, field.buffer.text(), x)
             }
         };
-        let measure = |field: &TextField, part: &str| if field.secret { dot * part.chars().count() as i32 } else { face.width(part) as i32 };
+        // How far across the caret before byte `offset` is.
+        let measure = |field: &TextField, offset: usize| {
+            let text = field.buffer.text();
+            if field.secret { dot * text[..offset].chars().count() as i32 } else { caret_x(face, text, offset) }
+        };
         if self.press(id, rect, true) {
             let index = index_under_mouse(field, self.mouse.0);
             if self.double_click {
@@ -619,11 +628,18 @@ impl Ui {
                 self.key = None;
             }
         }
+        if self.has_focus(id)
+            && let Some(c) = self.typed.take()
+        {
+            let mut bytes = [0; 4];
+            field.buffer.insert(c.encode_utf8(&mut bytes));
+            response.changed = true;
+        }
 
         // Scroll sideways so the cursor stays in view.
         let text = field.buffer.text();
-        let cursor_x = measure(field, &text[..field.buffer.cursor()]);
-        let text_width = measure(field, text);
+        let cursor_x = measure(field, field.buffer.cursor());
+        let text_width = measure(field, text.len());
         if cursor_x - field.scroll > visible_width {
             field.scroll = cursor_x - visible_width;
         }
@@ -649,8 +665,8 @@ impl Ui {
         } else {
             let selection = field.buffer.selection();
             if !selection.is_empty() {
-                let start = measure(field, &text[..selection.start]);
-                let end = measure(field, &text[..selection.end]);
+                let start = measure(field, selection.start);
+                let end = measure(field, selection.end);
                 window.fill_rect(text_x + start - field.scroll, text_y, end - start, line, self.palette.selection);
             }
             let dots: String;
@@ -660,7 +676,7 @@ impl Ui {
             } else {
                 text
             };
-            window.draw_text_in(text_x - field.scroll, text_y, shown, face, self.palette.text);
+            draw_row(window, text_x - field.scroll, text_y, shown, face, self.palette.text);
         }
         if focused {
             window.fill_rect(text_x + cursor_x - field.scroll, text_y + 1, 2, line - 2, self.palette.accent);
@@ -681,7 +697,7 @@ impl Ui {
         let position_at = |area: &TextArea, (mouse_x, mouse_y): (i32, i32)| {
             let row = (area.first as i32 + (mouse_y - text.y).div_euclid(line_height)).clamp(0, area.rows.len() as i32 - 1) as usize;
             let (start, end) = area.rows[row];
-            start + index_at(face, &area.buffer.text()[start..end], mouse_x - text.x).min(area.row_length(row))
+            start + index_at_x(face, &area.buffer.text()[start..end], mouse_x - text.x).min(area.row_length(row))
         };
         let (dragged, strong_scrollbar) = self.drag_scrollbar(id, rect, area.first, visible, area.rows.len());
         if let Some(first) = dragged {
@@ -744,6 +760,16 @@ impl Ui {
                 area.keep_cursor_visible(visible);
             }
         }
+        if self.has_focus(id)
+            && let Some(c) = self.typed.take()
+        {
+            let mut bytes = [0; 4];
+            area.buffer.insert(c.encode_utf8(&mut bytes));
+            changed = true;
+            area.goal_x = None;
+            area.layout(face, text.w);
+            area.keep_cursor_visible(visible);
+        }
         area.first = area.first.min(area.rows.len().saturating_sub(visible));
 
         let focused = self.has_focus(id);
@@ -762,17 +788,18 @@ impl Ui {
             if selection.start < end + 1 && selection.end > start && !selection.is_empty() {
                 let from = selection.start.clamp(start, end);
                 let to = selection.end.clamp(start, end);
-                let left = face.width(&content[start..from]) as i32;
-                let mut right = face.width(&content[start..to]) as i32;
+                let row_text = &content[start..end];
+                let left = caret_x(face, row_text, from - start);
+                let mut right = caret_x(face, row_text, to - start);
                 // A selected line break shows as a little extra.
                 if selection.end > end && content[end..].starts_with('\n') {
                     right += 6;
                 }
                 window.fill_rect(text.x + left, y, right - left, line_height, self.palette.selection);
             }
-            window.draw_text_in(text.x, y + 2, &content[start..end], face, self.palette.text);
+            draw_row(window, text.x, y + 2, &content[start..end], face, self.palette.text);
             if focused && row == cursor_row {
-                let x = face.width(&content[start..area.buffer.cursor()]) as i32;
+                let x = caret_x(face, &content[start..end], area.buffer.cursor() - start);
                 window.fill_rect(text.x + x, y + 3, 2, line_height - 6, self.palette.accent);
             }
         }
@@ -943,6 +970,34 @@ fn index_at(face: &Face, text: &str, x: i32) -> usize {
     found.unwrap_or(text.len())
 }
 
+/// How far across `text` (one row) the caret before byte `offset` is, in
+/// pixels: shaped, if it has letters `face` lacks (Hindi, say).
+fn caret_x(face: &Face, text: &str, offset: usize) -> i32 {
+    match crate::world::shaped(face, text) {
+        Some(line) => crate::world::caret_x(&line, offset, text.len()),
+        None => face.width(&text[..offset.min(text.len())]) as i32,
+    }
+}
+
+/// The byte in `text` (one row) nearest `x` pixels across.
+fn index_at_x(face: &Face, text: &str, x: i32) -> usize {
+    match crate::world::shaped(face, text) {
+        Some(line) => crate::world::offset_at(&line, x).min(text.len()),
+        None => index_at(face, text, x),
+    }
+}
+
+/// Draws `text` (one row) with its top at `y`: shaped, if it has letters
+/// `face` lacks.
+fn draw_row(window: &mut Window, x: i32, y: i32, text: &str, face: &Face, color: Color) {
+    match crate::world::shaped(face, text) {
+        Some(line) => crate::world::draw(window, &line, x, y + face.ascent as i32, color),
+        None => {
+            window.draw_text_in(x, y, text, face, color);
+        }
+    }
+}
+
 /// Cuts `text` into rows that fit in `width` pixels, breaking after spaces
 /// where it can and at every line break. Returns each row's byte range.
 fn wrap(text: &str, face: &Face, width: i32) -> Vec<(usize, usize)> {
@@ -950,6 +1005,11 @@ fn wrap(text: &str, face: &Face, width: i32) -> Vec<(usize, usize)> {
     let mut rows = Vec::new();
     let mut line_start = 0;
     for line in text.split('\n') {
+        if let Some(shaped) = crate::world::wrap(face, line, width) {
+            rows.extend(shaped.into_iter().map(|(start, end)| (line_start + start, line_start + end)));
+            line_start += line.len() + 1;
+            continue;
+        }
         let (mut row_start, mut x, mut last_break) = (0, 0, None);
         for (i, c) in line.char_indices() {
             let advance = face.glyph(c).advance as i32;
@@ -1311,7 +1371,7 @@ impl TextArea {
         let text = self.buffer.text();
         let row = self.row_of(self.buffer.cursor());
         let (start, _) = self.rows[row];
-        let goal = self.goal_x.unwrap_or_else(|| face.width(&text[start..self.buffer.cursor()]) as i32);
+        let goal = self.goal_x.unwrap_or_else(|| caret_x(face, &text[start..self.rows[row].1], self.buffer.cursor() - start));
         let target_row = row.saturating_add_signed(rows).min(self.rows.len() - 1);
         let position = if rows < 0 && row == 0 {
             0
@@ -1319,7 +1379,7 @@ impl TextArea {
             text.len()
         } else {
             let (target_start, target_end) = self.rows[target_row];
-            target_start + index_at(face, &text[target_start..target_end], goal).min(self.row_length(target_row))
+            target_start + index_at_x(face, &text[target_start..target_end], goal).min(self.row_length(target_row))
         };
         self.buffer.move_to(position, extend);
         self.goal_x = Some(goal);

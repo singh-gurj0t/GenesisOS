@@ -71,6 +71,7 @@ name = "genesis"
 version = "0.3.0"
 dependencies = [
  "genesis-fonts",
+ "genesis-text",
 ]
 
 [[package]]

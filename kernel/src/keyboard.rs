@@ -6,7 +6,7 @@
 //! until the shell reads them. Bytes from the mouse arrive through the same
 //! data port, marked as such in the status register, with IRQ 12.
 
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 
 use crate::cpu::{self, inb, outb};
 use crate::{interrupts, mouse, scheduler};
@@ -84,6 +84,91 @@ pub const BRIGHTNESS_UP: u8 = 0x9D;
 pub const BRIGHTNESS_DOWN: u8 = 0x9E;
 /// The power button, pressed briefly.
 pub const POWER_BUTTON: u8 = 0x9F;
+/// Windows key + Space: the next keyboard layout (English, Hindi, Punjabi).
+pub const WIN_SPACE: u8 = 0xA0;
+
+mod layouts;
+
+/// What typing makes, in a program's window: US English letters, or
+/// Hindi's or Punjabi's in the InScript layout (India's standard: the keys
+/// where Windows has them). The terminal, the lock screen and the desktop's
+/// own boxes always get English letters.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Layout {
+    English,
+    Hindi,
+    Punjabi,
+}
+
+impl Layout {
+    pub const ALL: [Layout; 3] = [Layout::English, Layout::Hindi, Layout::Punjabi];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Layout::English => "English (US)",
+            Layout::Hindi => "Hindi (InScript)",
+            Layout::Punjabi => "Punjabi (InScript)",
+        }
+    }
+
+    /// Two letters for the menu bar.
+    pub fn short(self) -> &'static str {
+        match self {
+            Layout::English => "EN",
+            Layout::Hindi => "HI",
+            Layout::Punjabi => "PA",
+        }
+    }
+
+    /// What each key types, by the US character on it, where that differs.
+    fn keys(self) -> &'static [(u8, &'static str)] {
+        match self {
+            Layout::English => &[],
+            Layout::Hindi => &layouts::HINDI,
+            Layout::Punjabi => &layouts::PUNJABI,
+        }
+    }
+}
+
+static LAYOUT: AtomicU8 = AtomicU8::new(0);
+/// Whether the window in front takes text in any script (a program's):
+/// only then does the layout apply.
+static TEXT_WANTED: AtomicBool = AtomicBool::new(false);
+
+pub fn layout() -> Layout {
+    Layout::ALL[LAYOUT.load(Relaxed) as usize % Layout::ALL.len()]
+}
+
+pub fn set_layout(layout: Layout) {
+    LAYOUT.store(Layout::ALL.iter().position(|&l| l == layout).unwrap_or(0) as u8, Relaxed);
+}
+
+/// Switches to the next layout; returns it.
+pub fn next_layout() -> Layout {
+    let next = Layout::ALL[(LAYOUT.load(Relaxed) as usize + 1) % Layout::ALL.len()];
+    set_layout(next);
+    next
+}
+
+/// Whether the window in front takes text in any script.
+pub fn wants_text(on: bool) {
+    TEXT_WANTED.store(on, Relaxed);
+}
+
+/// What `key` types in the layout, if that isn't the key itself.
+fn typed_text(key: u8) -> Option<&'static str> {
+    if !TEXT_WANTED.load(Relaxed) || !(0x20..0x7F).contains(&key) || CTRL_HELD.load(Relaxed) || ALT_HELD.load(Relaxed) {
+        return None;
+    }
+    // Caps Lock doesn't change what InScript's keys type: look the key up
+    // as Shift alone made it.
+    let key = if key.is_ascii_alphabetic() && CAPS_LOCK_ON.load(Relaxed) { key ^ 0x20 } else { key };
+    layout().keys().iter().find(|&&(k, _)| k == key).map(|&(_, text)| text)
+}
+
+/// In the desktop's queue, a character typed (in its low bits) rather than
+/// a key.
+const TEXT_ENTRY: u32 = 1 << 31;
 
 // Scancode set 1.
 const EXTENDED_PREFIX: u8 = 0xE0;
@@ -156,17 +241,17 @@ pub fn inject_scancodes(codes: &[u8]) {
 /// pressed, in its top byte). Only the interrupt handler writes and only
 /// one thread reads, so two indexes are enough to keep them apart.
 struct KeyQueue {
-    keys: [AtomicU16; 64],
+    keys: [AtomicU32; 64],
     head: AtomicUsize, // next slot to write
     tail: AtomicUsize, // next slot to read
 }
 
 impl KeyQueue {
     const fn new() -> KeyQueue {
-        KeyQueue { keys: [const { AtomicU16::new(0) }; 64], head: AtomicUsize::new(0), tail: AtomicUsize::new(0) }
+        KeyQueue { keys: [const { AtomicU32::new(0) }; 64], head: AtomicUsize::new(0), tail: AtomicUsize::new(0) }
     }
 
-    fn push(&self, key: u16) {
+    fn push(&self, key: u32) {
         let head = self.head.load(Relaxed);
         let next = (head + 1) % self.keys.len();
         if next == self.tail.load(Acquire) {
@@ -176,7 +261,7 @@ impl KeyQueue {
         self.head.store(next, Release);
     }
 
-    fn pop(&self) -> Option<u16> {
+    fn pop(&self) -> Option<u32> {
         let tail = self.tail.load(Relaxed);
         if tail == self.head.load(Acquire) {
             return None;
@@ -323,7 +408,7 @@ fn lights_answer(byte: u8) -> bool {
 fn for_desktop_anyway(key: u8) -> bool {
     matches!(key, ALT_TAB | ALT_F4 | START | PAGE_UP | PAGE_DOWN | WIN_L | WIN_TAB | SEARCH | WIN_A | WIN_N | PRINT_SCREEN | PRINT_WINDOW)
         || (WIN_LEFT..=WIN_E).contains(&key)
-        || (VOLUME_UP..=POWER_BUTTON).contains(&key)
+        || (VOLUME_UP..=WIN_SPACE).contains(&key)
 }
 
 /// Whether Ctrl+`letter`'s code is also another key's (Backspace, Tab or
@@ -334,14 +419,24 @@ fn shares_a_code(letter: u8) -> bool {
 
 fn deliver(key: u8) {
     if TO_DESKTOP.load(Relaxed) || for_desktop_anyway(key) {
+        // In Hindi or Punjabi, a letter key types that script's letters
+        // (one key can type several: क्ष).
+        if TO_DESKTOP.load(Relaxed)
+            && let Some(text) = typed_text(key)
+        {
+            for c in text.chars() {
+                DESKTOP_KEYS.push(TEXT_ENTRY | c as u32);
+            }
+            return;
+        }
         // With the modifiers held now: by the time a window gets the key,
         // a quick Ctrl+L may already have let go of Ctrl.
-        DESKTOP_KEYS.push(key as u16 | (modifiers() as u16) << 8);
+        DESKTOP_KEYS.push(key as u32 | modifiers() << 8);
         return;
     }
     // The terminal knows no Ctrl flag: Ctrl+H is Backspace there, as ever.
     let key = if CTRL_HELD.load(Relaxed) && key.is_ascii_alphabetic() && shares_a_code(key) { key.to_ascii_uppercase() - b'@' } else { key };
-    TERMINAL_KEYS.push(key as u16);
+    TERMINAL_KEYS.push(key as u32);
     if let Some(waiter) = WAITER.swap(0, Relaxed).checked_sub(1) {
         scheduler::wake(waiter);
     }
@@ -359,11 +454,21 @@ pub fn discard_terminal_keys() {
     while TERMINAL_KEYS.pop().is_some() {}
 }
 
-/// The next key for the desktop, if any.
-pub fn next_desktop_key() -> Option<u8> {
+/// Something typed, for the desktop.
+pub enum Input {
+    Key(u8),
+    /// A character in the layout's script (see `Layout`).
+    Text(char),
+}
+
+/// The next thing typed for the desktop, if any.
+pub fn next_desktop_input() -> Option<Input> {
     let entry = DESKTOP_KEYS.pop()?;
-    TAKEN_MODIFIERS.store((entry >> 8) as u32, Relaxed);
-    Some(entry as u8)
+    if entry & TEXT_ENTRY != 0 {
+        return Some(Input::Text(char::from_u32(entry & !TEXT_ENTRY).unwrap_or('\u{FFFD}')));
+    }
+    TAKEN_MODIFIERS.store(entry >> 8 & 0xFF, Relaxed);
+    Some(Input::Key(entry as u8))
 }
 
 /// The modifier keys that were held when the key `next_desktop_key` last
@@ -428,6 +533,7 @@ fn decode(scancode: u8) -> Option<u8> {
                 (0x1F, false) => Some(SEARCH),
                 (0x1E, false) => Some(WIN_A),
                 (0x31, false) => Some(WIN_N),
+                (0x39, false) => Some(WIN_SPACE),
                 _ => None,
             };
         }

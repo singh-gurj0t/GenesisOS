@@ -136,6 +136,12 @@ picture.
 
 - **Photos reads only EXIF's orientation**, to show a phone photo the
   right way up; the date, place and camera aren't shown yet.
+- **Hindi and Punjabi go only into apps' text boxes.** The desktop's own
+  drawing (window titles, the top bar, Files' names, the terminal, Start)
+  still has Latin letters only, so a Hindi page's title shows as "?" there.
+  InScript is the only layout (no phonetic typing, no AltGr characters
+  such as ॐ yet), the choice isn't remembered after a restart, and the
+  arrow keys step over a joined letter one character at a time.
 - **Drag and drop carries one thing at a time** (Files selects only one),
   and only files: not text between apps. Browser doesn't open dropped
   files yet; Notes, Photos and Video do. A big copy happens while you

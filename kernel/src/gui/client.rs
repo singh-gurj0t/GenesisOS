@@ -48,6 +48,8 @@ const RESIZE: u32 = 8;
 /// A file was dropped on the window at (`x`, `y`); its path is read with
 /// `take_dropped`.
 const DROP: u32 = 9;
+/// A character typed in a layout like Hindi's: `key` holds it.
+const TEXT: u32 = 10;
 /// Dropped files' paths waiting for a program that isn't reading them.
 const MAX_DROPPED: usize = 16;
 
@@ -436,6 +438,11 @@ impl App for ProcessWindow {
 
     fn takes_files(&self) -> bool {
         self.window.state.lock().takes_files
+    }
+
+    fn text(&mut self, c: char) -> Action {
+        self.window.push(Event::new(TEXT, c as u32, 0, 0));
+        Action::Nothing
     }
 
     fn dropped(&mut self, path: &str, x: i32, y: i32) {

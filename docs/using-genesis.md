@@ -227,7 +227,8 @@ windows, and **Alt+F4** closes the one in front. With the **Windows key**:
 on its own it opens Start; **+ arrows** snap windows, **+ Tab** opens Task
 View, **+ A** Control Center, **+ N** notifications, **+ S** search,
 **+ D** shows the desktop (and again brings the windows back), **+ E**
-opens Files, and **+ L** locks the computer. All together:
+opens Files, **+ L** locks the computer, and **+ Space** switches to
+typing Hindi or Punjabi. All together:
 
 | Keys | What they do |
 |---|---|
@@ -241,6 +242,7 @@ opens Files, and **+ L** locks the computer. All together:
 | Windows key + D | Show the desktop (again: bring the windows back) |
 | Windows key + E | [Files](#files) |
 | Windows key + L | Lock |
+| Windows key + Space | [Typing in Hindi or Punjabi](#typing-in-hindi-and-punjabi), and back to English |
 | Alt+Tab | Switch windows |
 | Alt+F4 | Close the window in front |
 | Print Screen, Alt+Print Screen | [Screenshot](#screenshots) of the screen, or of the window in front |
@@ -249,6 +251,25 @@ opens Files, and **+ L** locks the computer. All together:
 | Ctrl+Alt+F | In QEMU: switch between full screen and a window |
 
 [Browser](browser.md#keys) and the [apps](#apps) have keys of their own.
+
+### Typing in Hindi and Punjabi
+
+**Windows key + Space** switches what the keys type: English, then Hindi
+(Devanagari), then Punjabi (Gurmukhi), then English again. The island says
+which, and while it isn't English the top bar shows **HI** or **PA**
+(click it to switch too). The layouts are **InScript**, India's standard
+one, with every key where Windows' "Hindi Traditional" and "Punjabi"
+keyboards have it: K types क (ਕ), Shift+K ख (ਖ), D the halant ् (੍)
+that joins letters, F the vowel sign ि (ਿ); क्ष, त्र, ज्ञ and श्र have keys
+of their own (Shift+7, 6, 5 and 8). So **vcmdls** types नमस्ते, and in
+Punjabi **mlf m#r Dken** types ਸਤਿ ਸ੍ਰੀ ਅਕਾਲ. Backspace takes back one
+letter or vowel sign at a time.
+
+The letters go to apps' text boxes: Notes, Browser's address bar and
+pages' forms, Settings. They're shaped as they should be (joined letters,
+vowel signs in their places) with the Noto fonts. The terminal, Start's
+search, Files and the lock screen keep typing English letters, so your
+password always types the same.
 
 ### A laptop's keys, battery and power button
 
