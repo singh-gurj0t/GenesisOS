@@ -424,6 +424,19 @@ impl Ui {
     }
 
     /// A card: a raised, rounded panel with a thin border.
+    /// Text in any script (a Hindi song's name, say): shaped when `face`
+    /// lacks its letters. Returns where it ends.
+    pub fn text_any(&mut self, x: i32, y: i32, text: &str, face: &Face, color: Color) -> i32 {
+        match crate::world::shaped(face, text) {
+            Some(line) => {
+                let width = crate::world::caret_x(&line, text.len(), text.len());
+                crate::world::draw(&mut self.window, &line, x, y + face.ascent as i32, color);
+                x + width
+            }
+            None => self.window.draw_text_in(x, y, text, face, color),
+        }
+    }
+
     pub fn card(&mut self, rect: Rect) {
         let window = &mut self.window;
         window.fill_round_rect(rect.x, rect.y, rect.w, rect.h, RADIUS, self.palette.stroke);
@@ -882,7 +895,7 @@ impl Ui {
                 window.fill_round_rect(x + 4, row_y, w - 16, ROW - 2, 6, self.palette.card);
             }
             let text_y = face.centered_top(row_y, ROW - 2);
-            window.draw_text_in(x + 16, text_y, label, face, self.palette.text);
+            draw_row(window, x + 16, text_y, label, face, self.palette.text);
             let detail_x = x + w - 20 - face.width(detail) as i32;
             window.draw_text_in(detail_x, text_y, detail, face, self.palette.text_secondary);
         }

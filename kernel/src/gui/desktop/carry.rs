@@ -19,7 +19,7 @@ use crate::gui::theme::palette;
 use crate::{fs, keyboard};
 
 /// The programs that open a file given to them, for their dock icons.
-const OPENS_FILES: [&str; 3] = ["notes", "photos", "video"];
+const OPENS_FILES: [&str; 4] = ["notes", "photos", "video", "music"];
 /// How far the pointer moves, with the button held on a desktop icon,
 /// before the icon's picked up.
 pub(super) const CARRY_DISTANCE: i32 = 6;
@@ -65,6 +65,7 @@ impl Desktop {
         let icon = match () {
             _ if fs::is_dir(&path) => Icon::Folder,
             _ if apps::is_picture(&name) => Icon::Picture,
+            _ if apps::is_song(&name) => Icon::Music,
             _ if name.to_ascii_lowercase().ends_with(".elf") => Icon::Program,
             _ => Icon::Document,
         };

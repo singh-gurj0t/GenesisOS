@@ -463,6 +463,13 @@ pub fn open_path(path: &str) -> Result<(String, Option<NewWindow>), String> {
         scheduler::detach(id);
         return Ok((format!("Opening {name} in Video"), None));
     }
+    if is_song(name)
+        && let Some(module) = process::find("music")
+    {
+        let id = process::spawn("music", process::module_file(module), path, folder).map_err(|problem| format!("Couldn't start Music: {problem}"))?;
+        scheduler::detach(id);
+        return Ok((format!("Playing {name} in Music"), None));
+    }
     let contents = fs::read(path).map_err(|problem| format!("Can't open {name}: {problem}"))?;
     if let Some(program) = name.strip_suffix(".elf") {
         let id = process::spawn(program, &contents, "", folder).map_err(|problem| format!("Couldn't start {program}: {problem}"))?;
@@ -996,6 +1003,18 @@ impl Files {
             });
             return Action::Repaint;
         }
+        if is_song(&entry.name)
+            && let Some(module) = process::find("music")
+        {
+            self.status = Some(match process::spawn("music", process::module_file(module), &path, &self.path) {
+                Ok(id) => {
+                    scheduler::detach(id);
+                    format!("Playing {} in Music.", entry.name)
+                }
+                Err(problem) => format!("Couldn't start Music: {problem}"),
+            });
+            return Action::Repaint;
+        }
         let contents = match fs::read(&path) {
             Ok(contents) => contents,
             Err(problem) => {
@@ -1121,6 +1140,8 @@ fn file_icon(entry: &Entry) -> Icon {
         Icon::Program
     } else if is_picture(&lower) {
         Icon::Picture
+    } else if is_song(&lower) {
+        Icon::Music
     } else {
         Icon::Document
     }
@@ -1476,6 +1497,12 @@ impl App for About {
 }
 
 /// Whether a file is a picture Photos opens, by its name.
+/// Whether `name` is a song Music opens.
+pub fn is_song(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    [".flac", ".wav", ".opus", ".ogg", ".oga", ".mp3", ".m4a", ".aac"].iter().any(|e| name.ends_with(e))
+}
+
 pub fn is_picture(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     [".bmp", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"].iter().any(|extension| name.ends_with(extension))
