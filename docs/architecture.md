@@ -1449,6 +1449,41 @@ firmware left it.
 `gpu` and `power` say how much the GT slept: that counter always answers
 and wakes nothing. Nothing reads it before one of them is typed.
 
+### What the display allows
+
+While the screen is lit, how deep the memory and the processor's package may
+sleep is up to the display as well. `gpu` says how the firmware left that,
+and what i915 would set instead ([`panel`](../gpu/src/panel.rs)); nothing of
+the display's is written.
+
+- **Watermarks.** The display reads its picture into a buffer and shows it
+  from there. For each of the memory's six sleep levels the plane has a
+  watermark: how full the buffer must be for the memory to be away for so
+  long. A level that's off isn't gone to. Firmware often sets only level 0,
+  which is all it takes for a picture. `gpu` lists what's set, asks the
+  processor's power controller how long each level takes, times a few
+  pictures for the panel's speed, and works out i915's values from that
+  (`skl_compute_plane_wm`, `skl_wm_check_vblank`), for the part of the buffer
+  the firmware gave the plane.
+- **The panel refreshing itself (PSR).** Whether it's on, and whether the
+  firmware's table ([`vbt`](../gpu/src/vbt.rs), found through the OpRegion
+  the PCI configuration points to) says this panel can. The panel itself is
+  asked over the link's AUX channel, whose registers would have to be
+  written, so it isn't.
+- **The display's own sleep (DC5, DC6)**: whether it's allowed, how often
+  it happened, and whether the DMC firmware it needs is there.
+
+What turning them on would take, in the order of how much:
+
+1. *Watermarks*: the plane's levels 1 to 5, those for the memory changing its
+   speed, and IPC, taken up with the next page flip. One that's too low
+   shows as flicker, and going back is writing the old ones.
+2. *PSR*: a driver for the AUX channel, to ask the panel and turn it on
+   there; and the desktop shown by page flips, as the chip notices those and
+   not what the processor draws straight into the framebuffer.
+3. *DC5 and DC6*: PSR, Intel's DMC firmware (a download), and a hand in the
+   display's power wells, which the driver has left alone so far.
+
 ### The desktop on the screen by the GPU
 
 Without it, the desktop draws what changed straight into the framebuffer

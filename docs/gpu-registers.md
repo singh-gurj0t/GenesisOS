@@ -33,6 +33,12 @@ registers, and `gpu sleep off` puts that back. While it's on, and only
 then, the other commands write two of them too (`GEN6_RC_CONTROL` and
 `GEN6_RC_STATE`), to say when there's work and when there's none.
 
+`gpu` writes three registers besides those that wake the chip: the mailbox
+of the processor's power controller, to ask it two things that i915 asks at
+each start (how long memory takes to answer at each of its sleep levels,
+and how long it's away while it changes its speed). It only answers; nothing
+is changed by it. If the mailbox is in use, it's left alone.
+
 | Register | i915's name | What for | `gpu` | `gpu blit` | `gpu render` | `gpu flip`, `gpu screen on` | `gpu sleep on`, `gpu sleep off` |
 |---|---|---|---|---|---|---|---|
 | `0xa188` | `FORCEWAKE_GT_GEN9` | keeps the GT awake, then lets it sleep | yes | yes | yes | yes | yes |
@@ -40,6 +46,9 @@ then, the other commands write two of them too (`GEN6_RC_CONTROL` and
 | `0xa540` | `FORCEWAKE_MEDIA_VDBOX_GEN11(0)` | the same for video decode engine 0 | | | | | yes |
 | `0xa548` | `FORCEWAKE_MEDIA_VDBOX_GEN11(2)` | the same for video decode engine 2 | | | | | yes |
 | `0xa560` | `FORCEWAKE_MEDIA_VEBOX_GEN11(0)` | the same for the video enhancement engine | | | | | yes |
+| `0x138124` | `GEN6_PCODE_MAILBOX` | asks the processor's power controller how long memory takes to answer | yes | | | | |
+| `0x138128` | `GEN6_PCODE_DATA0` | the same: for which levels | yes | | | | |
+| `0x13812c` | `GEN6_PCODE_DATA1` | the same: always 0 | yes | | | | |
 | `0xa090` | `GEN6_RC_CONTROL` | whether the GT sleeps when idle, and by its timers or at once (before and after work, if `gpu sleep on` was typed) | | yes | yes | yes | yes |
 | `0xa094` | `GEN6_RC_STATE` | tells it to sleep (after work, if `gpu sleep on` was typed) | | yes | yes | yes | yes |
 | `0xa09c` | `GEN6_RC6_WAKE_RATE_LIMIT` | when its timers find it idle enough | | | | | yes |

@@ -6,7 +6,8 @@
 //!
 //! It stays out of the way: at boot Genesis only reads the chip's PCI
 //! configuration (for the hardware report). Its registers are read when
-//! `gpu` is typed (`power` reads one: how long it slept), only `gpu blit`
+//! `gpu` is typed (which also asks the processor's power controller how long
+//! memory takes to answer; `power` reads one: how long it slept), only `gpu blit`
 //! and `gpu render` give its engines work, only `gpu flip` and `gpu screen
 //! on` (see [`screen`]) change what the display shows: where in memory it
 //! finds its picture, and nothing else about it; and only `gpu sleep on` has
@@ -22,7 +23,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering
 
 use genesis_gpu::sim::Ram;
 use genesis_gpu::writes::{self, Command};
-use genesis_gpu::{Hardware, blit, engine, ggtt, ids, info, regs, sleep};
+use genesis_gpu::{Hardware, blit, engine, ggtt, ids, info, panel, regs, sleep, vbt};
 
 use crate::gui::surface::Surface;
 use crate::sync::Mutex;
@@ -375,7 +376,14 @@ fn firmware_screen() -> Option<info::Screen> {
     Some(info::Screen { address, width: width as u32, height: height as u32, pitch: stride as u32 * 4 })
 }
 
-/// `gpu`: stage 1. Reads what the chip is, waking it meanwhile.
+/// So many bytes the firmware left in memory, for [`vbt`].
+fn firmware_memory(address: u64, bytes: usize) -> Option<Vec<u8>> {
+    let virt = memory::map_device_memory(address, bytes as u64)?;
+    Some((0..bytes as u64).map(|n| unsafe { ((virt + n) as *const u8).read_volatile() }).collect())
+}
+
+/// `gpu`: stage 1. Reads what the chip is, waking it meanwhile, and what the
+/// display allows.
 pub fn probe() -> Vec<String> {
     let (device, platform) = match chip() {
         Ok(found) => found,
@@ -389,6 +397,8 @@ pub fn probe() -> Vec<String> {
     let mut lines = info::identity(&facts, &platform);
     let Some(mut hw) = open(&facts, Command::Read, &mut lines) else { return lines };
     let mut found = info::read(&mut hw, &facts, &platform, firmware_screen());
+    let vbt = vbt::find(device.read(regs::PCI_ASLS), firmware_memory);
+    found.extend(panel::report(&mut hw, &platform, &vbt));
     found.extend(hw.refusals());
     LAST.lock()[0] = found.clone();
     lines.extend(found);

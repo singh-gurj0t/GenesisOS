@@ -571,7 +571,8 @@ commands:
 - `firewall` shows what's open and what's been turned away: see
   [Security](security.md#the-firewall).
 - `gpu` says what Intel graphics the PC has, reading the chip's registers
-  (its fuses, clocks, power saving and what the display shows); `gpu
+  (its fuses, clocks, power saving, what the display shows, and how deep it
+  lets the memory sleep meanwhile); `gpu
   blit` gives its blitter a first job, filling a test picture, and `gpu
   render` gives both its engines a few small jobs and one that never
   ends, to see that they come back from it. `gpu flip` shows a second

@@ -235,7 +235,7 @@ each, so what it said is on the stick even if the next one hangs.
 
 | | Type | What it does | What should appear |
 |---|---|---|---|
-| 1 | `gpu` | Only reads, for a second or two, after waking the chip | `Forcewake: woke ...`, 64 EUs (on the i7-12650H), how much it slept (RC6), and the screen on pipe A's plane 1, at the address Genesis draws at. The screen doesn't change |
+| 1 | `gpu` | Only reads, for about two seconds, after waking the chip; and asks the processor's power controller how long memory takes to answer | `Forcewake: woke ...`, 64 EUs (on the i7-12650H), how much it slept (RC6), what the display allows (watermarks, PSR), and the screen on pipe A's plane 1, at the address Genesis draws at. The screen doesn't change |
 | 2 | `gpu blit` | The blitter fills a small picture in memory | `The blitter works.` The screen doesn't change |
 | 3 | `gpu render` | The render engine and the blitter each run a small job, then one that never ends, are reset, and run the small one again | `Both engines work, and come back from work that never ends.` The screen doesn't change |
 | 4 | `gpu flip` | Shows 120 pictures through the GPU, then goes back | A white line goes down the screen once, smoothly, in a second or two (120 pictures at the panel's speed); then `Page flips work.` and how many times the processor was interrupted (about 240; 0 means it managed without) |
@@ -440,7 +440,10 @@ step.
 1. `gpu`. The line "The GT slept (RC6) ...% of 1.0 s" says how much it
    sleeps as the firmware left it, and the one after how that's set. If
    it's nearly 100% already, the firmware left it on: the rest is still
-   worth doing, but won't save much.
+   worth doing, but won't save much. Its last lines ("Watermarks ...",
+   "So the firmware allows this ...", "The panel refreshing itself ...")
+   say what the display allows meanwhile, which decides what's worth
+   writing next: nothing of it is changed.
 2. `power 60`: the package's watts and its states, and the "Intel
    graphics" line, as they are now.
 3. `gpu sleep on`. After about a third of a second it should say "Told to

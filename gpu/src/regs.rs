@@ -10,6 +10,8 @@ pub const PCI_GMCH_CONTROL: u8 = 0x50;
 pub const PCI_BDSM_LOW: u8 = 0xC0;
 pub const PCI_BDSM_HIGH: u8 = 0xC4;
 pub const BDSM_MASK: u32 = 0xFFF0_0000;
+/// ASLS: where the firmware's OpRegion is, in memory.
+pub const PCI_ASLS: u8 = 0xFC;
 
 // Masked registers: the top 16 bits say which of the bottom 16 to change.
 
@@ -245,6 +247,52 @@ pub const PIPE_A_FRAMES: u32 = 0x7_0040;
 pub const COMPRESSION_CONTROL: u32 = 0x4_3208;
 pub const PANEL_REFRESH_CONTROL: u32 = 0x6_0800;
 pub const PANEL_REFRESH_2_CONTROL: u32 = 0x6_0900;
+/// EDP_PSR_STATUS and EDP_PSR2_STATUS.
+pub const PANEL_REFRESH_STATUS: u32 = 0x6_0840;
+pub const PANEL_REFRESH_2_STATUS: u32 = 0x6_0940;
+/// TRANS_HTOTAL and TRANS_VTOTAL for transcoder A: pixels a line and lines a
+/// picture, all less one in bits 31:16, those seen in 15:0.
+pub const TRANSCODER_HORIZONTAL: u32 = 0x6_0000;
+pub const TRANSCODER_VERTICAL: u32 = 0x6_000C;
+/// PLANE_WM(PIPE_A, PLANE_1, level), PLANE_WM_SAGV and PLANE_WM_TRANS: how
+/// much of its picture the plane must have ready for the memory to go away
+/// (bit 31: on; 26:14 lines; 12:0 blocks).
+pub const fn plane_a_watermark(level: u32) -> u32 {
+    0x7_0240 + level * 4
+}
+pub const PLANE_A_WATERMARK_SAGV: u32 = 0x7_0258;
+pub const PLANE_A_WATERMARK_TRANSITION: u32 = 0x7_0268;
+/// PLANE_BUF_CFG(PIPE_A, PLANE_1): the plane's part of the display's buffer
+/// (bits 28:16 its last block, 12:0 its first).
+pub const PLANE_A_BUFFER: u32 = 0x7_027C;
+/// DISP_ARB_CTL2 (bit 3: IPC, reading ahead once there's room).
+pub const DISPLAY_ARBITER: u32 = 0x4_5004;
+pub const ARBITER_IPC: u32 = 1 << 3;
+/// DC_STATE_EN: how deep the display may sleep by itself (bits 1:0); where
+/// the DMC firmware's program and its stack's base would be, which that
+/// takes; and TGL_DMC_DEBUG_DC5_COUNT and _DC6_COUNT, how often it did.
+pub const DISPLAY_SLEEP: u32 = 0x4_5504;
+pub const DMC_PROGRAM: u32 = 0x8_0000;
+pub const DMC_STACK: u32 = 0x8_F074;
+pub const DC5_COUNT: u32 = 0x10_1084;
+pub const DC6_COUNT: u32 = 0x10_1088;
+
+// The mailbox of the processor's power controller.
+
+/// GEN6_PCODE_MAILBOX: bit 31 has it look at what's asked (bits 7:0), and
+/// goes off once it has; 7:0 are then what went wrong.
+pub const MAILBOX: u32 = 0x13_8124;
+pub const MAILBOX_BUSY: u32 = 1 << 31;
+pub const MAILBOX_ERROR: u32 = 0xFF;
+/// GEN6_PCODE_DATA0 and GEN6_PCODE_DATA1: of what, and then the answer.
+pub const MAILBOX_DATA_0: u32 = 0x13_8128;
+pub const MAILBOX_DATA_1: u32 = 0x13_812C;
+/// GEN9_PCODE_READ_MEM_LATENCY: how long the memory takes to answer, by
+/// level, four a time (a byte each, in microseconds).
+pub const MAILBOX_LATENCY: u32 = 0x6;
+/// GEN12_PCODE_READ_SAGV_BLOCK_TIME_US: how long it doesn't while it
+/// changes its speed.
+pub const MAILBOX_SAGV_TIME: u32 = 0x23;
 
 // Interrupts (all of these always answer).
 

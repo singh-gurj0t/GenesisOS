@@ -40,6 +40,7 @@ const fn write(register: u32, count: u32, name: &'static str, what: &'static str
 use Command::*;
 
 const ALL: &[Command] = &[Read, Blit, Engines, Screen, Sleep];
+const READ: &[Command] = &[Read];
 const WORK: &[Command] = &[Blit, Engines, Screen];
 const DRIVER: &[Command] = &[Engines, Screen];
 const RENDER: &[Command] = &[Engines];
@@ -54,6 +55,11 @@ pub const WRITES: &[Write] = &[
     write(forcewake_video(0), 1, "FORCEWAKE_MEDIA_VDBOX_GEN11(0)", "the same for video decode engine 0", SLEEP),
     write(forcewake_video(2), 1, "FORCEWAKE_MEDIA_VDBOX_GEN11(2)", "the same for video decode engine 2", SLEEP),
     write(forcewake_video_enhance(0), 1, "FORCEWAKE_MEDIA_VEBOX_GEN11(0)", "the same for the video enhancement engine", SLEEP),
+    // The processor's power controller, asked how long the memory takes to
+    // answer.
+    write(MAILBOX, 1, "GEN6_PCODE_MAILBOX", "asks the processor's power controller how long memory takes to answer", READ),
+    write(MAILBOX_DATA_0, 1, "GEN6_PCODE_DATA0", "the same: for which levels", READ),
+    write(MAILBOX_DATA_1, 1, "GEN6_PCODE_DATA1", "the same: always 0", READ),
     // The GT's sleep (RC6). The commands that give engines work write these
     // two only after `gpu sleep on`.
     write(RC_CONTROL, 1, "GEN6_RC_CONTROL", "whether the GT sleeps when idle, and by its timers or at once (before and after work, if `gpu sleep on` was typed)", WORK_AND_SLEEP),
@@ -165,8 +171,9 @@ pub fn allowed(command: Command, register: u32) -> bool {
 mod tests {
     use super::*;
     use crate::sim::{CachedRam, Sim};
-    use crate::{Hardware, blit, engine, ggtt, ids, info, screen, sleep};
+    use crate::{Hardware, blit, engine, ggtt, ids, info, panel, screen, sleep};
     use alloc::collections::BTreeSet;
+    use alloc::string::String;
     use alloc::vec::Vec;
 
     const ROOM: ggtt::Room = ggtt::Room { from: 512 << 20, size: 4 << 30 };
@@ -200,7 +207,11 @@ mod tests {
     fn run(command: Command, sim: &mut Sim<CachedRam>) {
         let pci = sim.pci();
         match command {
-            Read => drop(info::read(sim, &pci, &ids::lookup(pci.device).unwrap(), None)),
+            Read => {
+                let platform = ids::lookup(pci.device).unwrap();
+                info::read(sim, &pci, &platform, None);
+                panel::report(sim, &platform, &Err(String::new()));
+            }
             Blit => drop(blit::run(sim, ROOM, None)),
             Engines => drop(engine::try_out(sim, ROOM, &mut Vec::new())),
             Screen => {

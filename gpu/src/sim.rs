@@ -273,6 +273,12 @@ pub struct Sim<R: Ram> {
     /// A register that stays as it is, whatever is written (0: none).
     pub stubborn: u32,
     nap: Nap,
+    /// The processor's power controller refuses what it's asked, or never
+    /// answers.
+    pub mailbox_refuses: bool,
+    pub mailbox_dead: bool,
+    /// When it answers.
+    answers: u64,
     pub runs: u32,
     pub resets: u32,
     display: Display,
@@ -295,6 +301,10 @@ pub struct Sim<R: Ram> {
     /// it wouldn't tell of).
     pub errors: Vec<String>,
 }
+
+/// How long the processor's power controller takes to answer, in
+/// microseconds.
+const ANSWER_US: u64 = 30;
 
 /// The GT's sleep (RC6).
 #[derive(Default)]
@@ -560,6 +570,9 @@ impl<R: Ram> Sim<R> {
             forgetful: false,
             stubborn: 0,
             nap: Nap::default(),
+            mailbox_refuses: false,
+            mailbox_dead: false,
+            answers: 0,
             runs: 0,
             resets: 0,
             display: Display::default(),
@@ -588,6 +601,12 @@ impl<R: Ram> Sim<R> {
             (PLANE_A_SIZE, 1079 << 16 | 1919),
             (PLANE_A_STRIDE, 7680 / 64),
             (PLANE_A_SURFACE, 0),
+            // Its timing, and only one watermark, for a buffer of 1024
+            // blocks.
+            (TRANSCODER_HORIZONTAL, 2199 << 16 | 1919),
+            (TRANSCODER_VERTICAL, 1124 << 16 | 1079),
+            (plane_a_watermark(0), 1 << 31 | 1 << 14 | 160),
+            (PLANE_A_BUFFER, 1023 << 16),
             // Some of what the workarounds change.
             (MISCCPCTL, 0b11),
             (GARBCNTL, 0x4_0080),
@@ -1596,6 +1615,21 @@ impl<R: Ram> Hardware for Sim<R> {
             };
         }
         match offset {
+            MAILBOX if self.raw(MAILBOX) & 1 << 31 != 0 && !self.mailbox_dead && self.ram.micros() >= self.answers => {
+                let answer = match (self.raw(MAILBOX) & 0xFF, self.raw(MAILBOX_DATA_0)) {
+                    _ if self.mailbox_refuses => Err(1),
+                    (0x6, 0) => Ok(54 << 24 | 54 << 16 | 54 << 8 | 4),
+                    (0x6, 1) => Ok(110 << 24 | 110 << 16 | 103 << 8 | 73),
+                    (0x23, 0) => Ok(20),
+                    (what, of) => {
+                        self.wrong(format!("the power controller asked for {what:#x} of {of:#x}"));
+                        Err(1)
+                    }
+                };
+                self.registers.insert(MAILBOX, answer.err().unwrap_or(0));
+                self.registers.insert(MAILBOX_DATA_0, answer.unwrap_or(0));
+                self.raw(MAILBOX)
+            }
             RC6_RESIDENCY => (self.slept().0 * 1000 / 1280) as u32,
             GT_CORE_STATUS => {
                 if self.slept().1 { 3 } else { 0 }
@@ -1680,6 +1714,12 @@ impl<R: Ram> Hardware for Sim<R> {
                 return;
             }
             COUNTERS_TLB_INVALIDATE => return,
+            MAILBOX | MAILBOX_DATA_0 | MAILBOX_DATA_1 => {
+                if self.raw(MAILBOX) & 1 << 31 != 0 {
+                    self.wrong(String::from("the power controller's mailbox written to while it's in use"));
+                }
+                self.answers = self.ram.micros() + ANSWER_US;
+            }
             PLANE_A_SURFACE => {
                 self.pass();
                 if self.display.next.is_some() {

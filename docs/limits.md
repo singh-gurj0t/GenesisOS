@@ -47,6 +47,12 @@ picture.
 - **Intel's graphics sleep between jobs only if the firmware left them so**,
   or once `gpu sleep on` is typed, which hasn't been tried on a real chip and
   doesn't outlast a restart. Their speed stays what the firmware left.
+- **The display's own power saving is what the firmware left**: its
+  watermarks, which say how deep the memory may sleep while the screen is
+  lit; whether the panel refreshes itself (PSR); and the display's sleep
+  (DC5, DC6), which needs firmware of Intel's that Genesis doesn't load.
+  `gpu` says how that stands and what Linux would set: [What the display
+  allows](architecture.md#what-the-display-allows).
 - **Saving power on battery is new and untried on the laptop**, and its
   savings are estimates until measured there (`power 60` measures).
   Wi-Fi dozes between beacons, NVMe drives enter their low-power states

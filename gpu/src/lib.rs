@@ -25,6 +25,8 @@
 //!   picture, and the chip's interrupts.
 //! - [`screen`]: stage 3, the desktop's picture copied by the blitter and
 //!   shown by page flips.
+//! - [`panel`], [`vbt`]: what the display lets the computer save while the
+//!   screen is lit (only read), and what the firmware says of the panel.
 //! - [`node`]: the render node, `/dev/dri/renderD128`: the calls a Linux
 //!   program's 3D driver makes, as Linux's i915 answers them.
 //! - [`vm`]: a program's own GPU address space, its buffers bound where it
@@ -53,12 +55,14 @@ pub mod ids;
 pub mod info;
 pub mod interrupts;
 pub mod node;
+pub mod panel;
 pub mod ppgtt;
 pub mod regs;
 pub mod screen;
 pub mod settings;
 pub mod sim;
 pub mod sleep;
+pub mod vbt;
 pub mod vm;
 pub mod writes;
 
