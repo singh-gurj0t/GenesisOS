@@ -665,3 +665,234 @@ pub fn install(interp: &mut Interp) {
     proto.define_key(PropKey::Sym(interp.sym.unscopables.clone()), Value::Object(unscopables), shape::CONFIGURABLE);
     let _ = method_sym;
 }
+
+// Native loops for the self-hosted array methods (prelude.js). Their
+// callbacks are called from here, which nests the program's stack once per
+// loop (not per element); deep down, they decline (return undefined) and
+// the self-hosted loop does the work without nesting. Each does what the
+// self-hosted loop does, step for step.
+
+/// Whether a native loop may call back into scripts here.
+fn may_nest(interp: &Interp) -> bool {
+    interp.native_depth < crate::interp::MAX_NATIVE_DEPTH / 2
+}
+
+/// `k in O ? O[k] : (absent)`.
+fn present(interp: &mut Interp, o: &Obj, k: usize) -> Thrown<Option<Value>> {
+    {
+        let b = o.borrow();
+        if let Kind::Array(items) = &b.kind
+            && k < items.len()
+        {
+            return Ok(Some(items[k].clone()));
+        }
+    }
+    let key = index_key(k);
+    if interp.has_key(o, &key)? { Ok(Some(interp.get_key(&Value::Object(o.clone()), &key)?)) } else { Ok(None) }
+}
+
+/// `O[k]`.
+fn element(interp: &mut Interp, o: &Obj, k: usize) -> Thrown<Value> {
+    {
+        let b = o.borrow();
+        if let Kind::Array(items) = &b.kind
+            && k < items.len()
+        {
+            return Ok(items[k].clone());
+        }
+    }
+    interp.get_key(&Value::Object(o.clone()), &index_key(k))
+}
+
+/// `A[k] = v` (in strict code).
+fn put(interp: &mut Interp, a: &Value, k: usize, v: Value) -> Thrown<()> {
+    if let Value::Object(o) = a {
+        let mut b = o.borrow_mut();
+        let frozen = b.flags & FROZEN != 0;
+        let appendable = b.flags & EXTENSIBLE != 0 && b.props.is_empty();
+        if let Kind::Array(items) = &mut b.kind
+            && !frozen
+        {
+            if k < items.len() {
+                let old = core::mem::replace(&mut items[k], v);
+                drop(b);
+                drop(old);
+                return Ok(());
+            }
+            if k == items.len() && appendable {
+                items.push(v);
+                return Ok(());
+            }
+        }
+    }
+    interp.set_key(a, index_key(k), v, true)?;
+    Ok(())
+}
+
+fn length_arg(a: &[Value], i: usize) -> usize {
+    match a.get(i) {
+        Some(Value::Number(n)) if *n > 0.0 => *n as usize,
+        _ => 0,
+    }
+}
+
+/// The loops prelude.js uses, on its helper object.
+pub fn prelude_loops(interp: &Interp, helpers: &Obj) {
+    // forEachLoop(O, len, callback, thisArg): true.
+    method(interp, helpers, "forEachLoop", 4, |i, _, a| {
+        let (Value::Object(o), cb, this_arg) = (arg(a, 0), arg(a, 2), arg(a, 3)) else { return Ok(Value::Undefined) };
+        if !may_nest(i) {
+            return Ok(Value::Undefined);
+        }
+        let ov = Value::Object(o.clone());
+        for k in 0..length_arg(a, 1) {
+            i.tick()?;
+            if let Some(v) = present(i, &o, k)? {
+                i.call_function(&cb, this_arg.clone(), &[v, Value::Number(k as f64), ov.clone()])?;
+            }
+        }
+        Ok(Value::Bool(true))
+    });
+    // mapLoop(O, len, callback, thisArg, A): A.
+    method(interp, helpers, "mapLoop", 5, |i, _, a| {
+        let (Value::Object(o), cb, this_arg, out) = (arg(a, 0), arg(a, 2), arg(a, 3), arg(a, 4)) else { return Ok(Value::Undefined) };
+        if !may_nest(i) {
+            return Ok(Value::Undefined);
+        }
+        let ov = Value::Object(o.clone());
+        for k in 0..length_arg(a, 1) {
+            i.tick()?;
+            if let Some(v) = present(i, &o, k)? {
+                let r = i.call_function(&cb, this_arg.clone(), &[v, Value::Number(k as f64), ov.clone()])?;
+                put(i, &out, k, r)?;
+            }
+        }
+        Ok(out)
+    });
+    // filterLoop(O, len, callback, thisArg, A): A.
+    method(interp, helpers, "filterLoop", 5, |i, _, a| {
+        let (Value::Object(o), cb, this_arg, out) = (arg(a, 0), arg(a, 2), arg(a, 3), arg(a, 4)) else { return Ok(Value::Undefined) };
+        if !may_nest(i) {
+            return Ok(Value::Undefined);
+        }
+        let ov = Value::Object(o.clone());
+        let mut to = 0;
+        for k in 0..length_arg(a, 1) {
+            i.tick()?;
+            if let Some(v) = present(i, &o, k)? {
+                let r = i.call_function(&cb, this_arg.clone(), &[v.clone(), Value::Number(k as f64), ov.clone()])?;
+                if truthy(&r) {
+                    put(i, &out, to, v)?;
+                    to += 1;
+                }
+            }
+        }
+        Ok(out)
+    });
+    // someLoop(O, len, callback, thisArg, every): whether one passed (or,
+    // for every, whether one failed).
+    method(interp, helpers, "someLoop", 5, |i, _, a| {
+        let (Value::Object(o), cb, this_arg, every) = (arg(a, 0), arg(a, 2), arg(a, 3), truthy(&arg(a, 4))) else { return Ok(Value::Undefined) };
+        if !may_nest(i) {
+            return Ok(Value::Undefined);
+        }
+        let ov = Value::Object(o.clone());
+        for k in 0..length_arg(a, 1) {
+            i.tick()?;
+            if let Some(v) = present(i, &o, k)? {
+                let r = i.call_function(&cb, this_arg.clone(), &[v, Value::Number(k as f64), ov.clone()])?;
+                if truthy(&r) != every {
+                    return Ok(Value::Bool(true));
+                }
+            }
+        }
+        Ok(Value::Bool(false))
+    });
+    // findIndexLoop(O, len, predicate, thisArg): the index, or -1.
+    method(interp, helpers, "findIndexLoop", 4, |i, _, a| {
+        let (Value::Object(o), cb, this_arg) = (arg(a, 0), arg(a, 2), arg(a, 3)) else { return Ok(Value::Undefined) };
+        if !may_nest(i) {
+            return Ok(Value::Undefined);
+        }
+        let ov = Value::Object(o.clone());
+        for k in 0..length_arg(a, 1) {
+            i.tick()?;
+            let v = element(i, &o, k)?;
+            let r = i.call_function(&cb, this_arg.clone(), &[v, Value::Number(k as f64), ov.clone()])?;
+            if truthy(&r) {
+                return Ok(Value::Number(k as f64));
+            }
+        }
+        Ok(Value::Number(-1.0))
+    });
+    // reduceLoop(O, len, callback, k, acc): [acc].
+    method(interp, helpers, "reduceLoop", 5, |i, _, a| {
+        let (Value::Object(o), cb, mut acc) = (arg(a, 0), arg(a, 2), arg(a, 4)) else { return Ok(Value::Undefined) };
+        if !may_nest(i) {
+            return Ok(Value::Undefined);
+        }
+        let ov = Value::Object(o.clone());
+        for k in length_arg(a, 3)..length_arg(a, 1) {
+            i.tick()?;
+            if let Some(v) = present(i, &o, k)? {
+                acc = i.call_function(&cb, Value::Undefined, &[acc, v, Value::Number(k as f64), ov.clone()])?;
+            }
+        }
+        Ok(i.array(vec![acc]))
+    });
+    // mergeSort(values, compare): values, sorted (a stable merge sort that
+    // asks the same questions in the same order as the one in prelude.js).
+    method(interp, helpers, "mergeSort", 2, |i, _, a| {
+        let (Value::Object(o), compare) = (arg(a, 0), arg(a, 1)) else { return Ok(Value::Undefined) };
+        if !may_nest(i) {
+            return Ok(Value::Undefined);
+        }
+        let mut items = match &o.borrow().kind {
+            Kind::Array(items) => items.clone(),
+            _ => return Ok(Value::Undefined),
+        };
+        let n = items.len();
+        let mut other = vec![Value::Undefined; n];
+        let mut width = 1;
+        while width < n {
+            let mut lo = 0;
+            while lo < n {
+                let mid = (lo + width).min(n);
+                let hi = (lo + 2 * width).min(n);
+                let (mut x, mut y, mut k) = (lo, mid, lo);
+                while x < mid && y < hi {
+                    let c = i.call_function(&compare, Value::Undefined, &[items[y].clone(), items[x].clone()])?;
+                    let below = match c {
+                        Value::Number(c) => c < 0.0,
+                        c => i.compare(&c, &Value::Number(0.0), crate::bytecode::Cmp::Lt)?,
+                    };
+                    if below {
+                        other[k] = items[y].clone();
+                        y += 1;
+                    } else {
+                        other[k] = items[x].clone();
+                        x += 1;
+                    }
+                    k += 1;
+                }
+                while x < mid {
+                    other[k] = items[x].clone();
+                    x += 1;
+                    k += 1;
+                }
+                while y < hi {
+                    other[k] = items[y].clone();
+                    y += 1;
+                    k += 1;
+                }
+                lo += 2 * width;
+            }
+            core::mem::swap(&mut items, &mut other);
+            width *= 2;
+        }
+        if let Kind::Array(list) = &mut o.borrow_mut().kind {
+            *list = items;
+        }
+        Ok(Value::Object(o))
+    });
+}

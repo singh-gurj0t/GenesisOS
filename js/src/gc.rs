@@ -16,9 +16,9 @@
 //! time, one the host made itself) counts as held from outside, so the
 //! collector can only miss garbage, never free what's still used.
 
-use alloc::rc::{Rc, Weak};
+use alloc::rc::Rc;
 use alloc::vec::Vec;
-use core::cell::{Cell, RefCell};
+use core::cell::{Cell, RefCell, UnsafeCell};
 
 use crate::interp::Interp;
 use crate::value::*;
@@ -26,9 +26,53 @@ use crate::value::*;
 /// Collect after this many new objects at least.
 const MIN_THRESHOLD: usize = 100_000;
 
+/// What a collector tracks: a slot for each object and environment (the
+/// low bit of an environment's pointer is set). Each takes itself out as
+/// it's freed, so its memory goes back at once; free slots are reused.
+#[derive(Default)]
+pub struct Tracked {
+    slots: UnsafeCell<Vec<*const ()>>,
+    free: UnsafeCell<Vec<u32>>,
+}
+
+impl Tracked {
+    #[inline]
+    fn add(&self, p: *const ()) -> u32 {
+        // SAFETY: one thread, and no reference into the lists outlives a
+        // call (the collector copies what it needs first).
+        unsafe {
+            let slots = &mut *self.slots.get();
+            match (*self.free.get()).pop() {
+                Some(at) => {
+                    slots[at as usize] = p;
+                    at
+                }
+                None => {
+                    slots.push(p);
+                    (slots.len() - 1) as u32
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn remove(&self, at: u32) {
+        // SAFETY: as in `add`.
+        unsafe {
+            if let Some(slot) = (&mut *self.slots.get()).get_mut(at as usize) {
+                *slot = core::ptr::null();
+                (*self.free.get()).push(at);
+            }
+        }
+    }
+
+    fn live(&self) -> usize {
+        unsafe { (&*self.slots.get()).len() - (&*self.free.get()).len() }
+    }
+}
+
 pub struct Collector {
-    objects: RefCell<Vec<Weak<RefCell<Object>>>>,
-    envs: RefCell<Vec<Weak<EnvData>>>,
+    tracked: Rc<Tracked>,
     pub pending: Cell<bool>,
     since: Cell<usize>,
     threshold: Cell<usize>,
@@ -48,8 +92,7 @@ impl Default for Collector {
 impl Collector {
     pub fn new() -> Collector {
         Collector {
-            objects: RefCell::new(Vec::new()),
-            envs: RefCell::new(Vec::new()),
+            tracked: Rc::new(Tracked::default()),
             pending: Cell::new(false),
             since: Cell::new(0),
             threshold: Cell::new(MIN_THRESHOLD),
@@ -70,13 +113,25 @@ impl Collector {
 
     #[inline]
     pub fn track(&self, o: &Obj) {
-        self.objects.borrow_mut().push(o.downgrade());
-        self.bump();
+        if let Ok(b) = o.0.try_borrow() {
+            self.note(&b.gc, Rc::as_ptr(&o.0) as *const ());
+        }
     }
 
     #[inline]
     pub fn track_env(&self, e: &Env) {
-        self.envs.borrow_mut().push(Rc::downgrade(e));
+        self.note(&e.gc, (Rc::as_ptr(e) as usize | 1) as *const ());
+    }
+
+    #[inline]
+    fn note(&self, gc: &GcCell, p: *const ()) {
+        if let Some(old) = gc.list.take() {
+            // Tracked already.
+            gc.list.set(Some(old));
+            return;
+        }
+        gc.slot.set(self.tracked.add(p));
+        gc.list.set(Some(self.tracked.clone()));
         self.bump();
     }
 }
@@ -222,20 +277,26 @@ impl Interp {
         let alive = epoch + 1;
         // Everything still alive, held for the length of the collection.
         let mut nodes: Vec<Node> = Vec::new();
-        gc.objects.borrow_mut().retain(|w| match w.upgrade() {
-            Some(o) => {
-                nodes.push(Node::Obj(Obj(o)));
-                true
+        // SAFETY: each slot holds a live object or environment (it leaves
+        // as it's freed), and nothing is freed or tracked during the loop.
+        unsafe {
+            let slots = &*gc.tracked.slots.get();
+            nodes.reserve(slots.len());
+            for &p in slots {
+                if p.is_null() {
+                    continue;
+                }
+                if p as usize & 1 == 0 {
+                    let p = p as *const RefCell<Object>;
+                    Rc::increment_strong_count(p);
+                    nodes.push(Node::Obj(Obj(Rc::from_raw(p))));
+                } else {
+                    let p = (p as usize & !1) as *const EnvData;
+                    Rc::increment_strong_count(p);
+                    nodes.push(Node::Env(Rc::from_raw(p)));
+                }
             }
-            None => false,
-        });
-        gc.envs.borrow_mut().retain(|w| match w.upgrade() {
-            Some(e) => {
-                nodes.push(Node::Env(e));
-                true
-            }
-            None => false,
-        });
+        }
         // 1. Counts, less what other tracked nodes hold.
         for n in &nodes {
             match n {
@@ -302,7 +363,7 @@ impl Interp {
             }
         }
         // 3. Empty the garbage.
-        let mut taken: Vec<Owned> = Vec::new();
+        let mut taken = Pending::new();
         let mut freed = 0;
         for n in &nodes {
             let Some((mark, _)) = gc_of(n) else { continue };
@@ -323,10 +384,10 @@ impl Interp {
         }
         drop(nodes);
         drop(unreadable);
-        drop_all(taken);
+        taken.drain();
         // Finalizers whose targets are gone.
         crate::builtins::collections::run_finalizers(self);
-        let live = self.gc.objects.borrow().len() + self.gc.envs.borrow().len();
+        let live = self.gc.tracked.live();
         self.gc.threshold.set((live * 2).max(MIN_THRESHOLD));
         self.gc.freed.set(freed);
         freed

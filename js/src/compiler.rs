@@ -168,6 +168,8 @@ impl<'a> Compiler<'a> {
             | Op::JumpIfNotUndefined { to, .. }
             | Op::JumpIfNotCompare { to, .. }
             | Op::JumpIfNotCompareInt { to, .. }
+            | Op::JumpIfCompare { to, .. }
+            | Op::JumpIfCompareInt { to, .. }
             | Op::JumpIfInt { to, .. }
             | Op::JumpIfHas { to, .. } => *to = target,
             Op::IterNext { done, .. } | Op::ForInNext { done, .. } | Op::IterResult { done, .. } => *done = target,
@@ -986,7 +988,7 @@ impl<'a> Compiler<'a> {
                 self.patch_all(skip);
                 return Ok(jumps);
             }
-            Expr::Binary(op @ (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge), a, b) if !jump_if => {
+            Expr::Binary(op @ (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge), a, b) => {
                 let cmp = match op {
                     BinOp::Lt => Cmp::Lt,
                     BinOp::Le => Cmp::Le,
@@ -999,12 +1001,13 @@ impl<'a> Compiler<'a> {
                     && n.abs() < 1.0e9
                 {
                     let ra = self.expr_any(a)?;
-                    let j = self.emit(Op::JumpIfNotCompareInt { a: ra, value: *n as i32, cmp, to: 0 });
+                    let value = *n as i32;
+                    let j = self.emit(if jump_if { Op::JumpIfCompareInt { a: ra, value, cmp, to: 0 } } else { Op::JumpIfNotCompareInt { a: ra, value, cmp, to: 0 } });
                     self.release(mark);
                     return Ok(vec![j]);
                 }
                 let (ra, rb) = self.operands(a, b)?;
-                let j = self.emit(Op::JumpIfNotCompare { a: ra, b: rb, cmp, to: 0 });
+                let j = self.emit(if jump_if { Op::JumpIfCompare { a: ra, b: rb, cmp, to: 0 } } else { Op::JumpIfNotCompare { a: ra, b: rb, cmp, to: 0 } });
                 self.release(mark);
                 return Ok(vec![j]);
             }
@@ -1259,13 +1262,24 @@ impl<'a> Compiler<'a> {
             StmtKind::While(test, body) => {
                 let start = self.here();
                 let exit = self.condition(test, false)?;
+                // A simple test is asked again at the bottom, which jumps
+                // back (one jump an iteration, not two).
+                let inverted = is_simple(test);
+                let body_start = self.here();
                 self.f().control.push(Control::Loop { labels, breaks: Vec::new(), continues: Vec::new(), iter: None });
                 self.statement(body)?;
                 let Some(Control::Loop { breaks, continues, .. }) = self.f().control.pop() else { unreachable!() };
-                for j in continues {
-                    self.patch_to(j, start);
+                if inverted {
+                    self.patch_all(continues);
+                    for j in self.condition(test, true)? {
+                        self.patch_to(j, body_start);
+                    }
+                } else {
+                    for j in continues {
+                        self.patch_to(j, start);
+                    }
+                    self.emit(Op::Jump { to: start });
                 }
-                self.emit(Op::Jump { to: start });
                 self.patch_all(exit);
                 self.patch_all(breaks);
             }
@@ -1313,6 +1327,10 @@ impl<'a> Compiler<'a> {
                     Some(t) => self.condition(t, false)?,
                     None => Vec::new(),
                 };
+                // A simple test is asked again at the bottom, which jumps
+                // back (one jump an iteration, not two).
+                let inverted = test.as_ref().is_some_and(is_simple);
+                let body_start = self.here();
                 self.f().control.push(Control::Loop { labels, breaks: Vec::new(), continues: Vec::new(), iter: None });
                 self.statement(body)?;
                 let Some(Control::Loop { breaks, continues, .. }) = self.f().control.pop() else { unreachable!() };
@@ -1324,7 +1342,16 @@ impl<'a> Compiler<'a> {
                 if let Some(u) = update {
                     self.expr_discard(u)?;
                 }
-                self.emit(Op::Jump { to: start });
+                match test {
+                    Some(t) if inverted => {
+                        for j in self.condition(t, true)? {
+                            self.patch_to(j, body_start);
+                        }
+                    }
+                    _ => {
+                        self.emit(Op::Jump { to: start });
+                    }
+                }
                 self.patch_all(exit);
                 self.patch_all(breaks);
                 if env {

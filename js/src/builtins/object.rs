@@ -102,7 +102,7 @@ pub fn enumerable_keys(interp: &mut Interp, o: &Obj) -> Thrown<Vec<PropKey>> {
         let b = o.borrow();
         if matches!(b.kind, Kind::Plain | Kind::Error) && b.flags & FROZEN == 0 {
             let mut indexes = Vec::new();
-            let mut keys = Vec::new();
+            let mut keys = Vec::with_capacity(b.props.len());
             b.props.each(|k, f, _| {
                 if f & shape::ENUMERABLE != 0 {
                     match k {
@@ -112,10 +112,14 @@ pub fn enumerable_keys(interp: &mut Interp, o: &Obj) -> Thrown<Vec<PropKey>> {
                     }
                 }
             });
-            indexes.sort_unstable();
-            let mut out: Vec<PropKey> = indexes.into_iter().map(PropKey::Index).collect();
-            out.extend(keys);
-            Some(out)
+            if indexes.is_empty() {
+                Some(keys)
+            } else {
+                indexes.sort_unstable();
+                let mut out: Vec<PropKey> = indexes.into_iter().map(PropKey::Index).collect();
+                out.extend(keys);
+                Some(out)
+            }
         } else {
             None
         }

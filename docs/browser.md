@@ -211,7 +211,7 @@ build machine (see [Testing](testing.md#tests-on-the-build-machine)):
   compiled to bytecode and run by a register machine, with objects kept by
   shape and inline caches, and the built-in objects. JavaScript calls don't
   use the program's stack, so recursion can go 10,000 deep; reference
-  counting plus a cycle collector frees memory. About 90 times faster than
+  counting plus a cycle collector frees memory. About 140 times faster than
   the tree-walking interpreter it replaced (`js/bench/RESULTS.md`), and it
   passes 91% of test262's language and built-in tests that it runs
   (`cargo run -p genesis-js --release --example test262`, driven by
