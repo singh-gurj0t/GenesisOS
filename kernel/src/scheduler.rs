@@ -1533,12 +1533,13 @@ pub fn tick(now: u64, in_program: bool) {
             });
         }
     }
-    // (Whether there are any, or more than one, is all that matters.)
-    let ready = scheduler.waiting().take(2).count();
+    let waiting = scheduler.waiting().next().is_some();
     drop(scheduler);
-    // A core that's awake wakes one in tickless idle for work it can't take
-    // itself (it takes one if it's idle), one a tick.
-    if ready > (current == cpu.idle.load(Relaxed)) as usize
+    // A busy core wakes one in tickless idle for the threads that wait, one
+    // a tick. (An idle one takes them itself, one after the other: they're
+    // often done before its next tick, and waking another costs more than
+    // they do.)
+    if waiting && current != cpu.idle.load(Relaxed)
         && let Some(core) = smp::cpus().find(|c| c.index != cpu.index && c.sleeping.swap(false, SeqCst))
     {
         core.reschedule.store(true, Relaxed);
@@ -1596,15 +1597,12 @@ fn idle_loop(_: usize) {
         cpu.sleeping.store(true, SeqCst);
         let expected = set_alarm(cpu);
         cpu.sleeps.fetch_add(1, Relaxed);
-        let from = time::nanoseconds();
+        cpu.asleep_from.store(time::nanoseconds(), Relaxed);
         match cpu::idle_hint(expected) {
             Some(hint) => cpu::wait_with_mwait(&cpu.wake_word, hint),
             None => cpu::enable_interrupts_and_wait(),
         }
         cpu.sleeping.store(false, SeqCst);
-        // (What's usual, the latest sleeps counting most.)
-        let slept = (time::nanoseconds().saturating_sub(from) / 1000).min(LONG_SLEEP);
-        cpu.usual_sleep.store((cpu.usual_sleep.load(Relaxed) * 3 + slept) / 4, Relaxed);
         cpu::without_interrupts(|| resume_tick(cpu));
     }
 }
@@ -1659,6 +1657,9 @@ fn set_alarm(cpu: &smp::Cpu) -> u64 {
 /// anything, so time slices go on), in place of the alarm it may have set.
 fn resume_tick(cpu: &smp::Cpu) {
     if cpu.tick_stopped.swap(false, SeqCst) {
+        // (What's usual, the latest sleeps counting most.)
+        let slept = (time::nanoseconds().saturating_sub(cpu.asleep_from.load(Relaxed)) / 1000).min(LONG_SLEEP);
+        cpu.usual_sleep.store((cpu.usual_sleep.load(Relaxed) * 3 + slept) / 4, Relaxed);
         let mut scheduler = SCHEDULER.lock();
         if scheduler.alarm.1 == cpu.index {
             scheduler.alarm = (u64::MAX, 0);

@@ -293,7 +293,9 @@ impl AppWindow {
 
     /// The next event, waiting for one if `wait`. Returns `None` if there
     /// is none (and, when waiting, only once the window is closed).
-    pub fn next_event(&self, wait: bool) -> Option<Event> {
+    /// With `limit`, it waits for as many milliseconds at most.
+    pub fn next_event(&self, wait: bool, limit: Option<u64>) -> Option<Event> {
+        let until = limit.map(|limit| interrupts::ticks().saturating_add(limit.saturating_mul(interrupts::TIMER_HZ) / 1000));
         loop {
             {
                 let mut state = self.state.lock();
@@ -304,14 +306,14 @@ impl AppWindow {
                     }
                     return Some(event);
                 }
-                if !wait || state.closed {
+                if !wait || state.closed || until.is_some_and(|until| interrupts::ticks() >= until) {
                     return None;
                 }
                 state.waiter = Some(scheduler::current());
             }
             // An event that arrives before this blocks makes it return at
             // once, and the loop finds it.
-            scheduler::block();
+            scheduler::block_for(until);
         }
     }
 

@@ -662,6 +662,14 @@ finding what a site needs, and a panic comes with a backtrace.
 [Smooth drawing](architecture.md#smooth-drawing) for what they show and the
 figures so far.
 
+## Measuring what idling costs
+
+`.\tests\idle-bench.ps1` signs in, leaves the desktop alone and prints what
+`wakeups 20` counted: how often the cores went to sleep, and which threads
+ran (`-Usb` adds a USB keyboard and mouse, `-Before 'browser'` opens
+something first). It also says how much of this PC's time QEMU took for it.
+What to look for is a thread with many turns that has nothing to do.
+
 ## Measuring the drives' speed
 
 `diskbench /data 32` in the terminal writes a 32 MB file in a folder on a

@@ -285,6 +285,13 @@ impl Ui {
         Some(event)
     }
 
+    /// The next event, waiting for `milliseconds` at most for one.
+    pub fn wait_event(&mut self, milliseconds: u64) -> Option<Event> {
+        let event = self.window.wait_event(milliseconds)?;
+        self.take(event);
+        Some(event)
+    }
+
     fn take(&mut self, event: Event) {
         (self.pressed, self.released, self.double_click, self.key, self.scroll, self.typed) = (false, false, false, None, 0, None);
         match event {

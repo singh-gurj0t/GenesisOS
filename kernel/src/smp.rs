@@ -56,7 +56,9 @@ pub struct Cpu {
     pub wake_word: AtomicU64,
     /// How many times it has gone to sleep for want of work.
     pub sleeps: AtomicU64,
-    /// How long it usually sleeps then, lately, in microseconds.
+    /// When it last did, and how long it usually sleeps then, lately, in
+    /// microseconds.
+    pub asleep_from: AtomicU64,
     pub usual_sleep: AtomicU64,
     /// The thread this core is switching away from, whose `on_cpu` flag is
     /// cleared once its registers are safely saved.
@@ -107,6 +109,7 @@ impl Cpu {
             tick_stopped: AtomicBool::new(false),
             wake_word: AtomicU64::new(0),
             sleeps: AtomicU64::new(0),
+            asleep_from: AtomicU64::new(0),
             usual_sleep: AtomicU64::new(0),
             previous: AtomicPtr::new(null_mut()),
             busy_time: AtomicU64::new(0),

@@ -104,6 +104,8 @@ const STILL_FRAMES: u32 = 8;
 /// How often it looks then all the same (the clock, the battery, pointers
 /// resting on buttons, windows whose programs stopped answering).
 const STILL_MS: u64 = 100;
+/// How long there is between two looks at least while the screen's off.
+const DARK_MS: u64 = 50;
 
 /// Rung when there may be something new to show.
 static BELL: Bell = Bell::new();
@@ -596,10 +598,12 @@ pub struct Desktop {
     dragging: Option<Drag>,
     /// The file or folder being dragged, while it is.
     carried: Option<carry::Carried>,
-    /// When the last key or mouse movement came (in ticks), and the
-    /// brightness to go back to if the screen was dimmed since.
+    /// When the last key or mouse movement came (in ticks); if the screen
+    /// was dimmed since, the brightness to go back to, and when it was; and
+    /// whether it's off by now (nothing's drawn then).
     last_input: u64,
-    dimmed_from: Option<u8>,
+    dimmed: Option<(u8, u64)>,
+    dark: bool,
     /// The window whose title bar was clicked last, and when.
     last_title_click: Option<(usize, u64)>,
     start: Start,
@@ -721,7 +725,8 @@ impl Desktop {
             dragging: None,
             carried: None,
             last_input: 0,
-            dimmed_from: None,
+            dimmed: None,
+            dark: false,
             last_title_click: None,
             start: Start::new(),
             island: Island::new(),
@@ -2150,25 +2155,40 @@ impl Desktop {
     }
 
     /// After two minutes without a key or a move (and nothing playing, as
-    /// a video would be), the screen dims to a third of its brightness.
+    /// a video would be), the screen dims to a third of its brightness; two
+    /// more on the battery, or eight on the charger, and it's off.
     fn dim_when_idle(&mut self) {
         const DIM_AFTER_MS: u64 = 120_000;
-        if self.dimmed_from.is_some() || !crate::backlight::available() || crate::audio::playing() {
+        const OFF_AFTER_MS: u64 = 120_000;
+        const OFF_AFTER_CHARGING_MS: u64 = 480_000;
+        if self.dark || !crate::backlight::available() || crate::audio::playing() {
             return;
         }
-        let idle_ms = interrupts::ticks().saturating_sub(self.last_input) * 1000 / interrupts::TIMER_HZ;
-        if idle_ms >= DIM_AFTER_MS
-            && let Some(level) = crate::backlight::level()
-        {
-            self.dimmed_from = Some(level);
-            crate::backlight::set((level / 3).max(1));
+        let now = interrupts::ticks();
+        let past = |since: u64, ms: u64| now.saturating_sub(since) * 1000 / interrupts::TIMER_HZ >= ms;
+        let on_battery = crate::laptop::battery().is_some_and(|battery| !battery.plugged_in);
+        match self.dimmed {
+            None if past(self.last_input, DIM_AFTER_MS) => {
+                if let Some(level) = crate::backlight::level() {
+                    self.dimmed = Some((level, now));
+                    crate::backlight::set((level / 3).max(1));
+                }
+            }
+            Some((_, since)) if past(since, if on_battery { OFF_AFTER_MS } else { OFF_AFTER_CHARGING_MS }) => {
+                self.dark = true;
+                crate::backlight::off();
+            }
+            _ => {}
         }
     }
 
-    /// A key or a move: the screen comes back if it was dimmed.
+    /// A key or a move: the screen comes back if it was dimmed, or off.
     fn input_seen(&mut self) {
         self.last_input = interrupts::ticks();
-        if let Some(level) = self.dimmed_from.take() {
+        if core::mem::take(&mut self.dark) {
+            self.damage_all();
+        }
+        if let Some((level, _)) = self.dimmed.take() {
             crate::backlight::set(level);
         }
     }
@@ -2981,8 +3001,8 @@ pub fn run(desktop: usize) {
     let mut desktop = unsafe { Box::from_raw(desktop as *mut Desktop) };
     crate::audio::startup();
     let mut asleep = false;
-    // Frames since anything moved, and whether the bell ended the last wait.
-    let (mut still, mut rang) = (0, false);
+    // Frames since anything moved.
+    let mut still = 0;
     loop {
         // Going to sleep: the screen locks (it's what waking shows); asleep,
         // nothing's drawn.
@@ -2999,7 +3019,7 @@ pub fn run(desktop: usize) {
             desktop.damage_all();
         }
         // (Whatever comes from here on rings for the next round.)
-        rang |= BELL.answer();
+        BELL.answer();
         let stirred = STIRRED.swap(false, SeqCst);
         if gpu::screen::serve(&mut desktop.by_gpu, &mut desktop.screen) {
             desktop.damage_all();
@@ -3014,12 +3034,16 @@ pub fn run(desktop: usize) {
         desktop.route_keyboard();
         let changed = core::mem::take(&mut desktop.damage);
         desktop.animate();
-        let moving = !desktop.damage.is_empty();
+        let moving = !desktop.damage.is_empty() && !desktop.dark;
         changed.into_iter().for_each(|area| desktop.damage(area));
-        // A picture that a program (a video player, say) or the terminal
-        // changed is shown, and that's all; anything else may go on.
-        let drew = !desktop.damage.is_empty() || desktop.cursor_moved;
-        still = if stirred || moving || (drew && !rang) { 0 } else { still + 1 };
+        // A new picture of a program's (a video player's, say), the
+        // terminal's words or the clock are shown, and that's all: only what
+        // moves, or may start to, goes on. (With the screen off, nothing is
+        // drawn: all of it is as it comes back.)
+        if desktop.dark {
+            desktop.damage.clear();
+        }
+        still = if moving || (stirred && !desktop.dark) { 0 } else { still + 1 };
         if !desktop.damage.is_empty() {
             // Only what changed is drawn, and only that is copied out (with
             // the pointer, if it's there). Glass shows what's behind it, so
@@ -3043,11 +3067,20 @@ pub fn run(desktop: usize) {
         }
         if gpu::screen::show(&mut desktop.by_gpu, &mut desktop.screen) {
             desktop.damage_all();
+            still = 0;
         }
-        // (No two frames closer than this, however often it rings.)
-        if drew || still < STILL_FRAMES {
+        if still < STILL_FRAMES {
             scheduler::sleep(FRAME_MS);
+            continue;
         }
-        rang = still >= STILL_FRAMES && BELL.wait(STILL_MS);
+        let since = interrupts::ticks();
+        BELL.wait(STILL_MS);
+        // (However often it rings, as a program that draws all the time in a
+        // window nobody sees makes it, there's this much between frames.)
+        let least = if desktop.dark { DARK_MS } else { FRAME_MS };
+        let waited = (interrupts::ticks() - since) * 1000 / interrupts::TIMER_HZ;
+        if waited < least {
+            scheduler::sleep(least - waited);
+        }
     }
 }

@@ -641,8 +641,13 @@ fn main() {
                     } else if browser.tabs.iter().any(Tab::loading) && now.saturating_sub(browser.drawn_at) >= 100 {
                         // (The spinner turns.)
                         browser.draw();
-                    } else {
+                    } else if browser.working() {
                         genesis::sleep(8);
+                    } else {
+                        // Only a timer of the page's to wait for: nothing
+                        // needs looking at before that but an event.
+                        let until = browser.tab().until_timer();
+                        waiting = browser.ui.wait_event(until);
                     }
                     continue;
                 }
@@ -1206,6 +1211,13 @@ impl Tab {
         go
     }
 
+    /// How long it is until the page's next timer is due, in milliseconds
+    /// (at least 1; a minute, with none).
+    fn until_timer(&self) -> u64 {
+        let now = genesis::uptime_ms().saturating_sub(self.opened) as f64;
+        self.next_timer.map_or(60_000, |due| (due - now).clamp(0.0, 60_000.0) as u64 + 1)
+    }
+
     /// Runs the page's timers that are due. Returns whether the page shows
     /// differently.
     fn run_timers(&mut self) -> bool {
@@ -1407,9 +1419,14 @@ impl Browser {
     /// Whether anything is going on that the main loop should keep
     /// looking after (rather than wait for the next event).
     fn busy(&self) -> bool {
+        self.tabs[self.current].next_timer.is_some() || self.working()
+    }
+
+    /// Whether something is on its way or playing, that needs looking at
+    /// again and again.
+    fn working(&self) -> bool {
         let tab = &self.tabs[self.current];
         self.tabs.iter().any(|t| t.loading() || !t.picture_jobs.is_empty() || t.pictures_changed || t.scripts.as_ref().is_some_and(Scripts::network_busy))
-            || tab.next_timer.is_some()
             || tab.scripts.as_ref().is_some_and(Scripts::media_active)
             || self.downloads.going() > 0
             || !self.net.inbox.is_empty()

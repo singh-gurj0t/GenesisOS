@@ -408,10 +408,12 @@ fn process_call(process: &Arc<Process>, number: u64, [a1, a2, a3, a4, a5]: [u64;
             process.window(a1)?.present();
             Ok(0)
         }
-        // (window, where to put the event, whether to wait): 1 if there was one
+        // (window, where to put the event, whether to wait, and for how many
+        // milliseconds at most, 0 being for as long as it takes): 1 if there
+        // was one
         WINDOW_EVENT => {
             check_user_memory(a2, size_of::<Event>() as u64, true)?;
-            match process.window(a1)?.next_event(a3 != 0) {
+            match process.window(a1)?.next_event(a3 != 0, (a4 != 0).then_some(a4)) {
                 Some(event) => {
                     let bytes = unsafe { core::slice::from_raw_parts(&raw const event as *const u8, size_of::<Event>()) };
                     usercopy::write(a2, bytes)?;

@@ -20,7 +20,7 @@ use alloc::vec::Vec;
 
 use genesis::gui::{fonts, keys};
 use genesis::ui::{ListState, Rect, Style, Ui};
-use genesis::sync::Mutex;
+use genesis::sync::{Condvar, Mutex};
 use genesis::{Event, Window};
 use genesis_audio::music::{self, RATE, Song};
 
@@ -65,21 +65,30 @@ static DECK: Mutex<Deck> = Mutex::new(Deck {
     dry: 0,
 });
 
+/// Tells the sound thread that there's something to do: `playing` or `flush`
+/// was set.
+static CHANGED: Condvar = Condvar::new();
+/// How often the sound thread looks while playing, and the window's (for the
+/// song's end), in milliseconds. (0.3 s are queued: each look wakes the
+/// processor, which a battery feels.)
+const LOOK_MS: u64 = 50;
+
 /// The sound thread: keeps 0.3 s queued while playing.
 fn sound() {
     let mut pcm = Vec::new();
+    let mut deck = DECK.lock();
     loop {
-        {
-            let mut deck = DECK.lock();
-            if deck.flush {
-                genesis::audio::flush();
-                deck.flush = false;
-            }
-            if deck.playing {
-                feed(&mut deck, &mut pcm);
-            }
+        if deck.flush {
+            genesis::audio::flush();
+            deck.flush = false;
         }
-        genesis::sleep(10);
+        if deck.playing {
+            feed(&mut deck, &mut pcm);
+        }
+        deck = match deck.playing {
+            true => CHANGED.wait_timeout(deck, LOOK_MS).0,
+            false => CHANGED.wait_while(deck, |deck| !deck.playing && !deck.flush),
+        };
     }
 }
 
@@ -192,7 +201,7 @@ fn main() {
         if no_sound && player.problem.is_none() {
             player.problem = Some(String::from("There's no sound card to play on."));
         }
-        let event = if playing || ended { player.ui.poll_event() } else { Some(player.ui.next_event()) };
+        let event = if playing || ended { player.ui.wait_event(LOOK_MS) } else { Some(player.ui.next_event()) };
         match event {
             Some(Event::Close) => break,
             Some(event) => {
@@ -206,12 +215,12 @@ fn main() {
                     player.draw();
                     drawn_at = genesis::uptime_ms();
                 }
-                genesis::sleep(20);
             }
         }
     }
     let mut deck = DECK.lock();
     (deck.playing, deck.flush) = (false, true);
+    CHANGED.notify_one();
 }
 
 /// "/data/Music/song.flac" as ("/data/Music", "song.flac").
@@ -308,6 +317,7 @@ impl Player {
                 (self.now, deck.song, self.problem) = (None, None, Some(problem));
             }
         }
+        CHANGED.notify_one();
     }
 
     /// Where the song being heard is, in ms.
@@ -330,6 +340,7 @@ impl Player {
         let ms = song.duration_ms().map_or(ms, |d| ms.min(d.saturating_sub(1)));
         song.seek_ms(ms);
         (deck.flush, deck.from_ms, deck.queued, deck.decoded_all, deck.heard_ms) = (true, ms, 0, false, ms);
+        CHANGED.notify_one();
     }
 
     fn toggle(&mut self) {
@@ -351,6 +362,7 @@ impl Player {
             self.seek(heard);
         } else {
             DECK.lock().playing = true;
+            CHANGED.notify_one();
         }
     }
 

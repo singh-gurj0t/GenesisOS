@@ -40,9 +40,9 @@ picture.
   Settings, Power turns it on for the lid. It's suspend-to-idle (the
   Victus has no S3): the screen's backlight goes off, Wi-Fi turns off and
   the processor idles, but with no graphics driver the display engine
-  stays on and the first core's timer keeps ticking, so the platform may
-  not reach its deepest state (S0ix): `battery` says how much of the sleep
-  it did. USB, the disks and sound aren't put into low-power states, the
+  stays on, and the power button and the lid are looked at five times a
+  second, so the platform may not reach its deepest state (S0ix):
+  `battery` says how much of the sleep it did. USB, the disks and sound aren't put into low-power states, the
   touchpad isn't powered down (only not read), and there's no hibernation.
 - **Sound is output only**, with no microphone (laptops' microphones need
   Intel's DSP firmware) and no headphone-jack switching: speakers and
@@ -226,13 +226,15 @@ picture.
 ## Kernel
 
 - **A sleeping core can be slow to wake.** When a thread becomes ready and
-  the first core is busy, it wakes a sleeping core at its next tick, up to
-  1 ms later.
-- **The first core always ticks** (1,000 times a second), to wake sleeping
-  threads: a sleep ends at a tick, up to 1 ms late. The others stop their
-  tick when idle and sleep (in C6 where the processor has it), but with
-  the first one awake the package as a whole can't reach its deepest
-  states.
+  the core that made it so is busy, that wakes a sleeping core at its next
+  tick, up to 1 ms later. A sleep ends at a tick too, up to 1 ms late.
+- **Some hardware is still looked at rather than heard**, which wakes the
+  processor when nothing's happened: the Wi-Fi card (100 times a second
+  while in a network, 1,000 while there's traffic), cable network cards
+  with a cable in (as often), the touchpad (20 to 60 times), and the lid,
+  power button and embedded controller (20 times). They could interrupt;
+  Genesis takes the interrupts of USB controllers, the keyboard and the
+  mouse only. `wakeups` counts what wakes it.
 - **The time needs a steady cycle counter.** It's counted by the
   processor's (its TSC) if that says it's invariant, as every processor
   since about 2008 does. On one that doesn't, or in a virtual machine that

@@ -187,6 +187,7 @@ Inside `kernel/src/`:
 | `files.rs` | Each app's open files: keyboard, screen and files on disk, each with a lock of its own so a slow disk doesn't hold up the app's other files |
 | `memory.rs` | Physical memory manager, kernel page tables, kernel stacks. Since part 96, each frame's share count (a Linux program's pages shared with its copy after `fork`, the page cache's with every program mapping them) is an atomic in an array beside the frame bitmap, 2 bytes a frame, not a tree from the kernel heap behind one lock: once the cache kept frames shared, that lock was taken for every page freed, and the heap's every allocation took three times as long while Wine made a prefix |
 | `heap.rs` | Kernel heap, so kernel code can use `Box`, `Vec` and `String`. Big allocations (128 KiB and up: whole-screen pictures, photos, window snapshots) get pages of their own, which go straight back when freed; every few seconds long free stretches give their pages back too, so the heap doesn't stay grown |
+| `bell.rs` | How threads that serve others wait for work: whoever has some rings |
 | `scheduler.rs` | Threads (up to 1024, those ready or due found from bit sets rather than by looking at every thread) and preemptive multitasking; apps' own threads (joining, futexes); since part 93 a "thread cleanup" thread frees threads that ended unwaited-for (a core's idle thread, which did, runs only when nothing else is ready: switched away while it held a lock, such as the kernel heap's, it left every core waiting for it, and Genesis frozen) |
 | `sync.rs` | The kernel's locks (`Mutex`): who waits for one lets other threads run (see [Waiting for a lock](#waiting-for-a-lock)) |
 | `vectors.rs` | Each app thread's vector registers (x87, SSE, AVX), saved and loaded on every switch with XSAVE (or FXSAVE) |
@@ -369,6 +370,41 @@ how many there were doesn't matter: each core's looks at what time it is.
   invariant), the first core's interrupts are counted as before. QEMU is
   told to say it is (`run.ps1`: `+invtsc`), which it leaves out by itself
   as such a guest can't be moved to another PC.
+
+### Nothing to do
+
+A laptop's battery lasts by how long its processor sleeps, and how deeply:
+each core left alone, then what they share, then the memory controller.
+Whatever wakes a core, if only to find there's nothing to do, costs that.
+So Genesis doesn't look whether there's work: it's told.
+
+- **No core ticks without work.** A core with nothing to run stops its
+  tick. The one that sleeps last sets its timer, once, for the next thing
+  that's due (a thread's sleep ending, a Linux program's alarm), so of all
+  the cores one wakes for it; the rest sleep until something for them
+  comes. (Where the cycle counter isn't steady the first core's ticks count
+  the time, so that one goes on.)
+- **How deeply** is chosen from how long the sleep should be: from C1E to
+  C10, those the processor lists, each where it's worth its cost (Linux's
+  figures for the same processors). A core that's been woken again and
+  again lately, by two programs answering each other, say, sleeps lightly,
+  and only deeply once that's over.
+- **Threads that serve others wait by a bell** (`bell.rs`): whoever has
+  work for one rings, an interrupt too. The desktop's is rung by keys, the
+  mouse, programs' new pictures and the like, so it draws a frame when
+  there's something new to see, and only while something moves does it draw
+  one after another. The network's, Wi-Fi's, Bluetooth's, USB's and the
+  sound mixer's threads work the same way, and USB controllers interrupt
+  instead of being asked every 4 ms.
+- **What must be looked at now and then** is, at the same moments: waits of
+  10, 50 or 100 ms end at whole multiples of that, so the processor wakes
+  once for all of them.
+- **The sound card stops** 2 seconds after the last sound, and starts again
+  with the next. Running, it reads memory all the time, if only silence.
+
+`wakeups 10` counts for 10 seconds how often the cores went to sleep and
+which threads ran. See [limits](limits.md#kernel) for what still wakes them
+without need.
 
 ## System calls
 

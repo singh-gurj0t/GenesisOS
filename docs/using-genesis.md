@@ -286,7 +286,8 @@ with Caps Lock, and on laptops whose mute key has a light that Genesis
 knows how to set (so far HP's Victus 15, board 8A4F), it shows when the
 sound is muted (the volume at 0). After two minutes without a key or a
 move (and nothing playing), the screen dims to a third of its
-brightness; the first key or move brings it back. The battery shows along the
+brightness, and two minutes later on the battery (eight on the charger)
+its light goes off; the first key or move brings it back. The battery shows along the
 top, and the island warns at 20%, 10% and 5%. The power button opens the
 launcher with **Shut down** ready to confirm; press it again to shut down.
 Locked, or at the sign-in screen, it shuts down at once, unless a program's
@@ -535,6 +536,8 @@ commands:
   app started for itself are marked `+`); `kill 6` ends the program
   running as thread 6, every thread of it.
 - `cpus` lists the CPU cores and what each one is running.
+- `wakeups 10` counts for 10 seconds how often the cores went to sleep and
+  what woke them: the less, the longer a battery lasts.
 - `mem` shows memory use.
 - `spin 5` keeps every core busy for 5 seconds while the shell stays
   responsive.

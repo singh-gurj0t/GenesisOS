@@ -353,7 +353,7 @@ impl Window {
     /// `Event::Close` right away.
     pub fn next_event(&mut self) -> Event {
         loop {
-            match self.event(true) {
+            match self.event(true, 0) {
                 Some(Some(event)) => return event,
                 Some(None) => {} // a kind this library doesn't know
                 None => return Event::Close,
@@ -364,7 +364,7 @@ impl Window {
     /// The next event, if there is one already.
     pub fn poll_event(&mut self) -> Option<Event> {
         loop {
-            match self.event(false) {
+            match self.event(false, 0) {
                 Some(Some(event)) => return Some(event),
                 Some(None) => {}
                 None => return None,
@@ -372,10 +372,17 @@ impl Window {
         }
     }
 
+    /// The next event, waiting for `milliseconds` at most for one: how a
+    /// program with something to do then waits till it's time.
+    pub fn wait_event(&mut self, milliseconds: u64) -> Option<Event> {
+        self.event(true, milliseconds.max(1)).flatten()
+    }
+
     /// `None` if there was no event; `Some(None)` for one we can't decode.
-    fn event(&mut self, wait: bool) -> Option<Option<Event>> {
+    /// Waits for `limit` milliseconds at most, if that isn't 0.
+    fn event(&mut self, wait: bool, limit: u64) -> Option<Option<Event>> {
         let mut raw = RawEvent::default();
-        let got = unsafe { syscall(call::WINDOW_EVENT, self.handle, &raw mut raw as u64, wait as u64, 0) };
+        let got = unsafe { syscall(call::WINDOW_EVENT, self.handle, &raw mut raw as u64, wait as u64, limit) };
         if got != 1 {
             return None;
         }
