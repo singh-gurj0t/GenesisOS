@@ -1,0 +1,13 @@
+[package]
+name = "genesis-boot"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+common = { path = "../common" }
+genesis-tls = { path = "../tls" }
+uefi = { version = "0.41", features = ["panic_handler", "global_allocator", "alloc"] }
+
+# Builds the key Genesis's files are checked with into the bootloader.
+[build-dependencies]
+genesis-tls = { path = "../tls" }
