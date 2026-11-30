@@ -1,0 +1,161 @@
+//! x86-64 page tables: four levels of 512-entry tables that translate
+//! virtual addresses into physical ones, 4 KiB or 2 MiB at a time.
+//!
+//! Shared by the bootloader, which builds the kernel's first tables, and the
+//! kernel. Each supplies frames and access to physical memory through
+//! `FrameSource`. Callers must hold whatever lock protects the tables they
+//! change.
+
+use core::arch::asm;
+use core::ops::Range;
+
+use crate::layout::PAGE_SIZE;
+
+pub const PRESENT: u64 = 1 << 0;
+pub const WRITABLE: u64 = 1 << 1;
+pub const USER: u64 = 1 << 2;
+pub const WRITE_THROUGH: u64 = 1 << 3;
+pub const CACHE_DISABLE: u64 = 1 << 4;
+const HUGE: u64 = 1 << 7;
+/// Ours, not the CPU's (which ignores bit 9): the page's frame belongs to
+/// something else, such as a window's pixels, and isn't freed with the
+/// page tables.
+pub const BORROWED: u64 = 1 << 9;
+pub const NO_EXECUTE: u64 = 1 << 63;
+/// The bits of an entry that hold the physical address it points to.
+pub const ADDRESS: u64 = 0x000F_FFFF_FFFF_F000;
+
+pub const HUGE_PAGE_SIZE: u64 = 2 * 1024 * 1024;
+
+pub trait FrameSource {
+    /// Allocates a zero-filled 4 KiB frame and returns its physical address.
+    fn allocate_zeroed(&mut self) -> Option<u64>;
+    /// Where the CPU can currently reach physical address `phys`.
+    fn phys_to_virt(&self, phys: u64) -> u64;
+}
+
+type Table = [u64; 512];
+
+pub fn table_at(frames: &impl FrameSource, phys: u64) -> &'static mut Table {
+    unsafe { &mut *(frames.phys_to_virt(phys) as *mut Table) }
+}
+
+/// The index into the table at `level` (3 = top, 0 = bottom) for `virt`.
+fn index(virt: u64, level: u32) -> usize {
+    ((virt >> (12 + 9 * level)) & 0x1FF) as usize
+}
+
+/// Follows `entry` to the next table down, creating an empty one if needed.
+fn next_table(frames: &mut impl FrameSource, entry: &mut u64, user: bool) -> Option<&'static mut Table> {
+    if *entry & PRESENT == 0 {
+        *entry = frames.allocate_zeroed()? | PRESENT | WRITABLE;
+    }
+    assert!(*entry & HUGE == 0, "address is inside a huge page");
+    // User code can only reach a page if every level above it allows that.
+    if user {
+        *entry |= USER;
+    }
+    Some(table_at(frames, *entry & ADDRESS))
+}
+
+/// Maps one 4 KiB page (or a 2 MiB page if `huge`) at `virt` to `phys`.
+/// Returns `None` if a page table couldn't be allocated.
+pub fn map(frames: &mut impl FrameSource, root: u64, virt: u64, phys: u64, flags: u64, huge: bool) -> Option<()> {
+    let user = flags & USER != 0;
+    let top = table_at(frames, root);
+    let pdpt = next_table(frames, &mut top[index(virt, 3)], user)?;
+    let pd = next_table(frames, &mut pdpt[index(virt, 2)], user)?;
+    let entry = if huge {
+        &mut pd[index(virt, 1)]
+    } else {
+        &mut next_table(frames, &mut pd[index(virt, 1)], user)?[index(virt, 0)]
+    };
+    assert!(*entry & PRESENT == 0, "{virt:#x} is already mapped");
+    *entry = phys | flags | PRESENT | if huge { HUGE } else { 0 };
+    Some(())
+}
+
+/// Maps the physical `range` starting at `virt`, using 2 MiB pages wherever
+/// alignment allows.
+pub fn map_range(frames: &mut impl FrameSource, root: u64, mut virt: u64, range: Range<u64>, flags: u64) -> Option<()> {
+    let mut phys = range.start;
+    while phys < range.end {
+        let huge = virt % HUGE_PAGE_SIZE == 0 && phys % HUGE_PAGE_SIZE == 0 && range.end - phys >= HUGE_PAGE_SIZE;
+        map(frames, root, virt, phys, flags, huge)?;
+        let step = if huge { HUGE_PAGE_SIZE } else { PAGE_SIZE };
+        virt += step;
+        phys += step;
+    }
+    Some(())
+}
+
+/// Finds the entry that maps `virt` and the size of the page it maps,
+/// without creating any tables.
+fn walk(frames: &impl FrameSource, root: u64, virt: u64) -> Option<(&'static mut u64, u64)> {
+    let mut table = table_at(frames, root);
+    for level in (1..=3).rev() {
+        let entry = table[index(virt, level)];
+        if entry & PRESENT == 0 {
+            return None;
+        }
+        if entry & HUGE != 0 {
+            return Some((&mut table[index(virt, level)], PAGE_SIZE << (9 * level)));
+        }
+        table = table_at(frames, entry & ADDRESS);
+    }
+    Some((&mut table[index(virt, 0)], PAGE_SIZE))
+}
+
+/// The physical address `virt` maps to and the flags of its page, if mapped.
+pub fn lookup(frames: &impl FrameSource, root: u64, virt: u64) -> Option<(u64, u64)> {
+    let (entry, size) = walk(frames, root, virt)?;
+    if *entry & PRESENT == 0 {
+        return None;
+    }
+    Some(((*entry & ADDRESS & !(size - 1)) + virt % size, *entry & !ADDRESS))
+}
+
+/// Removes the 4 KiB page at `virt` and returns the frame it pointed to.
+pub fn unmap(frames: &impl FrameSource, root: u64, virt: u64) -> Option<u64> {
+    let (entry, size) = walk(frames, root, virt)?;
+    assert!(size == PAGE_SIZE, "can't unmap part of a huge page");
+    if *entry & PRESENT == 0 {
+        return None;
+    }
+    let frame = *entry & ADDRESS;
+    *entry = 0;
+    unsafe { asm!("invlpg [{}]", in(reg) virt, options(nostack, preserves_flags)) };
+    Some(frame)
+}
+
+/// Turns on the CPU's no-execute bit if it has one, and says whether it did.
+pub fn enable_no_execute() -> bool {
+    const EFER: u32 = 0xC000_0080;
+    const EFER_NO_EXECUTE: u64 = 1 << 11;
+    const CPUID_NO_EXECUTE: u32 = 1 << 20;
+
+    let features: u32;
+    // CPUID overwrites RBX, which LLVM reserves, so it is saved by hand.
+    unsafe {
+        asm!(
+            "mov {saved:r}, rbx",
+            "cpuid",
+            "mov rbx, {saved:r}",
+            saved = out(reg) _,
+            inout("eax") 0x8000_0001u32 => _,
+            inout("ecx") 0 => _,
+            out("edx") features,
+            options(nomem, nostack, preserves_flags),
+        )
+    };
+    if features & CPUID_NO_EXECUTE == 0 {
+        return false;
+    }
+    unsafe {
+        let (low, high): (u32, u32);
+        asm!("rdmsr", in("ecx") EFER, out("eax") low, out("edx") high, options(nomem, nostack, preserves_flags));
+        let efer = ((high as u64) << 32 | low as u64) | EFER_NO_EXECUTE;
+        asm!("wrmsr", in("ecx") EFER, in("eax") efer as u32, in("edx") (efer >> 32) as u32, options(nostack, preserves_flags));
+    }
+    true
+}

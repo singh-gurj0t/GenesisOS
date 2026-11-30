@@ -1,0 +1,16 @@
+/target
+
+# Copies of the boot stick's old files, made before each update.
+/stick-backups
+
+# Reports from the laptop: they include its network card's address and the
+# home network's addresses.
+/hardware-reports
+
+# Intel's Wi-Fi firmware. Download it as firmware/README.md says (its licence
+# asks for Intel's notice wherever the files are shared). The build and the
+# tests work without it.
+/firmware/iwlwifi
+
+# The test account's password (for the test disk only).
+/tests/test-account.txt

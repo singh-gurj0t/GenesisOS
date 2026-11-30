@@ -1,0 +1,19 @@
+[workspace]
+members = ["boot", "common"]
+resolver = "3"
+
+[workspace.package]
+version = "0.3.0"
+edition = "2024"
+
+[profile.dev]
+panic = "abort"
+# Light optimisation keeps the desktop smooth without hurting debugging much.
+opt-level = 1
+
+[profile.release]
+panic = "abort"
+# Optimise the whole program together (across crates, in one unit): slower
+# to build, smaller and faster to run.
+lto = "fat"
+codegen-units = 1
