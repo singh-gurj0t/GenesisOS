@@ -1,0 +1,427 @@
+//! Memory management: which physical RAM is free (a bitmap with one bit per
+//! 4 KiB frame) and the kernel's page tables. `common::layout` describes
+//! where everything lives.
+
+use core::ops::Range;
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed, Ordering::SeqCst};
+
+use common::boot_info::{BootInfo, MemoryKind};
+use common::layout::{KERNEL_STACKS, THREAD_STACKS};
+pub use common::layout::{DIRECT_MAP, HEAP_START, PAGE_SIZE, SCRATCH_PAGE};
+use common::paging::{self, FrameSource, PRESENT, WRITABLE};
+use spin::Mutex;
+
+use crate::{apic, cpu, interrupts, smp};
+
+/// RAM below 1 MiB stays reserved: starting more CPU cores will need it.
+const LOW_MEMORY_END: u64 = 0x10_0000;
+
+static NO_EXECUTE_ENABLED: AtomicBool = AtomicBool::new(false);
+/// Two free pages below 1 MiB, for starting other cores (0 if none found).
+static LOW_PAGES: Mutex<[u64; 2]> = Mutex::new([0; 2]);
+static FRAMES: Mutex<FrameAllocator> = Mutex::new(FrameAllocator::EMPTY);
+/// Physical address of the kernel's top-level page table.
+static KERNEL_TABLES: Mutex<u64> = Mutex::new(0);
+
+/// Physical memory is always reachable through the direct map.
+pub fn phys_to_virt(phys: u64) -> u64 {
+    DIRECT_MAP + phys
+}
+
+/// Two free pages below 1 MiB, if the machine has them.
+pub fn low_pages() -> Option<[u64; 2]> {
+    let pages = *LOW_PAGES.lock();
+    (pages[1] != 0).then_some(pages)
+}
+
+/// Physical address of the kernel's top-level page table.
+pub fn kernel_tables() -> u64 {
+    *KERNEL_TABLES.lock()
+}
+
+/// Flag for data pages: never executable, if the CPU can enforce that.
+pub fn no_execute() -> u64 {
+    if NO_EXECUTE_ENABLED.load(Relaxed) { paging::NO_EXECUTE } else { 0 }
+}
+
+/// Lets the page-table code in `common::paging` allocate frames.
+pub struct KernelFrames;
+
+impl FrameSource for KernelFrames {
+    fn allocate_zeroed(&mut self) -> Option<u64> {
+        allocate_zeroed_frame()
+    }
+
+    fn phys_to_virt(&self, phys: u64) -> u64 {
+        phys_to_virt(phys)
+    }
+}
+
+/// One bit per 4 KiB frame of RAM: 1 means in use (or not RAM), 0 means free.
+struct FrameAllocator {
+    /// Physical address of the bitmap.
+    bitmap: u64,
+    frames: u64,
+    free: u64,
+    total: u64,
+    next_word: usize,
+}
+
+impl FrameAllocator {
+    const EMPTY: FrameAllocator = FrameAllocator { bitmap: 0, frames: 0, free: 0, total: 0, next_word: 0 };
+
+    fn words(&mut self) -> &mut [u64] {
+        let len = self.frames.div_ceil(64) as usize;
+        unsafe { core::slice::from_raw_parts_mut(phys_to_virt(self.bitmap) as *mut u64, len) }
+    }
+
+    fn set_free(&mut self, frame: u64, free: bool) {
+        let (word, bit) = ((frame / 64) as usize, 1 << (frame % 64));
+        let words = self.words();
+        if (words[word] & bit == 0) == free {
+            return;
+        }
+        words[word] ^= bit;
+        if free { self.free += 1 } else { self.free -= 1 }
+    }
+
+    /// Frees the whole frames inside `range`, except below 1 MiB.
+    fn mark_free(&mut self, range: Range<u64>) {
+        let first = range.start.max(LOW_MEMORY_END).div_ceil(PAGE_SIZE);
+        let end = (range.end / PAGE_SIZE).min(self.frames);
+        for frame in first..end {
+            self.set_free(frame, true);
+        }
+    }
+
+    /// Marks every frame that `range` touches as in use.
+    fn mark_used(&mut self, range: Range<u64>) {
+        let first = range.start / PAGE_SIZE;
+        let end = range.end.div_ceil(PAGE_SIZE).min(self.frames);
+        for frame in first..end {
+            self.set_free(frame, false);
+        }
+    }
+
+    /// `count` free frames in a row, above 1 MiB.
+    fn allocate_run(&mut self, count: u64) -> Option<u64> {
+        let mut start = LOW_MEMORY_END / PAGE_SIZE;
+        let mut frame = start;
+        while frame < self.frames {
+            let (word, bit) = ((frame / 64) as usize, frame % 64);
+            let bits = self.words()[word];
+            if bits == u64::MAX && bit == 0 {
+                // A whole word in use: skip it.
+                frame += 64;
+                start = frame;
+                continue;
+            }
+            frame += 1;
+            if bits & (1 << bit) != 0 {
+                start = frame;
+            } else if frame - start == count {
+                for taken in start..frame {
+                    self.set_free(taken, false);
+                }
+                return Some(start * PAGE_SIZE);
+            }
+        }
+        None
+    }
+
+    fn allocate(&mut self) -> Option<u64> {
+        let len = self.frames.div_ceil(64) as usize;
+        for i in 0..len {
+            let word = (self.next_word + i) % len;
+            let bits = self.words()[word];
+            if bits != u64::MAX {
+                let frame = word as u64 * 64 + (!bits).trailing_zeros() as u64;
+                self.set_free(frame, false);
+                self.next_word = word;
+                return Some(frame * PAGE_SIZE);
+            }
+        }
+        None
+    }
+}
+
+/// Starts the physical memory manager and takes over the bootloader's page
+/// tables.
+pub fn init(boot_info: &BootInfo) {
+    // The bootloader already turned this on; this just finds out whether it could.
+    NO_EXECUTE_ENABLED.store(paging::enable_no_execute(), Relaxed);
+
+    let free_regions = || boot_info.memory_regions().iter().filter(|r| r.kind == MemoryKind::Free);
+    let frames = free_regions().map(|r| r.end).max().unwrap_or(0) / PAGE_SIZE;
+
+    // The bitmap goes in the first free region above 1 MiB that can hold it.
+    let bitmap_bytes = frames.div_ceil(64) * 8;
+    let bitmap = free_regions()
+        .map(|r| (r.start.max(LOW_MEMORY_END), r.end))
+        .find(|&(start, end)| start + bitmap_bytes <= end)
+        .map(|(start, _)| start)
+        .expect("no room for the memory bitmap");
+
+    {
+        let mut allocator = FRAMES.lock();
+        *allocator = FrameAllocator { bitmap, frames, free: 0, total: 0, next_word: 0 };
+        unsafe { core::ptr::write_bytes(phys_to_virt(bitmap) as *mut u8, 0xFF, bitmap_bytes as usize) };
+        for region in free_regions() {
+            allocator.mark_free(region.start..region.end);
+        }
+        allocator.mark_used(bitmap..bitmap + bitmap_bytes);
+        allocator.total = allocator.free;
+    }
+
+    // The allocator never hands out memory below 1 MiB, so these stay ours.
+    let mut low_pages = LOW_PAGES.lock();
+    let mut found = 0;
+    for region in free_regions() {
+        let mut page = region.start.max(PAGE_SIZE).next_multiple_of(PAGE_SIZE);
+        while found < low_pages.len() && page + PAGE_SIZE <= region.end.min(LOW_MEMORY_END) {
+            low_pages[found] = page;
+            found += 1;
+            page += PAGE_SIZE;
+        }
+    }
+    drop(low_pages);
+
+    // The bootloader's tables map only the bootloader itself in the lower
+    // half. It's finished, and that half belongs to programs, so clear it.
+    // Then give every upper-half slot a table, so the kernel half never
+    // changes at the top level and every program can share it.
+    let tables = cpu::read_cr3();
+    let top = paging::table_at(&KernelFrames, tables);
+    top[..256].fill(0);
+    for entry in &mut top[256..] {
+        if *entry & PRESENT == 0 {
+            *entry = allocate_zeroed_frame().expect("no memory for page tables") | PRESENT | WRITABLE;
+        }
+    }
+    unsafe { cpu::write_cr3(tables) }; // forget the old lower-half translations
+    *KERNEL_TABLES.lock() = tables;
+}
+
+const THREAD_STACK_SIZE: u64 = 64 * 1024;
+/// Each thread stack's slot: a guard page, the stack, and spare room.
+const STACK_SLOT: u64 = 128 * 1024;
+const STACK_SLOTS: usize = 256;
+
+/// Which thread stack slots are taken, one bit each.
+static USED_STACK_SLOTS: Mutex<[u64; STACK_SLOTS / 64]> = Mutex::new([0; STACK_SLOTS / 64]);
+
+/// A thread's kernel stack, with an unmapped guard page below it. Freed
+/// when dropped, which must not happen while it is in use.
+pub struct KernelStack {
+    slot: usize,
+}
+
+impl KernelStack {
+    pub fn new() -> Option<KernelStack> {
+        let slot = {
+            let mut used = USED_STACK_SLOTS.lock();
+            let slot = (0..STACK_SLOTS).find(|&s| used[s / 64] & (1 << (s % 64)) == 0)?;
+            used[slot / 64] |= 1 << (slot % 64);
+            slot
+        };
+        let stack = KernelStack { slot };
+        // On failure, dropping `stack` unmaps whatever did get mapped.
+        map_new_pages(stack.bottom(), THREAD_STACK_SIZE / PAGE_SIZE)?;
+        Some(stack)
+    }
+
+    fn bottom(&self) -> u64 {
+        THREAD_STACKS + self.slot as u64 * STACK_SLOT + PAGE_SIZE
+    }
+
+    pub fn top(&self) -> u64 {
+        self.bottom() + THREAD_STACK_SIZE
+    }
+}
+
+impl Drop for KernelStack {
+    fn drop(&mut self) {
+        let mut frames = alloc::vec::Vec::new();
+        for page in (self.bottom()..self.top()).step_by(PAGE_SIZE as usize) {
+            frames.extend(unmap_page(page));
+        }
+        // Only once no core can reach them may the frames be reused.
+        flush_everywhere(self.bottom(), THREAD_STACK_SIZE / PAGE_SIZE);
+        for frame in frames {
+            free_frame(frame);
+        }
+        USED_STACK_SLOTS.lock()[self.slot / 64] &= !(1 << (self.slot % 64));
+    }
+}
+
+/// Whether `addr` is in the unmapped guard page below a kernel stack.
+pub fn in_stack_guard(addr: u64) -> bool {
+    let boot_guard = (KERNEL_STACKS..KERNEL_STACKS + PAGE_SIZE).contains(&addr);
+    let thread_guard = (THREAD_STACKS..THREAD_STACKS + STACK_SLOTS as u64 * STACK_SLOT).contains(&addr)
+        && (addr - THREAD_STACKS) % STACK_SLOT < PAGE_SIZE;
+    boot_guard || thread_guard
+}
+
+pub fn allocate_frame() -> Option<u64> {
+    FRAMES.lock().allocate()
+}
+
+pub fn allocate_zeroed_frame() -> Option<u64> {
+    let frame = allocate_frame()?;
+    unsafe { core::ptr::write_bytes(phys_to_virt(frame) as *mut u8, 0, PAGE_SIZE as usize) };
+    Some(frame)
+}
+
+/// `pages` zeroed frames in a row, for a device that reads and writes
+/// memory itself (DMA) a block at a time. Returns the first's address.
+pub fn allocate_contiguous(pages: u64) -> Option<u64> {
+    let start = FRAMES.lock().allocate_run(pages.max(1))?;
+    unsafe { core::ptr::write_bytes(phys_to_virt(start) as *mut u8, 0, (pages.max(1) * PAGE_SIZE) as usize) };
+    Some(start)
+}
+
+/// Gives back what [`allocate_contiguous`] gave.
+pub fn free_contiguous(start: u64, pages: u64) {
+    for page in 0..pages.max(1) {
+        free_frame(start + page * PAGE_SIZE);
+    }
+}
+
+pub fn free_frame(frame: u64) {
+    FRAMES.lock().set_free(frame / PAGE_SIZE, true);
+}
+
+pub struct Stats {
+    /// Bytes of RAM the allocator manages.
+    pub total: u64,
+    pub free: u64,
+}
+
+pub fn stats() -> Stats {
+    let allocator = FRAMES.lock();
+    Stats { total: allocator.total * PAGE_SIZE, free: allocator.free * PAGE_SIZE }
+}
+
+/// Maps `count` newly allocated pages at `virt` in the kernel's address
+/// space, writable and not executable. All or nothing: if memory runs out
+/// part way, the pages already mapped are given back, so a later attempt
+/// starts from a clean slate.
+pub fn map_new_pages(virt: u64, count: u64) -> Option<()> {
+    let tables = KERNEL_TABLES.lock();
+    for i in 0..count {
+        let page = virt + i * PAGE_SIZE;
+        let mapped = allocate_frame().and_then(|frame| {
+            let done = paging::map(&mut KernelFrames, *tables, page, frame, WRITABLE | no_execute(), false);
+            if done.is_none() {
+                free_frame(frame);
+            }
+            done
+        });
+        if mapped.is_none() {
+            // (Never used yet, so no core can have them cached.)
+            for undo in 0..i {
+                if let Some((frame, _)) = paging::lookup(&KernelFrames, *tables, virt + undo * PAGE_SIZE) {
+                    paging::unmap(&KernelFrames, *tables, virt + undo * PAGE_SIZE);
+                    free_frame(frame);
+                }
+            }
+            return None;
+        }
+    }
+    Some(())
+}
+
+pub fn map_page(virt: u64, frame: u64, flags: u64) -> Option<()> {
+    paging::map(&mut KernelFrames, *KERNEL_TABLES.lock(), virt, frame, flags | no_execute(), false)
+}
+
+/// Makes a device's registers at physical `phys..phys + size` reachable
+/// through the direct map, uncached, and returns their virtual address.
+/// Most devices sit below 4 GiB, which the direct map already covers.
+pub fn map_device_memory(phys: u64, size: u64) -> Option<u64> {
+    let first = phys / PAGE_SIZE * PAGE_SIZE;
+    for page in (first..(phys + size).next_multiple_of(PAGE_SIZE)).step_by(PAGE_SIZE as usize) {
+        if translate(phys_to_virt(page)).is_none() {
+            map_page(phys_to_virt(page), page, WRITABLE | paging::CACHE_DISABLE | paging::WRITE_THROUGH)?;
+        }
+    }
+    Some(phys_to_virt(phys))
+}
+
+/// Marks a page write-combining, with the page attribute table Genesis sets
+/// (`cpu::set_page_attributes`).
+pub const WRITE_COMBINING: u64 = paging::WRITE_THROUGH;
+
+/// Maps the device memory at physical `phys..phys + size` at `virt`,
+/// write-combining, and returns the address `phys` is at. Writes to it are
+/// gathered into bursts instead of each going out on its own, which on real
+/// PCs makes drawing on the screen many times faster. Reading it is slow,
+/// so it's for memory that's only written, like the screen.
+pub fn map_write_combining(virt: u64, phys: u64, size: u64) -> Option<u64> {
+    let first = phys / PAGE_SIZE * PAGE_SIZE;
+    let pages = ((phys + size).next_multiple_of(PAGE_SIZE) - first) / PAGE_SIZE;
+    for i in 0..pages {
+        map_page(virt + i * PAGE_SIZE, first + i * PAGE_SIZE, WRITABLE | WRITE_COMBINING)?;
+    }
+    Some(virt + (phys - first))
+}
+
+/// What another core asked every core to forget: from where, how many
+/// pages, and how many cores haven't yet.
+static FLUSH_START: AtomicU64 = AtomicU64::new(0);
+static FLUSH_PAGES: AtomicU64 = AtomicU64::new(0);
+static FLUSH_WAITING: AtomicUsize = AtomicUsize::new(0);
+static FLUSH_LOCK: Mutex<()> = Mutex::new(());
+
+/// Makes every core forget the translations for `pages` pages from `start`,
+/// which were just unmapped. Each core keeps recent translations in its TLB,
+/// and would otherwise go on reaching the old frames, even after they're
+/// given to something else. Must be called with interrupts on and no locks
+/// held, so the other cores can be waited for.
+pub fn flush_everywhere(start: u64, pages: u64) {
+    flush_here(start, pages);
+    let others = smp::cpus().filter(|cpu| cpu.online.load(Relaxed)).count().saturating_sub(1);
+    if others == 0 {
+        return;
+    }
+    let _only_one_at_a_time = loop {
+        match FLUSH_LOCK.try_lock() {
+            Some(guard) => break guard,
+            None => core::hint::spin_loop(),
+        }
+    };
+    FLUSH_START.store(start, Relaxed);
+    FLUSH_PAGES.store(pages, Relaxed);
+    FLUSH_WAITING.store(others, SeqCst);
+    apic::interrupt_others(interrupts::FLUSH_VECTOR);
+    while FLUSH_WAITING.load(SeqCst) != 0 {
+        core::hint::spin_loop();
+    }
+}
+
+/// Called on each other core by `flush_everywhere`'s interrupt.
+pub fn flush_requested() {
+    flush_here(FLUSH_START.load(Relaxed), FLUSH_PAGES.load(Relaxed));
+    FLUSH_WAITING.fetch_sub(1, SeqCst);
+}
+
+fn flush_here(start: u64, pages: u64) {
+    if pages > 32 {
+        // Cheaper to forget everything (the kernel's pages aren't global).
+        unsafe { cpu::write_cr3(cpu::read_cr3()) };
+        return;
+    }
+    for page in 0..pages {
+        unsafe { core::arch::asm!("invlpg [{}]", in(reg) start + page * PAGE_SIZE, options(nostack, preserves_flags)) };
+    }
+}
+
+/// Unmaps the page at `virt` and returns the frame it pointed to.
+pub fn unmap_page(virt: u64) -> Option<u64> {
+    paging::unmap(&KernelFrames, *KERNEL_TABLES.lock(), virt)
+}
+
+/// The physical address `virt` maps to, if any.
+pub fn translate(virt: u64) -> Option<u64> {
+    paging::lookup(&KernelFrames, *KERNEL_TABLES.lock(), virt).map(|(phys, _)| phys)
+}

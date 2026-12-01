@@ -1,0 +1,850 @@
+//! The command line: reads what the user types and runs it.
+
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::arch::asm;
+use core::fmt::{self, Write};
+
+use common::paging;
+
+use core::sync::atomic::Ordering::Relaxed;
+
+use alloc::format;
+
+use crate::block::SECTOR_SIZE;
+use crate::scheduler::{self, State};
+use crate::{console, fat, fs, heap, interrupts, keyboard, memory, pci, process, smp, storage};
+
+/// Where the boot drive keeps programs.
+const PROGRAM_FOLDER: &str = "/boot/genesis/programs";
+
+/// The longest line that can be typed (web addresses get long).
+const MAX_LINE: usize = 512;
+const CTRL_C: u8 = 3;
+const CTRL_L: u8 = 12;
+const KIB: usize = 1024;
+const MIB: u64 = 1024 * 1024;
+
+const COMMANDS: &[(&str, &str)] = &[
+    ("help", "Show this list"),
+    ("about", "Show the OS version"),
+    ("uptime", "Show how long the computer has been running"),
+    ("mem", "Show memory usage"),
+    ("memtest", "Test the memory manager and heap"),
+    ("gfxbench", "Time the desktop's drawing, with SSE and without"),
+    ("programs", "List the programs on the boot drive"),
+    ("run", "Run a program, e.g. 'run hello'; add '&' to run it in the background"),
+    ("ls", "List a folder, e.g. 'ls /boot'"),
+    ("cd", "Change folder, e.g. 'cd /data'"),
+    ("cat", "Show a text file"),
+    ("write", "Write text to a file, e.g. 'write notes.txt Hello'"),
+    ("cp", "Copy a file or folder, e.g. 'cp notes.txt backup.txt'"),
+    ("rename", "Rename a file or folder, e.g. 'rename notes.txt ideas.txt'"),
+    ("mkdir", "Create a folder"),
+    ("rm", "Delete a file or an empty folder; 'rm -r' deletes a folder and everything in it"),
+    ("disks", "List disks, partitions and where they're mounted"),
+    ("format", "Format a blank disk as FAT32, e.g. 'format sata1' (labelled GENESIS, which Genesis uses for /data)"),
+    ("lspci", "List the devices on the PCI bus"),
+    ("usb", "List what's plugged into the USB ports"),
+    ("touchpad", "Say how the touchpad was found (or why not)"),
+    ("wifi", "Say which Wi-Fi card this PC has; 'wifi start' tries starting its firmware (AX211)"),
+    ("report", "Save the hardware report to the GENESIS drive"),
+    ("net", "Show the network connection"),
+    ("ping", "Check a computer answers, e.g. 'ping 10.0.2.2'"),
+    ("firewall", "Show which ports are open and what's been blocked; 'firewall pings on' answers pings"),
+    ("dns", "Look up a name's address, e.g. 'dns example.com'"),
+    ("fetch", "Download a page, or save a file: 'fetch https://example.com/cat.jpg cat.jpg'"),
+    ("ps", "List running threads"),
+    ("cpus", "List the CPU cores and what each is running"),
+    ("spin", "Keep every core busy in the background, e.g. 'spin 5' (seconds)"),
+    ("sleep", "Pause the shell, e.g. 'sleep 2' (seconds)"),
+    ("echo", "Print the text that follows"),
+    ("clear", "Clear the screen (or press Ctrl+L)"),
+    ("breakpoint", "Trigger a CPU breakpoint and recover from it"),
+    ("crash", "Trigger a CPU fault; also 'crash stack' and 'crash code'"),
+    ("kill", "End a program, by the thread number 'ps' shows, e.g. 'kill 6'"),
+    ("shutdown", "Turn the computer off"),
+    ("reboot", "Restart the computer"),
+];
+
+pub fn run() -> ! {
+    println!("Type 'help' to see what you can do.");
+    let mut line = [0; MAX_LINE];
+    // The current folder.
+    let mut cwd = String::from(if fs::mounts().iter().any(|m| m.name == "data") { "/data" } else { "/" });
+    loop {
+        prompt(&cwd);
+        let len = read_line(&mut line, &cwd);
+        // Only printable ASCII gets into the buffer, so this never fails.
+        let text = core::str::from_utf8(&line[..len]).unwrap_or_default();
+        execute(text.trim(), &mut cwd);
+    }
+}
+
+fn prompt(cwd: &str) {
+    console::print_in(console::PROMPT, format_args!("genesis:{cwd}> "));
+}
+
+/// Reads one line into `buf` and returns its length.
+fn read_line(buf: &mut [u8], cwd: &str) -> usize {
+    let mut len = 0;
+    loop {
+        console::show_cursor(true);
+        let key = keyboard::read_key();
+        console::show_cursor(false);
+        match key {
+            b'\n' => {
+                println!();
+                return len;
+            }
+            keyboard::BACKSPACE if len > 0 => {
+                len -= 1;
+                console::backspace();
+            }
+            CTRL_C => {
+                println!("^C");
+                return 0;
+            }
+            CTRL_L => {
+                console::clear();
+                prompt(cwd);
+                print!("{}", core::str::from_utf8(&buf[..len]).unwrap_or_default());
+            }
+            b' '..=b'~' if len < buf.len() => {
+                buf[len] = key;
+                len += 1;
+                print!("{}", key as char);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn execute(line: &str, cwd: &mut String) {
+    let (command, rest) = line.split_once(' ').unwrap_or((line, ""));
+    let rest = rest.trim();
+    let path = |p: &str| fs::absolute(cwd, p);
+    match command {
+        "" => {}
+        "help" => {
+            for (name, description) in COMMANDS {
+                println!("  {name:<12}{description}");
+            }
+        }
+        "about" => println!(
+            "{} {}, an operating system written from scratch in Rust.",
+            crate::OS_NAME,
+            crate::OS_VERSION
+        ),
+        "uptime" => {
+            let seconds = interrupts::ticks() / interrupts::TIMER_HZ;
+            println!("Up for {}h {}m {}s", seconds / 3600, seconds / 60 % 60, seconds % 60);
+        }
+        "mem" => mem(),
+        "memtest" => memtest(),
+        "gfxbench" => gfxbench(),
+        "programs" => programs(),
+        "run" => run_program(cwd, rest),
+        "ls" | "dir" => ls(&path(rest)),
+        "cd" => {
+            let target = path(if rest.is_empty() { "/" } else { rest });
+            if fs::is_dir(&target) {
+                *cwd = target;
+            } else {
+                error(format_args!("No folder called '{rest}'."));
+            }
+        }
+        "pwd" => println!("{cwd}"),
+        "cat" | "type" => cat(&path(rest)),
+        "write" => {
+            let (file, text) = rest.split_once(' ').unwrap_or((rest, ""));
+            report_change(fs::write(&path(file), format!("{text}\n").as_bytes()), format_args!("Wrote {file}"));
+        }
+        "cp" | "copy" => {
+            let (from, to) = rest.split_once(' ').unwrap_or((rest, ""));
+            let (from_path, mut to_path) = (path(from), path(to.trim()));
+            // Copying into a folder keeps the name.
+            if fs::is_dir(&to_path) && fs::exists(&from_path) {
+                to_path = fs::absolute(&to_path, from_path.rsplit('/').next().unwrap_or(from));
+            }
+            report_change(fs::copy(&from_path, &to_path), format_args!("Copied {from} to {to_path}"));
+        }
+        "rename" | "ren" => {
+            let (from, to) = rest.split_once(' ').unwrap_or((rest, ""));
+            report_change(fs::rename(&path(from), to.trim()), format_args!("Renamed {from} to {}", to.trim()));
+        }
+        "mkdir" => report_change(fs::make_dir(&path(rest)), format_args!("Created the folder {rest}")),
+        "rm" | "del" => match rest.strip_prefix("-r ") {
+            Some(target) => report_change(fs::remove_all(&path(target.trim())), format_args!("Deleted {} and everything in it", target.trim())),
+            None => report_change(fs::remove(&path(rest)), format_args!("Deleted {rest}")),
+        },
+        "disks" => disks(),
+        "format" => format_volume(rest),
+        "lspci" => lspci(),
+        "net" => network(),
+        "firewall" => firewall(rest),
+        "report" => match crate::report::save() {
+            Ok(size) => println!(
+                "Saved the hardware report to {} ({} KiB). On another computer it's genesis\\hardware-report.txt on the GENESIS drive.",
+                crate::report::PATH,
+                size.div_ceil(1024)
+            ),
+            Err(why) => error(format_args!("Couldn't save the hardware report: {why}.")),
+        },
+        "wifi" if rest.trim() == "start" => {
+            println!("Starting the Wi-Fi card's firmware (a few seconds)...");
+            crate::wifi::start().iter().for_each(|line| println!("  {line}"));
+        }
+        "wifi" => {
+            let lines = crate::wifi::status();
+            if lines.is_empty() {
+                println!("No Wi-Fi card found. To get online without a cable, plug in a phone and turn on USB tethering.");
+            }
+            lines.iter().for_each(|line| println!("  {line}"));
+        }
+        "touchpad" => {
+            let lines = crate::touchpad::status();
+            if lines.is_empty() {
+                println!("No touchpad driver running: Genesis found no Intel serial (I2C) controllers.");
+            }
+            lines.iter().for_each(|line| println!("  {line}"));
+        }
+        "usb" => match crate::usb::describe() {
+            None => println!("No USB controller found (Genesis knows xHCI controllers)."),
+            Some(lines) if lines.is_empty() => println!("Nothing is plugged into the USB ports."),
+            Some(lines) => lines.iter().for_each(|line| println!("  {line}")),
+        },
+        "ping" => ping(rest),
+        "dns" => match crate::net::resolve(rest) {
+            Ok(ip) => println!("{rest} is at {}", crate::net::ip_text(&ip)),
+            Err(problem) => error(format_args!("Couldn't look up {rest}: {problem}.")),
+        },
+        "fetch" => fetch(rest, cwd),
+        "ps" => ps(),
+        "cpus" => cpus(),
+        "spin" => spin(rest.trim().parse().unwrap_or(5)),
+        "sleep" => scheduler::sleep(rest.trim().parse().unwrap_or(1) * 1000),
+        "echo" => println!("{}", rest.trim()),
+        "clear" => console::clear(),
+        "breakpoint" => breakpoint(),
+        "crash" => crash(rest.trim()),
+        "reboot" => crate::power::restart(),
+        "shutdown" => crate::power::shut_down(),
+        "kill" => match rest.trim().parse() {
+            Ok(id) => match scheduler::kill(id) {
+                Ok(name) => console::ok(format_args!("Ended {name}.")),
+                Err(problem) => error(format_args!("Couldn't end thread {id}: {problem}.")),
+            },
+            Err(_) => error(format_args!("Say which thread to end, e.g. 'kill 6' ('ps' lists them).")),
+        },
+        // Not a built-in command: maybe it's a program.
+        _ if load_program(cwd, command).is_ok() => run_program(cwd, line),
+        _ => error(format_args!("Unknown command '{command}'. Type 'help' or 'programs' for a list.")),
+    }
+}
+
+fn breakpoint() {
+    let before = interrupts::breakpoints();
+    unsafe { asm!("int3") };
+    if interrupts::breakpoints() > before {
+        console::ok(format_args!("Breakpoint exception caught and handled; the kernel kept running."));
+    } else {
+        error(format_args!("The breakpoint handler did not run."));
+    }
+}
+
+/// Times the desktop's heaviest drawing at 1920x1080, a few times each, in
+/// plain Rust and with SSE, and shows how long each took.
+fn gfxbench() {
+    use crate::gui::surface::{Color, Surface, fast};
+
+    let (width, height) = (1920, 1080);
+    // Something like a wallpaper: smooth colour with fine grain.
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let mut picture = |surface: &mut Surface| {
+        for y in 0..surface.height {
+            for (x, pixel) in surface.row_mut(y).iter_mut().enumerate() {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let grain = (seed & 15) as u32;
+                *pixel = ((x * 255 / width) as u32 + grain).min(255) << 16 | ((y * 255 / height) as u32) << 8 | (128 + grain);
+            }
+        }
+    };
+    let (mut screen, mut other) = (Surface::new(width, height), Surface::new(width, height));
+    picture(&mut screen);
+    picture(&mut other);
+    let window = other.copy_part((0, 0, 980, 560));
+    let popup = other.copy_part((0, 0, 360, 520));
+    let glass = Color(30, 30, 38);
+
+    // Timed with the processor's cycle counter, which keeps time better
+    // than the timer in a virtual machine.
+    let mhz = cycle_counter_mhz();
+    // Microseconds per run: at least a quarter of a second of runs, after
+    // one to warm up.
+    let mut time = |f: &mut dyn FnMut(&mut Surface)| -> u64 {
+        f(&mut screen);
+        let (start, mut runs) = (cycles(), 0u64);
+        while cycles() - start < mhz * 250_000 || runs < 3 {
+            f(&mut screen);
+            runs += 1;
+        }
+        (cycles() - start) / runs / mhz
+    };
+    let jobs: [(&str, &mut dyn FnMut(&mut Surface)); 7] = [
+        ("Frost the Start menu (640x720)", &mut |s| s.frost((640, 180, 640, 720), 12, glass, 150)),
+        ("Frost the menu bar (1920x34)", &mut |s| s.frost((0, 0, 1920, 34), 0, glass, 150)),
+        ("Fade a popup in (360x520)", &mut |s| s.fade_toward(&popup, (780, 300), 128)),
+        ("Dim the screen (Task View)", &mut |s| s.blend_rect(0, 0, 1920, 1080, Color(0, 0, 0), 40)),
+        ("Stretch a window (980x560 up 20%)", &mut |s| s.blit_scaled(&window, (370, 200, 1176, 672), 12, 200)),
+        ("Shadow under a window (1000x700)", &mut |s| s.drop_shadow((460, 190, 1000, 700), 12, 40, 90, (460, 190, 1000, 700))),
+        ("Glass from the wallpaper (whole screen)", &mut |s| s.blur_from(&other, glass, 150)),
+    ];
+    let was = fast::enabled();
+    println!("  {:<40}{:>10}{:>10}", "Drawing", "Plain", "SSE");
+    for (name, job) in jobs {
+        fast::set_enabled(false);
+        let plain = time(job);
+        fast::set_enabled(true);
+        let sse = time(job);
+        let ms = |micros: u64| format!("{}.{:03} ms", micros / 1000, micros % 1000);
+        let faster = if sse > 0 { format!("{}.{}x", plain / sse, plain * 10 / sse % 10) } else { String::from("-") };
+        println!("  {name:<40}{:>10}{:>10}  {faster}", ms(plain), ms(sse));
+    }
+    fast::set_enabled(was);
+    println!("(Timed by a {mhz} MHz cycle counter.) A frame lasts 16.7 ms at 60 Hz, 6.9 ms at 144 Hz.");
+}
+
+/// The processor's cycle counter (its time-stamp counter).
+fn cycles() -> u64 {
+    let (low, high): (u32, u32);
+    unsafe { asm!("rdtsc", out("eax") low, out("edx") high, options(nomem, nostack)) };
+    (high as u64) << 32 | low as u64
+}
+
+/// How fast `cycles` counts, in MHz: the processor's base speed if it says
+/// (Intel's from 2015 on do, and count at that speed), else measured for
+/// a twentieth of a second against the ACPI power-management timer (which
+/// keeps real time even in a virtual machine), or failing that the timer.
+fn cycle_counter_mhz() -> u64 {
+    let cpuid = |leaf: u32| -> u32 {
+        let eax: u32;
+        // (rbx is saved around it: the compiler may be using it.)
+        unsafe { asm!("push rbx", "cpuid", "pop rbx", inout("eax") leaf => eax, inout("ecx") 0u32 => _, out("edx") _) };
+        eax
+    };
+    if cpuid(0) >= 0x16 {
+        let mhz = cpuid(0x16) & 0xFFFF;
+        if mhz > 0 {
+            return mhz as u64;
+        }
+    }
+    if let Some((port, mask)) = crate::acpi::pm_timer() {
+        const PM_HZ: u64 = 3_579_545;
+        let read = || unsafe { crate::cpu::inl(port) } & mask;
+        let (from, start) = (read(), cycles());
+        for _ in 0..100_000_000 {
+            let elapsed = (read().wrapping_sub(from) & mask) as u64;
+            if elapsed >= PM_HZ / 20 {
+                return ((cycles() - start) * PM_HZ / elapsed / 1_000_000).max(1);
+            }
+        }
+    }
+    let (ticks, start) = (interrupts::ticks(), cycles());
+    while interrupts::ticks() - ticks < 100 {
+        core::hint::spin_loop();
+    }
+    ((cycles() - start) / ((interrupts::ticks() - ticks) * 1000)).max(1)
+}
+
+fn mem() {
+    let ram = memory::stats();
+    let heap = heap::stats();
+    println!(
+        "RAM:  {} MiB total, {} MiB in use, {} MiB free",
+        ram.total / MIB,
+        (ram.total - ram.free) / MIB,
+        ram.free / MIB
+    );
+    println!("Heap: {} KiB in use, {} KiB mapped", heap.used / KIB, heap.mapped / KIB);
+}
+
+fn programs() {
+    match fs::list(PROGRAM_FOLDER) {
+        Ok(files) => {
+            for file in files.iter().filter(|f| !f.is_dir) {
+                let name = file.name.strip_suffix(".elf").unwrap_or(&file.name);
+                println!("  {:<16}{} KiB", name, file.size.div_ceil(1024));
+            }
+        }
+        // No disk driver for the boot drive: fall back to the programs the
+        // bootloader loaded into memory.
+        Err(_) => {
+            for program in process::programs() {
+                println!("  {:<16}{} KiB", program.name(), program.len.div_ceil(1024));
+            }
+        }
+    }
+}
+
+/// Finds a program by path, or by name in the boot drive's program folder,
+/// and reads it. Returns its name and its file.
+fn load_program(cwd: &str, target: &str) -> Result<(String, Vec<u8>), &'static str> {
+    if target.contains('/') || target.ends_with(".elf") {
+        let path = fs::absolute(cwd, target);
+        let name = path.rsplit('/').next().unwrap_or("").trim_end_matches(".elf");
+        return Ok((String::from(name), fs::read(&path)?));
+    }
+    if let Ok(file) = fs::read(&format!("{PROGRAM_FOLDER}/{target}.elf")) {
+        return Ok((String::from(target), file));
+    }
+    let module = process::find(target).ok_or("no such program; type 'programs' to see them")?;
+    Ok((String::from(target), process::module_file(module).to_vec()))
+}
+
+/// Runs "program arguments...", in the background if it ends with '&'.
+fn run_program(cwd: &str, command_line: &str) {
+    let (command_line, background) = match command_line.strip_suffix('&') {
+        Some(rest) => (rest.trim(), true),
+        None => (command_line, false),
+    };
+    let (target, args) = command_line.split_once(' ').unwrap_or((command_line, ""));
+    let (name, file) = match load_program(cwd, target) {
+        Ok(program) => program,
+        Err(problem) => {
+            error(format_args!("Couldn't run '{target}': {problem}."));
+            return;
+        }
+    };
+    let name = name.as_str();
+    match process::spawn(name, &file, args.trim(), cwd) {
+        Err(problem) => error(format_args!("Couldn't start {name}: {problem}.")),
+        Ok(id) if background => {
+            scheduler::detach(id);
+            println!("Started {name} in the background as thread {id}.");
+        }
+        Ok(id) => match scheduler::wait(id) {
+            Some(0) => {}
+            Some(code) => println!("{name} exited with code {code}."),
+            None => error(format_args!("Lost track of {name}.")),
+        },
+    }
+}
+
+fn ls(path: &str) {
+    let mut entries = match fs::list(path) {
+        Ok(entries) => entries,
+        Err(problem) => return error(format_args!("Can't list {path}: {problem}.")),
+    };
+    entries.sort_by_key(|e| (!e.is_dir, e.name.to_ascii_lowercase()));
+    if entries.is_empty() {
+        println!("  (empty)");
+    }
+    for entry in entries {
+        let date = entry.modified_text().unwrap_or_default();
+        if entry.is_dir {
+            println!("  {:<44}{date}", format!("{}/", entry.name));
+        } else {
+            println!("  {:<32}{:<12}{date}", entry.name, size_text(entry.size as u64));
+        }
+    }
+}
+
+fn size_text(bytes: u64) -> String {
+    match bytes {
+        0..1024 => format!("{bytes} bytes"),
+        1024..MIB => format!("{} KiB", bytes.div_ceil(1024)),
+        _ => format!("{} MiB", bytes.div_ceil(MIB)),
+    }
+}
+
+fn cat(path: &str) {
+    match fs::read(path) {
+        Err(problem) => error(format_args!("Can't read {path}: {problem}.")),
+        Ok(bytes) => match core::str::from_utf8(&bytes) {
+            Ok(text) => {
+                print!("{text}");
+                if !text.is_empty() && !text.ends_with('\n') {
+                    println!();
+                }
+            }
+            Err(_) => println!("({} of binary data, not text)", size_text(bytes.len() as u64)),
+        },
+    }
+}
+
+/// Prints `done` if `result` is a success, or the problem if not.
+fn report_change(result: fs::Result<()>, done: fmt::Arguments) {
+    match result {
+        Ok(()) => println!("{done}."),
+        Err(problem) => error(format_args!("Couldn't do that: {problem}.")),
+    }
+}
+
+fn disks() {
+    let mounts = fs::mounts();
+    let disks = storage::disks();
+    if disks.is_empty() {
+        println!("No disks found (Genesis knows SATA, NVMe and USB drives).");
+    }
+    for disk in disks {
+        let size = disk.device.sectors() * SECTOR_SIZE as u64;
+        println!("  {:<10}{:<24}{}", disk.name, disk.model, size_text(size));
+        for volume in storage::volumes(&disk) {
+            let size = size_text(volume.device.sectors() * SECTOR_SIZE as u64);
+            let indent = if volume.name == disk.name { "    whole disk" } else { "    " };
+            let label = if volume.name == disk.name { "" } else { volume.name.as_str() };
+            // A Genesis stick is both /boot (read-only) and /data.
+            let places: Vec<_> = mounts.iter().filter(|m| m.source == volume.name).collect();
+            match places.first() {
+                Some(mount) => {
+                    let at: Vec<String> = places.iter().map(|m| format!("/{}{}", m.name, if m.read_only { " (read-only)" } else { "" })).collect();
+                    println!("{indent}{label}  {size}, {} at {}", mount.kind(), at.join(" and "));
+                }
+                None => println!("{indent}{label}  {size}, no filesystem (try 'format {}')", volume.name),
+            }
+        }
+    }
+}
+
+fn format_volume(arguments: &str) {
+    let (name, label) = arguments.split_once(' ').map_or((arguments, "GENESIS"), |(n, l)| (n, l.trim()));
+    let label: String = label.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(11).collect::<String>().to_ascii_uppercase();
+    let volume = storage::disks().iter().flat_map(|disk| storage::volumes(disk)).find(|v| v.name == name);
+    let Some(volume) = volume else {
+        return error(format_args!("No disk or partition called '{name}'. Type 'disks' to see them."));
+    };
+    if let Some(mount) = fs::mounts().iter().find(|m| m.source == name) {
+        return error(format_args!("{name} is in use, mounted at /{}.", mount.name));
+    }
+    // Only blank disks, so a typo can never wipe someone's data.
+    if !storage::is_blank(&volume) {
+        return error(format_args!("{name} isn't blank. To protect your data, only blank disks can be formatted."));
+    }
+    println!("Formatting {name} as FAT32, labelled {label}...");
+    if let Err(problem) = fat::format(&volume.device, &label) {
+        return error(format_args!("Formatting failed: {problem}."));
+    }
+    match fs::mount(&volume) {
+        Ok(folder) => console::ok(format_args!("Formatted {name} and mounted it at /{folder}")),
+        Err(problem) => error(format_args!("Formatted {name}, but couldn't mount it: {problem}.")),
+    }
+}
+
+fn lspci() {
+    for device in pci::devices() {
+        println!(
+            "  {:02x}:{:02x}.{}  {:04x}:{:04x}  {}",
+            device.bus,
+            device.slot,
+            device.function,
+            device.vendor,
+            device.device,
+            device.description()
+        );
+    }
+}
+
+fn ps() {
+    println!("  ID  NAME              STATE");
+    for thread in scheduler::snapshot().into_iter().flatten() {
+        let state = match thread.state {
+            State::Ready => "ready",
+            State::Running => "running",
+            State::Blocked => "waiting",
+            State::Sleeping { .. } => "sleeping",
+            State::Exited { .. } => "exited",
+        };
+        match thread.cpu {
+            Some(cpu) => println!("  {:<3} {:<16}  {state} on CPU {cpu}", thread.id, thread.name()),
+            None => println!("  {:<3} {:<16}  {state}", thread.id, thread.name()),
+        }
+    }
+}
+
+fn network() {
+    let status = crate::net::with(|net| (net.mac, net.config, net.received, net.sent, net.dhcp.lease_seconds, net.link_up(), net.speed(), net.card(), net.through_phone()));
+    let Some((mac, config, received, sent, lease, link, speed, (card, errors), phone)) = status else {
+        return println!(
+            "No network card (Genesis knows Intel e1000 and Realtek RTL8111/8168 cards).\n\
+             To get online through a phone: plug it in with a USB cable and turn on\n\
+             USB tethering (Android: Settings, Network, Hotspot & tethering)."
+        );
+    };
+    let text = crate::net::ip_text;
+    println!("  Card       {card}, address {}", crate::net::mac_text(&mac));
+    match (link, speed, phone) {
+        (true, _, true) => println!("  Link       through the phone's Wi-Fi or mobile data"),
+        (false, _, true) => println!("  Link       the phone was unplugged, or stopped sharing"),
+        (true, Some(speed), false) => println!("  Cable      connected, {speed}"),
+        (true, None, false) => println!("  Cable      connected"),
+        (false, _, false) => println!("  Cable      unplugged (or the other end is off)"),
+    }
+    match config {
+        Some(c) => {
+            println!("  Address    {} (mask {})", text(&c.ip), text(&c.mask));
+            println!("  Router     {}", text(&c.gateway));
+            println!("  Names      {} (DNS)", text(&c.dns));
+            println!("  Lease      {} hours, from DHCP", lease / 3600);
+        }
+        None => println!("  Address    none yet: still asking the network (DHCP)"),
+    }
+    println!("  Packets    {received} in, {sent} out");
+    if errors > 0 {
+        println!("  Dropped    {errors} damaged or oversized frames");
+    }
+    println!("  Firewall   on: no open ports ('firewall' says more)");
+}
+
+/// The firewall: what's open, what it has turned away, and whether pings
+/// from other computers are answered.
+fn firewall(arguments: &str) {
+    let answer = match arguments.trim() {
+        "" => None,
+        "pings on" => Some(true),
+        "pings off" => Some(false),
+        _ => return error(format_args!("Try 'firewall', 'firewall pings on' or 'firewall pings off'.")),
+    };
+    if let Some(answer) = answer {
+        crate::net::with(|net| net.firewall.answer_pings = answer);
+        // Saved with the settings, so it stays that way.
+        let _ = crate::gui::settings::change(if answer { "pings=on" } else { "pings=off" });
+    }
+    let Some((pings, blocked, ports)) = crate::net::with(|net| (net.firewall.answer_pings, net.firewall.blocked, net.open_ports())) else {
+        return println!("No network card, so nothing can reach this computer over a network.");
+    };
+    println!("Firewall: on. Genesis runs no servers, so nothing on the network can start a");
+    println!("connection to it. Only replies to what Genesis asked for get in; anything else");
+    println!("is dropped without an answer, so to a port scan this computer isn't there.");
+    println!();
+    if ports.is_empty() {
+        println!("  Open ports   none");
+    } else {
+        println!("  Open now     (each for one conversation Genesis started)");
+        for port in ports {
+            println!("               {port}");
+        }
+    }
+    let pings = if pings { "answered ('firewall pings off' ignores them)" } else { "ignored ('firewall pings on' answers them)" };
+    println!("  Pings        {pings}");
+    println!(
+        "  Turned away  {} connection attempts or stray TCP, {} UDP, {} pings, {} other",
+        blocked.tcp, blocked.udp, blocked.pings, blocked.other
+    );
+}
+
+fn ping(host: &str) {
+    if host.is_empty() {
+        return error(format_args!("Say what to ping, e.g. 'ping 10.0.2.2'."));
+    }
+    let ip = match crate::net::resolve(host) {
+        Ok(ip) => ip,
+        Err(problem) => return error(format_args!("Couldn't find {host}: {problem}.")),
+    };
+    let address = crate::net::ip_text(&ip);
+    let mut answered = 0;
+    for sequence in 1..=4u16 {
+        match crate::net::ping(ip, sequence) {
+            Some(ms) => {
+                answered += 1;
+                println!("Reply from {address}: {ms} ms");
+            }
+            None => println!("No reply from {address}"),
+        }
+        if sequence < 4 {
+            scheduler::sleep(500);
+        }
+    }
+    println!("{answered} of 4 answered.");
+}
+
+fn fetch(arguments: &str, cwd: &str) {
+    let (url, file) = match arguments.split_once(' ') {
+        Some((url, file)) => (url, Some(file.trim())),
+        None => (arguments, None),
+    };
+    if url.is_empty() {
+        return error(format_args!("Say what to fetch, e.g. 'fetch https://example.com', or 'fetch https://example.com/cat.jpg cat.jpg' to save it."));
+    }
+    let fetched = crate::net::tcp::fetch(url);
+    // How it was secured, to say alongside.
+    let over = match &fetched {
+        Ok(crate::net::tcp::Fetched { security: Some(security), .. }) => format!(" over {security}"),
+        _ => String::new(),
+    };
+    match (fetched.map(|f| f.response), file) {
+        // Saving: what came after the headers goes into the file.
+        (Ok(response), Some(file)) => {
+            let body_start = response.windows(4).position(|w| w == b"\r\n\r\n").map_or(0, |at| at + 4);
+            let status = core::str::from_utf8(&response[..body_start.min(response.len())]).unwrap_or("").lines().next().unwrap_or("");
+            if !status.contains(" 200") {
+                return error(format_args!("Didn't save {url}: the server said '{}'.", status.trim()));
+            }
+            let path = fs::absolute(cwd, file);
+            match fs::write(&path, &response[body_start..]) {
+                Ok(()) => console::ok(format_args!("Saved {} to {path}{over}", size_text((response.len() - body_start) as u64))),
+                Err(problem) => error(format_args!("Couldn't save {path}: {problem}.")),
+            }
+        }
+        (Ok(response), None) => {
+            let text = String::from_utf8_lossy(&response);
+            let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+            for line in head.lines() {
+                println!("{line}");
+            }
+            println!();
+            let shown: String = body.chars().take(1200).collect();
+            println!("{shown}");
+            if body.chars().count() > 1200 {
+                println!("...");
+            }
+            console::ok(format_args!("Fetched {} bytes from {url}{over}", response.len()));
+        }
+        (Err(problem), _) => error(format_args!("Couldn't fetch {url}: {problem}.")),
+    }
+}
+
+fn cpus() {
+    for (cpu, running) in scheduler::cores().into_iter().flatten() {
+        let running = running.as_ref().map_or("?", |t| t.name());
+        println!("  CPU {:<3} APIC ID {:<3} running {running}", cpu.index, cpu.apic_id.load(Relaxed));
+    }
+}
+
+/// Starts one busy thread per core, so every core has work.
+fn spin(seconds: u64) {
+    let cores = smp::cpus().count();
+    let mut started = 0;
+    for _ in 0..cores {
+        match scheduler::spawn("spin", busy_work, seconds as usize) {
+            Some(id) => {
+                scheduler::detach(id);
+                started += 1;
+            }
+            None => break,
+        }
+    }
+    println!("{started} threads will keep {cores} cores busy for {seconds} s. The shell stays responsive.");
+}
+
+/// Runs flat out without ever giving up the CPU; only preemption stops it
+/// from freezing everything else.
+fn busy_work(seconds: usize) {
+    let end = interrupts::ticks() + seconds as u64 * interrupts::TIMER_HZ;
+    let mut rounds = 0u64;
+    while interrupts::ticks() < end {
+        rounds += 1;
+        core::hint::spin_loop();
+    }
+    console::ok(format_args!("spin: worked nonstop for {seconds} s ({rounds} rounds) without freezing anything"));
+}
+
+/// Other threads (the desktop, the console's history) use the heap while
+/// the test runs; this much difference doesn't count as a leak.
+const LEAK_TOLERANCE: usize = 16 * KIB;
+
+fn memtest() {
+    // Everything is checked before anything is printed: printing uses the
+    // heap too.
+    let used_before = heap::stats().used;
+
+    let boxes: Vec<Box<[u64; 4]>> = (0..10_000).map(|i| Box::new([i, i + 1, i + 2, i + 3])).collect();
+    let intact = boxes.iter().zip(0..).all(|(b, i)| b[0] == i && b[3] == i + 3);
+
+    let big = vec![0xA5u8; 16 * MIB as usize];
+    let big_ok = heap::stats().mapped >= 16 * MIB as usize && big.iter().all(|&b| b == 0xA5);
+
+    let mut text = String::new();
+    for i in 0..1000 {
+        let _ = write!(text, "{i} ");
+    }
+    let text_ok = text.starts_with("0 1 2 ") && text.ends_with("998 999 ");
+
+    drop((boxes, big, text));
+    let freed = heap::stats().used <= used_before + LEAK_TOLERANCE;
+    let paging_ok = paging_test();
+
+    report(intact, "10,000 small allocations hold their values");
+    report(big_ok, "16 MiB allocation (the heap grows to fit it)");
+    report(text_ok, "A string grown by 1,000 appends");
+    report(freed, "Everything freed again, nothing leaked");
+    report(paging_ok, "Mapped a fresh page, used it and unmapped it");
+    report(contiguous_test(), "32 pages in a row: zeroed, usable, and given back");
+    if let Some(laid_out) = crate::wifi::check_layout() {
+        report(laid_out, "Laid out the Wi-Fi firmware as for starting the card (no card touched)");
+    }
+}
+
+/// Takes 32 frames in a row, checks they're page-aligned, zeroed and hold
+/// what's written, and gives them back.
+fn contiguous_test() -> bool {
+    const PAGES: u64 = 32;
+    let Some(start) = memory::allocate_contiguous(PAGES) else { return false };
+    let base = memory::phys_to_virt(start);
+    let words = (PAGES * memory::PAGE_SIZE / 8) as usize;
+    let word = |i: usize| (base + i as u64 * 8) as *mut u64;
+    let zeroed = (0..words).all(|i| unsafe { word(i).read_volatile() } == 0);
+    (0..words).for_each(|i| unsafe { word(i).write_volatile(i as u64 ^ 0x5A5A) });
+    let held = (0..words).all(|i| unsafe { word(i).read_volatile() } == i as u64 ^ 0x5A5A);
+    memory::free_contiguous(start, PAGES);
+    start % memory::PAGE_SIZE == 0 && zeroed && held
+}
+
+/// Maps a free frame at an unused address, writes through the new mapping
+/// and reads back through the direct map, then removes the mapping.
+fn paging_test() -> bool {
+    let Some(frame) = memory::allocate_frame() else { return false };
+    let page = memory::SCRATCH_PAGE;
+    if memory::map_page(page, frame, paging::WRITABLE).is_none() {
+        memory::free_frame(frame);
+        return false;
+    }
+    unsafe { (page as *mut u64).write_volatile(0x1234_5678) };
+    let seen = unsafe { (memory::phys_to_virt(frame) as *const u64).read_volatile() };
+    let translated = memory::translate(page) == Some(frame);
+    let unmapped = memory::unmap_page(page) == Some(frame) && memory::translate(page).is_none();
+    memory::flush_everywhere(page, 1);
+    memory::free_frame(frame);
+    seen == 0x1234_5678 && translated && unmapped
+}
+
+fn report(passed: bool, what: &str) {
+    if passed {
+        console::ok(format_args!("{what}"));
+    } else {
+        error(format_args!("FAILED: {what}"));
+    }
+}
+
+fn crash(what: &str) {
+    if what == "stack" {
+        println!("Recursing until the kernel stack runs into its guard page...");
+        overflow_stack(0);
+        return;
+    }
+    if what == "code" {
+        println!("Overwriting the kernel's own code, which is read-only...");
+        unsafe { (crash as *const () as *mut u8).write_volatile(0xC3) };
+        error(format_args!("No fault: kernel code was writable."));
+        return;
+    }
+    println!("Reading from an address that isn't mapped...");
+    // Nothing is mapped there, so the CPU raises a page fault.
+    let value = unsafe { core::ptr::read_volatile(0x7FFF_DEAD_BEEF as *const u8) };
+    error(format_args!("No fault: that address was mapped after all (read {value:#x})."));
+}
+
+#[allow(unconditional_recursion)]
+#[inline(never)]
+fn overflow_stack(depth: u64) -> u64 {
+    let padding = core::hint::black_box([depth; 32]);
+    overflow_stack(depth + 1) + padding[0]
+}
+
+fn error(message: fmt::Arguments) {
+    console::print_in(console::RED, format_args!("{message}\n"));
+}

@@ -1,0 +1,326 @@
+//! PCI, the bus most devices sit on, disk controllers included. Every
+//! device has a small configuration space that says what it is and where
+//! its registers are; we read it through the legacy I/O ports 0xCF8/0xCFC.
+
+use alloc::vec::Vec;
+
+use spin::Mutex;
+
+use crate::cpu::{inl, outl};
+
+const CONFIG_ADDRESS: u16 = 0xCF8;
+const CONFIG_DATA: u16 = 0xCFC;
+
+const COMMAND: u8 = 0x04;
+const COMMAND_MEMORY: u32 = 1 << 1;
+const COMMAND_BUS_MASTER: u32 = 1 << 2;
+const BAR0: u8 = 0x10;
+const CAPABILITIES: u8 = 0x34;
+/// In the status register (the top half of COMMAND's dword): there's a
+/// list of capabilities.
+const STATUS_CAPABILITIES: u32 = 1 << 4;
+const CAPABILITY_POWER: u32 = 0x01;
+const BAR_64_BIT: u32 = 0b100;
+
+/// One function of one device on the bus.
+#[derive(Clone, Copy)]
+pub struct Device {
+    pub bus: u8,
+    pub slot: u8,
+    pub function: u8,
+    pub vendor: u16,
+    pub device: u16,
+    pub class: u8,
+    pub subclass: u8,
+    pub interface: u8,
+}
+
+/// Configuration space accesses go through one shared address register.
+static CONFIG_LOCK: Mutex<()> = Mutex::new(());
+
+fn config_address(bus: u8, slot: u8, function: u8, offset: u8) -> u32 {
+    1 << 31 | (bus as u32) << 16 | (slot as u32) << 11 | (function as u32) << 8 | (offset as u32 & 0xFC)
+}
+
+fn read(bus: u8, slot: u8, function: u8, offset: u8) -> u32 {
+    let _lock = CONFIG_LOCK.lock();
+    unsafe {
+        outl(CONFIG_ADDRESS, config_address(bus, slot, function, offset));
+        inl(CONFIG_DATA)
+    }
+}
+
+fn write(bus: u8, slot: u8, function: u8, offset: u8, value: u32) {
+    let _lock = CONFIG_LOCK.lock();
+    unsafe {
+        outl(CONFIG_ADDRESS, config_address(bus, slot, function, offset));
+        outl(CONFIG_DATA, value);
+    }
+}
+
+impl Device {
+    pub fn read(&self, offset: u8) -> u32 {
+        read(self.bus, self.slot, self.function, offset)
+    }
+
+    pub fn write(&self, offset: u8, value: u32) {
+        write(self.bus, self.slot, self.function, offset, value)
+    }
+
+    /// The physical address of memory-mapped register block (BAR) `index`.
+    pub fn bar(&self, index: u8) -> Option<u64> {
+        let offset = BAR0 + 4 * index;
+        let low = self.read(offset);
+        if low & 1 != 0 {
+            return None; // an I/O port range, not memory
+        }
+        let high = if low & BAR_64_BIT != 0 { self.read(offset + 4) as u64 } else { 0 };
+        Some(high << 32 | (low & !0xF) as u64)
+    }
+
+    /// What the device's power-management registers say: its power state
+    /// (0 is full power, 3 asleep), if it has them.
+    pub fn power_state(&self) -> Option<u32> {
+        if (self.read(COMMAND) >> 16) & STATUS_CAPABILITIES == 0 {
+            return None;
+        }
+        let mut at = (self.read(CAPABILITIES) & 0xFC) as u8;
+        for _ in 0..48 {
+            if at == 0 {
+                return None;
+            }
+            let header = self.read(at);
+            if header & 0xFF == CAPABILITY_POWER {
+                return Some(self.read(at + 4) & 3);
+            }
+            at = ((header >> 8) & 0xFC) as u8;
+        }
+        None
+    }
+
+    fn header_type(&self) -> u32 {
+        (self.read(0x0C) >> 16) & 0x7F
+    }
+
+    /// The addresses of all its memory BARs that have one.
+    pub fn memory_bars(&self) -> Vec<u64> {
+        let count = if self.header_type() == 1 { 2 } else { 6 };
+        let mut addresses = Vec::new();
+        let mut index = 0;
+        while index < count {
+            let low = self.read(BAR0 + 4 * index);
+            if low & 1 == 0 && low != 0xFFFF_FFFF {
+                let wide = low & BAR_64_BIT != 0;
+                let high = if wide { self.read(BAR0 + 4 * (index + 1)) as u64 } else { 0 };
+                let address = high << 32 | (low & !0xF) as u64;
+                if address != 0 {
+                    addresses.push(address);
+                }
+                if wide {
+                    index += 1;
+                }
+            }
+            index += 1;
+        }
+        addresses
+    }
+
+    /// A bridge's windows: the address ranges it passes on to the devices
+    /// behind it (memory, and prefetchable memory).
+    fn windows(&self) -> Vec<(u64, u64)> {
+        let memory = self.read(0x20);
+        let plain = (((memory & 0xFFF0) as u64) << 16, (((memory >> 16) & 0xFFF0) as u64) << 16 | 0xF_FFFF);
+        let prefetch = self.read(0x24);
+        let wide = prefetch & 0xF == 1;
+        let (base_high, limit_high) = if wide { (self.read(0x28) as u64, self.read(0x2C) as u64) } else { (0, 0) };
+        let prefetchable = (base_high << 32 | ((prefetch & 0xFFF0) as u64) << 16, limit_high << 32 | (((prefetch >> 16) & 0xFFF0) as u64) << 16 | 0xF_FFFF);
+        [plain, prefetchable].into_iter().filter(|(base, limit)| base <= limit).collect()
+    }
+
+    /// The size of memory BAR `index`, found the usual way: write all ones
+    /// and see which bits stick (memory decoding off meanwhile, then
+    /// everything put back). Only for a device nothing is using.
+    fn bar_size(&self, index: u8) -> Option<u64> {
+        let offset = BAR0 + 4 * index;
+        let low = self.read(offset);
+        if low & 1 != 0 {
+            return None;
+        }
+        let wide = low & BAR_64_BIT != 0;
+        let high = if wide { self.read(offset + 4) } else { 0 };
+        let command = self.read(COMMAND) & 0xFFFF;
+        self.write(COMMAND, command & !COMMAND_MEMORY);
+        self.write(offset, 0xFFFF_FFFF);
+        if wide {
+            self.write(offset + 4, 0xFFFF_FFFF);
+        }
+        let mask_low = self.read(offset) & !0xF;
+        let mask_high = if wide { self.read(offset + 4) } else { 0xFFFF_FFFF };
+        self.write(offset, low);
+        if wide {
+            self.write(offset + 4, high);
+        }
+        self.write(COMMAND, command);
+        let mask = (mask_high as u64) << 32 | mask_low as u64;
+        (mask != 0).then(|| (!mask).wrapping_add(1))
+    }
+
+    /// Gives 64-bit memory BAR `index`, which has no address, one, as other
+    /// systems do when the firmware leaves a device without: just below the
+    /// block of chipset registers the firmware put at the top of the high
+    /// address space (it fills it from the top down), clear of every other
+    /// device's registers and every bridge's windows. `all` is every device.
+    /// Returns the address.
+    pub fn assign_bar(&self, index: u8, all: &[Device]) -> Result<u64, &'static str> {
+        const FOUR_GIB: u64 = 1 << 32;
+        let low = self.read(BAR0 + 4 * index);
+        if low & 1 != 0 || low & BAR_64_BIT == 0 {
+            return Err("its registers can't go above 4 GiB");
+        }
+        let size = self.bar_size(index).filter(|size| size.is_power_of_two() && (0x1000..=1 << 24).contains(size)).ok_or("its register block has an odd size")?;
+        let same = |d: &&Device| (d.bus, d.slot, d.function) == (self.bus, self.slot, self.function);
+        // The chipset's register blocks above 4 GiB, on the first bus: the
+        // top-most, and those within 64 MiB below it. Those of the chipset's
+        // own half (the PCH: Intel puts it at slot 0x12 and up, the
+        // processor's devices below) go first, as that's where the PCH
+        // answers.
+        let high_bars = |pch_only: bool| -> Vec<u64> {
+            all.iter()
+                .filter(|d| d.bus == 0 && !same(d) && d.header_type() == 0 && d.class != 0x03 && (!pch_only || d.slot >= 0x12))
+                .flat_map(Device::memory_bars)
+                .filter(|&address| address >= FOUR_GIB)
+                .collect()
+        };
+        let pch = high_bars(self.vendor == 0x8086 && self.slot >= 0x12);
+        let high = if pch.is_empty() { high_bars(false) } else { pch };
+        let top = high.iter().copied().max().ok_or("the firmware gave no other chipset device a high address to go beside")?;
+        let lowest = high.iter().copied().filter(|&address| address + (64 << 20) > top).min().unwrap_or(top);
+        let address = (lowest - size) & !(size - 1);
+        let end = address + size - 1;
+        if address < FOUR_GIB {
+            return Err("there was no room below the chipset's other registers");
+        }
+        let clashes = all.iter().filter(|d| !same(d)).any(|d| {
+            d.memory_bars().iter().any(|&bar| (address..=end).contains(&bar))
+                || (d.class == 0x06 && d.subclass == 0x04 && d.windows().iter().any(|&(base, limit)| address <= limit && end >= base))
+        });
+        if clashes {
+            return Err("another device's registers or a bridge's window were in the way");
+        }
+        let offset = BAR0 + 4 * index;
+        self.write(offset, (address as u32 & !0xF) | (low & 0xF));
+        self.write(offset + 4, (address >> 32) as u32);
+        Ok(address)
+    }
+
+    /// Lets the device answer at its register addresses and read and write
+    /// memory on its own (DMA).
+    pub fn enable_memory_and_dma(&self) {
+        let command = self.read(COMMAND);
+        self.write(COMMAND, command | COMMAND_MEMORY | COMMAND_BUS_MASTER);
+    }
+
+    /// Switches the device to full power (D0) if it was asleep, as firmware
+    /// may leave devices it didn't use.
+    pub fn power_on(&self) {
+        if (self.read(COMMAND) >> 16) & STATUS_CAPABILITIES == 0 {
+            return;
+        }
+        let mut at = (self.read(CAPABILITIES) & 0xFC) as u8;
+        for _ in 0..48 {
+            if at == 0 {
+                return;
+            }
+            let header = self.read(at);
+            if header & 0xFF == CAPABILITY_POWER {
+                let control = self.read(at + 4);
+                if control & 3 != 0 {
+                    // Waking from D3 resets many devices (those that don't
+                    // claim "no soft reset"), which forgets the addresses
+                    // the firmware gave their registers. Keep them to put
+                    // back, as other systems do.
+                    let bars: [u32; 6] = core::array::from_fn(|i| self.read(BAR0 + 4 * i as u8));
+                    let command = self.read(COMMAND) & 0xFFFF;
+                    // Leave the "PME status" bit alone: writing it clears it.
+                    self.write(at + 4, control & !0x8003);
+                    // The spec gives it 10 ms; some take longer, and until
+                    // they're awake they answer all ones. Wait for it to
+                    // say it's in D0 (up to 200 ms).
+                    crate::scheduler::sleep(10);
+                    for _ in 0..19 {
+                        if self.read(0) & 0xFFFF != 0xFFFF && self.read(at + 4) & 3 == 0 {
+                            break;
+                        }
+                        crate::scheduler::sleep(10);
+                    }
+                    for (i, &bar) in bars.iter().enumerate() {
+                        let offset = BAR0 + 4 * i as u8;
+                        if self.read(offset) != bar {
+                            self.write(offset, bar);
+                        }
+                    }
+                    // (Writing only the command half leaves the status bits.)
+                    self.write(COMMAND, command | (self.read(COMMAND) & 0xFFFF));
+                }
+                return;
+            }
+            at = ((header >> 8) & 0xFC) as u8;
+        }
+    }
+
+    pub fn description(&self) -> &'static str {
+        match (self.class, self.subclass, self.interface) {
+            (0x01, 0x01, _) => "IDE controller",
+            (0x01, 0x06, 0x01) => "SATA controller (AHCI)",
+            (0x01, 0x08, _) => "NVMe controller",
+            (0x01, _, _) => "Storage controller",
+            (0x02, 0x00, _) => "Ethernet controller",
+            (0x02, _, _) => "Network controller",
+            (0x03, _, _) => "Display controller",
+            (0x04, _, _) => "Audio device",
+            (0x06, 0x00, _) => "Host bridge",
+            (0x06, 0x01, _) => "ISA bridge",
+            (0x06, 0x04, _) => "PCI bridge",
+            (0x06, _, _) => "Bridge",
+            (0x0C, 0x03, _) => "USB controller",
+            (0x0C, 0x05, _) => "SMBus controller",
+            _ => "Other device",
+        }
+    }
+}
+
+/// Finds every device on every bus.
+pub fn devices() -> Vec<Device> {
+    let mut found = Vec::new();
+    for bus in 0..=255 {
+        for slot in 0..32 {
+            for function in 0..8 {
+                let id = read(bus, slot, function, 0);
+                if id & 0xFFFF == 0xFFFF {
+                    // Nothing here. If function 0 is missing, so is the device.
+                    if function == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                let class = read(bus, slot, function, 0x08);
+                found.push(Device {
+                    bus,
+                    slot,
+                    function,
+                    vendor: id as u16,
+                    device: (id >> 16) as u16,
+                    class: (class >> 24) as u8,
+                    subclass: (class >> 16) as u8,
+                    interface: (class >> 8) as u8,
+                });
+                // Only multi-function devices have functions beyond 0.
+                let header_type = (read(bus, slot, 0, 0x0C) >> 16) as u8;
+                if function == 0 && header_type & 0x80 == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    found
+}
