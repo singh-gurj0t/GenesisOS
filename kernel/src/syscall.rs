@@ -1,0 +1,457 @@
+//! System calls: the only way a program in user mode can ask the kernel for
+//! anything. A program puts a call number in RAX and up to five arguments in
+//! RDI, RSI, RDX, R10 and R8, then runs the `syscall` instruction; the result
+//! comes back in RAX.
+
+use core::arch::global_asm;
+use core::fmt::{self, Write};
+use core::sync::atomic::Ordering::Relaxed;
+
+use alloc::format;
+use alloc::string::String;
+
+use common::layout::USER_END;
+use common::paging::{PRESENT, USER, WRITABLE};
+
+use crate::gdt::{KERNEL_CODE, KERNEL_DATA};
+use crate::gui::client::{self, Event};
+use crate::gui::settings;
+use crate::process::Process;
+use crate::{accounts, audio, clipboard, console, cpu, fs, interrupts, keyboard, memory, rtc, scheduler, smp};
+
+// System call numbers; they must match user/src/lib.rs.
+const EXIT: u64 = 0;
+const WRITE: u64 = 1;
+const READ_KEY: u64 = 2;
+const SLEEP: u64 = 3;
+const UPTIME_MS: u64 = 4;
+const YIELD: u64 = 5;
+const OPEN: u64 = 6;
+const READ: u64 = 7;
+const CLOSE: u64 = 8;
+const DELETE: u64 = 9;
+const MAKE_DIR: u64 = 10;
+const LIST: u64 = 11;
+const ARGS: u64 = 12;
+const LAST_ERROR: u64 = 13;
+const WINDOW_CREATE: u64 = 14;
+const WINDOW_PRESENT: u64 = 15;
+const WINDOW_EVENT: u64 = 16;
+const WINDOW_CLOSE: u64 = 17;
+const MEMORY_GROW: u64 = 18;
+const WINDOW_SET_TITLE: u64 = 19;
+const WINDOW_GUARD_CLOSE: u64 = 20;
+const CLIPBOARD_SET: u64 = 21;
+const CLIPBOARD_GET: u64 = 22;
+const SETTINGS_GET: u64 = 23;
+const SETTINGS_SET: u64 = 24;
+const SYSTEM_INFO: u64 = 25;
+const WINDOW_RESIZE: u64 = 26;
+const WINDOW_SET_RESIZABLE: u64 = 27;
+const ACCOUNT_INFO: u64 = 28;
+const ACCOUNT_PASSWORD: u64 = 29;
+const ACCOUNT_RENAME: u64 = 30;
+const AUDIO_WRITE: u64 = 31;
+const AUDIO_CHIME: u64 = 32;
+const NET_FETCH: u64 = 33;
+const VAULT_STATE: u64 = 34;
+const VAULT_ENABLE: u64 = 35;
+const CLOCK: u64 = 36;
+
+/// Returned for calls that fail; LAST_ERROR then says why.
+const ERROR: u64 = u64::MAX;
+const MAX_TRANSFER: u64 = 64 * 1024;
+
+type Result<T> = core::result::Result<T, &'static str>;
+
+const EFER: u32 = 0xC000_0080;
+const EFER_SYSCALL_ENABLE: u64 = 1 << 0;
+const STAR: u32 = 0xC000_0081;
+const LSTAR: u32 = 0xC000_0082;
+const SFMASK: u32 = 0xC000_0084;
+/// Flags cleared on entry: interrupts, single-step, direction, alignment check.
+/// Interrupts, trap, direction, nested task and alignment check.
+const ENTRY_FLAGS_CLEARED: u64 = (1 << 9) | (1 << 8) | (1 << 10) | (1 << 14) | (1 << 18);
+
+/// Sets up system calls on this core (each core has its own settings).
+pub fn init_this_cpu() {
+    unsafe {
+        cpu::write_msr(EFER, cpu::read_msr(EFER) | EFER_SYSCALL_ENABLE);
+        // `syscall` loads kernel code and data selectors from bits 32-47;
+        // `sysret` builds the user ones from bits 48-63 (+8 data, +16 code).
+        cpu::write_msr(STAR, (KERNEL_DATA as u64) << 48 | (KERNEL_CODE as u64) << 32);
+        cpu::write_msr(LSTAR, syscall_entry as *const () as u64);
+        cpu::write_msr(SFMASK, ENTRY_FLAGS_CLEARED);
+    }
+}
+
+/// Sets the kernel stack this core's system calls run on: the running
+/// thread's, since `syscall` doesn't switch stacks by itself.
+pub fn set_kernel_stack(top: u64) {
+    smp::current().kernel_rsp.store(top, Relaxed);
+}
+
+unsafe extern "C" {
+    fn syscall_entry();
+}
+
+// Swap GS to this core's `Cpu` and switch to its kernel stack (offsets 16
+// and 8), save what `sysret` needs (the program's stack pointer, RIP in RCX
+// and flags in R11), move the arguments where `dispatch` expects them, and
+// run it with interrupts on. The thread may come back on another core.
+global_asm!(
+    ".global syscall_entry",
+    "syscall_entry:",
+    "swapgs",
+    "mov gs:[16], rsp",
+    "mov rsp, gs:[8]",
+    "push qword ptr gs:[16]",
+    "push rcx",
+    "push r11",
+    "sub rsp, 8", // keep the stack 16-byte aligned for the call
+    "mov r9, r8",
+    "mov r8, r10",
+    "mov rcx, rdx",
+    "mov rdx, rsi",
+    "mov rsi, rdi",
+    "mov rdi, rax",
+    "sti",
+    "call {dispatch}",
+    "cli",
+    "add rsp, 8",
+    // Leave no kernel values in the registers the program gets back (RAX
+    // is the result; the others it kept are as it left them).
+    "xor edi, edi",
+    "xor esi, esi",
+    "xor edx, edx",
+    "xor r8d, r8d",
+    "xor r9d, r9d",
+    "xor r10d, r10d",
+    "pop r11",
+    "pop rcx",
+    "pop rsp",
+    "swapgs",
+    "sysretq",
+    dispatch = sym dispatch,
+);
+
+extern "sysv64" fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {
+    let result = call(number, a1, a2, a3, a4, a5);
+    // A program that was ended stops here, on its way back.
+    if scheduler::should_stop() {
+        scheduler::exit(-9);
+    }
+    result
+}
+
+fn call(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {
+    match number {
+        EXIT => scheduler::exit(a1 as i64),
+        READ_KEY => keyboard::read_key() as u64,
+        SLEEP => {
+            scheduler::sleep(a1);
+            0
+        }
+        UPTIME_MS => interrupts::ticks() * 1000 / interrupts::TIMER_HZ,
+        // Seconds since 1970 by the PC's clock (which keeps local time on a
+        // PC that runs Windows, so it's that far from UTC).
+        CLOCK => rtc::now().seconds(),
+        YIELD => {
+            scheduler::yield_now();
+            0
+        }
+        _ => {
+            let Some(process) = scheduler::current_process() else {
+                return ERROR;
+            };
+            match process_call(&process, number, [a1, a2, a3, a4, a5]) {
+                Ok(result) => result,
+                Err(problem) => process.fail(problem),
+            }
+        }
+    }
+}
+
+/// The calls that work with a process's files, arguments, folders and
+/// windows.
+fn process_call(process: &Process, number: u64, [a1, a2, a3, a4, a5]: [u64; 5]) -> Result<u64> {
+    // Programs can't reach Genesis's own folder on a data drive (the
+    // account and settings).
+    let path = |address, len| -> Result<String> {
+        let path = fs::absolute(&process.cwd, user_str(address, len)?);
+        if fs::is_private(&path) {
+            return Err("that folder belongs to Genesis");
+        }
+        Ok(path)
+    };
+    match number {
+        WRITE => {
+            let data = user_bytes(a2, a3.min(MAX_TRANSFER))?;
+            Ok(process.files.lock().write(a1, data)? as u64)
+        }
+        OPEN => Ok(process.files.lock().open(&path(a1, a2)?, a3)?),
+        READ => {
+            let buffer = user_bytes_mut(a2, a3.min(MAX_TRANSFER))?;
+            // Waiting for a key mustn't hold the file table.
+            if process.files.lock().is_keyboard(a1) {
+                if let Some(first) = buffer.first_mut() {
+                    *first = keyboard::read_key();
+                    return Ok(1);
+                }
+                return Ok(0);
+            }
+            Ok(process.files.lock().read(a1, buffer)? as u64)
+        }
+        CLOSE => process.files.lock().close(a1).map(|()| 0),
+        DELETE => fs::remove(&path(a1, a2)?).map(|()| 0),
+        MAKE_DIR => fs::make_dir(&path(a1, a2)?).map(|()| 0),
+        LIST => {
+            // One line per entry: "D name" for a folder, "F size name" for a file.
+            let listing: String = fs::list(&path(a1, a2)?)?
+                .iter()
+                .map(|e| if e.is_dir { format!("D {}\n", e.name) } else { format!("F {} {}\n", e.size, e.name) })
+                .collect();
+            copy_out(listing.as_bytes(), a3, a4, false)
+        }
+        ARGS => copy_out(process.args.as_bytes(), a1, a2, true),
+        LAST_ERROR => copy_out(process.last_error().as_bytes(), a1, a2, true),
+        // (title, title length, width, height, where to put the pixels' address)
+        WINDOW_CREATE => {
+            let title = format!("{}", LossyText(user_bytes(a1, a2.min(256))?));
+            let pixels_out = user_bytes_mut(a5, 8)?;
+            let (handle, pixels) = client::create(process, &title, a3, a4)?;
+            pixels_out.copy_from_slice(&pixels.to_le_bytes());
+            Ok(handle)
+        }
+        WINDOW_PRESENT => {
+            process.window(a1)?.present();
+            Ok(0)
+        }
+        // (window, where to put the event, whether to wait): 1 if there was one
+        WINDOW_EVENT => {
+            let out = user_bytes_mut(a2, size_of::<Event>() as u64)?;
+            match process.window(a1)?.next_event(a3 != 0) {
+                Some(event) => {
+                    let bytes = unsafe { core::slice::from_raw_parts(&raw const event as *const u8, size_of::<Event>()) };
+                    out.copy_from_slice(bytes);
+                    Ok(1)
+                }
+                None => Ok(0),
+            }
+        }
+        WINDOW_CLOSE => process.close_window(a1).map(|()| 0),
+        // (bytes): where the new memory starts
+        MEMORY_GROW => process.grow_heap(a1),
+        // (window, title, title length)
+        WINDOW_SET_TITLE => {
+            let title = format!("{}", LossyText(user_bytes(a2, a3.min(256))?));
+            process.window(a1)?.set_title(&title);
+            Ok(0)
+        }
+        // (window, on)
+        WINDOW_GUARD_CLOSE => {
+            process.window(a1)?.guard_close(a2 != 0);
+            Ok(0)
+        }
+        // (window, width, height): after the user resized it; the pixels
+        // stay where they were
+        WINDOW_RESIZE => process.resize_window(a1, a2, a3).map(|()| 0),
+        // (buffer, capacity): "name=...\npassword=yes|no\n", or nothing
+        // without an account
+        ACCOUNT_INFO => {
+            let info = match accounts::load() {
+                Some(account) => format!("name={}\npassword={}\n", account.name, if account.has_password { "yes" } else { "no" }),
+                None => String::new(),
+            };
+            copy_out(info.as_bytes(), a1, a2, false)
+        }
+        // (current password, its length, new password, its length)
+        ACCOUNT_PASSWORD => {
+            let current = text_arg(a1, a2)?;
+            let new = text_arg(a3, a4)?;
+            accounts::change_password(&current, &new).map(|()| 0)
+        }
+        // (name, length)
+        ACCOUNT_RENAME => accounts::rename(&text_arg(a1, a2)?).map(|()| 0),
+        // (buffer, capacity): "state=off|on|working\n", and while working
+        // "done=...\ntotal=...\n"
+        VAULT_STATE => copy_out(crate::vault::state().as_bytes(), a1, a2, false),
+        // (password, its length): turns encryption of the files on
+        VAULT_ENABLE => accounts::encrypt_files(&text_arg(a1, a2)?).map(|()| 0),
+        // (samples, count): 48 kHz stereo, left and right interleaved;
+        // waits while half a second is already queued
+        AUDIO_WRITE => {
+            if audio::description().is_none() {
+                return Err("there's no sound card");
+            }
+            let count = a2.min(audio::MAX_QUEUED as u64 * 2);
+            let bytes = user_bytes(a1, count * 2)?;
+            let samples: alloc::vec::Vec<i16> = bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+            let owner = scheduler::current() + 1;
+            while audio::queued(owner) > audio::MAX_QUEUED && !scheduler::should_stop() {
+                scheduler::sleep(10);
+            }
+            audio::queue(owner, &samples);
+            Ok(count)
+        }
+        AUDIO_CHIME => {
+            audio::chime();
+            Ok(0)
+        }
+        // (url, length, buffer, capacity): the whole response's length;
+        // copied only if it fits
+        NET_FETCH => {
+            // (A form's answer and the cookies may follow the address, each
+            // after a line break.)
+            let url = text_arg(a1, a2.min(32768))?;
+            let owner = process as *const Process as usize;
+            let kept = {
+                let mut oversized = OVERSIZED.lock();
+                match oversized.take() {
+                    Some((whose, address, response)) if whose == owner && address == url => Some(response),
+                    other => {
+                        *oversized = other;
+                        None
+                    }
+                }
+            };
+            let response = match kept {
+                Some(response) => response,
+                // The reason goes back to the program, as its last error.
+                None => match crate::net::tcp::http_get(&url) {
+                    Ok(response) => response,
+                    Err(why) => return Ok(process.fail(&why)),
+                },
+            };
+            if response.len() as u64 > a4 {
+                // Too big for the buffer: kept for the call that comes
+                // next with a bigger one, so it isn't fetched twice.
+                let length = response.len() as u64;
+                *OVERSIZED.lock() = Some((owner, url, response));
+                return Ok(length);
+            }
+            copy_out(&response, a3, a4, false)
+        }
+        // (window, smallest width, smallest height); 0 and 0 to not allow it
+        WINDOW_SET_RESIZABLE => {
+            process.window(a1)?.set_resizable(a2.min(2048) as usize, a3.min(2048) as usize);
+            Ok(0)
+        }
+        // (text, length)
+        CLIPBOARD_SET => {
+            clipboard::set(user_bytes(a1, a2.min(clipboard::MAX as u64))?);
+            Ok(0)
+        }
+        // (buffer, capacity): how long the text is; copied only if it fits
+        CLIPBOARD_GET => clipboard::with(|text| copy_out(text, a1, a2, false)),
+        // (buffer, capacity): the settings as "name=value" lines
+        SETTINGS_GET => copy_out(settings::current().to_text().as_bytes(), a1, a2, false),
+        // (text, length): "name=value" lines to change
+        SETTINGS_SET => {
+            let text = format!("{}", LossyText(user_bytes(a1, a2.min(4096))?));
+            settings::change(&text).map(|()| 0)
+        }
+        // (buffer, capacity): facts about the computer, as "name=value" lines
+        SYSTEM_INFO => {
+            let ram = memory::stats();
+            let screen = console::screen_surface();
+            let info = format!(
+                "version={}\ncores={}\nmemory={}\nmemory_used={}\nscreen={}x{}\nuptime={}\nsound={}\nnetwork={}\n",
+                crate::OS_VERSION.trim_start_matches('v'),
+                scheduler::cores().iter().flatten().count(),
+                ram.total / (1024 * 1024),
+                (ram.total - ram.free) / (1024 * 1024),
+                screen.width,
+                screen.height,
+                interrupts::ticks() / interrupts::TIMER_HZ,
+                audio::description().unwrap_or("none"),
+                match crate::net::with(|net| net.config.map(|c| crate::net::ip_text(&c.ip))) {
+                    Some(Some(address)) => format!("connected, address {address}"),
+                    Some(None) => String::from("connecting"),
+                    None => String::from("none"),
+                },
+            );
+            copy_out(info.as_bytes(), a1, a2, false)
+        }
+        _ => Err("there's no such system call"),
+    }
+}
+
+/// Copies `bytes` to the program's buffer at `address`, `capacity` bytes
+/// long, and returns how many bytes there are in all. If they don't fit,
+/// copies as many as fit when `partial`, otherwise none.
+/// A fetched response too big for the program's buffer, kept for its next
+/// call: whose (the process), which address, and the response.
+static OVERSIZED: spin::Mutex<Option<(usize, String, alloc::vec::Vec<u8>)>> = spin::Mutex::new(None);
+
+fn copy_out(bytes: &[u8], address: u64, capacity: u64, partial: bool) -> Result<u64> {
+    if bytes.len() as u64 <= capacity || partial {
+        let count = bytes.len().min(capacity as usize);
+        user_bytes_mut(address, count as u64)?.copy_from_slice(&bytes[..count]);
+    }
+    Ok(bytes.len() as u64)
+}
+
+/// Shows bytes as text, with invalid UTF-8 replaced by '�'.
+pub struct LossyText<'a>(pub &'a [u8]);
+
+impl fmt::Display for LossyText<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        for chunk in self.0.utf8_chunks() {
+            f.write_str(chunk.valid())?;
+            if !chunk.invalid().is_empty() {
+                f.write_char('\u{FFFD}')?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Checks the program may access `address..address + len`: all of it in
+/// the program half, mapped, and reachable from user mode (and writable,
+/// if `write`).
+fn check_user_memory(address: u64, len: u64, write: bool) -> Result<()> {
+    const BAD_ADDRESS: &str = "the program passed a bad memory address";
+    let end = address.checked_add(len).ok_or(BAD_ADDRESS)?;
+    if end > USER_END {
+        return Err(BAD_ADDRESS);
+    }
+    let needed = PRESENT | USER | if write { WRITABLE } else { 0 };
+    let tables = cpu::read_cr3();
+    let mut page = address / memory::PAGE_SIZE * memory::PAGE_SIZE;
+    while page < end {
+        let (_, flags) = common::paging::lookup(&memory::KernelFrames, tables, page).ok_or(BAD_ADDRESS)?;
+        if flags & needed != needed {
+            return Err(BAD_ADDRESS);
+        }
+        page += memory::PAGE_SIZE;
+    }
+    Ok(())
+}
+
+/// The program's memory at `address..address + len`, to read.
+fn user_bytes(address: u64, len: u64) -> Result<&'static [u8]> {
+    if len == 0 {
+        return Ok(&[]);
+    }
+    check_user_memory(address, len, false)?;
+    Ok(unsafe { core::slice::from_raw_parts(address as *const u8, len as usize) })
+}
+
+/// The program's memory at `address..address + len`, to write into.
+fn user_bytes_mut(address: u64, len: u64) -> Result<&'static mut [u8]> {
+    if len == 0 {
+        return Ok(&mut []);
+    }
+    check_user_memory(address, len, true)?;
+    Ok(unsafe { core::slice::from_raw_parts_mut(address as *mut u8, len as usize) })
+}
+
+/// A short piece of text (a name, a password) from the program.
+fn text_arg(address: u64, len: u64) -> Result<String> {
+    Ok(String::from(core::str::from_utf8(user_bytes(address, len.min(256))?).map_err(|_| "that isn't valid text")?))
+}
+
+fn user_str(address: u64, len: u64) -> Result<&'static str> {
+    core::str::from_utf8(user_bytes(address, len.min(4096))?).map_err(|_| "a name isn't valid text")
+}

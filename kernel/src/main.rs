@@ -1,0 +1,224 @@
+//! Genesis OS kernel.
+//!
+//! Our bootloader loads this file into the top of the address space, sets up
+//! its first page tables and stack, and calls `_start` with a `BootInfo`
+//! describing the machine. The firmware is already gone by then: every byte
+//! of memory and every device belongs to us.
+
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+#[macro_use]
+mod console;
+mod accounts;
+mod acpi;
+mod ahci;
+mod apic;
+mod audio;
+mod backlight;
+mod block;
+mod clipboard;
+mod cpu;
+mod e1000;
+mod crypto;
+mod fat;
+mod files;
+mod fs;
+mod gdt;
+mod gui;
+mod hda;
+mod heap;
+mod i2c;
+mod interrupts;
+mod keyboard;
+mod memory;
+mod mouse;
+mod net;
+mod nvme;
+mod pci;
+mod power;
+mod process;
+mod random;
+mod report;
+mod rtc;
+mod rtl8168;
+mod scheduler;
+mod serial;
+mod shell;
+mod smp;
+mod storage;
+mod syscall;
+mod touchpad;
+mod usb;
+mod vault;
+mod wifi;
+
+use core::panic::PanicInfo;
+
+use common::boot_info::{BootInfo, FileCheck};
+
+/// What the bootloader found: whether Secure Boot was on, and how checking
+/// Genesis's files against their signed list went (Task Manager shows it).
+pub static FILE_CHECK: spin::Once<(bool, FileCheck)> = spin::Once::new();
+
+const OS_NAME: &str = "Genesis OS";
+const OS_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
+
+const MIB: u64 = 1024 * 1024;
+
+#[unsafe(no_mangle)]
+extern "sysv64" fn _start(boot_info: &'static BootInfo) -> ! {
+    // The firmware's interrupt handlers are gone; interrupts stay off until
+    // we install our own.
+    cpu::disable_interrupts();
+    cpu::enable_sse();
+
+    serial::init();
+    let screen = &boot_info.framebuffer;
+    console::init(screen, OS_NAME, OS_VERSION);
+    let ok = console::ok;
+
+    ok(format_args!("Loaded by our own bootloader"));
+    FILE_CHECK.call_once(|| (boot_info.secure_boot, boot_info.files));
+    match (boot_info.files, boot_info.secure_boot) {
+        (FileCheck::Matched, true) => ok(format_args!("Secure Boot on: the bootloader, kernel and programs are all signed with Genesis's key")),
+        (FileCheck::Matched, false) => ok(format_args!("The kernel and programs match their signed list (Secure Boot is off)")),
+        (FileCheck::Mismatched, _) => console::warn(format_args!("Some of Genesis's files don't match their signed list; Secure Boot is off, so they ran anyway")),
+        (FileCheck::Unchecked, _) => {}
+    }
+    if boot_info.programs_skipped > 0 {
+        console::warn(format_args!("{} programs were left out: they don't match their signed list", boot_info.programs_skipped));
+    }
+    ok(format_args!("Kernel running in the top half of memory, at {:#x}", _start as *const () as usize));
+    ok(format_args!("Screen driver online: {}x{} pixels", screen.width, screen.height));
+    ok(format_args!("Serial port COM1 online"));
+
+    smp::init_boot_cpu(gdt::init());
+    ok(format_args!("Loaded our own GDT, with an emergency stack for double faults"));
+    interrupts::init();
+    ok(format_args!("Interrupt and CPU exception handlers installed"));
+
+    memory::init(boot_info);
+    ok(format_args!(
+        "Physical memory manager: {} MiB of RAM free",
+        memory::stats().free / MIB
+    ));
+    ok(format_args!("Kernel code is read-only and its data can't be executed"));
+    heap::init();
+    console::start_history();
+    ok(format_args!("Kernel heap ready"));
+    if console::use_write_combining() {
+        ok(format_args!("Screen memory is write-combining"));
+    } else {
+        console::warn(format_args!("Couldn't make screen memory write-combining; drawing may be slow"));
+    }
+
+    let madt = acpi::init(boot_info.rsdp).unwrap_or_else(|problem| panic!("{problem}"));
+    ok(format_args!(
+        "ACPI tables: {} CPU cores, {} I/O APICs",
+        madt.cpus.len(),
+        madt.io_apics.len()
+    ));
+    let apic = apic::init();
+    ok(format_args!(
+        "Interrupts now go through the APIC{}; legacy PIC switched off",
+        if apic.x2apic { " (x2APIC mode)" } else { "" }
+    ));
+    match apic.timer_frequency {
+        Some(hz) => ok(format_args!(
+            "APIC timer measured at {} MHz, ticking {} times a second",
+            hz / 1_000_000,
+            interrupts::TIMER_HZ
+        )),
+        None => console::warn(format_args!("Couldn't measure the APIC timer; uptime may be off")),
+    }
+
+    if keyboard::init() {
+        ok(format_args!("Keyboard driver online (PS/2)"));
+        if mouse::init() {
+            let wheel = if mouse::has_wheel() { ", with wheel" } else { "" };
+            ok(format_args!("Mouse driver online (PS/2{wheel})"));
+        } else {
+            console::warn(format_args!("No PS/2 mouse found"));
+        }
+    } else {
+        console::warn(format_args!("No PS/2 keyboard controller found"));
+    }
+    scheduler::init();
+    ok(format_args!("Scheduler running: threads take turns every 20 ms"));
+    syscall::init_this_cpu();
+    match cpu::enable_protections() {
+        "" => console::warn(format_args!("This processor has no SMEP or UMIP protections to turn on")),
+        on => ok(format_args!("Processor protections on: {on}")),
+    }
+    process::init(boot_info.modules());
+    ok(format_args!(
+        "User mode ready: {} programs found on the boot drive",
+        process::programs().len()
+    ));
+    cpu::enable_interrupts();
+
+    let started = smp::start_other_cpus();
+    ok(format_args!("{} CPU cores running", 1 + started));
+    if started + 1 < madt.cpus.len() {
+        console::warn(format_args!("{} CPU cores didn't start", madt.cpus.len() - 1 - started));
+    }
+
+    // Disks need the timer running: their driver uses it for timeouts.
+    let devices = pci::devices();
+    ok(format_args!("PCI bus: {} devices", devices.len()));
+    storage::init(&devices);
+    for controller in usb::init(&devices) {
+        ok(format_args!("USB controller (xHCI): {controller}"));
+    }
+    // The touchpad is looked for in the background; it says when found.
+    if touchpad::init(&devices) {
+        ok(format_args!("Looking for a touchpad (HID over I2C)"));
+    }
+    for disk in storage::disks() {
+        let size = disk.device.sectors() * block::SECTOR_SIZE as u64 / MIB;
+        ok(format_args!("Disk {}: {}, {} MiB", disk.name, disk.model, size));
+    }
+    fs::mount_all();
+    for mount in fs::mounts() {
+        let access = if mount.read_only { ", read-only" } else { "" };
+        ok(format_args!("Mounted {} ({}{access}) at /{}", mount.source, mount.kind(), mount.name));
+    }
+    match net::init(&devices) {
+        Some(card) => ok(format_args!("Network: {card}; asking for an address")),
+        None if net::with(|net| net.through_phone()).unwrap_or(false) => {}
+        None => console::warn(format_args!("No network card in use (Genesis knows Intel e1000 and Realtek RTL8111/8168 cards)")),
+    }
+    if let Some(card) = wifi::init(&devices) {
+        console::warn(format_args!("Wi-Fi: {card} ('wifi' says more; a phone's USB tethering works instead)"));
+    }
+    if let Some(backlight) = backlight::init(&devices) {
+        ok(format_args!("Screen brightness: {backlight}"));
+    }
+    match audio::init(&devices) {
+        Some(sound) => ok(format_args!("Sound: {sound}")),
+        None => console::warn(format_args!("No sound card found (Genesis knows Intel HD Audio)")),
+    }
+    if crypto::self_test() {
+        ok(format_args!("Password hashing checked (SHA-256, PBKDF2)"));
+    } else {
+        console::warn(format_args!("Password hashing failed its self-test"));
+    }
+    ok(format_args!("Starting the desktop"));
+    report::start();
+
+    // Leave the boot log on screen for a moment, then start the desktop.
+    // The shell carries on in its terminal window.
+    scheduler::sleep(1000);
+    gui::start();
+    shell::run()
+}
+
+#[panic_handler]
+fn panic(info: &PanicInfo) -> ! {
+    interrupts::stop_other_cores();
+    console::emergency(format_args!("\nKERNEL PANIC: {info}\n"));
+    cpu::halt_forever()
+}

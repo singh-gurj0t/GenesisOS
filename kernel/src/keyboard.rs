@@ -1,0 +1,405 @@
+//! PS/2 keyboard driver, and the PS/2 controller (i8042) it shares with
+//! the mouse.
+//!
+//! The controller raises IRQ 1 for every key press and release and hands us
+//! a "scancode" byte. We turn scancodes into characters and queue them
+//! until the shell reads them. Bytes from the mouse arrive through the same
+//! data port, marked as such in the status register, with IRQ 12.
+
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicUsize, Ordering::*};
+
+use crate::cpu::{self, inb, outb};
+use crate::{mouse, scheduler};
+
+const DATA_PORT: u16 = 0x60;
+const STATUS_PORT: u16 = 0x64;
+pub const COMMAND_PORT: u16 = 0x64;
+
+const OUTPUT_FULL: u8 = 1 << 0;
+const INPUT_FULL: u8 = 1 << 1;
+const FROM_MOUSE: u8 = 1 << 5;
+
+const READ_CONFIG: u8 = 0x20;
+const WRITE_CONFIG: u8 = 0x60;
+const ENABLE_KEYBOARD_PORT: u8 = 0xAE;
+const CONFIG_KEYBOARD_IRQ: u8 = 1 << 0;
+const CONFIG_TRANSLATE_TO_SET1: u8 = 1 << 6;
+
+pub const BACKSPACE: u8 = 0x08;
+// Keys that aren't characters get codes above ASCII.
+pub const UP: u8 = 0x80;
+pub const DOWN: u8 = 0x81;
+pub const LEFT: u8 = 0x82;
+pub const RIGHT: u8 = 0x83;
+pub const PAGE_UP: u8 = 0x84;
+pub const PAGE_DOWN: u8 = 0x85;
+pub const HOME: u8 = 0x86;
+pub const END: u8 = 0x87;
+pub const DELETE: u8 = 0x88;
+pub const ALT_TAB: u8 = 0x89;
+/// The Windows (or "Super") key, which opens the Genesis menu.
+pub const START: u8 = 0x8A;
+pub const ESCAPE: u8 = 0x1B;
+/// Alt+F4: close the window in front.
+pub const ALT_F4: u8 = 0x8B;
+/// Windows key + arrow keys: snap the window in front to the left or right
+/// half of the screen, maximize it, or restore it.
+pub const WIN_LEFT: u8 = 0x8C;
+pub const WIN_RIGHT: u8 = 0x8D;
+pub const WIN_UP: u8 = 0x8E;
+pub const WIN_DOWN: u8 = 0x8F;
+/// Windows key + D: show the desktop (and again to bring the windows back).
+pub const WIN_D: u8 = 0x90;
+/// Windows key + E: open Files.
+pub const WIN_E: u8 = 0x91;
+/// F2: rename.
+pub const F2: u8 = 0x92;
+/// Windows key + L: lock the computer.
+pub const WIN_L: u8 = 0x93;
+/// Windows key + Tab: Task View, every window side by side.
+pub const WIN_TAB: u8 = 0x94;
+/// Ctrl + Space (or Windows key + S): search.
+pub const SEARCH: u8 = 0x95;
+/// Windows key + A: Control Center.
+pub const WIN_A: u8 = 0x96;
+/// Windows key + N: notifications.
+pub const WIN_N: u8 = 0x97;
+
+// Scancode set 1.
+const EXTENDED_PREFIX: u8 = 0xE0;
+const RELEASED: u8 = 0x80;
+const TAB: u8 = 0x0F;
+const ENTER: u8 = 0x1C;
+const CTRL: u8 = 0x1D;
+const LEFT_SHIFT: u8 = 0x2A;
+const RIGHT_SHIFT: u8 = 0x36;
+const ALT: u8 = 0x38;
+const CAPS_LOCK: u8 = 0x3A;
+const F2_KEY: u8 = 0x3C;
+const F4: u8 = 0x3E;
+/// The Windows keys, left and right (extended).
+const LEFT_WINDOWS: u8 = 0x5B;
+const RIGHT_WINDOWS: u8 = 0x5C;
+/// The extended (0xE0-prefixed) keys we understand.
+const EXTENDED_KEYS: [(u8, u8); 9] = [
+    (0x48, UP),
+    (0x50, DOWN),
+    (0x4B, LEFT),
+    (0x4D, RIGHT),
+    (0x49, PAGE_UP),
+    (0x51, PAGE_DOWN),
+    (0x47, HOME),
+    (0x4F, END),
+    (0x53, DELETE),
+];
+
+/// US layout, indexed by scancode; 0 means "not a character key".
+const NORMAL: &[u8; 58] = b"\0\x1b1234567890-=\x08\tqwertyuiop[]\n\0asdfghjkl;'`\0\\zxcvbnm,./\0*\0 ";
+const SHIFTED: &[u8; 58] = b"\0\x1b!@#$%^&*()_+\x08\tQWERTYUIOP{}\n\0ASDFGHJKL:\"~\0|ZXCVBNM<>?\0*\0 ";
+
+static SHIFT_HELD: AtomicBool = AtomicBool::new(false);
+static CTRL_HELD: AtomicBool = AtomicBool::new(false);
+static CAPS_LOCK_ON: AtomicBool = AtomicBool::new(false);
+static ALT_HELD: AtomicBool = AtomicBool::new(false);
+static AFTER_PREFIX: AtomicBool = AtomicBool::new(false);
+/// The Windows key is down, and whether another key was pressed with it:
+/// on its own it opens Start when it comes back up.
+static WINDOWS_HELD: AtomicBool = AtomicBool::new(false);
+static WINDOWS_USED: AtomicBool = AtomicBool::new(false);
+
+/// Held while turning scancodes into keys and queuing them, by the PS/2
+/// interrupt handler and by the USB keyboard driver (which speaks the same
+/// scancodes), so the two never interleave.
+static INPUT: spin::Mutex<()> = spin::Mutex::new(());
+
+/// Scancodes from another keyboard (USB): handled exactly as if the PS/2
+/// keyboard had sent them.
+pub fn inject_scancodes(codes: &[u8]) {
+    cpu::without_interrupts(|| {
+        let _input = INPUT.lock();
+        for &code in codes {
+            if let Some(key) = decode(code) {
+                deliver(key);
+            }
+        }
+    });
+}
+
+/// Keys waiting to be read (each with the modifier keys held as it was
+/// pressed, in its top byte). Only the interrupt handler writes and only
+/// one thread reads, so two indexes are enough to keep them apart.
+struct KeyQueue {
+    keys: [AtomicU16; 64],
+    head: AtomicUsize, // next slot to write
+    tail: AtomicUsize, // next slot to read
+}
+
+impl KeyQueue {
+    const fn new() -> KeyQueue {
+        KeyQueue { keys: [const { AtomicU16::new(0) }; 64], head: AtomicUsize::new(0), tail: AtomicUsize::new(0) }
+    }
+
+    fn push(&self, key: u16) {
+        let head = self.head.load(Relaxed);
+        let next = (head + 1) % self.keys.len();
+        if next == self.tail.load(Acquire) {
+            return; // full: drop the key
+        }
+        self.keys[head].store(key, Relaxed);
+        self.head.store(next, Release);
+    }
+
+    fn pop(&self) -> Option<u16> {
+        let tail = self.tail.load(Relaxed);
+        if tail == self.head.load(Acquire) {
+            return None;
+        }
+        let key = self.keys[tail].load(Relaxed);
+        self.tail.store((tail + 1) % self.keys.len(), Release);
+        Some(key)
+    }
+}
+
+/// Keys for the shell and programs (`read_key`).
+static TERMINAL_KEYS: KeyQueue = KeyQueue::new();
+/// Keys for the desktop, which passes them to the window in front.
+static DESKTOP_KEYS: KeyQueue = KeyQueue::new();
+/// Whether typing goes to the desktop rather than the terminal: true when
+/// another window is in front.
+static TO_DESKTOP: AtomicBool = AtomicBool::new(false);
+
+/// The thread waiting in `read_key`, plus one (0 means none).
+static WAITER: AtomicUsize = AtomicUsize::new(0);
+
+/// Turns on keyboard interrupts. Returns false if there is no PS/2 controller.
+pub fn init() -> bool {
+    setup_controller().is_some()
+}
+
+fn setup_controller() -> Option<()> {
+    // With no controller present, the port reads as all ones.
+    if unsafe { inb(STATUS_PORT) } == 0xFF {
+        return None;
+    }
+    // Drop bytes left over from the firmware.
+    for _ in 0..16 {
+        if unsafe { inb(STATUS_PORT) } & OUTPUT_FULL == 0 {
+            break;
+        }
+        unsafe { inb(DATA_PORT) };
+    }
+    // Firmware keyboard drivers poll, so they often leave the interrupt off.
+    send(COMMAND_PORT, READ_CONFIG)?;
+    let config = receive()?;
+    send(COMMAND_PORT, WRITE_CONFIG)?;
+    send(DATA_PORT, config | CONFIG_KEYBOARD_IRQ | CONFIG_TRANSLATE_TO_SET1)?;
+    send(COMMAND_PORT, ENABLE_KEYBOARD_PORT)
+}
+
+/// Waits until the controller's status satisfies `ready`. Gives up after a
+/// while, so a broken controller can't hang the boot.
+fn wait_for(ready: impl Fn(u8) -> bool) -> Option<()> {
+    for _ in 0..100_000 {
+        if ready(unsafe { inb(STATUS_PORT) }) {
+            return Some(());
+        }
+        core::hint::spin_loop();
+    }
+    None
+}
+
+/// Sends a byte to the controller's command port, or to the data port
+/// (which forwards it to the keyboard, or after command 0xD4, the mouse).
+pub fn send(port: u16, byte: u8) -> Option<()> {
+    wait_for(|status| status & INPUT_FULL == 0)?;
+    unsafe { outb(port, byte) };
+    Some(())
+}
+
+pub fn send_data(byte: u8) -> Option<()> {
+    send(DATA_PORT, byte)
+}
+
+pub fn receive() -> Option<u8> {
+    wait_for(|status| status & OUTPUT_FULL != 0)?;
+    Some(unsafe { inb(DATA_PORT) })
+}
+
+/// Called from the IRQ 1 and IRQ 12 handlers: hands every waiting byte to
+/// the keyboard or the mouse, whichever sent it.
+pub fn handle_interrupt() {
+    loop {
+        let status = unsafe { inb(STATUS_PORT) };
+        if status & OUTPUT_FULL == 0 {
+            break;
+        }
+        let byte = unsafe { inb(DATA_PORT) };
+        if status & FROM_MOUSE != 0 {
+            mouse::handle_byte(byte);
+        } else {
+            let _input = INPUT.lock();
+            if let Some(key) = decode(byte) {
+                deliver(key);
+            }
+        }
+    }
+}
+
+/// Keys the desktop always handles, even when the terminal is in front:
+/// switching windows, the menu and scrolling.
+fn for_desktop_anyway(key: u8) -> bool {
+    matches!(key, ALT_TAB | ALT_F4 | START | PAGE_UP | PAGE_DOWN | WIN_L | WIN_TAB | SEARCH | WIN_A | WIN_N) || (WIN_LEFT..=WIN_E).contains(&key)
+}
+
+/// Whether Ctrl+`letter`'s code is also another key's (Backspace, Tab or
+/// Enter's).
+fn shares_a_code(letter: u8) -> bool {
+    matches!(letter.to_ascii_uppercase(), b'H' | b'I' | b'J' | b'M')
+}
+
+fn deliver(key: u8) {
+    if TO_DESKTOP.load(Relaxed) || for_desktop_anyway(key) {
+        // With the modifiers held now: by the time a window gets the key,
+        // a quick Ctrl+L may already have let go of Ctrl.
+        DESKTOP_KEYS.push(key as u16 | (modifiers() as u16) << 8);
+        return;
+    }
+    // The terminal knows no Ctrl flag: Ctrl+H is Backspace there, as ever.
+    let key = if CTRL_HELD.load(Relaxed) && key.is_ascii_alphabetic() && shares_a_code(key) { key.to_ascii_uppercase() - b'@' } else { key };
+    TERMINAL_KEYS.push(key as u16);
+    if let Some(waiter) = WAITER.swap(0, Relaxed).checked_sub(1) {
+        scheduler::wake(waiter);
+    }
+}
+
+/// Sends typing to the desktop (another window is in front) or to the
+/// terminal.
+pub fn send_to_desktop(on: bool) {
+    TO_DESKTOP.store(on, Relaxed);
+}
+
+/// Drops the keys waiting for the shell: when the lock screen comes up,
+/// nothing typed before it may reach the shell.
+pub fn discard_terminal_keys() {
+    while TERMINAL_KEYS.pop().is_some() {}
+}
+
+/// The next key for the desktop, if any.
+pub fn next_desktop_key() -> Option<u8> {
+    let entry = DESKTOP_KEYS.pop()?;
+    TAKEN_MODIFIERS.store((entry >> 8) as u32, Relaxed);
+    Some(entry as u8)
+}
+
+/// The modifier keys that were held when the key `next_desktop_key` last
+/// gave out was pressed.
+static TAKEN_MODIFIERS: AtomicU32 = AtomicU32::new(0);
+
+pub fn key_modifiers() -> u32 {
+    TAKEN_MODIFIERS.load(Relaxed)
+}
+
+pub const MOD_SHIFT: u32 = 1 << 0;
+pub const MOD_CTRL: u32 = 1 << 1;
+pub const MOD_ALT: u32 = 1 << 2;
+
+/// The modifier keys held down right now, as `MOD_SHIFT`, `MOD_CTRL` and `MOD_ALT` bits.
+pub fn modifiers() -> u32 {
+    let held = |key: &AtomicBool, bit: u32| if key.load(Relaxed) { bit } else { 0 };
+    held(&SHIFT_HELD, MOD_SHIFT) | held(&CTRL_HELD, MOD_CTRL) | held(&ALT_HELD, MOD_ALT)
+}
+
+fn decode(scancode: u8) -> Option<u8> {
+    if scancode == EXTENDED_PREFIX {
+        AFTER_PREFIX.store(true, Relaxed);
+        return None;
+    }
+    let extended = AFTER_PREFIX.swap(false, Relaxed);
+    let pressed = scancode & RELEASED == 0;
+    let code = scancode & !RELEASED;
+
+    match (code, extended) {
+        // Some keys send an extended "fake shift" alongside; ignore it.
+        (LEFT_SHIFT | RIGHT_SHIFT, false) => SHIFT_HELD.store(pressed, Relaxed),
+        // Right Ctrl and Alt are the extended versions of the left ones.
+        (CTRL, _) => CTRL_HELD.store(pressed, Relaxed),
+        (ALT, _) => ALT_HELD.store(pressed, Relaxed),
+        (CAPS_LOCK, false) if pressed => {
+            CAPS_LOCK_ON.fetch_xor(true, Relaxed);
+        }
+        (LEFT_WINDOWS | RIGHT_WINDOWS, true) => {
+            if pressed {
+                // (A held key repeats its press.)
+                if !WINDOWS_HELD.swap(true, Relaxed) {
+                    WINDOWS_USED.store(false, Relaxed);
+                }
+            } else if WINDOWS_HELD.swap(false, Relaxed) && !WINDOWS_USED.load(Relaxed) {
+                return Some(START);
+            }
+        }
+        _ if pressed && WINDOWS_HELD.load(Relaxed) => {
+            WINDOWS_USED.store(true, Relaxed);
+            return match (code, extended) {
+                (0x4B, true) => Some(WIN_LEFT),
+                (0x4D, true) => Some(WIN_RIGHT),
+                (0x48, true) => Some(WIN_UP),
+                (0x50, true) => Some(WIN_DOWN),
+                (0x20, false) => Some(WIN_D),
+                (0x12, false) => Some(WIN_E),
+                (0x26, false) => Some(WIN_L),
+                (TAB, false) => Some(WIN_TAB),
+                (0x1F, false) => Some(SEARCH),
+                (0x1E, false) => Some(WIN_A),
+                (0x31, false) => Some(WIN_N),
+                _ => None,
+            };
+        }
+        (0x39, false) if pressed && CTRL_HELD.load(Relaxed) => return Some(SEARCH),
+        (TAB, false) if pressed && ALT_HELD.load(Relaxed) => return Some(ALT_TAB),
+        (F4, false) if pressed && ALT_HELD.load(Relaxed) => return Some(ALT_F4),
+        (ENTER, true) if pressed => return Some(b'\n'), // keypad Enter
+        (F2_KEY, false) if pressed => return Some(F2),
+        (_, true) if pressed => return EXTENDED_KEYS.iter().find(|&&(scancode, _)| scancode == code).map(|&(_, key)| key),
+        (_, false) if pressed => return character(code),
+        _ => {}
+    }
+    None
+}
+
+fn character(code: u8) -> Option<u8> {
+    let layout = if SHIFT_HELD.load(Relaxed) { SHIFTED } else { NORMAL };
+    let mut c = *layout.get(code as usize)?;
+    if c == 0 {
+        return None;
+    }
+    if c.is_ascii_alphabetic() {
+        if CAPS_LOCK_ON.load(Relaxed) {
+            c ^= 0x20; // flip case
+        }
+        // Ctrl+A = 1 ... Ctrl+Z = 26. But Ctrl+H, I, J and M stay letters:
+        // their codes are Backspace's, Tab's and Enter's, and windows tell
+        // them apart by the Ctrl flag. (The terminal gets the codes; see
+        // `deliver`.)
+        if CTRL_HELD.load(Relaxed) && !shares_a_code(c) {
+            c = c.to_ascii_uppercase() - b'@';
+        }
+    }
+    Some(c)
+}
+
+/// Waits for the next key press; other threads run in the meantime.
+pub fn read_key() -> u8 {
+    // Interrupts stay off from the check until the thread is blocked, so a
+    // key can't arrive in between and leave it waiting.
+    cpu::without_interrupts(|| loop {
+        if let Some(key) = TERMINAL_KEYS.pop() {
+            return key as u8;
+        }
+        // An ended program stops waiting, and stops.
+        if scheduler::should_stop() {
+            return 0;
+        }
+        WAITER.store(scheduler::current() + 1, Relaxed);
+        scheduler::block();
+    })
+}
