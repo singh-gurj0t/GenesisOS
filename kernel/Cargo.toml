@@ -1,0 +1,15 @@
+[package]
+name = "genesis-kernel"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+common = { path = "../common" }
+genesis-fonts = { path = "../fonts" }
+genesis-gfx = { path = "../gfx" }
+genesis-hid = { path = "../hid" }
+genesis-image = { path = "../image" }
+genesis-tls = { path = "../tls" }
+genesis-wifi = { path = "../wifi" }
+noto-sans-mono-bitmap = { version = "0.3", features = ["bold", "size_20", "size_32", "unicode-specials"] }
+spin = "0.12"

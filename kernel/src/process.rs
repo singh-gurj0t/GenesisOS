@@ -1,0 +1,495 @@
+//! Processes: programs running in user mode, each in an address space of
+//! its own, where they can't touch the kernel or each other.
+//!
+//! A program file is copied into a fresh address space, and a thread drops
+//! into user mode at its entry point. The process also has its own open
+//! files, command-line arguments and current folder.
+
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::arch::asm;
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+
+use common::boot_info::Module;
+use common::elf::{Elf, PF_EXECUTE, PF_WRITE};
+use common::layout::PAGE_SIZE;
+use common::paging::{self, ADDRESS, BORROWED, NO_EXECUTE, PRESENT, USER, WRITABLE};
+use spin::{Mutex, Once};
+
+use crate::files::FileTable;
+use crate::gdt::{USER_CODE, USER_DATA};
+use crate::gui::client::{self, AppWindow};
+use crate::memory::{self, KernelFrames};
+use crate::scheduler::{self, ThreadId};
+
+/// A running program.
+pub struct Process {
+    /// The program's name, such as "paint".
+    pub name: String,
+    /// The program's memory, freed along with the process.
+    memory: Mutex<AddressSpace>,
+    /// The folder relative paths start from.
+    pub cwd: String,
+    /// Everything typed after the program's name.
+    pub args: String,
+    pub files: Mutex<FileTable>,
+    /// The program's windows; a window's handle is its place here. They
+    /// stay until the process ends, even once closed, because their pixels
+    /// stay mapped into the program's memory until then.
+    windows: Mutex<Vec<Option<Arc<AppWindow>>>>,
+    /// Someone ended the program ("End task"); it stops at its next chance.
+    killed: AtomicBool,
+    /// Where the program's heap ends: it grows upward from `HEAP_AREA`.
+    heap_end: Mutex<u64>,
+    /// What went wrong in the last system call that failed.
+    last_error: Mutex<String>,
+    /// Pages of memory the program has (code, data, stack and heap), and
+    /// pages of its windows' pixels: counted for Task Manager.
+    own_pages: AtomicU64,
+    window_pages: AtomicU64,
+}
+
+impl Process {
+    /// Records why a system call failed (the first 200 characters), and
+    /// returns the failure value.
+    pub fn fail(&self, problem: &str) -> u64 {
+        *self.last_error.lock() = problem.chars().take(200).collect();
+        u64::MAX
+    }
+
+    pub fn last_error(&self) -> String {
+        self.last_error.lock().clone()
+    }
+
+    /// How much memory the program has, its windows included, in bytes.
+    /// (Only counters: safe to call while holding the scheduler's lock.)
+    pub fn memory(&self) -> u64 {
+        (self.own_pages.load(Relaxed) + self.window_pages.load(Relaxed)) * PAGE_SIZE
+    }
+
+    /// Maps a new window's pixels into the program's memory. Returns the
+    /// window's handle and where the program finds its pixels.
+    pub fn add_window(&self, window: Arc<AppWindow>) -> Result<(u64, u64), &'static str> {
+        let mut windows = self.windows.lock();
+        let slot = match windows.iter().position(Option::is_none) {
+            Some(free) => free,
+            None if windows.len() < MAX_WINDOWS => {
+                windows.push(None);
+                windows.len() - 1
+            }
+            None => return Err("a program can have at most 16 windows open"),
+        };
+        let address = WINDOW_AREA + slot as u64 * WINDOW_SLOT;
+        let flags = WRITABLE | memory::no_execute();
+        self.memory.lock().share(address, &window.frames(), flags).ok_or(OUT_OF_MEMORY)?;
+        self.window_pages.fetch_add(window.frames().len() as u64, Relaxed);
+        windows[slot] = Some(window);
+        Ok((slot as u64, address))
+    }
+
+    /// Changes a window's size, once the user has resized it: its pixels
+    /// grow or shrink to `width` by `height`, where they were in the
+    /// program's memory.
+    pub fn resize_window(&self, handle: u64, width: u64, height: u64) -> Result<(), &'static str> {
+        let window = self.window(handle)?;
+        let address = WINDOW_AREA + handle * WINDOW_SLOT;
+        let (old_pages, new_pages) = (window.frames().len(), client::pages_for(width, height)?);
+        let (width, height) = (width as usize, height as usize);
+        if new_pages >= old_pages {
+            let mut added = Vec::with_capacity(new_pages - old_pages);
+            for _ in old_pages..new_pages {
+                match memory::allocate_zeroed_frame() {
+                    Some(frame) => added.push(frame),
+                    None => break,
+                }
+            }
+            let start = address + old_pages as u64 * PAGE_SIZE;
+            let flags = WRITABLE | memory::no_execute();
+            if added.len() < new_pages - old_pages || self.memory.lock().share(start, &added, flags).is_none() {
+                for frame in added {
+                    memory::free_frame(frame);
+                }
+                return Err(OUT_OF_MEMORY);
+            }
+            self.window_pages.fetch_add(added.len() as u64, Relaxed);
+            window.set_size(width, height, added, 0);
+        } else {
+            // The desktop stops reading the frames that go, then the
+            // program loses them, and once every core has forgotten them
+            // they're freed.
+            let removed = window.set_size(width, height, Vec::new(), old_pages - new_pages);
+            self.window_pages.fetch_sub(removed.len() as u64, Relaxed);
+            let start = address + new_pages as u64 * PAGE_SIZE;
+            self.memory.lock().unshare(start, removed.len() as u64);
+            memory::flush_everywhere(start, removed.len() as u64);
+            for frame in removed {
+                memory::free_frame(frame);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn window(&self, handle: u64) -> Result<Arc<AppWindow>, &'static str> {
+        self.windows.lock().get(handle as usize).and_then(Option::clone).ok_or("there's no such window")
+    }
+
+    /// Closes a window, taking its pixels out of the program's memory so
+    /// they can be freed and its slot used again.
+    pub fn close_window(&self, handle: u64) -> Result<(), &'static str> {
+        let window = self.windows.lock().get_mut(handle as usize).and_then(Option::take).ok_or("there's no such window")?;
+        let (address, pages) = (WINDOW_AREA + handle * WINDOW_SLOT, window.frames().len() as u64);
+        self.memory.lock().unshare(address, pages);
+        self.window_pages.fetch_sub(pages, Relaxed);
+        // Every core must forget the pages before the frames can go.
+        memory::flush_everywhere(address, pages);
+        window.close();
+        Ok(())
+    }
+
+    /// Ends the program at its next chance: its windows close now, and its
+    /// thread stops the next time it calls the kernel or is interrupted.
+    pub fn kill(&self) {
+        if !self.killed.swap(true, Relaxed) {
+            KILLED.fetch_add(1, Relaxed);
+        }
+        for window in self.windows.lock().iter().flatten() {
+            window.close();
+        }
+    }
+
+    pub fn killed(&self) -> bool {
+        self.killed.load(Relaxed)
+    }
+}
+
+/// How many processes were ended but haven't stopped yet; while it's zero,
+/// nothing need be checked.
+static KILLED: AtomicUsize = AtomicUsize::new(0);
+
+pub fn any_killed() -> bool {
+    KILLED.load(Relaxed) > 0
+}
+
+impl Process {
+
+    /// Gives the program at least `bytes` more memory at the end of its
+    /// heap, zero-filled, and returns where the new memory starts.
+    pub fn grow_heap(&self, bytes: u64) -> Result<u64, &'static str> {
+        const TOO_MUCH: &str = "a program can have at most 1 GiB of memory";
+        let mut end = self.heap_end.lock();
+        if bytes > MAX_HEAP {
+            return Err(TOO_MUCH);
+        }
+        let size = bytes.div_ceil(PAGE_SIZE).max(1) * PAGE_SIZE;
+        if end.checked_add(size).is_none_or(|new_end| new_end > HEAP_AREA + MAX_HEAP) {
+            return Err(TOO_MUCH);
+        }
+        let mut memory = self.memory.lock();
+        let grown = (*end..*end + size).step_by(PAGE_SIZE as usize).try_for_each(|page| memory.page(page, WRITABLE | memory::no_execute()).map(drop));
+        self.own_pages.store(memory.pages, Relaxed);
+        grown.ok_or(OUT_OF_MEMORY)?;
+        let start = *end;
+        *end += size;
+        Ok(start)
+    }
+}
+
+impl Drop for Process {
+    /// The program has ended: its windows go too.
+    fn drop(&mut self) {
+        for window in self.windows.get_mut().iter().flatten() {
+            window.close();
+        }
+        if *self.killed.get_mut() {
+            KILLED.fetch_sub(1, Relaxed);
+        }
+    }
+}
+
+/// Where position-independent programs are loaded.
+const PROGRAM_BASE: u64 = 0x40_0000;
+/// The program's heap grows upward from here, up to `MAX_HEAP`; the program
+/// itself must fit below.
+const HEAP_AREA: u64 = 0x1000_0000_0000;
+const MAX_HEAP: u64 = 1 << 30;
+/// The most memory a program's own segments may take.
+const MAX_PROGRAM: u64 = 256 << 20;
+/// Windows' pixels appear from here on in a program's memory, a slot each.
+const WINDOW_AREA: u64 = 0x5000_0000_0000;
+/// Room for the biggest window, 2048 by 2048 pixels, with space between.
+const WINDOW_SLOT: u64 = 32 * 1024 * 1024;
+const MAX_WINDOWS: usize = 16;
+/// Each program's stack ends here, just below the top of the lower half.
+const STACK_TOP: u64 = 0x7FFF_FFFF_0000;
+/// 1 MiB: room for deep calls (the JavaScript engine runs a script's
+/// calls on it, one Rust call nested in another).
+const STACK_SIZE: u64 = 1024 * 1024;
+/// Flags a program starts with: interrupts on.
+const USER_FLAGS: u64 = 0x202;
+
+const OUT_OF_MEMORY: &str = "out of memory";
+
+static PROGRAMS: Once<Vec<Module>> = Once::new();
+
+/// Remembers the programs the bootloader loaded.
+pub fn init(modules: &[Module]) {
+    PROGRAMS.call_once(|| modules.to_vec());
+}
+
+pub fn programs() -> &'static [Module] {
+    PROGRAMS.get().map_or(&[], Vec::as_slice)
+}
+
+pub fn find(name: &str) -> Option<&'static Module> {
+    programs().iter().find(|p| p.name() == name)
+}
+
+/// The file of a program the bootloader loaded.
+pub fn module_file(program: &Module) -> &'static [u8] {
+    unsafe { core::slice::from_raw_parts(memory::phys_to_virt(program.phys_start) as *const u8, program.len as usize) }
+}
+
+/// A program's page tables. The upper half is shared with the kernel (and
+/// out of reach in user mode); the lower half is the program's own.
+pub struct AddressSpace {
+    tables: u64,
+    /// How many pages of its own it has mapped (not borrowed ones).
+    pages: u64,
+}
+
+impl AddressSpace {
+    fn new() -> Option<AddressSpace> {
+        let tables = memory::allocate_zeroed_frame()?;
+        let kernel = paging::table_at(&KernelFrames, memory::kernel_tables());
+        paging::table_at(&KernelFrames, tables)[256..].copy_from_slice(&kernel[256..]);
+        Some(AddressSpace { tables, pages: 0 })
+    }
+
+    /// The frame backing `page`. Maps a fresh zeroed one if there's none
+    /// yet; if there is, widens its permissions to include `flags`.
+    fn page(&mut self, page: u64, flags: u64) -> Option<u64> {
+        let Some((frame, existing)) = paging::lookup(&KernelFrames, self.tables, page) else {
+            let frame = memory::allocate_zeroed_frame()?;
+            if paging::map(&mut KernelFrames, self.tables, page, frame, flags | USER, false).is_none() {
+                memory::free_frame(frame);
+                return None;
+            }
+            self.pages += 1;
+            return Some(frame);
+        };
+        // Two segments share this page: it needs what both of them need.
+        let merged = ((existing | flags) & WRITABLE) | (existing & flags & NO_EXECUTE);
+        if merged != existing & (WRITABLE | NO_EXECUTE) {
+            paging::unmap(&KernelFrames, self.tables, page)?;
+            paging::map(&mut KernelFrames, self.tables, page, frame, merged | USER, false)?;
+        }
+        Some(frame)
+    }
+
+    /// Maps `frames`, which belong to someone else, one page after another
+    /// from `address` on. They aren't freed with the address space.
+    fn share(&mut self, address: u64, frames: &[u64], flags: u64) -> Option<()> {
+        for (i, &frame) in frames.iter().enumerate() {
+            let page = address + i as u64 * PAGE_SIZE;
+            if paging::map(&mut KernelFrames, self.tables, page, frame, flags | USER | BORROWED, false).is_none() {
+                // Nothing has touched these pages yet, so no other core
+                // can have them cached.
+                for done in 0..i as u64 {
+                    paging::unmap(&KernelFrames, self.tables, address + done * PAGE_SIZE);
+                }
+                return None;
+            }
+        }
+        Some(())
+    }
+
+    /// Takes `pages` borrowed pages from `address` on out of the address
+    /// space (their frames aren't freed: they belong to someone else).
+    fn unshare(&mut self, address: u64, pages: u64) {
+        for page in 0..pages {
+            paging::unmap(&KernelFrames, self.tables, address + page * PAGE_SIZE);
+        }
+    }
+
+    /// Copies `data` into the program's memory at `address`, which must
+    /// already be mapped there. Only the program's own memory: never the
+    /// kernel's (whose tables the upper half shares).
+    fn write(&self, address: u64, data: &[u8]) -> Option<()> {
+        let mut done = 0;
+        while done < data.len() {
+            let at = address.checked_add(done as u64)?;
+            if at >= HEAP_AREA {
+                return None;
+            }
+            let (phys, flags) = paging::lookup(&KernelFrames, self.tables, at)?;
+            if flags & USER == 0 {
+                return None;
+            }
+            let chunk = ((PAGE_SIZE - at % PAGE_SIZE) as usize).min(data.len() - done);
+            unsafe {
+                core::ptr::copy_nonoverlapping(data[done..].as_ptr(), memory::phys_to_virt(phys) as *mut u8, chunk)
+            };
+            done += chunk;
+        }
+        Some(())
+    }
+}
+
+impl Drop for AddressSpace {
+    /// Frees every page and table in the lower half; the upper half is the
+    /// kernel's. Must not run while these tables are active.
+    fn drop(&mut self) {
+        free_tables(&paging::table_at(&KernelFrames, self.tables)[..256], 3);
+        memory::free_frame(self.tables);
+    }
+}
+
+/// Frees what `entries` point to: pages at level 0 (unless borrowed),
+/// tables (and everything below them) above that.
+fn free_tables(entries: &[u64], level: u32) {
+    for &entry in entries.iter().filter(|&&e| e & PRESENT != 0) {
+        let frame = entry & ADDRESS;
+        if level > 0 {
+            free_tables(paging::table_at(&KernelFrames, frame), level - 1);
+        } else if entry & BORROWED != 0 {
+            continue;
+        }
+        memory::free_frame(frame);
+    }
+}
+
+/// Copies a program into a new address space. Returns the space, the
+/// program's entry point and its initial stack pointer.
+fn load(file: &[u8]) -> Result<(AddressSpace, u64, u64), &'static str> {
+    let elf = Elf::parse(file)?;
+    let bias = if elf.is_position_independent() { PROGRAM_BASE } else { 0 };
+    let mut space = AddressSpace::new().ok_or(OUT_OF_MEMORY)?;
+
+    // Where each segment went, and which hold code: relocations may only
+    // write inside the program's own segments, and it must start in code.
+    let mut segments = Vec::new();
+    let mut total = 0u64;
+    for segment in elf.loadable() {
+        let start = bias.checked_add(segment.vaddr).ok_or("the program is malformed")?;
+        let end = start.checked_add(segment.mem_size).ok_or("the program is malformed")?;
+        if start < PAGE_SIZE || end > HEAP_AREA {
+            return Err("the program wants memory outside the program area");
+        }
+        if segment.file_size > segment.mem_size {
+            return Err("the program is malformed");
+        }
+        total = total.saturating_add(segment.mem_size);
+        if total > MAX_PROGRAM {
+            return Err("the program is too big (at most 256 MiB)");
+        }
+        segments.push((start, end, segment.flags & PF_EXECUTE != 0));
+        let mut flags = 0;
+        if segment.flags & PF_WRITE != 0 {
+            flags |= WRITABLE;
+        }
+        if segment.flags & PF_EXECUTE == 0 {
+            flags |= memory::no_execute();
+        }
+        for page in (start / PAGE_SIZE * PAGE_SIZE..end).step_by(PAGE_SIZE as usize) {
+            space.page(page, flags).ok_or(OUT_OF_MEMORY)?;
+        }
+        let data = elf.segment_data(&segment).ok_or("the program file is truncated")?;
+        space.write(start, data).ok_or("the program is malformed")?;
+    }
+
+    let mut relocated = true;
+    elf.relocate(bias, |address, value| {
+        let inside = segments.iter().any(|&(start, end, _)| address >= start && address.checked_add(8).is_some_and(|last| last <= end));
+        relocated &= inside && space.write(address, &value.to_le_bytes()).is_some();
+    })?;
+    if !relocated {
+        return Err("the program has a relocation outside its memory");
+    }
+
+    // The stack, with an unmapped guard page below it.
+    for page in (STACK_TOP - STACK_SIZE..STACK_TOP).step_by(PAGE_SIZE as usize) {
+        space.page(page, WRITABLE | memory::no_execute()).ok_or(OUT_OF_MEMORY)?;
+    }
+    // It must start somewhere in its own code.
+    let entry = bias.checked_add(elf.entry()).ok_or("the program is malformed")?;
+    if !segments.iter().any(|&(start, end, code)| code && (start..end).contains(&entry)) {
+        return Err("the program's starting point isn't in its code");
+    }
+    // As if the entry point had been called: the ABI wants RSP + 8 to be
+    // 16-byte aligned at the start of a function.
+    Ok((space, entry, STACK_TOP - 8))
+}
+
+/// Where a program's thread starts, before it drops into user mode.
+struct Launch {
+    entry: u64,
+    stack: u64,
+}
+
+/// Starts the program in `file` as a new process, with command-line
+/// arguments `args`, in the folder `cwd`. Returns its thread.
+pub fn spawn(name: &str, file: &[u8], args: &str, cwd: &str) -> Result<ThreadId, &'static str> {
+    let (memory, entry, stack) = load(file)?;
+    let (tables, pages) = (memory.tables, memory.pages);
+    let process = Arc::new(Process {
+        name: String::from(name),
+        memory: Mutex::new(memory),
+        cwd: String::from(cwd),
+        args: String::from(args),
+        files: Mutex::new(FileTable::new()),
+        windows: Mutex::new(Vec::new()),
+        killed: AtomicBool::new(false),
+        heap_end: Mutex::new(HEAP_AREA),
+        last_error: Mutex::new(String::new()),
+        own_pages: AtomicU64::new(pages),
+        window_pages: AtomicU64::new(0),
+    });
+    let launch = Box::into_raw(Box::new(Launch { entry, stack })) as usize;
+    scheduler::spawn_in(name, enter_user_mode, launch, tables, Some(process)).ok_or_else(|| {
+        drop(unsafe { Box::from_raw(launch as *mut Launch) });
+        "no room for another thread"
+    })
+}
+
+/// Switches to user mode at the program's entry point, by faking the stack
+/// frame an interrupt from user mode would have left and "returning" to it.
+fn enter_user_mode(launch: usize) {
+    let Launch { entry, stack } = *unsafe { Box::from_raw(launch as *mut Launch) };
+    unsafe {
+        asm!(
+            "push {ss}",
+            "push {rsp}",
+            "push {flags}",
+            "push {cs}",
+            "push {rip}",
+            // Leave no kernel values behind in the registers.
+            "xor eax, eax",
+            "xor ebx, ebx",
+            "xor ecx, ecx",
+            "xor edx, edx",
+            "xor esi, esi",
+            "xor edi, edi",
+            "xor ebp, ebp",
+            "xor r8d, r8d",
+            "xor r9d, r9d",
+            "xor r10d, r10d",
+            "xor r11d, r11d",
+            "xor r12d, r12d",
+            "xor r13d, r13d",
+            "xor r14d, r14d",
+            "xor r15d, r15d",
+            // Programs run with a zero GS base; this core's `Cpu` waits in
+            // the other slot until the next `swapgs` on the way back in.
+            "swapgs",
+            "iretq",
+            ss = in(reg) USER_DATA as u64,
+            rsp = in(reg) stack,
+            flags = in(reg) USER_FLAGS,
+            cs = in(reg) USER_CODE as u64,
+            rip = in(reg) entry,
+            options(noreturn),
+        )
+    }
+}

@@ -1,0 +1,462 @@
+//! The text console, where `print!` goes. At boot it draws straight onto
+//! the screen; once the desktop starts, it draws into the terminal window's
+//! picture instead, and the desktop copies that to the screen.
+//!
+//! Besides drawing, the console remembers the last lines it printed, so the
+//! terminal can scroll back and redraw itself at any size.
+
+use alloc::collections::VecDeque;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt::{self, Write};
+use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+use common::boot_info;
+use common::layout::DIRECT_MAP;
+use spin::Mutex;
+
+use crate::gui::surface::{self, Color, Surface};
+
+// Warm graphite, like the desktop, with muted colours for status.
+pub const BACKGROUND: Color = Color(24, 23, 21);
+pub const TEXT: Color = Color(226, 222, 214);
+pub const PROMPT: Color = Color(242, 113, 28);
+pub const GREEN: Color = Color(140, 190, 120);
+pub const YELLOW: Color = Color(230, 190, 90);
+pub const RED: Color = Color(232, 108, 98);
+pub const ACCENT: Color = Color(242, 113, 28);
+const ACCENT_TEXT: Color = Color(70, 36, 12);
+
+const FONT: surface::Font = surface::CONSOLE;
+const CHAR_WIDTH: usize = FONT.char_width();
+const LINE_HEIGHT: usize = FONT.height() + 4;
+const SCREEN_MARGIN: usize = 24;
+const WINDOW_MARGIN: usize = 10;
+const HEADER_HEIGHT: usize = 64;
+const MAX_HISTORY: usize = 1000;
+
+/// A printed line: each character with its color.
+type Line = Vec<(char, Color)>;
+
+/// Where the screen's pixels are, for making surfaces that draw on it.
+#[derive(Clone, Copy)]
+struct Screen {
+    base: u64,
+    width: usize,
+    height: usize,
+    stride: usize,
+}
+
+static SCREEN: Mutex<Option<Screen>> = Mutex::new(None);
+
+/// Moves the screen to a write-combining mapping, once memory management
+/// works. Through the bootloader's mapping, real PCs treat the screen as
+/// uncached: every pixel written is a separate trip to the graphics chip,
+/// which makes drawing slow enough to flicker. Returns whether it moved.
+pub fn use_write_combining() -> bool {
+    crate::cpu::set_page_attributes();
+    let mut screen = SCREEN.lock();
+    let Some(current) = screen.as_mut() else { return false };
+    let size = (current.stride * current.height * 4) as u64;
+    let Some(base) = crate::memory::map_write_combining(common::layout::SCREEN_START, current.base - DIRECT_MAP, size) else { return false };
+    current.base = base;
+    drop(screen);
+    // Nothing of the screen may linger in the caches from the old mapping.
+    crate::cpu::write_back_caches();
+    with_console(|console| {
+        if console.on_screen {
+            console.surface = screen_surface();
+        }
+    });
+    true
+}
+
+/// A surface that draws on the screen itself.
+pub fn screen_surface() -> Surface {
+    let screen = SCREEN.lock().expect("the console isn't set up yet");
+    unsafe { Surface::from_raw(screen.base as *mut u32, screen.width, screen.height, screen.stride) }
+}
+
+pub struct Console {
+    surface: Surface,
+    on_screen: bool,
+    margin: usize,
+    /// Text goes between these rows.
+    top: usize,
+    bottom: usize,
+    x: usize,
+    y: usize,
+    color: Color,
+    /// The last lines printed, oldest first; the last one is being written.
+    history: VecDeque<Line>,
+    /// How many rows the view is scrolled back from the newest text.
+    scrolled: usize,
+    /// Whether to keep history. Off for crash reports, which mustn't
+    /// allocate: the heap may be what crashed.
+    record: bool,
+}
+
+impl Console {
+    fn new(surface: Surface, on_screen: bool, margin: usize, top: usize, history: VecDeque<Line>) -> Console {
+        let mut console = Console {
+            surface,
+            on_screen,
+            margin,
+            top,
+            bottom: 0,
+            x: margin,
+            y: top,
+            color: TEXT,
+            history,
+            scrolled: 0,
+            record: true,
+        };
+        console.fit();
+        console
+    }
+
+    /// Fits whole lines between `top` and the bottom margin.
+    fn fit(&mut self) {
+        let lines = (self.surface.height.saturating_sub(self.margin + self.top) / LINE_HEIGHT).max(1);
+        self.bottom = self.top + lines * LINE_HEIGHT;
+    }
+
+    fn visible_rows(&self) -> usize {
+        (self.bottom - self.top) / LINE_HEIGHT
+    }
+
+    fn write_char(&mut self, c: char) {
+        // New text brings the view back to the end.
+        if self.scrolled > 0 {
+            self.scrolled = 0;
+            self.render();
+        }
+        match c {
+            '\n' => {
+                if self.record {
+                    self.history.push_back(Vec::new());
+                    if self.history.len() > MAX_HISTORY {
+                        self.history.pop_front();
+                    }
+                }
+                self.next_row();
+            }
+            '\r' => self.x = self.margin,
+            c => {
+                if self.x + CHAR_WIDTH > self.surface.width - self.margin {
+                    self.next_row();
+                }
+                if self.record
+                    && let Some(line) = self.history.back_mut()
+                {
+                    line.push((c, self.color));
+                }
+                self.draw_char(c, self.color);
+            }
+        }
+    }
+
+    fn draw_char(&mut self, c: char, color: Color) {
+        let mut buffer = [0; 4];
+        let text = c.encode_utf8(&mut buffer);
+        self.x = self.surface.draw_text(self.x as i32, self.y as i32, text, FONT, color, Some(BACKGROUND)) as usize;
+    }
+
+    /// Moves to the start of the next row on screen, scrolling if needed.
+    fn next_row(&mut self) {
+        self.x = self.margin;
+        self.y += LINE_HEIGHT;
+        if self.y + LINE_HEIGHT > self.bottom {
+            self.surface.scroll_up(self.top, self.bottom, LINE_HEIGHT, BACKGROUND);
+            self.y -= LINE_HEIGHT;
+        }
+    }
+
+    /// Redraws the text area from the history, `scrolled` rows back from
+    /// the end, and puts the cursor after the newest text.
+    fn render(&mut self) {
+        let columns = ((self.surface.width - 2 * self.margin) / CHAR_WIDTH).max(1);
+        let visible = self.visible_rows();
+        // Cut the newest lines into screen rows, newest row first, until
+        // there are enough to fill the view at this scroll position.
+        let wanted = visible + self.scrolled;
+        let mut rows: Vec<&[(char, Color)]> = Vec::new();
+        'lines: for line in self.history.iter().rev() {
+            let pieces: Vec<&[(char, Color)]> =
+                if line.is_empty() { vec![&line[..]] } else { line.chunks(columns).collect() };
+            for piece in pieces.into_iter().rev() {
+                rows.push(piece);
+                if rows.len() == wanted {
+                    break 'lines;
+                }
+            }
+        }
+        self.scrolled = self.scrolled.min(rows.len().saturating_sub(visible));
+
+        if self.on_screen {
+            // Leave the title bar above the text alone.
+            let (width, height) = (self.surface.width as i32, (self.surface.height - self.top) as i32);
+            self.surface.fill_rect(0, self.top as i32, width, height, BACKGROUND);
+        } else {
+            self.surface.fill(BACKGROUND);
+        }
+        let shown: Vec<&[(char, Color)]> = rows.iter().skip(self.scrolled).take(visible).rev().copied().collect();
+        for (i, row) in shown.iter().enumerate() {
+            let mut x = self.margin as i32;
+            let y = (self.top + i * LINE_HEIGHT) as i32;
+            for &(c, color) in row.iter() {
+                let mut buffer = [0; 4];
+                x = self.surface.draw_text(x, y, c.encode_utf8(&mut buffer), FONT, color, Some(BACKGROUND));
+            }
+        }
+        self.y = self.top + shown.len().saturating_sub(1) * LINE_HEIGHT;
+        self.x = self.margin + shown.last().map_or(0, |row| row.len()) * CHAR_WIDTH;
+    }
+
+    /// Erases the character before the cursor, within the current line.
+    fn backspace(&mut self) {
+        if self.x >= self.margin + CHAR_WIDTH {
+            self.x -= CHAR_WIDTH;
+            self.surface.fill_rect(self.x as i32, self.y as i32, CHAR_WIDTH as i32, LINE_HEIGHT as i32, BACKGROUND);
+            if let Some(line) = self.history.back_mut() {
+                line.pop();
+            }
+        }
+    }
+
+    /// Clears the text area and the history.
+    fn clear(&mut self) {
+        self.history.clear();
+        self.history.push_back(Vec::new());
+        self.scrolled = 0;
+        self.render();
+    }
+
+    fn draw_cursor(&mut self, visible: bool) {
+        let color = if visible { TEXT } else { BACKGROUND };
+        self.surface.fill_rect(self.x as i32, (self.y + FONT.height()) as i32, CHAR_WIDTH as i32, 2, color);
+    }
+}
+
+impl Write for Console {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        for c in s.chars() {
+            self.write_char(c);
+        }
+        Ok(())
+    }
+}
+
+pub static CONSOLE: Mutex<Option<Console>> = Mutex::new(None);
+
+/// The system's own messages since it started: the boot log, and notices
+/// from drivers and the kernel (what `ok`, `warn` and `notice` print, not
+/// what's typed or printed in the terminal). For the hardware report. A
+/// fixed buffer, so it works before the heap does; it stops when full.
+struct SystemLog {
+    bytes: [u8; 64 * 1024],
+    length: usize,
+}
+
+impl fmt::Write for SystemLog {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let take = text.len().min(self.bytes.len() - self.length);
+        self.bytes[self.length..self.length + take].copy_from_slice(&text.as_bytes()[..take]);
+        self.length += take;
+        Ok(())
+    }
+}
+
+static SYSTEM_LOG: Mutex<SystemLog> = Mutex::new(SystemLog { bytes: [0; 64 * 1024], length: 0 });
+
+/// Everything the system has said since it started.
+pub fn system_log() -> alloc::string::String {
+    let log = SYSTEM_LOG.lock();
+    alloc::string::String::from_utf8_lossy(&log.bytes[..log.length]).into_owned()
+}
+
+/// Set whenever the console's picture changes, so the desktop knows to
+/// copy it to the screen.
+static CHANGED: AtomicBool = AtomicBool::new(false);
+
+/// Clears the screen, draws the title bar and makes `print!` draw on screen.
+pub fn init(screen: &boot_info::Framebuffer, title: &str, version: &str) {
+    surface::set_pixel_order(screen.pixel_order);
+    // The bootloader maps the screen into the direct map.
+    *SCREEN.lock() = Some(Screen {
+        base: DIRECT_MAP + screen.phys_base,
+        width: screen.width,
+        height: screen.height,
+        stride: screen.stride,
+    });
+    let mut surface = screen_surface();
+    surface.fill(BACKGROUND);
+    surface.fill_rect(0, 0, surface.width as i32, HEADER_HEIGHT as i32, ACCENT);
+    let title_y = ((HEADER_HEIGHT - surface::CONSOLE_HEADING.height()) / 2) as i32;
+    let title_end = surface.draw_text(SCREEN_MARGIN as i32, title_y, title, surface::CONSOLE_HEADING, Color(26, 25, 23), Some(ACCENT));
+    let version_y = ((HEADER_HEIGHT - FONT.height()) / 2 + 2) as i32;
+    surface.draw_text(title_end + 16, version_y, version, FONT, ACCENT_TEXT, Some(ACCENT));
+    let mut console = Console::new(surface, true, SCREEN_MARGIN, HEADER_HEIGHT + SCREEN_MARGIN, VecDeque::new());
+    // History needs the heap, which doesn't exist yet.
+    console.record = false;
+    *CONSOLE.lock() = Some(console);
+}
+
+/// Starts keeping history. Call once the heap works.
+pub fn start_history() {
+    with_console(|console| {
+        console.history.push_back(Vec::new());
+        console.record = true;
+    });
+}
+
+/// Moves the console off the screen into a picture `width` by `height`
+/// pixels, for the terminal window, keeping what was printed so far.
+pub fn move_to_window(width: usize, height: usize) {
+    let mut console = CONSOLE.lock();
+    let history = console.as_mut().map(|c| core::mem::take(&mut c.history)).unwrap_or_default();
+    let mut moved = Console::new(Surface::new(width, height), false, WINDOW_MARGIN, WINDOW_MARGIN, history);
+    moved.render();
+    *console = Some(moved);
+    CHANGED.store(true, Relaxed);
+}
+
+/// Gives the console a new picture size, and redraws it there.
+pub fn resize(width: usize, height: usize) {
+    with_console(|console| {
+        console.surface = Surface::new(width, height);
+        console.fit();
+        console.render();
+    });
+}
+
+/// Scrolls the view by `rows`: negative goes back through the history,
+/// positive towards the newest text.
+pub fn scroll(rows: isize) {
+    with_console(|console| {
+        console.scrolled = console.scrolled.saturating_add_signed(-rows);
+        console.render();
+    });
+}
+
+/// How many rows the view shows, for scrolling a page at a time.
+pub fn visible_rows() -> usize {
+    CONSOLE.lock().as_ref().map_or(1, Console::visible_rows)
+}
+
+/// Copies the console's picture onto `target`.
+pub fn copy_into(target: &mut Surface) {
+    if let Some(console) = CONSOLE.lock().as_ref() {
+        target.blit(&console.surface, 0, 0);
+    }
+}
+
+/// Whether the picture changed since the last call.
+pub fn take_changed() -> bool {
+    CHANGED.swap(false, Relaxed)
+}
+
+fn with_console(f: impl FnOnce(&mut Console)) {
+    if let Some(console) = CONSOLE.lock().as_mut() {
+        f(console);
+        CHANGED.store(true, Relaxed);
+    }
+}
+
+pub fn clear() {
+    with_console(Console::clear);
+}
+
+pub fn backspace() {
+    with_console(Console::backspace);
+}
+
+pub fn show_cursor(visible: bool) {
+    with_console(|console| console.draw_cursor(visible));
+}
+
+/// Prints a boot-log line with a green `[ OK ]` tag.
+pub fn ok(message: fmt::Arguments) {
+    tagged_line(GREEN, "[  OK  ] ", message);
+}
+
+/// Prints a boot-log line with a yellow `[ WARN ]` tag.
+pub fn warn(message: fmt::Arguments) {
+    tagged_line(YELLOW, "[ WARN ] ", message);
+}
+
+fn tagged_line(color: Color, tag: &str, message: fmt::Arguments) {
+    // One lock for the whole line, so lines from different cores don't mix.
+    with_console(|console| {
+        console.color = color;
+        let _ = console.write_str(tag);
+        console.color = TEXT;
+        let _ = writeln!(console, "{message}");
+        crate::serial::write_fmt(format_args!("{tag}{message}\n"));
+        let _ = writeln!(SYSTEM_LOG.lock(), "{tag}{message}");
+    });
+}
+
+/// Prints a notice from the system in `color`, keeping it for the hardware
+/// report too.
+pub fn notice(color: Color, args: fmt::Arguments) {
+    print_in(color, args);
+    let _ = SYSTEM_LOG.lock().write_fmt(args);
+}
+
+/// Prints in `color`, then goes back to the normal text color.
+pub fn print_in(color: Color, args: fmt::Arguments) {
+    with_console(|console| {
+        console.color = color;
+        let _ = console.write_fmt(args);
+        console.color = TEXT;
+        crate::serial::write_fmt(args);
+    });
+}
+
+/// Prints a fatal error in red, straight onto the screen, even if the
+/// error struck while the console was locked or the desktop was running.
+/// Only for use right before the kernel halts.
+pub fn emergency(args: fmt::Arguments) {
+    crate::serial::write_fmt(args);
+    if CONSOLE.is_locked() {
+        // Whoever held the lock will never run again.
+        unsafe { CONSOLE.force_unlock() };
+    }
+    let mut console = CONSOLE.lock();
+    if console.as_ref().is_some_and(|c| !c.on_screen) && SCREEN.lock().is_some() {
+        let mut surface = screen_surface();
+        surface.fill(BACKGROUND);
+        let on_screen = Console::new(surface, true, SCREEN_MARGIN, SCREEN_MARGIN, VecDeque::new());
+        // Freeing the old console would need the heap, which may be broken.
+        core::mem::forget(console.replace(on_screen));
+    }
+    if let Some(console) = console.as_mut() {
+        console.record = false;
+        console.color = RED;
+        let _ = console.write_fmt(args);
+    }
+}
+
+#[doc(hidden)]
+pub fn _print(args: fmt::Arguments) {
+    // The serial port is written under the console lock too, so text from
+    // different cores comes out whole on both.
+    with_console(|console| {
+        let _ = console.write_fmt(args);
+        crate::serial::write_fmt(args);
+    });
+}
+
+/// Prints to the screen and the serial port.
+#[macro_export]
+macro_rules! print {
+    ($($arg:tt)*) => ($crate::console::_print(format_args!($($arg)*)));
+}
+
+/// Prints a line to the screen and the serial port.
+#[macro_export]
+macro_rules! println {
+    () => ($crate::print!("\n"));
+    ($($arg:tt)*) => ($crate::print!("{}\n", format_args!($($arg)*)));
+}
