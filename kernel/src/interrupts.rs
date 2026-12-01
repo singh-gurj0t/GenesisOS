@@ -1,0 +1,341 @@
+//! Interrupts: the CPU's interrupt table (IDT) and what happens on each
+//! interrupt.
+//!
+//! Every interrupt enters through a tiny assembly stub that pushes its vector
+//! number, saves all registers and calls `dispatch`. Vectors 0-31 are CPU
+//! exceptions (faults in our own code); the APIC delivers device interrupts
+//! on the vectors below.
+
+use core::arch::global_asm;
+use core::mem::size_of;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use crate::cpu::{self, DescriptorTablePointer};
+use crate::{apic, console, gdt, keyboard, memory, scheduler, smp};
+
+/// A thousand ticks a second: sleeps and the desktop's frames can be timed
+/// to the millisecond, fast enough for a 144 Hz display.
+pub const TIMER_HZ: u64 = 1000;
+
+pub const TIMER_VECTOR: u8 = 32;
+pub const KEYBOARD_VECTOR: u8 = 33;
+pub const MOUSE_VECTOR: u8 = 34;
+pub const SPURIOUS_VECTOR: u8 = 0xFF;
+/// Another core unmapped memory: forget the old translations.
+pub const FLUSH_VECTOR: u8 = 0xFD;
+
+const NON_MASKABLE: u64 = 2;
+const BREAKPOINT: u64 = 3;
+const DOUBLE_FAULT: usize = 8;
+const PAGE_FAULT: u64 = 14;
+const TIMER: u64 = TIMER_VECTOR as u64;
+const KEYBOARD: u64 = KEYBOARD_VECTOR as u64;
+const MOUSE: u64 = MOUSE_VECTOR as u64;
+const FLUSH: u64 = FLUSH_VECTOR as u64;
+
+const EXCEPTION_NAMES: [&str; 22] = [
+    "Divide Error",
+    "Debug",
+    "Non-Maskable Interrupt",
+    "Breakpoint",
+    "Overflow",
+    "Bound Range Exceeded",
+    "Invalid Opcode",
+    "Device Not Available",
+    "Double Fault",
+    "Coprocessor Segment Overrun",
+    "Invalid TSS",
+    "Segment Not Present",
+    "Stack-Segment Fault",
+    "General Protection Fault",
+    "Page Fault",
+    "Reserved",
+    "x87 Floating-Point Error",
+    "Alignment Check",
+    "Machine Check",
+    "SIMD Floating-Point Error",
+    "Virtualization Exception",
+    "Control Protection Exception",
+];
+
+static TICKS: AtomicU64 = AtomicU64::new(0);
+static KERNEL_CRASHED: AtomicBool = AtomicBool::new(false);
+
+/// Stops every other core, once the kernel has crashed: nothing should keep
+/// running on a broken kernel or draw over the crash screen.
+pub fn stop_other_cores() {
+    if !KERNEL_CRASHED.swap(true, Ordering::SeqCst) && smp::cpus().count() > 1 {
+        apic::interrupt_other_cores();
+    }
+}
+static BREAKPOINTS: AtomicU64 = AtomicU64::new(0);
+
+/// Timer ticks since interrupts were turned on (`TIMER_HZ` per second).
+pub fn ticks() -> u64 {
+    TICKS.load(Ordering::Relaxed)
+}
+
+/// Breakpoint exceptions handled so far.
+pub fn breakpoints() -> u64 {
+    BREAKPOINTS.load(Ordering::Relaxed)
+}
+
+/// The registers saved by `isr_common`, lowest address first.
+#[repr(C)]
+#[allow(dead_code)] // the stub restores these; only some are read here
+struct InterruptFrame {
+    r15: u64,
+    r14: u64,
+    r13: u64,
+    r12: u64,
+    r11: u64,
+    r10: u64,
+    r9: u64,
+    r8: u64,
+    rbp: u64,
+    rdi: u64,
+    rsi: u64,
+    rdx: u64,
+    rcx: u64,
+    rbx: u64,
+    rax: u64,
+    vector: u64,
+    error_code: u64,
+    // Pushed by the CPU.
+    rip: u64,
+    cs: u64,
+    rflags: u64,
+    rsp: u64,
+    ss: u64,
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct IdtEntry {
+    offset_low: u16,
+    selector: u16,
+    ist: u8,
+    flags: u8,
+    offset_mid: u16,
+    offset_high: u32,
+    reserved: u32,
+}
+
+impl IdtEntry {
+    const MISSING: IdtEntry = IdtEntry {
+        offset_low: 0,
+        selector: 0,
+        ist: 0,
+        flags: 0,
+        offset_mid: 0,
+        offset_high: 0,
+        reserved: 0,
+    };
+
+    fn new(handler: u64, ist: u8) -> IdtEntry {
+        IdtEntry {
+            offset_low: handler as u16,
+            selector: gdt::KERNEL_CODE,
+            ist,
+            flags: 0x8E, // present, ring 0, interrupt gate (interrupts stay off in the handler)
+            offset_mid: (handler >> 16) as u16,
+            offset_high: (handler >> 32) as u32,
+            reserved: 0,
+        }
+    }
+}
+
+static mut IDT: [IdtEntry; 256] = [IdtEntry::MISSING; 256];
+
+unsafe extern "C" {
+    /// The 256 entry stubs defined in assembly below, 16 bytes apart.
+    fn isr_stubs();
+}
+
+/// Builds the interrupt table and installs it on this core. Interrupts stay
+/// off until the caller enables them.
+pub fn init() {
+    let stubs = isr_stubs as *const () as u64;
+    unsafe {
+        let idt = &raw mut IDT;
+        for vector in 0..256 {
+            let ist = if vector == DOUBLE_FAULT { gdt::DOUBLE_FAULT_IST } else { 0 };
+            (*idt)[vector] = IdtEntry::new(stubs + 16 * vector as u64, ist);
+        }
+    }
+    load();
+}
+
+/// Installs the (shared) interrupt table on this core.
+pub fn load() {
+    unsafe {
+        cpu::load_idt(&DescriptorTablePointer {
+            limit: (size_of::<[IdtEntry; 256]>() - 1) as u16,
+            base: &raw const IDT as u64,
+        });
+    }
+}
+
+/// Called by `isr_common` for every interrupt, with interrupts off.
+/// Must never touch the console lock: the code it interrupted may hold it.
+extern "sysv64" fn dispatch(frame: &mut InterruptFrame) {
+    match frame.vector {
+        // Another core crashed and is stopping this one.
+        NON_MASKABLE if KERNEL_CRASHED.load(Ordering::SeqCst) => cpu::halt_forever(),
+        BREAKPOINT => {
+            BREAKPOINTS.fetch_add(1, Ordering::Relaxed);
+        }
+        0..32 => exception(frame),
+        TIMER => {
+            // Every core has a timer; only the first one keeps the time.
+            if smp::current().index == 0 {
+                TICKS.fetch_add(1, Ordering::Relaxed);
+            }
+            let now = TICKS.load(Ordering::Relaxed);
+            apic::end_of_interrupt();
+            scheduler::tick(now);
+            scheduler::on_interrupt_exit();
+            stop_if_ended(frame);
+        }
+        FLUSH => {
+            memory::flush_requested();
+            apic::end_of_interrupt();
+        }
+        // The keyboard and mouse share one controller and one handler.
+        KEYBOARD | MOUSE => {
+            keyboard::handle_interrupt();
+            apic::end_of_interrupt();
+            scheduler::on_interrupt_exit();
+            stop_if_ended(frame);
+        }
+        // Anything else is a spurious interrupt, from the APIC or the
+        // switched-off legacy PIC, and must not be acknowledged.
+        _ => {}
+    }
+}
+
+/// A program that was ended ("End task") stops when an interrupt catches it
+/// running in user mode, where it holds no kernel locks.
+fn stop_if_ended(frame: &InterruptFrame) {
+    if frame.cs & 3 == 3 && scheduler::should_stop() {
+        scheduler::exit(-9);
+    }
+}
+
+/// Shows the crash screen for a CPU exception and stops the kernel.
+fn exception(frame: &InterruptFrame) -> ! {
+    let name = EXCEPTION_NAMES.get(frame.vector as usize).copied().unwrap_or("Reserved");
+    if frame.cs & 3 == 3 {
+        program_crashed(frame, name);
+    }
+    stop_other_cores();
+    console::emergency(format_args!(
+        "\nCPU EXCEPTION: {name} (vector {}, error code {:#x})\n  RIP {:#018x}  RSP {:#018x}  RFLAGS {:#x}\n",
+        frame.vector, frame.error_code, frame.rip, frame.rsp, frame.rflags
+    ));
+    if frame.vector == PAGE_FAULT {
+        console::emergency(format_args!("  while accessing address {:#x}\n", cpu::read_cr2()));
+    }
+    if frame.vector == DOUBLE_FAULT as u64 && memory::in_stack_guard(frame.rsp) {
+        console::emergency(format_args!("  cause: the kernel stack overflowed into its guard page\n"));
+    }
+    console::emergency(format_args!(
+        "  RAX {:#x}  RBX {:#x}  RCX {:#x}  RDX {:#x}\n\nThe kernel has stopped. Restart the computer to continue.\n",
+        frame.rax, frame.rbx, frame.rcx, frame.rdx
+    ));
+    cpu::halt_forever()
+}
+
+/// A program in user mode faulted: stop that program, and only that one.
+fn program_crashed(frame: &InterruptFrame, name: &str) -> ! {
+    // The fault came from user mode, so this thread holds no kernel locks
+    // and can safely run with interrupts on while it reports and exits.
+    let address = cpu::read_cr2();
+    cpu::enable_interrupts();
+    let program = scheduler::current_info();
+    let (program, rip) = (program.name(), frame.rip);
+    let message = "The rest of the system is fine.";
+    if frame.vector == PAGE_FAULT {
+        console::notice(
+            console::RED,
+            format_args!("Program '{program}' crashed: {name} at {rip:#x}, accessing {address:#x}. {message}\n"),
+        );
+    } else {
+        console::notice(console::RED, format_args!("Program '{program}' crashed: {name} at {rip:#x}. {message}\n"));
+    }
+    scheduler::exit(-1)
+}
+
+// One 16-byte stub per vector, so stub N lives at isr_stubs + 16 * N. The
+// CPU pushes an error code for vectors 8, 10-14, 17, 21, 29 and 30; for all
+// others the stub pushes a 0 so every frame has the same layout.
+//
+// isr_common then saves every general-purpose register, passes `dispatch` a
+// pointer to them, restores them and returns from the interrupt. The CPU
+// aligns the stack to 16 bytes on entry, and the 22 values pushed by then
+// keep it aligned for the call.
+global_asm!(
+    ".balign 16",
+    ".global isr_stubs",
+    "isr_stubs:",
+    ".set isr_vector, 0",
+    ".rept 256",
+    ".balign 16",
+    ".if isr_vector == 8 || (isr_vector >= 10 && isr_vector <= 14) || isr_vector == 17 || isr_vector == 21 || isr_vector == 29 || isr_vector == 30",
+    ".else",
+    "pushq $0",
+    ".endif",
+    "pushq $isr_vector",
+    "jmp isr_common",
+    ".set isr_vector, isr_vector + 1",
+    ".endr",
+    "",
+    "isr_common:",
+    // Coming from user mode (the saved CS has privilege level 3)? Then GS
+    // still holds the program's base; swap in this core's.
+    "testb $3, 24(%rsp)",
+    "jz 1f",
+    "swapgs",
+    "1:",
+    "pushq %rax",
+    "pushq %rbx",
+    "pushq %rcx",
+    "pushq %rdx",
+    "pushq %rsi",
+    "pushq %rdi",
+    "pushq %rbp",
+    "pushq %r8",
+    "pushq %r9",
+    "pushq %r10",
+    "pushq %r11",
+    "pushq %r12",
+    "pushq %r13",
+    "pushq %r14",
+    "pushq %r15",
+    "movq %rsp, %rdi",
+    "cld",
+    "call {dispatch}",
+    "popq %r15",
+    "popq %r14",
+    "popq %r13",
+    "popq %r12",
+    "popq %r11",
+    "popq %r10",
+    "popq %r9",
+    "popq %r8",
+    "popq %rbp",
+    "popq %rdi",
+    "popq %rsi",
+    "popq %rdx",
+    "popq %rcx",
+    "popq %rbx",
+    "popq %rax",
+    "addq $16, %rsp", // drop the vector and error code
+    "testb $3, 8(%rsp)", // going back to user mode? Then swap GS back.
+    "jz 2f",
+    "swapgs",
+    "2:",
+    "iretq",
+    dispatch = sym dispatch,
+    options(att_syntax),
+);
