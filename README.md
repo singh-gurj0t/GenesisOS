@@ -1129,3 +1129,20 @@ Known limits to fix next:
 Phases 0 to 3 are within reach of a small team. Phases 4 and 5 are the long
 haul. Hardware drivers, especially GPUs and Wi-Fi, are where most new
 operating systems stall, so that is where we should plan to invest people.
+
+## License
+
+Genesis is free and open source. You may use it under either of these
+licenses, whichever you prefer:
+
+- the Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- the MIT License ([LICENSE-MIT](LICENSE-MIT))
+
+Unless you say otherwise, any contribution you send for inclusion in
+Genesis is licensed under both, as above, with no additional terms or
+conditions.
+
+The Noto fonts in `fonts/noto` are Google's and keep their own license,
+the SIL Open Font License (the `OFL-*.txt` files beside them). Intel's
+Wi-Fi firmware isn't in this repository; `firmware/README.md` says where
+to get it and what its license allows.
