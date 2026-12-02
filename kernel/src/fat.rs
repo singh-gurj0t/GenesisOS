@@ -1,0 +1,889 @@
+//! The FAT filesystem (FAT16 and FAT32), which every operating system can
+//! read and which EFI boot partitions use.
+//!
+//! A FAT volume is split into clusters of a few sectors each. The file
+//! allocation table (the FAT) has one entry per cluster saying which cluster
+//! comes next in the same file, so every file is a chain of clusters.
+//! Directories are files of 32-byte entries. A file's long name is stored in
+//! extra entries just before its short "8.3" entry.
+
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::ops::Range;
+
+use spin::Mutex;
+
+use crate::block::{BlockDevice, SECTOR_SIZE};
+
+pub type Result<T> = core::result::Result<T, &'static str>;
+
+const ENTRY_SIZE: usize = 32;
+const END_OF_DIRECTORY: u8 = 0x00;
+const DELETED: u8 = 0xE5;
+const LONG_NAME: u8 = 0x0F;
+const VOLUME_LABEL: u8 = 0x08;
+const DIRECTORY: u8 = 0x10;
+const ARCHIVE: u8 = 0x20;
+const LAST_LONG_ENTRY: u8 = 0x40;
+const CHARS_PER_LONG_ENTRY: usize = 13;
+/// Where a long name entry keeps its 13 UTF-16 characters.
+const LONG_NAME_CHARS: [usize; CHARS_PER_LONG_ENTRY] = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30];
+/// Short-name flags saying the base name or extension is really lowercase.
+const LOWERCASE_BASE: u8 = 1 << 3;
+const LOWERCASE_EXTENSION: u8 = 1 << 4;
+/// The date and time now, as FAT keeps them: the date's bits are the year
+/// since 1980, the month and the day; the time's the hour, the minute and
+/// the second halved.
+fn now() -> (u16, u16) {
+    let now = crate::rtc::now();
+    let year = now.year.clamp(1980, 2107) - 1980;
+    (year << 9 | (now.month as u16) << 5 | now.day as u16, (now.hour as u16) << 11 | (now.minute as u16) << 5 | now.second as u16 / 2)
+}
+
+const FREE: u32 = 0;
+const FIRST_CLUSTER: u32 = 2;
+/// The most a folder (2 MiB: 65,536 entries) or a file that's read whole
+/// (128 MiB) may hold.
+const MAX_FOLDER_BYTES: usize = 2 << 20;
+const MAX_FILE_BYTES: usize = 128 << 20;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Fat16,
+    Fat32,
+}
+
+/// A file or folder.
+#[derive(Clone)]
+pub struct Entry {
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u32,
+    /// When it was last changed: FAT's date and time (0 if never said).
+    pub modified: (u16, u16),
+    first_cluster: u32,
+    /// Byte offsets in the parent directory of the entry's first slot (a
+    /// long name part, if any) and of its short entry.
+    slots: Range<usize>,
+}
+
+impl Entry {
+    /// A folder that isn't stored in any filesystem, such as a mount point.
+    pub fn folder(name: &str) -> Entry {
+        Entry { name: String::from(name), is_dir: true, size: 0, modified: (0, 0), first_cluster: 0, slots: 0..0 }
+    }
+
+    /// When it was last changed, such as "29 Nov 2026 11:19".
+    pub fn modified_text(&self) -> Option<String> {
+        const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+        let (date, time) = self.modified;
+        let month = MONTHS.get(((date >> 5) & 0xF).checked_sub(1)? as usize)?;
+        Some(alloc::format!("{} {month} {} {:02}:{:02}", date & 0x1F, 1980 + (date >> 9), time >> 11, (time >> 5) & 0x3F))
+    }
+}
+
+/// Which directory: FAT16 keeps the root directory in a fixed area; all
+/// other directories are cluster chains.
+#[derive(Clone, Copy)]
+enum Dir {
+    FixedRoot,
+    Chain(u32),
+}
+
+/// A directory's raw contents, and the disk sector behind each 512 bytes.
+struct DirData {
+    dir: Dir,
+    bytes: Vec<u8>,
+    sectors: Vec<u64>,
+}
+
+pub struct Volume {
+    device: Arc<dyn BlockDevice>,
+    pub kind: Kind,
+    sectors_per_cluster: u64,
+    fat_start: u64,
+    fat_sectors: u64,
+    fat_count: u64,
+    /// FAT16's root directory area: first sector and length.
+    fixed_root: Option<(u64, u64)>,
+    root_cluster: u32,
+    data_start: u64,
+    /// Number of data clusters; valid cluster numbers start at 2.
+    clusters: u32,
+    /// One operation at a time; also caches the FAT sector read last.
+    state: Mutex<State>,
+    /// The volume's name ("GENESIS", say), or empty.
+    pub label: String,
+}
+
+struct State {
+    cached_sector: Option<u64>,
+    cache: [u8; SECTOR_SIZE],
+    /// Where to start looking for a free cluster.
+    next_free: u32,
+}
+
+fn u16_at(bytes: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
+}
+
+fn u32_at(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
+
+fn put_u16(bytes: &mut [u8], offset: usize, value: u16) {
+    bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put_u32(bytes: &mut [u8], offset: usize, value: u32) {
+    bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+/// Whether `sector` looks like the first sector of a FAT filesystem.
+pub fn looks_like_fat(sector: &[u8]) -> bool {
+    let jump = sector[0] == 0xEB || sector[0] == 0xE9;
+    let sectors_per_cluster = sector[13];
+    jump && u16_at(sector, 11) == SECTOR_SIZE as u16
+        && sectors_per_cluster.is_power_of_two()
+        && (1..=2).contains(&sector[16])
+        && sector[510..512] == [0x55, 0xAA]
+}
+
+/// Splits "a/b/c" into ("a/b", "c").
+fn split_parent(path: &str) -> (&str, &str) {
+    let path = path.trim_matches('/');
+    path.rsplit_once('/').unwrap_or(("", path))
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && name != "."
+        && name != ".."
+        && !name.chars().any(|c| c.is_control() || "\\/:*?\"<>|".contains(c))
+}
+
+impl Volume {
+    /// Opens the FAT filesystem on `device`.
+    pub fn mount(device: Arc<dyn BlockDevice>) -> Result<Volume> {
+        let mut boot = [0; SECTOR_SIZE];
+        device.read(0, &mut boot)?;
+        if !looks_like_fat(&boot) {
+            return Err("no FAT filesystem");
+        }
+        let sectors_per_cluster = boot[13] as u64;
+        let reserved = u16_at(&boot, 14) as u64;
+        let fat_count = boot[16] as u64;
+        let root_entries = u16_at(&boot, 17) as u64;
+        let total = match u16_at(&boot, 19) {
+            0 => u32_at(&boot, 32) as u64,
+            small => small as u64,
+        };
+        let fat_sectors = match u16_at(&boot, 22) {
+            0 => u32_at(&boot, 36) as u64,
+            small => small as u64,
+        };
+        let root_sectors = (root_entries * ENTRY_SIZE as u64).div_ceil(SECTOR_SIZE as u64);
+        let fat_start = reserved;
+        let data_start = fat_start + fat_count * fat_sectors + root_sectors;
+        // What the boot sector says must fit on the disk (a crafted one
+        // could otherwise claim billions of clusters).
+        if total > device.sectors() || fat_count == 0 {
+            return Err("the filesystem is damaged (bigger than its disk)");
+        }
+        let clusters = total.checked_sub(data_start).ok_or("the filesystem is damaged")? / sectors_per_cluster;
+        // The cluster count decides the FAT type, not the label.
+        let kind = match clusters {
+            0..4085 => return Err("FAT12 isn't supported"),
+            4085..65525 => Kind::Fat16,
+            0x0FFF_FFF5.. => return Err("the filesystem is damaged (too many clusters)"),
+            _ => Kind::Fat32,
+        };
+        // ...and the FAT must have an entry for every cluster.
+        let entry_bytes = if kind == Kind::Fat16 { 2 } else { 4 };
+        if fat_sectors * SECTOR_SIZE as u64 / entry_bytes < clusters + 2 {
+            return Err("the filesystem is damaged (its FAT is too small)");
+        }
+        let mut volume = Volume {
+            device,
+            kind,
+            sectors_per_cluster,
+            fat_start,
+            fat_sectors,
+            fat_count,
+            fixed_root: (kind == Kind::Fat16).then_some((fat_start + fat_count * fat_sectors, root_sectors)),
+            root_cluster: if kind == Kind::Fat32 { u32_at(&boot, 44) } else { 0 },
+            data_start,
+            clusters: clusters as u32,
+            state: Mutex::new(State { cached_sector: None, cache: [0; SECTOR_SIZE], next_free: FIRST_CLUSTER }),
+            label: String::new(),
+        };
+        volume.label = volume.read_label(&boot);
+        Ok(volume)
+    }
+
+    /// The volume's label: from its entry in the root folder (where Windows
+    /// keeps it up to date), or else from the boot sector.
+    fn read_label(&self, boot: &[u8]) -> String {
+        let text = |bytes: &[u8]| String::from(core::str::from_utf8(bytes).unwrap_or("").trim_end());
+        let from_root = (|| {
+            let mut state = self.state.lock();
+            let data = self.load_dir(&mut state, self.root()).ok()?;
+            data.bytes.chunks(ENTRY_SIZE).take_while(|slot| slot[0] != END_OF_DIRECTORY).find_map(|slot| {
+                (slot[0] != DELETED && slot[11] != LONG_NAME && slot[11] & VOLUME_LABEL != 0).then(|| text(&slot[..11]))
+            })
+        })();
+        let in_boot = if self.kind == Kind::Fat32 { text(&boot[71..82]) } else { text(&boot[43..54]) };
+        match from_root.unwrap_or(in_boot) {
+            label if label == "NO NAME" => String::new(),
+            label => label,
+        }
+    }
+
+    fn cluster_bytes(&self) -> usize {
+        self.sectors_per_cluster as usize * SECTOR_SIZE
+    }
+
+    fn cluster_sector(&self, cluster: u32) -> u64 {
+        self.data_start + (cluster - FIRST_CLUSTER) as u64 * self.sectors_per_cluster
+    }
+
+    fn root(&self) -> Dir {
+        match self.kind {
+            Kind::Fat16 => Dir::FixedRoot,
+            Kind::Fat32 => Dir::Chain(self.root_cluster),
+        }
+    }
+
+    fn end_of_chain(&self) -> u32 {
+        match self.kind {
+            Kind::Fat16 => 0xFFFF,
+            Kind::Fat32 => 0x0FFF_FFFF,
+        }
+    }
+
+    fn is_valid_cluster(&self, cluster: u32) -> bool {
+        (FIRST_CLUSTER..self.clusters + FIRST_CLUSTER).contains(&cluster)
+    }
+
+    // The FAT itself.
+
+    /// Where cluster `cluster`'s FAT entry lives: sector and byte offset.
+    fn fat_position(&self, cluster: u32) -> (u64, usize) {
+        let entry_size = if self.kind == Kind::Fat16 { 2 } else { 4 };
+        let offset = cluster as u64 * entry_size;
+        (self.fat_start + offset / SECTOR_SIZE as u64, (offset % SECTOR_SIZE as u64) as usize)
+    }
+
+    fn load_fat_sector(&self, state: &mut State, sector: u64) -> Result<()> {
+        if state.cached_sector != Some(sector) {
+            self.device.read(sector, &mut state.cache)?;
+            state.cached_sector = Some(sector);
+        }
+        Ok(())
+    }
+
+    fn next_cluster(&self, state: &mut State, cluster: u32) -> Result<u32> {
+        let (sector, offset) = self.fat_position(cluster);
+        self.load_fat_sector(state, sector)?;
+        Ok(match self.kind {
+            Kind::Fat16 => u16_at(&state.cache, offset) as u32,
+            Kind::Fat32 => u32_at(&state.cache, offset) & 0x0FFF_FFFF,
+        })
+    }
+
+    /// Sets cluster `cluster`'s FAT entry, in every copy of the FAT.
+    fn set_next_cluster(&self, state: &mut State, cluster: u32, next: u32) -> Result<()> {
+        let (sector, offset) = self.fat_position(cluster);
+        self.load_fat_sector(state, sector)?;
+        match self.kind {
+            Kind::Fat16 => put_u16(&mut state.cache, offset, next as u16),
+            Kind::Fat32 => {
+                // The top four bits are reserved and must be kept.
+                let kept = u32_at(&state.cache, offset) & 0xF000_0000;
+                put_u32(&mut state.cache, offset, kept | next);
+            }
+        }
+        for copy in 0..self.fat_count {
+            self.device.write(sector + copy * self.fat_sectors, &state.cache)?;
+        }
+        Ok(())
+    }
+
+    /// Every cluster of the chain starting at `first`.
+    fn chain(&self, state: &mut State, first: u32) -> Result<Vec<u32>> {
+        self.chain_up_to(state, first, self.clusters as usize)
+    }
+
+    /// The chain starting at `first`, which shouldn't be longer than `most`
+    /// clusters: longer is a damaged (or crafted) disk, perhaps one whose
+    /// chain loops, and reading it all could take more memory than there is.
+    fn chain_up_to(&self, state: &mut State, first: u32, most: usize) -> Result<Vec<u32>> {
+        let mut chain = Vec::new();
+        let mut cluster = first;
+        while self.is_valid_cluster(cluster) {
+            if chain.len() >= most {
+                return Err("the filesystem is damaged (a cluster chain is too long, or loops)");
+            }
+            chain.push(cluster);
+            cluster = self.next_cluster(state, cluster)?;
+        }
+        Ok(chain)
+    }
+
+    /// The most clusters a folder may have: 2 MiB of entries (65,536).
+    fn folder_clusters(&self) -> usize {
+        (MAX_FOLDER_BYTES / self.cluster_bytes()).max(1)
+    }
+
+    /// Allocates `count` clusters, linked into a chain.
+    fn allocate_chain(&self, state: &mut State, count: usize) -> Result<Vec<u32>> {
+        let mut chain: Vec<u32> = Vec::with_capacity(count);
+        let mut candidate = state.next_free;
+        let mut checked = 0;
+        while chain.len() < count {
+            if checked == self.clusters {
+                self.free_clusters(state, &chain)?;
+                return Err("the disk is full");
+            }
+            if !self.is_valid_cluster(candidate) {
+                candidate = FIRST_CLUSTER;
+            }
+            if self.next_cluster(state, candidate)? == FREE {
+                self.set_next_cluster(state, candidate, self.end_of_chain())?;
+                if let Some(&previous) = chain.last() {
+                    self.set_next_cluster(state, previous, candidate)?;
+                }
+                chain.push(candidate);
+            }
+            candidate += 1;
+            checked += 1;
+        }
+        state.next_free = candidate;
+        Ok(chain)
+    }
+
+    fn free_clusters(&self, state: &mut State, clusters: &[u32]) -> Result<()> {
+        for &cluster in clusters {
+            self.set_next_cluster(state, cluster, FREE)?;
+        }
+        if let Some(&first) = clusters.iter().min() {
+            state.next_free = state.next_free.min(first);
+        }
+        Ok(())
+    }
+
+    // Reading and writing clusters.
+
+    /// Reads the clusters of `chain` into `buffer`, merging runs of
+    /// neighbouring clusters into single reads.
+    fn read_clusters(&self, chain: &[u32], buffer: &mut [u8]) -> Result<()> {
+        let cluster_bytes = self.cluster_bytes();
+        let mut i = 0;
+        while i < chain.len() {
+            let mut run = 1;
+            while i + run < chain.len() && chain[i + run] == chain[i] + run as u32 {
+                run += 1;
+            }
+            let bytes = &mut buffer[i * cluster_bytes..(i + run) * cluster_bytes];
+            self.device.read(self.cluster_sector(chain[i]), bytes)?;
+            i += run;
+        }
+        Ok(())
+    }
+
+    /// Writes `data` over the clusters of `chain`, padding with zeros.
+    fn write_clusters(&self, chain: &[u32], data: &[u8]) -> Result<()> {
+        let cluster_bytes = self.cluster_bytes();
+        let mut padded = vec![0; chain.len() * cluster_bytes];
+        padded[..data.len()].copy_from_slice(data);
+        for (cluster, bytes) in chain.iter().zip(padded.chunks(cluster_bytes)) {
+            self.device.write(self.cluster_sector(*cluster), bytes)?;
+        }
+        Ok(())
+    }
+
+    // Directories.
+
+    fn load_dir(&self, state: &mut State, dir: Dir) -> Result<DirData> {
+        let sectors: Vec<u64> = match dir {
+            Dir::FixedRoot => {
+                let (start, count) = self.fixed_root.ok_or("the filesystem is damaged")?;
+                (start..start + count).collect()
+            }
+            Dir::Chain(first) => self
+                .chain_up_to(state, first, self.folder_clusters())?
+                .into_iter()
+                .flat_map(|cluster| {
+                    let start = self.cluster_sector(cluster);
+                    start..start + self.sectors_per_cluster
+                })
+                .collect(),
+        };
+        let mut bytes = vec![0; sectors.len() * SECTOR_SIZE];
+        for (sector, chunk) in sectors.iter().zip(bytes.chunks_mut(SECTOR_SIZE)) {
+            self.device.read(*sector, chunk)?;
+        }
+        Ok(DirData { dir, bytes, sectors })
+    }
+
+    /// Writes back the sectors of a directory that cover `range`.
+    fn save_dir(&self, data: &DirData, range: Range<usize>) -> Result<()> {
+        for index in range.start / SECTOR_SIZE..range.end.div_ceil(SECTOR_SIZE) {
+            self.device.write(data.sectors[index], &data.bytes[index * SECTOR_SIZE..][..SECTOR_SIZE])?;
+        }
+        Ok(())
+    }
+
+    /// The directory at `path` (relative to the volume's root).
+    fn find_dir(&self, state: &mut State, path: &str) -> Result<Dir> {
+        let mut dir = self.root();
+        for name in path.split('/').filter(|part| !part.is_empty()) {
+            let data = self.load_dir(state, dir)?;
+            let entry = find_entry(&data, name).ok_or("no such folder")?;
+            if !entry.is_dir {
+                return Err("not a folder");
+            }
+            dir = if entry.first_cluster == 0 { self.root() } else { Dir::Chain(entry.first_cluster) };
+        }
+        Ok(dir)
+    }
+
+    /// Adds an entry named `name` to `data`, growing the directory if
+    /// needed, and writes it to disk.
+    fn add_entry(&self, state: &mut State, data: &mut DirData, name: &str, attributes: u8, cluster: u32, size: u32, (date, time): (u16, u16)) -> Result<()> {
+        let short = short_name(data, name).ok_or("the folder is full")?;
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let long_entries = units.len().div_ceil(CHARS_PER_LONG_ENTRY);
+        let needed = long_entries + 1;
+
+        let start = match free_slots(data, needed) {
+            Some(start) => start,
+            None => {
+                let Dir::Chain(first) = data.dir else {
+                    return Err("the folder is full");
+                };
+                // Add a cluster to the directory and look again.
+                let last = *self.chain(state, first)?.last().ok_or("the filesystem is damaged")?;
+                let added = self.allocate_chain(state, 1)?[0];
+                self.write_clusters(&[added], &[])?;
+                self.set_next_cluster(state, last, added)?;
+                *data = self.load_dir(state, data.dir)?;
+                free_slots(data, needed).ok_or("the name is too long")?
+            }
+        };
+
+        let checksum = short.iter().fold(0u8, |sum, &b| (sum >> 1 | sum << 7).wrapping_add(b));
+        for i in 0..long_entries {
+            // Long name parts come last part first.
+            let part = long_entries - i;
+            let slot = &mut data.bytes[start + i * ENTRY_SIZE..][..ENTRY_SIZE];
+            slot.fill(0);
+            slot[0] = part as u8 | if i == 0 { LAST_LONG_ENTRY } else { 0 };
+            slot[11] = LONG_NAME;
+            slot[13] = checksum;
+            for (j, &offset) in LONG_NAME_CHARS.iter().enumerate() {
+                let index = (part - 1) * CHARS_PER_LONG_ENTRY + j;
+                let unit = match index.cmp(&units.len()) {
+                    core::cmp::Ordering::Less => units[index],
+                    core::cmp::Ordering::Equal => 0, // end of the name
+                    core::cmp::Ordering::Greater => 0xFFFF, // padding
+                };
+                put_u16(slot, offset, unit);
+            }
+        }
+        let short_slot = start + long_entries * ENTRY_SIZE;
+        let slot = &mut data.bytes[short_slot..][..ENTRY_SIZE];
+        slot.fill(0);
+        slot[..11].copy_from_slice(&short);
+        slot[11] = attributes;
+        put_u16(slot, 14, time); // created
+        put_u16(slot, 16, date);
+        put_u16(slot, 18, date); // last accessed
+        put_u16(slot, 22, time); // last written
+        put_u16(slot, 24, date);
+        set_entry_cluster(slot, cluster);
+        put_u32(slot, 28, size);
+        self.save_dir(data, start..short_slot + ENTRY_SIZE)
+    }
+
+    // The public interface. Paths are relative to the volume's root and
+    // use '/'.
+
+    pub fn list(&self, path: &str) -> Result<Vec<Entry>> {
+        let mut state = self.state.lock();
+        let dir = self.find_dir(&mut state, path)?;
+        Ok(entries(&self.load_dir(&mut state, dir)?))
+    }
+
+    /// Finds a file or folder.
+    pub fn stat(&self, path: &str) -> Result<Entry> {
+        let mut state = self.state.lock();
+        let (parent, name) = split_parent(path);
+        if name.is_empty() {
+            return Ok(Entry::folder(""));
+        }
+        let dir = self.find_dir(&mut state, parent)?;
+        find_entry(&self.load_dir(&mut state, dir)?, name).ok_or("no such file or folder")
+    }
+
+    pub fn read(&self, path: &str) -> Result<Vec<u8>> {
+        let entry = self.stat(path)?;
+        if entry.is_dir {
+            return Err("that's a folder");
+        }
+        if entry.size as usize > MAX_FILE_BYTES {
+            return Err("that file is too big to open (at most 128 MiB)");
+        }
+        let mut state = self.state.lock();
+        // Only as many clusters as the file's size needs.
+        let needed = (entry.size as usize).div_ceil(self.cluster_bytes()).max(1);
+        let chain = self.chain_up_to(&mut state, entry.first_cluster, needed)?;
+        drop(state);
+        let mut data = vec![0; chain.len() * self.cluster_bytes()];
+        self.read_clusters(&chain, &mut data)?;
+        if data.len() < entry.size as usize {
+            return Err("the filesystem is damaged (a file is shorter than it says)");
+        }
+        data.truncate(entry.size as usize);
+        Ok(data)
+    }
+
+    /// Creates the file at `path` holding `contents`, replacing any file
+    /// already there.
+    pub fn write(&self, path: &str, contents: &[u8]) -> Result<()> {
+        let size = u32::try_from(contents.len()).map_err(|_| "FAT files can't be over 4 GiB")?;
+        let (parent, name) = split_parent(path);
+        if !valid_name(name) {
+            return Err("that's not a valid file name");
+        }
+        let mut state = self.state.lock();
+        let dir = self.find_dir(&mut state, parent)?;
+        let mut data = self.load_dir(&mut state, dir)?;
+        let existing = find_entry(&data, name);
+        if existing.as_ref().is_some_and(|e| e.is_dir) {
+            return Err("there's a folder with that name");
+        }
+
+        // Write the new contents into fresh clusters first, so a failure
+        // leaves any old file untouched.
+        let chain = self.allocate_chain(&mut state, contents.len().div_ceil(self.cluster_bytes()))?;
+        if let Err(problem) = self.write_clusters(&chain, contents) {
+            self.free_clusters(&mut state, &chain)?;
+            return Err(problem);
+        }
+        let first = chain.first().copied().unwrap_or(0);
+        match existing {
+            Some(old) => {
+                let slot = &mut data.bytes[old.slots.end - ENTRY_SIZE..old.slots.end];
+                set_entry_cluster(slot, first);
+                put_u32(slot, 28, size);
+                let (date, time) = now();
+                put_u16(slot, 18, date);
+                put_u16(slot, 22, time);
+                put_u16(slot, 24, date);
+                self.save_dir(&data, old.slots.end - ENTRY_SIZE..old.slots.end)?;
+                let old_chain = self.chain(&mut state, old.first_cluster)?;
+                self.free_clusters(&mut state, &old_chain)?;
+            }
+            None => self.add_entry(&mut state, &mut data, name, ARCHIVE, first, size, now())?,
+        }
+        self.device.flush()
+    }
+
+    pub fn make_dir(&self, path: &str) -> Result<()> {
+        let (parent, name) = split_parent(path);
+        if !valid_name(name) {
+            return Err("that's not a valid folder name");
+        }
+        let mut state = self.state.lock();
+        let parent_dir = self.find_dir(&mut state, parent)?;
+        let mut data = self.load_dir(&mut state, parent_dir)?;
+        if find_entry(&data, name).is_some() {
+            return Err("something with that name already exists");
+        }
+
+        // A new directory starts with "." (itself) and ".." (its parent).
+        let cluster = self.allocate_chain(&mut state, 1)?[0];
+        let parent_cluster = match parent_dir {
+            Dir::Chain(first) if first != self.root_cluster => first,
+            _ => 0, // ".." in a top-level folder points at the root as 0
+        };
+        let mut contents = vec![0; ENTRY_SIZE * 2];
+        let (date, time) = now();
+        for (slot, (dot_name, target)) in contents.chunks_mut(ENTRY_SIZE).zip([(".", cluster), ("..", parent_cluster)]) {
+            slot[..11].fill(b' ');
+            slot[..dot_name.len()].copy_from_slice(dot_name.as_bytes());
+            slot[11] = DIRECTORY;
+            put_u16(slot, 14, time);
+            put_u16(slot, 16, date);
+            put_u16(slot, 22, time);
+            put_u16(slot, 24, date);
+            set_entry_cluster(slot, target);
+        }
+        self.write_clusters(&[cluster], &contents)?;
+        self.add_entry(&mut state, &mut data, name, DIRECTORY, cluster, 0, (date, time))?;
+        self.device.flush()
+    }
+
+    /// Deletes a file or an empty folder.
+    pub fn remove(&self, path: &str) -> Result<()> {
+        let (parent, name) = split_parent(path);
+        let mut state = self.state.lock();
+        let dir = self.find_dir(&mut state, parent)?;
+        let mut data = self.load_dir(&mut state, dir)?;
+        let entry = find_entry(&data, name).ok_or("no such file or folder")?;
+        if entry.is_dir && !entries(&self.load_dir(&mut state, Dir::Chain(entry.first_cluster))?).is_empty() {
+            return Err("the folder isn't empty");
+        }
+        for slot in entry.slots.clone().step_by(ENTRY_SIZE) {
+            data.bytes[slot] = DELETED;
+        }
+        self.save_dir(&data, entry.slots.clone())?;
+        let chain = self.chain(&mut state, entry.first_cluster)?;
+        self.free_clusters(&mut state, &chain)?;
+        self.device.flush()
+    }
+}
+
+impl Volume {
+    /// Gives a file or folder a new name, in the same folder. Its contents
+    /// stay where they are on the disk.
+    pub fn rename(&self, path: &str, new_name: &str) -> Result<()> {
+        if !valid_name(new_name) {
+            return Err("that's not a valid name");
+        }
+        let (parent, name) = split_parent(path);
+        let mut state = self.state.lock();
+        let dir = self.find_dir(&mut state, parent)?;
+        let mut data = self.load_dir(&mut state, dir)?;
+        let entry = find_entry(&data, name).ok_or("no such file or folder")?;
+        // (Changing only the case of the letters finds the entry itself.)
+        if find_entry(&data, new_name).is_some_and(|other| other.slots != entry.slots) {
+            return Err("something with that name already exists");
+        }
+        // The new name first, then the old one goes: the entry keeps its
+        // attributes, and its clusters (a folder's ".." still points at the
+        // same parent).
+        let attributes = data.bytes[entry.slots.end - ENTRY_SIZE + 11];
+        // A new name doesn't change when it was last changed.
+        self.add_entry(&mut state, &mut data, new_name, attributes, entry.first_cluster, entry.size, entry.modified)?;
+        for slot in entry.slots.clone().step_by(ENTRY_SIZE) {
+            data.bytes[slot] = DELETED;
+        }
+        self.save_dir(&data, entry.slots.clone())?;
+        self.device.flush()
+    }
+}
+
+fn set_entry_cluster(slot: &mut [u8], cluster: u32) {
+    put_u16(slot, 20, (cluster >> 16) as u16);
+    put_u16(slot, 26, cluster as u16);
+}
+
+/// Reads every file and folder in a directory, skipping "." and "..".
+fn entries(data: &DirData) -> Vec<Entry> {
+    let mut found = Vec::new();
+    let mut long_name: Vec<u16> = Vec::new();
+    let mut long_start = None;
+    for (index, slot) in data.bytes.chunks(ENTRY_SIZE).enumerate() {
+        let offset = index * ENTRY_SIZE;
+        match slot[0] {
+            END_OF_DIRECTORY => break,
+            DELETED => {
+                long_start = None;
+                continue;
+            }
+            _ => {}
+        }
+        let attributes = slot[11];
+        if attributes == LONG_NAME {
+            let part = (slot[0] & 0x1F) as usize;
+            if slot[0] & LAST_LONG_ENTRY != 0 {
+                long_name = vec![0; part * CHARS_PER_LONG_ENTRY];
+                long_start = Some(offset);
+            }
+            if long_start.is_some() && (1..=long_name.len() / CHARS_PER_LONG_ENTRY).contains(&part) {
+                for (j, &char_offset) in LONG_NAME_CHARS.iter().enumerate() {
+                    long_name[(part - 1) * CHARS_PER_LONG_ENTRY + j] = u16_at(slot, char_offset);
+                }
+            }
+            continue;
+        }
+        let start = long_start.take();
+        if attributes & VOLUME_LABEL != 0 {
+            continue;
+        }
+        let short = short_display_name(slot);
+        if short == "." || short == ".." {
+            continue;
+        }
+        let name = match start {
+            Some(_) => {
+                let len = long_name.iter().position(|&u| u == 0 || u == 0xFFFF).unwrap_or(long_name.len());
+                String::from_utf16_lossy(&long_name[..len])
+            }
+            None => short,
+        };
+        // A name no file can really have ("..", "/data", empty) is a crafted
+        // disk trying to reach outside the folder: skip it.
+        if !valid_name(&name) {
+            continue;
+        }
+        found.push(Entry {
+            name,
+            is_dir: attributes & DIRECTORY != 0,
+            size: u32_at(slot, 28),
+            modified: (u16_at(slot, 24), u16_at(slot, 22)),
+            first_cluster: (u16_at(slot, 20) as u32) << 16 | u16_at(slot, 26) as u32,
+            slots: start.unwrap_or(offset)..offset + ENTRY_SIZE,
+        });
+    }
+    found
+}
+
+/// Names are compared without regard to case, as on Windows.
+fn find_entry(data: &DirData, name: &str) -> Option<Entry> {
+    entries(data).into_iter().find(|e| e.name.eq_ignore_ascii_case(name))
+}
+
+/// "README  TXT" becomes "README.TXT" (or "readme.txt" if flagged lowercase).
+fn short_display_name(slot: &[u8]) -> String {
+    let case = |bytes: &[u8], lowercase: bool| -> String {
+        let text = String::from_utf8_lossy(bytes);
+        let text = text.trim_end();
+        if lowercase { text.to_ascii_lowercase() } else { String::from(text) }
+    };
+    let base = case(&slot[..8], slot[12] & LOWERCASE_BASE != 0);
+    let extension = case(&slot[8..11], slot[12] & LOWERCASE_EXTENSION != 0);
+    if extension.is_empty() { base } else { base + "." + &extension }
+}
+
+/// A unique "NAME~1  EXT"-style short name for `name` in this directory.
+fn short_name(data: &DirData, name: &str) -> Option<[u8; 11]> {
+    let allowed = |c: char| c.is_ascii_alphanumeric() || "$%'-_@~`!(){}^#&".contains(c);
+    let clean = |text: &str, len: usize| -> Vec<u8> {
+        text.chars()
+            .filter(|&c| c != ' ' && c != '.')
+            .map(|c| if allowed(c) { c.to_ascii_uppercase() as u8 } else { b'_' })
+            .take(len)
+            .collect()
+    };
+    let (base, extension) = name.rsplit_once('.').unwrap_or((name, ""));
+    let base = clean(base, 6);
+    let extension = clean(extension, 3);
+    let taken: Vec<[u8; 11]> = data
+        .bytes
+        .chunks(ENTRY_SIZE)
+        .take_while(|slot| slot[0] != END_OF_DIRECTORY)
+        .filter(|slot| slot[0] != DELETED && slot[11] != LONG_NAME)
+        .map(|slot| slot[..11].try_into().unwrap())
+        .collect();
+    for n in 1..1_000_000u32 {
+        let mut short = [b' '; 11];
+        let suffix = alloc::format!("~{n}");
+        let keep = base.len().min(8 - suffix.len());
+        short[..keep].copy_from_slice(&base[..keep]);
+        short[keep..keep + suffix.len()].copy_from_slice(suffix.as_bytes());
+        short[8..8 + extension.len()].copy_from_slice(&extension);
+        if !taken.contains(&short) {
+            return Some(short);
+        }
+    }
+    None
+}
+
+/// The first run of `count` unused slots in a directory, as a byte offset.
+fn free_slots(data: &DirData, count: usize) -> Option<usize> {
+    let mut run = 0;
+    for (index, slot) in data.bytes.chunks(ENTRY_SIZE).enumerate() {
+        if slot[0] == END_OF_DIRECTORY || slot[0] == DELETED {
+            run += 1;
+            if run == count {
+                return Some((index + 1 - count) * ENTRY_SIZE);
+            }
+        } else {
+            run = 0;
+        }
+    }
+    None
+}
+
+/// Creates an empty FAT32 filesystem covering all of `device`.
+pub fn format(device: &Arc<dyn BlockDevice>, label: &str) -> Result<()> {
+    const RESERVED: u64 = 32;
+    const FAT_COUNT: u64 = 2;
+    const ROOT_CLUSTER: u32 = 2;
+    let total = device.sectors();
+    if total > u32::MAX as u64 {
+        return Err("the disk is too big for FAT32");
+    }
+    // FAT32 needs at least 65,525 clusters; use the biggest cluster size
+    // (up to 4 KiB) that still leaves room for that many, with a margin.
+    let sectors_per_cluster = [8, 4, 2, 1]
+        .into_iter()
+        .find(|&spc| total / spc >= 66_000)
+        .ok_or("the disk is too small for FAT32 (it needs at least 33 MiB)")?;
+    // Microsoft's formula for the size of each FAT.
+    let divisor = (256 * sectors_per_cluster + FAT_COUNT) / 2;
+    let fat_sectors = (total - RESERVED + divisor - 1) / divisor;
+    let data_start = RESERVED + FAT_COUNT * fat_sectors;
+
+    let mut boot = [0u8; SECTOR_SIZE];
+    boot[..3].copy_from_slice(&[0xEB, 0x58, 0x90]); // jump over the parameters
+    boot[3..11].copy_from_slice(b"GENESIS ");
+    put_u16(&mut boot, 11, SECTOR_SIZE as u16);
+    boot[13] = sectors_per_cluster as u8;
+    put_u16(&mut boot, 14, RESERVED as u16);
+    boot[16] = FAT_COUNT as u8;
+    boot[21] = 0xF8; // a fixed disk
+    put_u16(&mut boot, 24, 63); // sectors per track and heads, for old tools
+    put_u16(&mut boot, 26, 255);
+    put_u32(&mut boot, 32, total as u32);
+    put_u32(&mut boot, 36, fat_sectors as u32);
+    put_u32(&mut boot, 44, ROOT_CLUSTER);
+    put_u16(&mut boot, 48, 1); // the FSInfo sector
+    put_u16(&mut boot, 50, 6); // the backup boot sector
+    boot[64] = 0x80;
+    boot[66] = 0x29; // the next three fields are present
+    put_u32(&mut boot, 67, 0x2026_0101); // volume serial number
+    let mut volume_label = [b' '; 11];
+    for (slot, byte) in volume_label.iter_mut().zip(label.bytes()) {
+        *slot = byte.to_ascii_uppercase();
+    }
+    boot[71..82].copy_from_slice(&volume_label);
+    boot[82..90].copy_from_slice(b"FAT32   ");
+    boot[510..512].copy_from_slice(&[0x55, 0xAA]);
+
+    // FSInfo: free space hints. "Unknown" makes other systems recount.
+    let mut info = [0u8; SECTOR_SIZE];
+    put_u32(&mut info, 0, 0x4161_5252);
+    put_u32(&mut info, 484, 0x6141_7272);
+    put_u32(&mut info, 488, u32::MAX);
+    put_u32(&mut info, 492, u32::MAX);
+    put_u32(&mut info, 508, 0xAA55_0000);
+
+    // Clear the FATs and the root directory's cluster.
+    let zeros = vec![0; 8 * SECTOR_SIZE];
+    let mut sector = RESERVED;
+    let end = data_start + sectors_per_cluster;
+    while sector < end {
+        let count = (end - sector).min(8);
+        device.write(sector, &zeros[..count as usize * SECTOR_SIZE])?;
+        sector += count;
+    }
+    // Clusters 0 and 1 are reserved; cluster 2, the root, is one cluster long.
+    let mut first_fat_sector = [0u8; SECTOR_SIZE];
+    put_u32(&mut first_fat_sector, 0, 0x0FFF_FFF8);
+    put_u32(&mut first_fat_sector, 4, 0x0FFF_FFFF);
+    put_u32(&mut first_fat_sector, 8, 0x0FFF_FFFF);
+    for copy in 0..FAT_COUNT {
+        device.write(RESERVED + copy * fat_sectors, &first_fat_sector)?;
+    }
+    for (sector, bytes) in [(0, &boot), (6, &boot), (1, &info), (7, &info)] {
+        device.write(sector, bytes)?;
+    }
+    device.flush()
+}
