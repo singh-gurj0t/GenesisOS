@@ -1,0 +1,7 @@
+[package]
+name = "wc"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+genesis = { path = "../../user" }
