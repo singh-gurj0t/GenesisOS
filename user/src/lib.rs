@@ -82,6 +82,9 @@ mod call {
     pub const AUDIO_PENDING: u64 = 48;
     pub const AUDIO_FLUSH: u64 = 49;
     pub const NET_STREAM_WRITE: u64 = 50;
+    pub const INPUT_PIPED: u64 = 51;
+    pub const WINDOW_TAKE_FILES: u64 = 52;
+    pub const WINDOW_DROPPED: u64 = 53;
 }
 
 pub mod cpu;
@@ -91,6 +94,7 @@ mod mem;
 pub mod sync;
 pub mod thread;
 pub mod ui;
+pub mod world;
 pub use gui::{Color, Event, Key, Window};
 
 #[global_allocator]
@@ -188,6 +192,22 @@ pub fn write(text: &str) {
 }
 
 /// Waits for a key press and returns its character.
+/// Whether the terminal piped text into this program (`a | run b`): read
+/// it with `read_input`.
+pub fn input_is_piped() -> bool {
+    unsafe { syscall(call::INPUT_PIPED, 0, 0, 0, 0) == 1 }
+}
+
+/// Reads what was piped in into `buffer`; 0 at its end (or if nothing
+/// was piped).
+pub fn read_input(buffer: &mut [u8]) -> usize {
+    if !input_is_piped() {
+        return 0;
+    }
+    let count = unsafe { syscall(call::READ, 0, buffer.as_mut_ptr() as u64, buffer.len() as u64, 0) };
+    if (count as i64) < 0 { 0 } else { count as usize }
+}
+
 pub fn read_key() -> u8 {
     unsafe { syscall(call::READ_KEY, 0, 0, 0, 0) as u8 }
 }

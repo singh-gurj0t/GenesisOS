@@ -31,6 +31,8 @@ pub enum Icon {
     Photos,
     /// The video player.
     Video,
+    /// The music player (and songs).
+    Music,
     Calculator,
     Browser,
     /// Any other app: its initial on a tile.
@@ -47,6 +49,7 @@ impl Icon {
             "settings" => Icon::Settings,
             "photos" => Icon::Photos,
             "video" => Icon::Video,
+            "music" => Icon::Music,
             "calculator" => Icon::Calculator,
             "browser" => Icon::Browser,
             _ => Icon::Letter(name.chars().next().unwrap_or('?').to_ascii_uppercase()),
@@ -220,13 +223,14 @@ pub fn forget() {
 
 /// The apps' icons, and the sizes the desktop shows them at (title bars,
 /// the island's notices, the launcher, the shelf).
-const APPS: [Icon; 12] = [
+const APPS: [Icon; 13] = [
     Icon::Files,
     Icon::Terminal,
     Icon::Browser,
     Icon::Notes,
     Icon::Photos,
     Icon::Video,
+    Icon::Music,
     Icon::Calculator,
     Icon::Monitor,
     Icon::Paint,
@@ -408,6 +412,15 @@ fn paint(surface: &mut Surface, icon: Icon, x: i32, y: i32, size: i32) {
             let corners = [g.point(39, 30), g.point(39, 70), g.point(74, 50)];
             let bounds = (g.x - 1, g.y - 1, g.x + g.size + 1, g.y + g.size + 1);
             surface.draw_shape(bounds, GLYPH, 255, move |px, py| triangle(px, py, corners));
+        }
+        Icon::Music => {
+            // Two notes joined by a beam: white on pink.
+            g.gradient_tile(surface, Color(255, 112, 140), Color(206, 34, 92));
+            g.line(surface, (44, 30), (44, 68), 5, WHITE);
+            g.line(surface, (72, 24), (72, 62), 5, WHITE);
+            g.polyline(surface, &[(44, 31), (72, 25)], 10, WHITE);
+            g.circle(surface, 36, 69, 9, WHITE);
+            g.circle(surface, 64, 63, 9, WHITE);
         }
         Icon::Calculator => {
             g.gradient_tile(surface, Color(76, 76, 84), Color(30, 30, 34));

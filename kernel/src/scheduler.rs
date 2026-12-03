@@ -877,14 +877,25 @@ pub fn tick(now: u64) {
     if let Some(thread) = scheduler.threads[current].as_deref_mut() {
         thread.cpu_ticks += 1;
     }
+    let mut ready = 0;
     for thread in scheduler.threads.iter_mut().flatten() {
         if let State::Sleeping { until } = thread.state
             && until <= now
         {
             thread.state = State::Ready;
         }
+        ready += thread.can_run() as usize;
     }
     drop(scheduler);
+    // The first core wakes a core in tickless idle for work it can't take
+    // itself (it takes one if it's idle), one a tick.
+    if cpu.index == 0 && ready > (current == cpu.idle.load(Relaxed)) as usize
+        && let Some(core) = smp::cpus().find(|c| c.index != 0 && c.sleeping.swap(false, SeqCst))
+    {
+        core.reschedule.store(true, Relaxed);
+        core.wake_word.fetch_add(1, SeqCst);
+        crate::apic::interrupt_core(core.apic_id.load(Relaxed), interrupts::WAKE_VECTOR);
+    }
     let left = cpu.slice_left.load(Relaxed).saturating_sub(1);
     cpu.slice_left.store(left, Relaxed);
     if left == 0 || cpu.current.load(Relaxed) == cpu.idle.load(Relaxed) {
@@ -895,7 +906,9 @@ pub fn tick(now: u64) {
 /// Called at the end of each hardware interrupt, with interrupts off:
 /// switches threads if the interrupt made that necessary.
 pub fn on_interrupt_exit() {
-    if smp::current().reschedule.swap(false, Relaxed) {
+    let cpu = smp::current();
+    resume_tick(cpu);
+    if cpu.reschedule.swap(false, Relaxed) {
         reschedule();
     }
 }
@@ -909,9 +922,49 @@ pub fn run_idle() -> ! {
 }
 
 fn idle_loop(_: usize) {
+    let cpu = smp::current();
     loop {
         clean_up_detached();
-        cpu::enable_interrupts_and_wait();
+        // The first core keeps ticking: it keeps the time and wakes
+        // sleeping threads (and other cores, for work it can't take).
+        if cpu.index == 0 {
+            cpu::enable_interrupts_and_wait();
+            continue;
+        }
+        // Others, with nothing to do, stop their tick and sleep until an
+        // interrupt: the first core's wake-up, a TLB flush...
+        cpu::disable_interrupts();
+        if cpu.reschedule.load(Relaxed) || ready_waiting() > 0 {
+            cpu::enable_interrupts();
+            yield_now();
+            continue;
+        }
+        cpu.slept_at.store(interrupts::ticks(), Relaxed);
+        crate::apic::stop_tick();
+        cpu.tick_stopped.store(true, SeqCst);
+        cpu.sleeping.store(true, SeqCst);
+        match cpu::idle_hint() {
+            Some(hint) => cpu::wait_with_mwait(&cpu.wake_word, hint),
+            None => cpu::enable_interrupts_and_wait(),
+        }
+        cpu.sleeping.store(false, SeqCst);
+        cpu::without_interrupts(|| resume_tick(cpu));
+    }
+}
+
+/// Threads ready to run that no core is running (not counting the cores'
+/// idle threads, which wait as "ready" too).
+fn ready_waiting() -> usize {
+    cpu::without_interrupts(|| SCHEDULER.lock().threads.iter().flatten().filter(|t| t.can_run()).count())
+}
+
+/// A core woken from tickless idle starts its tick again (before it runs
+/// anything, so time slices go on), and counts the time asleep as idle.
+fn resume_tick(cpu: &smp::Cpu) {
+    if cpu.tick_stopped.swap(false, SeqCst) {
+        crate::apic::start_tick();
+        let slept = interrupts::ticks().saturating_sub(cpu.slept_at.load(Relaxed));
+        cpu.ticks.fetch_add(slept, Relaxed);
     }
 }
 
