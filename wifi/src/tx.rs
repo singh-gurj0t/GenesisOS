@@ -172,13 +172,27 @@ pub fn legacy_rates(rates: &[u8]) -> u16 {
     bitmap
 }
 
-/// TLC_MNG_CONFIG_CMD version 4: rate control for station `station`,
-/// legacy rates (non-HT) at 20 MHz, with `antennas`.
-pub fn tlc_config(station: u8, rates: u16, antennas: u8) -> [u8; 28] {
+/// TLC_MNG_CONFIG_CMD version 4: rate control for station `station`, at
+/// 20 MHz with `antennas`: its legacy rates, and with `ht` (the router's
+/// HT capabilities) HT's too, as iwlwifi's rs-fw.c sets them: the MCS it
+/// takes with one and two streams, short guard interval, STBC (it takes it,
+/// and we've two antennas) and LDPC.
+pub fn tlc_config(station: u8, rates: u16, antennas: u8, ht: Option<crate::ieee80211::HtCapabilities>) -> [u8; 28] {
     let mut bytes = [0u8; 28];
     bytes[0] = station;
     bytes[6] = antennas;
     put(&mut bytes, 10, &rates.to_le_bytes());
+    if let Some(ht) = ht {
+        const MODE_HT: u8 = 1;
+        bytes[5] = MODE_HT;
+        bytes[7] = (ht.info & (1 << 5) != 0) as u8;
+        let stbc = (ht.info >> 8) & 3 != 0 && antennas.count_ones() > 1;
+        let ldpc = ht.info & 1 != 0;
+        put(&mut bytes, 8, &(stbc as u16 | (ldpc as u16) << 1).to_le_bytes());
+        put(&mut bytes, 12, &(ht.rx_mcs[0] as u16).to_le_bytes());
+        let two = if ht.two_streams() { ht.rx_mcs[1] } else { 0 };
+        put(&mut bytes, 18, &(two as u16).to_le_bytes());
+    }
     bytes
 }
 
@@ -239,7 +253,15 @@ mod tests {
         // b/g rates, the basic ones marked.
         assert_eq!(legacy_rates(&[0x82, 0x84, 0x8B, 0x96, 0x0C, 0x12, 0x18, 0x24, 0x30, 0x48, 0x60, 0x6C]), 0x0FFF);
         assert_eq!(legacy_rates(&[0x8C, 0x12, 0x98, 0x24, 0xB0, 0x48, 0x60, 0x6C]), 0x0FF0);
-        let tlc = tlc_config(0, 0x0FF0, 3);
+        let tlc = tlc_config(0, 0x0FF0, 3, None);
         assert_eq!((tlc[0], tlc[6], u16::from_le_bytes([tlc[10], tlc[11]])), (0, 3, 0x0FF0));
+        assert_eq!(&tlc[12..24], &[0; 12]);
+        // HT: MCS 0-15, short GI at 20 MHz, STBC and LDPC.
+        let ht = crate::ieee80211::HtCapabilities { info: 0x012D, ampdu: 0x17, rx_mcs: [0xFF, 0xFF] };
+        let tlc = tlc_config(0, 0x0FF0, 3, Some(ht));
+        assert_eq!((tlc[5], tlc[7], tlc[8], tlc[12], tlc[18]), (1, 1, 3, 0xFF, 0xFF));
+        // One antenna: no STBC (LDPC still); SM power save static: one stream.
+        let tlc = tlc_config(0, 0x0FF0, 1, Some(crate::ieee80211::HtCapabilities { info: 0x0101, ..ht }));
+        assert_eq!((tlc[8], tlc[18]), (2, 0));
     }
 }

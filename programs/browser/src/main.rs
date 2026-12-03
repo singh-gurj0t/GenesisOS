@@ -732,8 +732,55 @@ fn start_scripts(tree: dom::Tree, url: &Url, jar: &Rc<RefCell<Jar>>, loader: &Lo
     // (Waiting is for `await`ing a timer, or an answer from the network.)
     scripts.interp.wait = Box::new(|ms| genesis::sleep(ms as u64));
     scripts.interp.random ^= genesis::uptime_ms().wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    // ES modules: what a module imports (and `import()` later) is fetched
+    // when the engine asks, through the network workers and the cache,
+    // while the script waits.
+    // (`crypto`'s random values: the processor's generator.)
+    scripts.set_random(Box::new(|bytes: &mut [u8]| {
+        for chunk in bytes.chunks_mut(8) {
+            let value = random::next().to_le_bytes();
+            chunk.copy_from_slice(&value[..chunk.len()]);
+        }
+    }));
+    let modules = loader.clone();
+    scripts.interp.module_loader = Some(Box::new(move |specifier: &str, referrer: &str| fetch_module(&modules, specifier, referrer)));
     scripts.run_page(&mut |address| fetched.iter().find(|s| s.url == address).and_then(|s| s.text.clone().flatten()));
     scripts
+}
+
+/// An ES module's address and text, for the engine: `specifier` taken
+/// relative to the module importing it (`referrer`), fetched through the
+/// network workers (and the cache) and waited for, up to 20 seconds.
+fn fetch_module(loader: &Loader, specifier: &str, referrer: &str) -> Result<(String, String), String> {
+    let url = Url::parse(referrer)
+        .and_then(|base| base.join(specifier))
+        .or_else(|| Url::parse(specifier))
+        .ok_or_else(|| format!("can't find module {specifier}"))?
+        .to_string();
+    let inbox = Inbox::new();
+    let job = loader.submit(Job::get(&url, loader::Kind::Whole { limit: genesis_web::script::MAX_SCRIPT_SIZE }, 0), &inbox);
+    let until = genesis::uptime_ms() + 20_000;
+    let mut status = 0;
+    while genesis::uptime_ms() < until {
+        for (id, event) in inbox.take() {
+            if id != job {
+                continue;
+            }
+            match event {
+                loader::Event::Head { status: code, .. } => status = code,
+                loader::Event::Done(Some(body)) if (200..300).contains(&status) => {
+                    let text = String::from_utf8(body).map_err(|_| format!("module {url} isn't text"))?;
+                    return Ok((url, text));
+                }
+                loader::Event::Done(_) => return Err(format!("couldn't load module {url} (status {status})")),
+                loader::Event::Failed(why) => return Err(format!("couldn't load module {url}: {why}")),
+                _ => {}
+            }
+        }
+        genesis::sleep(2);
+    }
+    loader.cancel(job);
+    Err(format!("module {url} took too long to load"))
 }
 
 /// A page's tree as a document to show, in the styles its style sheets

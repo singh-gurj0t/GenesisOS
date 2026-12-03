@@ -6,10 +6,10 @@
 //! until the shell reads them. Bytes from the mouse arrive through the same
 //! data port, marked as such in the status register, with IRQ 12.
 
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicUsize, Ordering::*};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 
 use crate::cpu::{self, inb, outb};
-use crate::{mouse, scheduler};
+use crate::{interrupts, mouse, scheduler};
 
 const DATA_PORT: u16 = 0x60;
 const STATUS_PORT: u16 = 0x64;
@@ -24,6 +24,13 @@ const WRITE_CONFIG: u8 = 0x60;
 const ENABLE_KEYBOARD_PORT: u8 = 0xAE;
 const CONFIG_KEYBOARD_IRQ: u8 = 1 << 0;
 const CONFIG_TRANSLATE_TO_SET1: u8 = 1 << 6;
+
+/// Setting the keyboard's lights: the command, then a byte of lights (bit 2
+/// Caps Lock); the keyboard answers each with ACK, or asks for it again.
+const SET_LIGHTS: u8 = 0xED;
+const ACK: u8 = 0xFA;
+const RESEND: u8 = 0xFE;
+const CAPS_LOCK_LIGHT: u8 = 1 << 2;
 
 pub const BACKSPACE: u8 = 0x08;
 // Keys that aren't characters get codes above ASCII.
@@ -113,6 +120,13 @@ const SHIFTED: &[u8; 58] = b"\0\x1b!@#$%^&*()_+\x08\tQWERTYUIOP{}\n\0ASDFGHJKL:\
 static SHIFT_HELD: AtomicBool = AtomicBool::new(false);
 static CTRL_HELD: AtomicBool = AtomicBool::new(false);
 static CAPS_LOCK_ON: AtomicBool = AtomicBool::new(false);
+/// The lights the keyboard should show, and those last sent; and how far
+/// telling it has got (0 not telling it, 1 the command sent, 2 the lights
+/// sent), since when (in timer ticks).
+static LIGHTS: AtomicU8 = AtomicU8::new(0);
+static LIGHTS_SENT: AtomicU8 = AtomicU8::new(0);
+static LIGHTS_STEP: AtomicU8 = AtomicU8::new(0);
+static LIGHTS_SINCE: AtomicU64 = AtomicU64::new(0);
 static ALT_HELD: AtomicBool = AtomicBool::new(false);
 static AFTER_PREFIX: AtomicBool = AtomicBool::new(false);
 /// The Windows key is down, and whether another key was pressed with it:
@@ -249,13 +263,59 @@ pub fn handle_interrupt() {
         let byte = unsafe { inb(DATA_PORT) };
         if status & FROM_MOUSE != 0 {
             mouse::handle_byte(byte);
-        } else {
+        } else if !lights_answer(byte) {
             let _input = INPUT.lock();
             if let Some(key) = decode(byte) {
                 deliver(key);
             }
         }
     }
+}
+
+/// Tells the keyboard which lights to show (`LIGHTS`), unless it's being
+/// told already: the command first, and the lights when it answers
+/// (`lights_answer`). A keyboard that never answers is asked again after a
+/// second.
+fn show_lights() {
+    let step = LIGHTS_STEP.load(Relaxed);
+    let now = interrupts::ticks();
+    if step != 0 && now.saturating_sub(LIGHTS_SINCE.load(Relaxed)) < interrupts::TIMER_HZ {
+        return;
+    }
+    LIGHTS_SINCE.store(now, Relaxed);
+    LIGHTS_STEP.store(1, Relaxed);
+    LIGHTS_ASKED.fetch_add(1, Relaxed);
+    let _ = send_data(SET_LIGHTS);
+}
+
+/// The keyboard's answers while its lights are being set: sends the lights
+/// after the command, and again for as long as they changed meanwhile.
+/// Returns whether `byte` was such an answer (and so not a key).
+fn lights_answer(byte: u8) -> bool {
+    let step = LIGHTS_STEP.load(Relaxed);
+    match (step, byte) {
+        (1, ACK) => {
+            let lights = LIGHTS.load(Relaxed);
+            LIGHTS_SENT.store(lights, Relaxed);
+            LIGHTS_STEP.store(2, Relaxed);
+            let _ = send_data(lights);
+        }
+        (1, RESEND) => {
+            let _ = send_data(SET_LIGHTS);
+        }
+        (2, ACK) => {
+            LIGHTS_STEP.store(0, Relaxed);
+            LIGHTS_TAKEN.fetch_add(1, Relaxed);
+            if LIGHTS.load(Relaxed) != LIGHTS_SENT.load(Relaxed) {
+                show_lights();
+            }
+        }
+        (2, RESEND) => {
+            let _ = send_data(LIGHTS_SENT.load(Relaxed));
+        }
+        _ => return false,
+    }
+    true
 }
 
 /// Keys the desktop always handles, even when the terminal is in front:
@@ -340,7 +400,9 @@ fn decode(scancode: u8) -> Option<u8> {
         (CTRL, _) => CTRL_HELD.store(pressed, Relaxed),
         (ALT, _) => ALT_HELD.store(pressed, Relaxed),
         (CAPS_LOCK, false) if pressed => {
-            CAPS_LOCK_ON.fetch_xor(true, Relaxed);
+            let on = !CAPS_LOCK_ON.fetch_xor(true, Relaxed);
+            LIGHTS.store(if on { CAPS_LOCK_LIGHT } else { 0 }, Relaxed);
+            show_lights();
         }
         (LEFT_WINDOWS | RIGHT_WINDOWS, true) => {
             if pressed {
@@ -395,20 +457,30 @@ fn decode(scancode: u8) -> Option<u8> {
 }
 
 /// The last few extended keys that meant nothing to Genesis (their codes
-/// after 0xE0), for the hardware report: what a laptop's special keys send.
-static UNKNOWN: [AtomicU8; 8] = [const { AtomicU8::new(0) }; 8];
+/// after 0xE0, and when, in timer ticks), for the hardware report: what a
+/// laptop's special keys send.
+static UNKNOWN: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 static UNKNOWN_NEXT: AtomicUsize = AtomicUsize::new(0);
 
 fn note_unknown(code: u8) {
     let at = UNKNOWN_NEXT.fetch_add(1, Relaxed) % UNKNOWN.len();
-    UNKNOWN[at].store(code, Relaxed);
+    UNKNOWN[at].store(interrupts::ticks() << 8 | code as u64, Relaxed);
 }
 
-/// Those keys' codes, oldest first.
-pub fn unknown_keys() -> alloc::vec::Vec<u8> {
+/// Those keys' codes and when they came (in timer ticks), oldest first.
+pub fn unknown_keys() -> alloc::vec::Vec<(u8, u64)> {
     let next = UNKNOWN_NEXT.load(Relaxed);
     let count = next.min(UNKNOWN.len());
-    (next - count..next).map(|i| UNKNOWN[i % UNKNOWN.len()].load(Relaxed)).collect()
+    (next - count..next).map(|i| UNKNOWN[i % UNKNOWN.len()].load(Relaxed)).map(|entry| (entry as u8, entry >> 8)).collect()
+}
+
+/// How often the keyboard was told its lights, and how often it took them,
+/// for the hardware report.
+static LIGHTS_ASKED: AtomicU32 = AtomicU32::new(0);
+static LIGHTS_TAKEN: AtomicU32 = AtomicU32::new(0);
+
+pub fn lights_counts() -> (u32, u32) {
+    (LIGHTS_ASKED.load(Relaxed), LIGHTS_TAKEN.load(Relaxed))
 }
 
 /// A key that came another way than from a keyboard: the brightness keys
