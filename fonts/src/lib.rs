@@ -32,6 +32,9 @@ pub struct Face {
     pub line_height: u8,
     /// How tall capital letters are.
     pub cap_height: usize,
+    /// Pixels per em, and bold or not: for drawing other scripts to match.
+    pub size: u8,
+    pub bold: bool,
     /// The characters beyond printable ASCII, in the order of `glyphs`.
     extra: &'static str,
     glyphs: &'static [Glyph],
@@ -41,6 +44,11 @@ pub struct Face {
 }
 
 impl Face {
+    /// Whether the face has `c` (otherwise it draws a question mark).
+    pub fn has(&self, c: char) -> bool {
+        matches!(c, ' '..='~') || self.extra.contains(c)
+    }
+
     pub fn glyph(&self, c: char) -> &Glyph {
         let index = match c {
             ' '..='~' => c as usize - ' ' as usize,

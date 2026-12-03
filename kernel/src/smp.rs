@@ -45,6 +45,13 @@ pub struct Cpu {
     pub idle: AtomicUsize,
     pub slice_left: AtomicU64,
     pub reschedule: AtomicBool,
+    /// Tickless idle: asleep with its tick stopped, since `slept_at`
+    /// (ticks); `sleeping` until someone wakes it, `tick_stopped` until it
+    /// starts its tick again; what its MWAIT watches.
+    pub sleeping: AtomicBool,
+    pub tick_stopped: AtomicBool,
+    pub slept_at: AtomicU64,
+    pub wake_word: AtomicU64,
     /// The thread this core is switching away from, whose `on_cpu` flag is
     /// cleared once its registers are safely saved.
     pub previous: AtomicPtr<AtomicBool>,
@@ -71,6 +78,10 @@ impl Cpu {
             idle: AtomicUsize::new(0),
             slice_left: AtomicU64::new(0),
             reschedule: AtomicBool::new(false),
+            sleeping: AtomicBool::new(false),
+            tick_stopped: AtomicBool::new(false),
+            slept_at: AtomicU64::new(0),
+            wake_word: AtomicU64::new(0),
             previous: AtomicPtr::new(null_mut()),
             ticks: AtomicU64::new(0),
             busy_ticks: AtomicU64::new(0),
