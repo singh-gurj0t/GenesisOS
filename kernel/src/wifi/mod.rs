@@ -142,8 +142,8 @@ pub fn request(request: Request) {
     }
 }
 
-/// News for the island: a title and a line (the scan's results, joining,
-/// what went wrong).
+/// News for the island: a title and a line (what went wrong; the top bar
+/// and the Wi-Fi panel show the rest).
 static NEWS: Mutex<VecDeque<(String, String)>> = Mutex::new(VecDeque::new());
 
 fn tell(title: &str, detail: String) {
@@ -281,18 +281,6 @@ fn furthest(log: &[String]) -> String {
     step.or(log.last()).cloned().unwrap_or_default()
 }
 
-/// The networks found, by name (once each), for the island.
-fn names(found: &[Found]) -> String {
-    let mut names: Vec<String> = Vec::new();
-    for f in found {
-        let name = f.network.name();
-        if !name.is_empty() && !names.contains(&name) {
-            names.push(name);
-        }
-    }
-    if names.is_empty() { String::from("No networks found") } else { format!("{} networks: {}", names.len(), names.join(", ")) }
-}
-
 /// Wi-Fi's thread: starts the card, scans, then does what it's asked.
 fn run(_: usize) {
     let mut log = Vec::new();
@@ -306,7 +294,6 @@ fn run(_: usize) {
         return;
     };
     let found = running.scan(&mut log);
-    tell("Wi-Fi is on", names(&found));
     // Networks left by hand aren't joined again by themselves (until Wi-Fi
     // is next turned on).
     let mut left: Vec<Vec<u8>> = Vec::new();
@@ -367,7 +354,6 @@ fn run(_: usize) {
                 match result {
                     Ok(now) => {
                         log.push(format!("   {}", crate::net::attach_link(now.link.clone())));
-                        tell("Wi-Fi", format!("Joined {name}"));
                         set_state(State::Joined(name));
                         joined = Some(now);
                         joined_at = now_ms();

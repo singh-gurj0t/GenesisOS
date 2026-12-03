@@ -1740,8 +1740,8 @@ impl Desktop {
         }
     }
 
-    /// Tells the island when the network connects or goes, and when a
-    /// drive is plugged in or taken out.
+    /// Tells the island when a drive is plugged in or taken out, and Wi-Fi's
+    /// failures; keeps the top bar's network up to date.
     fn watch_devices(&mut self) {
         // A screenshot saved (or not).
         match super::screenshot::finished() {
@@ -1765,23 +1765,12 @@ impl Desktop {
         if self.popup.as_ref().is_some_and(|p| matches!(p.kind, popup::Kind2::Wifi(_) | popup::Kind2::Control)) {
             self.damage(self.popup_reach());
         }
+        // The network connecting or going shows in the top bar's symbol,
+        // not the island.
         let network = net::with(|net| (net.link_up(), net.ip()));
         if let (Some(before), Some(now)) = (self.network, network)
             && before != now
         {
-            let (link, ip) = now;
-            let notice = match () {
-                _ if ip != [0; 4] && before.1 == [0; 4] => {
-                    Some(Notice::new(island::Badge::Symbol(Symbol::Network), String::from("Connected"), format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])))
-                }
-                _ if !link && before.0 => {
-                    Some(Notice::new(island::Badge::Symbol(Symbol::Network), String::from("Network cable unplugged"), String::new()))
-                }
-                _ => None,
-            };
-            if let Some(notice) = notice {
-                self.notify(notice, 3000);
-            }
             self.damage(self.bar_reach());
         }
         if network.is_some() {
