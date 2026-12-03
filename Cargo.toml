@@ -1,5 +1,5 @@
 [workspace]
-members = ["boot", "common", "kernel"]
+members = ["boot", "common", "kernel", "user", "programs/*"]
 resolver = "3"
 
 [workspace.package]
