@@ -506,6 +506,12 @@ struct Launch {
 /// Starts the program in `file` as a new process, with command-line
 /// arguments `args`, in the folder `cwd`. Returns its thread.
 pub fn spawn(name: &str, file: &[u8], args: &str, cwd: &str) -> Result<ThreadId, &'static str> {
+    spawn_with(name, file, args, cwd, FileTable::new())
+}
+
+/// The same, with `files` as its open files (for a program in a pipe: see
+/// `FileTable::piped`).
+pub fn spawn_with(name: &str, file: &[u8], args: &str, cwd: &str, files: FileTable) -> Result<ThreadId, &'static str> {
     let (memory, entry, stack) = load(file)?;
     let (tables, pages) = (memory.tables, memory.pages);
     let process = Arc::new(Process {
@@ -513,7 +519,7 @@ pub fn spawn(name: &str, file: &[u8], args: &str, cwd: &str) -> Result<ThreadId,
         memory: Mutex::new(memory),
         cwd: String::from(cwd),
         args: String::from(args),
-        files: Mutex::new(FileTable::new()),
+        files: Mutex::new(files),
         windows: Mutex::new(Vec::new()),
         killed: AtomicBool::new(false),
         heap_end: Mutex::new(HEAP_AREA),

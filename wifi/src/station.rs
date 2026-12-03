@@ -107,13 +107,22 @@ pub fn link_modify(own: &[u8; 6], mask: u32, info: &LinkInfo) -> [u8; 208] {
 
 /// STA_CONFIG_CMD (version 1, 96 bytes): station 0, the router
 /// (`router`), on link 0; associated with `aid` (or not yet, with 0);
-/// `mfp` until it's authorized, as Linux does.
-pub fn sta_config(router: &[u8; 6], aid: u16, mfp: bool) -> [u8; 96] {
+/// `mfp` until it's authorized, as Linux does. With `ht` (the router's HT
+/// capabilities), as iwlwifi's mld-sta.c: MIMO if it takes two streams
+/// (protected if its power save is dynamic), and its A-MPDU spacing and
+/// size.
+pub fn sta_config(router: &[u8; 6], aid: u16, mfp: bool, ht: Option<crate::ieee80211::HtCapabilities>) -> [u8; 96] {
     let mut bytes = [0u8; 96];
     put(&mut bytes, 8, router);
     put(&mut bytes, 16, router);
     put32(&mut bytes, 28, aid as u32);
     put32(&mut bytes, 36, mfp as u32);
+    if let Some(ht) = ht {
+        put32(&mut bytes, 40, ht.two_streams() as u32);
+        put32(&mut bytes, 44, ((ht.info >> 2) & 3 == 1) as u32);
+        put32(&mut bytes, 56, ((ht.ampdu >> 2) & 7) as u32);
+        put32(&mut bytes, 60, (ht.ampdu & 3) as u32);
+    }
     bytes
 }
 
@@ -250,11 +259,14 @@ mod tests {
 
     #[test]
     fn station_and_keys() {
-        let sta = sta_config(&ROUTER, 0, true);
+        let sta = sta_config(&ROUTER, 0, true, None);
         assert_eq!((u32_at(&sta, 0), u32_at(&sta, 4), u32_at(&sta, 24), u32_at(&sta, 36)), (0, 0, 0, 1));
         assert_eq!(&sta[8..14], &ROUTER);
         assert_eq!(&sta[16..22], &ROUTER);
-        assert_eq!(u32_at(&sta_config(&ROUTER, 5, false), 28), 5);
+        assert_eq!(u32_at(&sta_config(&ROUTER, 5, false, None), 28), 5);
+        let ht = crate::ieee80211::HtCapabilities { info: 0x012D, ampdu: 0x17, rx_mcs: [0xFF, 0xFF] };
+        let sta = sta_config(&ROUTER, 5, false, Some(ht));
+        assert_eq!((u32_at(&sta, 40), u32_at(&sta, 44), u32_at(&sta, 56), u32_at(&sta, 60)), (1, 0, 5, 3));
         // Linux's bytes for the session protection.
         assert_eq!(session_protection(ADD), [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0x6E, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         let mac = mac_modify(&US, Some(0x801), false);
