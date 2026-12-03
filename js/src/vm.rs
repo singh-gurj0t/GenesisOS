@@ -865,6 +865,7 @@ impl Interp {
                                             let v = r!(src).clone();
                                             *shape = next;
                                             values.push(v);
+                                            debug_assert_eq!(shape.len(), values.len(), "IC add (set)");
                                             true
                                         }
                                         _ => false,
@@ -1476,6 +1477,7 @@ impl Interp {
                                             let v = self.stack[base + src as usize].clone();
                                             *shape = next;
                                             values.push(v);
+                                            debug_assert_eq!(shape.len(), values.len(), "IC add (set)");
                                             true
                                         }
                                         _ => false,
@@ -1508,12 +1510,20 @@ impl Interp {
                     {
                         *shape = next;
                         values.push(v);
+                        debug_assert_eq!(shape.len(), values.len(), "IC add (init)");
                         return finish!();
                     }
                     let before = b.props.shape_id();
+                    let before_len = match &b.props {
+                        Props::Shaped { shape, .. } => shape.len(),
+                        Props::Dict(_) => 0,
+                    };
                     b.define_own(entry_ic.key.clone(), v, shape::DEFAULT);
+                    // Cached as an add only if it added one (not if the key
+                    // was there already, as after a spread: `{...a, x}`).
                     if let Props::Shaped { shape, values } = &b.props
                         && before != 0
+                        && shape.len() == before_len + 1
                         && values.len() == shape.len()
                     {
                         entry_ic.cache.set(Cache { shape: before, slot: (values.len() - 1) as u32, kind: CACHE_ADD, ..Default::default() });

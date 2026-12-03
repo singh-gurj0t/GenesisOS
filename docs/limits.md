@@ -55,14 +55,14 @@ picture.
   (whose driver hasn't met a real chip yet: QEMU has no such card; `net`
   shows what it says), and phones' USB tethering (tested with QEMU's RNDIS
   device; not yet with a real phone).
-- **Wi-Fi is new**: on the Victus's AX211 the firmware starts, is set up,
-  scans, and joins a WPA2-Personal network, handshake and all (tried
-  there on 2 Dec), but no traffic came through after joining, so no
-  address yet. Received frames are now accepted as Linux's iwlwifi
-  decides, and routers that keep TKIP for group frames ("WPA/WPA2" mixed
-  mode) are handled; the hardware report says what arrives after joining.
-  Associations are the plain (non-HT) kind for now, so Wi-Fi is slower than
-  it could be; WPA3-only networks will need SAE.
+- **Wi-Fi is new**: on the Victus's AX211 it scans, joins a WPA2-Personal
+  network and carries traffic (tried there on 2 Dec, on 2.4 GHz). Routers
+  that keep TKIP for group frames ("WPA/WPA2" mixed mode) should work but
+  haven't been tried. With a router that does Wi-Fi 4 (HT) and WMM, Genesis
+  joins as HT at 20 MHz (two streams, up to 144 Mb/s), unpacking A-MSDUs;
+  not yet aggregation (A-MPDU block acks), 40 MHz, or Wi-Fi 5 and 6
+  rates. A router that refuses HT is joined the older way (up to 54 Mb/s).
+  WPA3-only networks will need SAE.
 - **TCP is a simple client**: what arrives after a lost packet is kept until
   the gap is filled, but what we send that's lost is resent from the first
   byte not acknowledged, its window stops at 64 KB (no window scaling or
@@ -88,6 +88,11 @@ picture.
 - Pages' scripts run on Genesis's own bytecode engine, which has no JIT and
   still misses some of the language (it passes 91% of test262), so sites
   built as big JavaScript apps (most big ones) are slow or don't work yet.
+  ES modules run (`<script type="module">`, `import`, `import()`: a React
+  site built with Vite does), each file fetched as it's imported, so a
+  site of many modules starts slowly; `crypto` has random values and
+  UUIDs but no `crypto.subtle`, and observers (`MutationObserver`,
+  `PerformanceObserver`) exist but never call back.
 - Requests' bodies can only be text, and `FormData` is sent as a plain
   form (not multipart, so no file uploads). Downloads can be up to 64 MiB,
   as Genesis's files can.
@@ -152,9 +157,13 @@ picture.
 
 ## Kernel
 
-- **A sleeping core can be slow to wake.** When a thread becomes ready, an
-  idle core only notices at its next timer tick, up to 1 ms later. A
-  wake-up interrupt would fix that.
+- **A sleeping core can be slow to wake.** When a thread becomes ready and
+  the first core is busy, it wakes a sleeping core at its next tick, up to
+  1 ms later.
+- **The first core always ticks** (1,000 times a second): it keeps the
+  time and wakes sleeping threads. The others stop their tick when idle
+  and sleep (in C6 where the processor has it), but with the first one
+  awake the package as a whole can't reach its deepest states.
 - **One lock for all scheduling.** That's fine for a handful of cores; many
   cores would want a run queue per core.
 - **Open files live in memory.** A file is read whole when opened and

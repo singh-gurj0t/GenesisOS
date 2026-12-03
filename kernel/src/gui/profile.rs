@@ -66,6 +66,16 @@ static PIXELS: AtomicU64 = AtomicU64::new(0);
 static WORST: AtomicU64 = AtomicU64::new(0);
 static SLOW: AtomicU64 = AtomicU64::new(0);
 static ALL: AtomicU64 = AtomicU64::new(0);
+/// Frames that took longer than a 144 Hz screen's refresh (6.9 ms).
+static MISSED: AtomicU64 = AtomicU64::new(0);
+/// While things move (frames less than 100 ms apart): the waits from one
+/// frame's end to the next's, their sum, the longest, and how many were
+/// over 20 ms (a hitch you can see), in cycles but the counts.
+static LAST_END: AtomicU64 = AtomicU64::new(0);
+static WAITS: AtomicU64 = AtomicU64::new(0);
+static WAIT_TOTAL: AtomicU64 = AtomicU64::new(0);
+static WAIT_LONGEST: AtomicU64 = AtomicU64::new(0);
+static HITCHES: AtomicU64 = AtomicU64::new(0);
 
 /// Times what happens until it's dropped, as `part`.
 pub struct Span {
@@ -96,8 +106,22 @@ pub fn end_frame(pixels: u64) {
     PIXELS.fetch_add(pixels, Relaxed);
     ALL.fetch_add(frame, Relaxed);
     WORST.fetch_max(frame, Relaxed);
-    if frame > cpu::cycle_counter_mhz() * 16_667 {
+    let mhz = cpu::cycle_counter_mhz();
+    if frame > mhz * 16_667 {
         SLOW.fetch_add(1, Relaxed);
+    }
+    if frame > mhz * 6_944 {
+        MISSED.fetch_add(1, Relaxed);
+    }
+    let now = cpu::cycles();
+    let wait = now.wrapping_sub(LAST_END.swap(now, Relaxed)).saturating_sub(frame);
+    if wait < mhz * 100_000 {
+        WAITS.fetch_add(1, Relaxed);
+        WAIT_TOTAL.fetch_add(wait, Relaxed);
+        WAIT_LONGEST.fetch_max(wait, Relaxed);
+        if wait > mhz * 20_000 {
+            HITCHES.fetch_add(1, Relaxed);
+        }
     }
 }
 
@@ -115,6 +139,8 @@ pub fn report() -> alloc::vec::Vec<alloc::string::String> {
     let all = ALL.swap(0, Relaxed);
     let worst = WORST.swap(0, Relaxed);
     let slow = SLOW.swap(0, Relaxed);
+    let missed = MISSED.swap(0, Relaxed);
+    let (waits, wait_total, wait_longest, hitches) = (WAITS.swap(0, Relaxed), WAIT_TOTAL.swap(0, Relaxed), WAIT_LONGEST.swap(0, Relaxed), HITCHES.swap(0, Relaxed));
     let micros = |cycles: u64| cycles / mhz;
     let ms = |micros: u64| format!("{}.{:02} ms", micros / 1000, micros % 1000 / 10);
     let mut lines = alloc::vec::Vec::new();
@@ -130,11 +156,18 @@ pub fn report() -> alloc::vec::Vec<alloc::string::String> {
         return lines;
     }
     lines.push(format!(
-        "{frames} frames, {} on average, longest {}, {slow} over 16.7 ms; each redrew {}% of the screen on average (timed by a {mhz} MHz cycle counter)",
+        "{frames} frames, {} on average, longest {}, {missed} over 6.9 ms (a 144 Hz refresh), {slow} over 16.7 ms; each redrew {}% of the screen on average (timed by a {mhz} MHz cycle counter)",
         ms(micros(all) / frames),
         ms(micros(worst)),
         pixels * 100 / frames / screen_pixels(),
     ));
+    if waits > 0 {
+        lines.push(format!(
+            "While things moved, between frames: {} on average, the longest {}, {hitches} over 20 ms",
+            ms(micros(wait_total) / waits),
+            ms(micros(wait_longest)),
+        ));
+    }
     lines.push(format!("  {:<18}{:>12}{:>12}{:>8}", "Part", "Average", "Longest", "Share"));
     for (i, (_, name)) in PARTS.iter().enumerate() {
         let total = TOTAL[i].swap(0, Relaxed);
