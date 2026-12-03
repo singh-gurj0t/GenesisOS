@@ -55,14 +55,14 @@ picture.
   (whose driver hasn't met a real chip yet: QEMU has no such card; `net`
   shows what it says), and phones' USB tethering (tested with QEMU's RNDIS
   device; not yet with a real phone).
-- **Wi-Fi is new**: on the Victus's AX211 the firmware starts, is set up,
-  scans, and joins a WPA2-Personal network, handshake and all (tried
-  there on 2 Dec), but no traffic came through after joining, so no
-  address yet. Received frames are now accepted as Linux's iwlwifi
-  decides, and routers that keep TKIP for group frames ("WPA/WPA2" mixed
-  mode) are handled; the hardware report says what arrives after joining.
-  Associations are the plain (non-HT) kind for now, so Wi-Fi is slower than
-  it could be; WPA3-only networks will need SAE.
+- **Wi-Fi is new**: on the Victus's AX211 it scans, joins a WPA2-Personal
+  network and carries traffic (tried there on 2 Dec, on 2.4 GHz). Routers
+  that keep TKIP for group frames ("WPA/WPA2" mixed mode) should work but
+  haven't been tried. With a router that does Wi-Fi 4 (HT) and WMM, Genesis
+  joins as HT at 20 MHz (two streams, up to 144 Mb/s), unpacking A-MSDUs;
+  not yet aggregation (A-MPDU block acks), 40 MHz, or Wi-Fi 5 and 6
+  rates. A router that refuses HT is joined the older way (up to 54 Mb/s).
+  WPA3-only networks will need SAE.
 - **TCP is a simple client**: what arrives after a lost packet is kept until
   the gap is filled, but what we send that's lost is resent from the first
   byte not acknowledged, its window stops at 64 KB (no window scaling or
