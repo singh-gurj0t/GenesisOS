@@ -598,6 +598,68 @@ impl Files {
         }
     }
 
+    /// Unpacks a zip archive (`name`, holding `data`) into a new folder
+    /// beside it, named after it. Paths that would lead out of the folder
+    /// (`..`, absolute ones) are skipped, and an archive that unpacks to
+    /// more than 512 MiB or 10,000 files isn't (a "zip bomb").
+    fn unzip(&mut self, name: &str, data: &[u8]) {
+        use genesis_image::zip;
+        const MOST_FILES: usize = 10_000;
+        const MOST_BYTES: u64 = 512 << 20;
+        const MOST_PER_FILE: usize = 64 << 20;
+        let entries = match zip::entries(data, MOST_FILES) {
+            Ok(entries) => entries,
+            Err(problem) => {
+                self.status = Some(format!("Can't unpack {name}: {problem}."));
+                return;
+            }
+        };
+        let total: u64 = entries.iter().map(|e| e.size).sum();
+        if total > MOST_BYTES {
+            self.status = Some(format!("Can't unpack {name}: it would take {} MB, more than Genesis unpacks at once.", total >> 20));
+            return;
+        }
+        let folder = self.unused_name(&name[..name.len() - 4], "");
+        let root = fs::absolute(&self.path, &folder);
+        if let Err(problem) = fs::make_dir(&root) {
+            self.status = Some(format!("Can't unpack {name}: {problem}."));
+            return;
+        }
+        let (mut unpacked, mut skipped, mut failed) = (0usize, 0usize, None);
+        for entry in &entries {
+            let Some(parts) = zip::safe_path(&entry.name) else {
+                skipped += 1;
+                continue;
+            };
+            let folders = if entry.is_dir { &parts[..] } else { &parts[..parts.len() - 1] };
+            let mut path = root.clone();
+            for part in folders {
+                path = fs::absolute(&path, part);
+                if !fs::is_dir(&path)
+                    && let Err(problem) = fs::make_dir(&path)
+                {
+                    failed.get_or_insert(format!("{}: {problem}", entry.name));
+                }
+            }
+            if entry.is_dir {
+                continue;
+            }
+            let file = fs::absolute(&path, parts[parts.len() - 1]);
+            match zip::extract(data, entry, MOST_PER_FILE).map_err(String::from).and_then(|contents| fs::write(&file, &contents).map_err(String::from)) {
+                Ok(()) => unpacked += 1,
+                Err(problem) => {
+                    failed.get_or_insert(format!("{}: {problem}", entry.name));
+                }
+            }
+        }
+        self.reload_at(&folder);
+        let skipped = if skipped > 0 { format!(" (skipped {skipped} whose paths led outside it)") } else { String::new() };
+        self.status = Some(match failed {
+            None => format!("Unpacked {unpacked} files into {folder}{skipped}."),
+            Some(problem) => format!("Unpacked {unpacked} files into {folder}{skipped}; couldn't unpack {problem}."),
+        });
+    }
+
     /// `stem` + `extension`, or with " 2", " 3", ... after the stem if that's
     /// taken.
     fn unused_name(&self, stem: &str, extension: &str) -> String {
@@ -767,6 +829,11 @@ impl Files {
                 return Action::Repaint;
             }
         };
+        // A zip archive: unpacked into a folder beside it.
+        if entry.name.to_ascii_lowercase().ends_with(".zip") && genesis_image::zip::is_zip(&contents) {
+            self.unzip(&entry.name, &contents);
+            return Action::Repaint;
+        }
         if let Some(name) = entry.name.strip_suffix(".elf") {
             self.status = Some(match process::spawn(name, &contents, "", &self.path) {
                 Ok(id) => {

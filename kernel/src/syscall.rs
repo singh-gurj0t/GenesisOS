@@ -71,6 +71,7 @@ const NET_STREAM_CLOSE: u64 = 46;
 const AUDIO_PENDING: u64 = 48;
 const AUDIO_FLUSH: u64 = 49;
 const NET_STREAM_WRITE: u64 = 50;
+const INPUT_PIPED: u64 = 51;
 
 /// Returned for calls that fail; LAST_ERROR then says why.
 const ERROR: u64 = u64::MAX;
@@ -255,6 +256,7 @@ fn process_call(process: &Arc<Process>, number: u64, [a1, a2, a3, a4, a5]: [u64;
             Ok(process.files.lock().read(a1, buffer)? as u64)
         }
         CLOSE => process.files.lock().close(a1).map(|()| 0),
+        INPUT_PIPED => Ok(process.files.lock().input_is_piped() as u64),
         DELETE => fs::remove(&path(a1, a2)?).map(|()| 0),
         MAKE_DIR => fs::make_dir(&path(a1, a2)?).map(|()| 0),
         LIST => {
