@@ -54,6 +54,7 @@ const SSID: u8 = 0;
 const RATES: u8 = 1;
 const DS_PARAMETERS: u8 = 3;
 const TIM: u8 = 5;
+const HT_CAPABILITIES: u8 = 45;
 const RSN: u8 = 48;
 const EXTENDED_RATES: u8 = 50;
 const HT_OPERATION: u8 = 61;
@@ -165,9 +166,37 @@ pub struct Network {
     pub dtim_period: u8,
     /// The cipher for its group frames (from its RSN element).
     pub group_cipher: Cipher,
+    /// Its HT (Wi-Fi 4) capabilities, if it has them.
+    pub ht: Option<HtCapabilities>,
+    /// Whether it does WMM (QoS), which HT needs.
+    pub wmm: bool,
+}
+
+/// A router's HT capabilities element, as far as Genesis uses it: its
+/// capability bits, A-MPDU parameters and the MCS it can receive with one
+/// and two streams (bits for MCS 0-7 and 8-15).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HtCapabilities {
+    pub info: u16,
+    pub ampdu: u8,
+    pub rx_mcs: [u8; 2],
+}
+
+impl HtCapabilities {
+    /// Whether it can take two streams at once: MCS 8-15, and its spatial
+    /// multiplexing power save not "static" (one stream only).
+    pub fn two_streams(&self) -> bool {
+        self.rx_mcs[1] != 0 && (self.info >> 2) & 3 != 0
+    }
 }
 
 impl Network {
+    /// Its HT capabilities, if Genesis joins it as HT: it has them, and WMM
+    /// (an HT station is a QoS one).
+    pub fn ht_in_use(&self) -> Option<HtCapabilities> {
+        self.ht.filter(|_| self.wmm)
+    }
+
     /// Its name as text (hidden networks have none).
     pub fn name(&self) -> String {
         String::from_utf8_lossy(&self.ssid).into_owned()
@@ -194,6 +223,8 @@ pub fn network(frame: &[u8]) -> Option<Network> {
         beacon_interval,
         dtim_period: 1,
         group_cipher: Cipher::Ccmp,
+        ht: None,
+        wmm: false,
     };
     for (id, data) in elements(&frame[36..]) {
         match id {
@@ -203,6 +234,12 @@ pub fn network(frame: &[u8]) -> Option<Network> {
             DS_PARAMETERS if !data.is_empty() => network.channel = data[0],
             TIM if data.len() >= 2 && data[1] > 0 => network.dtim_period = data[1],
             HT_OPERATION if !data.is_empty() && network.channel == 0 => network.channel = data[0],
+            HT_CAPABILITIES if data.len() >= 26 => {
+                network.ht = Some(HtCapabilities { info: u16::from_le_bytes([data[0], data[1]]), ampdu: data[2], rx_mcs: [data[3], data[4]] });
+            }
+            // WMM: a vendor element of Microsoft's (its information or
+            // parameter element).
+            VENDOR if data.len() >= 5 && data[..4] == [0x00, 0x50, 0xF2, 2] && data[4] <= 1 => network.wmm = true,
             RSN => {
                 network.security = rsn_security(data);
                 network.group_cipher = rsn_group_cipher(data);
@@ -259,7 +296,54 @@ pub fn association_request(own: &Address, network: &Network, rsn: Option<&[u8]>)
     if let Some(rsn) = rsn {
         frame.extend_from_slice(rsn);
     }
+    // Wi-Fi 4 where the router does it: our HT capabilities, and WMM.
+    if network.ht_in_use().is_some() {
+        frame.extend_from_slice(&OWN_HT);
+        frame.extend_from_slice(&WMM_INFORMATION);
+    }
     frame
+}
+
+/// Genesis's HT capabilities element, as iwlwifi gives the AX211's at 20
+/// MHz: LDPC, spatial multiplexing power save off, short guard interval at
+/// 20 MHz, sending STBC and taking one STBC stream (capabilities 0x01AD);
+/// A-MPDUs up to 64 KiB at least 8 µs apart; MCS 0 to 15 (two streams),
+/// the same for sending.
+pub const OWN_HT: [u8; 28] = [
+    HT_CAPABILITIES, 26, 0xAD, 0x01, 0x1B, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
+/// WMM's information element: version 1, no power save (U-APSD).
+pub const WMM_INFORMATION: [u8; 9] = [VENDOR, 7, 0x00, 0x50, 0xF2, 2, 0, 1, 0];
+
+/// The Ethernet frames in an A-MSDU (several packets in one QoS data frame,
+/// which a router may send an HT station), or `None` if `frame` isn't one.
+/// Each subframe: destination, source, length, then the packet (LLC/SNAP
+/// and its body), padded to four bytes but the last.
+pub fn amsdu(frame: &[u8], security_header: usize) -> Option<Vec<Vec<u8>>> {
+    let kind = kind(frame)?;
+    let flags = *frame.get(1)?;
+    // QoS data, from the router (no fourth address), with the A-MSDU bit.
+    if kind & 0x0C != DATA || kind & 0x80 == 0 || kind & 0x40 != 0 || flags & (TO_DS | FROM_DS) == TO_DS | FROM_DS {
+        return None;
+    }
+    if frame.get(24)? & 0x80 == 0 {
+        return None;
+    }
+    let mut at = 26 + if flags & PROTECTED != 0 { security_header } else { 0 };
+    let mut packets = Vec::new();
+    while at + 14 <= frame.len() {
+        let length = u16::from_be_bytes([frame[at + 12], frame[at + 13]]) as usize;
+        let body = frame.get(at + 14..at + 14 + length)?;
+        if body.len() >= 8 && body[..6] == SNAP {
+            let mut ethernet = Vec::with_capacity(14 + body.len() - 8);
+            ethernet.extend_from_slice(&frame[at..at + 12]);
+            ethernet.extend_from_slice(&body[6..]);
+            packets.push(ethernet);
+        }
+        at = (at + 14 + length).next_multiple_of(4);
+    }
+    Some(packets)
 }
 
 /// An association response's status (0 is success) and association ID.
@@ -321,14 +405,32 @@ pub fn ethernet(frame: &[u8], security_header: usize) -> Option<Vec<u8>> {
 /// A data frame to the router from an Ethernet frame Genesis's network
 /// stack made (destination, source, EtherType, payload).
 pub fn data(ethernet: &[u8], bssid: &Address) -> Option<Vec<u8>> {
+    data_frame(ethernet, bssid, false)
+}
+
+/// The same, as QoS data (best effort, TID 0): what a station that agreed
+/// WMM with the router sends, numbered `sequence` (0-4095). QoS data is
+/// numbered by the sender's driver, per TID, not the card (as Linux's
+/// mac80211 does): frames all numbered alike are taken for repeats once
+/// one is sent again, and dropped.
+pub fn qos_data(ethernet: &[u8], bssid: &Address, sequence: u16) -> Option<Vec<u8>> {
+    let mut frame = data_frame(ethernet, bssid, true)?;
+    frame[22..24].copy_from_slice(&((sequence & 0x0FFF) << 4).to_le_bytes());
+    Some(frame)
+}
+
+fn data_frame(ethernet: &[u8], bssid: &Address, qos: bool) -> Option<Vec<u8>> {
     if ethernet.len() < 14 {
         return None;
     }
-    let mut frame = alloc::vec![DATA, TO_DS, 0, 0];
+    let mut frame = alloc::vec![if qos { QOS_DATA } else { DATA }, TO_DS, 0, 0];
     frame.extend_from_slice(bssid);
     frame.extend_from_slice(&ethernet[6..12]);
     frame.extend_from_slice(&ethernet[..6]);
     frame.extend_from_slice(&[0, 0]);
+    if qos {
+        frame.extend_from_slice(&[0, 0]);
+    }
     frame.extend_from_slice(&SNAP);
     frame.extend_from_slice(&ethernet[12..]);
     Some(frame)
@@ -360,6 +462,71 @@ mod tests {
         }
         frame.extend_from_slice(&[EXTENDED_RATES, 2, 0x24, 0x30]);
         frame
+    }
+
+    #[test]
+    fn wifi_4() {
+        // A router with HT (MCS 0-15, short GI at 20 MHz, SM power save
+        // off) and WMM.
+        let mut frame = beacon(b"Home", 11, Some(&crate::wpa::rsn_element(Cipher::Ccmp)));
+        let mut ht = alloc::vec![HT_CAPABILITIES, 26, 0x2C, 0x01, 0x17, 0xFF, 0xFF];
+        ht.resize(28, 0);
+        frame.extend_from_slice(&ht);
+        frame.extend_from_slice(&[VENDOR, 24, 0x00, 0x50, 0xF2, 2, 1, 1]);
+        frame.extend_from_slice(&[0; 18]);
+        let found = network(&frame).unwrap();
+        let ht = found.ht_in_use().unwrap();
+        assert_eq!((ht.info, ht.ampdu, ht.rx_mcs), (0x012C, 0x17, [0xFF, 0xFF]));
+        assert!(ht.two_streams());
+        let request = association_request(&US, &found, Some(&crate::wpa::rsn_element(Cipher::Ccmp)));
+        assert!(request.ends_with(&[OWN_HT.as_slice(), WMM_INFORMATION.as_slice()].concat()));
+        // Without WMM it's joined as before.
+        let plain = Network { wmm: false, ..found.clone() };
+        assert_eq!(plain.ht_in_use(), None);
+        assert!(!association_request(&US, &plain, None).windows(2).any(|w| w == [HT_CAPABILITIES, 26]));
+        // A router that's SM power save "static" takes one stream.
+        assert!(!HtCapabilities { info: 0x0100, ampdu: 0, rx_mcs: [0xFF, 0xFF] }.two_streams());
+    }
+
+    #[test]
+    fn amsdus() {
+        // QoS data from the router, A-MSDU bit set, two packets.
+        let mut frame = alloc::vec![QOS_DATA, FROM_DS, 0, 0];
+        frame.extend_from_slice(&US);
+        frame.extend_from_slice(&ROUTER);
+        frame.extend_from_slice(&[9; 6]);
+        frame.extend_from_slice(&[0, 0, 0x80, 0]);
+        let packet = |source: u8, payload: &[u8]| {
+            let mut sub = alloc::vec::Vec::new();
+            sub.extend_from_slice(&US);
+            sub.extend_from_slice(&[source; 6]);
+            sub.extend_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+            sub.extend_from_slice(&SNAP);
+            sub.extend_from_slice(&[0x08, 0x00]);
+            sub.extend_from_slice(payload);
+            sub
+        };
+        let first = packet(1, &[1, 2, 3]);
+        frame.extend_from_slice(&first);
+        frame.resize(frame.len().next_multiple_of(4), 0);
+        frame.extend_from_slice(&packet(2, &[4, 5]));
+        let packets = amsdu(&frame, 0).unwrap();
+        assert_eq!(packets.len(), 2);
+        assert_eq!(&packets[0][..12], &[US.as_slice(), &[1; 6]].concat()[..]);
+        assert_eq!(&packets[0][12..], &[0x08, 0x00, 1, 2, 3]);
+        assert_eq!(&packets[1][12..], &[0x08, 0x00, 4, 5]);
+        // Plain QoS data isn't one.
+        frame[24] = 0;
+        assert_eq!(amsdu(&frame, 0), None);
+        // QoS data out: the same, with a QoS control field (TID 0).
+        let ethernet = [US.as_slice(), &[1; 6], &[0x08, 0x00, 7]].concat();
+        let qos = qos_data(&ethernet, &ROUTER, 0x123).unwrap();
+        let plain = data(&ethernet, &ROUTER).unwrap();
+        assert_eq!((qos[0], qos.len(), &qos[24..26]), (QOS_DATA, plain.len() + 2, &[0u8, 0][..]));
+        assert_eq!(&qos[26..], &plain[24..]);
+        // Numbered: sequence 0x123 in the top 12 bits of sequence control.
+        assert_eq!(u16::from_le_bytes([qos[22], qos[23]]), 0x1230);
+        assert_eq!(u16::from_le_bytes([qos_data(&ethernet, &ROUTER, 4096).unwrap()[22], 0]), 0);
     }
 
     #[test]
