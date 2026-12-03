@@ -1,0 +1,528 @@
+//! The library every Genesis OS program uses: system calls, printing,
+//! files, command-line arguments, memory (programs can use `alloc`'s `Box`,
+//! `Vec` and `String`), the clipboard, windows (in `gui`), the app toolkit
+//! (in `ui`) and the entry point.
+//!
+//! A program looks like this:
+//!
+//! ```ignore
+//! #![no_std]
+//! #![no_main]
+//!
+//! genesis::entry!(main);
+//!
+//! fn main() {
+//!     genesis::println!("Hello, {}!", genesis::args());
+//! }
+//! ```
+
+#![no_std]
+
+extern crate alloc;
+
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::arch::asm;
+use core::cell::UnsafeCell;
+use core::fmt::{self, Write};
+use core::panic::PanicInfo;
+use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+/// System call numbers; they must match kernel/src/syscall.rs.
+mod call {
+    pub const EXIT: u64 = 0;
+    pub const WRITE: u64 = 1;
+    pub const READ_KEY: u64 = 2;
+    pub const SLEEP: u64 = 3;
+    pub const UPTIME_MS: u64 = 4;
+    pub const YIELD: u64 = 5;
+    pub const OPEN: u64 = 6;
+    pub const READ: u64 = 7;
+    pub const CLOSE: u64 = 8;
+    pub const DELETE: u64 = 9;
+    pub const MAKE_DIR: u64 = 10;
+    pub const LIST: u64 = 11;
+    pub const ARGS: u64 = 12;
+    pub const LAST_ERROR: u64 = 13;
+    pub const WINDOW_CREATE: u64 = 14;
+    pub const WINDOW_PRESENT: u64 = 15;
+    pub const WINDOW_EVENT: u64 = 16;
+    pub const WINDOW_CLOSE: u64 = 17;
+    pub const MEMORY_GROW: u64 = 18;
+    pub const WINDOW_SET_TITLE: u64 = 19;
+    pub const WINDOW_GUARD_CLOSE: u64 = 20;
+    pub const CLIPBOARD_SET: u64 = 21;
+    pub const CLIPBOARD_GET: u64 = 22;
+    pub const SETTINGS_GET: u64 = 23;
+    pub const SETTINGS_SET: u64 = 24;
+    pub const SYSTEM_INFO: u64 = 25;
+    pub const WINDOW_RESIZE: u64 = 26;
+    pub const WINDOW_SET_RESIZABLE: u64 = 27;
+    pub const ACCOUNT_INFO: u64 = 28;
+    pub const ACCOUNT_PASSWORD: u64 = 29;
+    pub const ACCOUNT_RENAME: u64 = 30;
+    pub const AUDIO_WRITE: u64 = 31;
+    pub const AUDIO_CHIME: u64 = 32;
+    pub const NET_FETCH: u64 = 33;
+    pub const VAULT_STATE: u64 = 34;
+    pub const VAULT_ENABLE: u64 = 35;
+    pub const CLOCK: u64 = 36;
+}
+
+pub mod gui;
+mod heap;
+pub mod ui;
+pub use gui::{Color, Event, Key, Window};
+
+#[global_allocator]
+static HEAP: heap::Allocator = heap::Allocator::new();
+
+// Open modes; they must match kernel/src/files.rs.
+const READ: u64 = 0;
+const WRITE: u64 = 1;
+const APPEND: u64 = 2;
+
+const SCREEN: u64 = 1;
+/// What a failed system call returns.
+const FAILED: u64 = u64::MAX;
+
+/// Asks the kernel to do something. The kernel may change RDI, RSI, RDX and
+/// R8-R10; the `syscall` instruction itself uses RCX and R11.
+unsafe fn syscall(number: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
+    unsafe { syscall5(number, a1, a2, a3, a4, 0) }
+}
+
+/// A system call with a fifth argument, in R8.
+unsafe fn syscall5(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {
+    let result;
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") number => result,
+            inlateout("rdi") a1 => _,
+            inlateout("rsi") a2 => _,
+            inlateout("rdx") a3 => _,
+            inlateout("r10") a4 => _,
+            inlateout("r8") a5 => _,
+            lateout("r9") _,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        )
+    };
+    result
+}
+
+/// Why something failed, in the kernel's words.
+pub struct Error {
+    text: [u8; 96],
+    len: usize,
+}
+
+impl Error {
+    fn new(message: &str) -> Error {
+        let mut error = Error { text: [0; 96], len: message.len().min(96) };
+        error.text[..error.len].copy_from_slice(&message.as_bytes()[..error.len]);
+        error
+    }
+
+    /// Asks the kernel why the last system call failed.
+    fn last() -> Error {
+        let mut error = Error { text: [0; 96], len: 0 };
+        let total = unsafe { syscall(call::LAST_ERROR, error.text.as_mut_ptr() as u64, 96, 0, 0) };
+        error.len = (total as usize).min(96);
+        error
+    }
+
+    pub fn message(&self) -> &str {
+        core::str::from_utf8(&self.text[..self.len]).unwrap_or("unknown problem")
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl fmt::Debug for Error {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+pub type Result<T> = core::result::Result<T, Error>;
+
+fn check(result: u64) -> Result<u64> {
+    if result == FAILED { Err(Error::last()) } else { Ok(result) }
+}
+
+/// Ends the program.
+pub fn exit(code: i64) -> ! {
+    unsafe { syscall(call::EXIT, code as u64, 0, 0, 0) };
+    unreachable!("the kernel returned from exit");
+}
+
+/// Prints text on the screen.
+pub fn write(text: &str) {
+    unsafe { syscall(call::WRITE, SCREEN, text.as_ptr() as u64, text.len() as u64, 0) };
+}
+
+/// Waits for a key press and returns its character.
+pub fn read_key() -> u8 {
+    unsafe { syscall(call::READ_KEY, 0, 0, 0, 0) as u8 }
+}
+
+pub fn sleep(milliseconds: u64) {
+    unsafe { syscall(call::SLEEP, milliseconds, 0, 0, 0) };
+}
+
+/// Milliseconds since the computer started.
+/// Seconds since 1970 by the PC's clock. It keeps local time on a PC that
+/// also runs Windows, so it's off from UTC by the time zone: good for
+/// telling how long ago something was, not for the time in another place.
+pub fn clock() -> u64 {
+    unsafe { syscall(call::CLOCK, 0, 0, 0, 0) }
+}
+
+pub fn uptime_ms() -> u64 {
+    unsafe { syscall(call::UPTIME_MS, 0, 0, 0, 0) }
+}
+
+/// Lets other programs run.
+pub fn yield_now() {
+    unsafe { syscall(call::YIELD, 0, 0, 0, 0) };
+}
+
+const MAX_ARGS: usize = 256;
+
+struct ArgsBuffer(UnsafeCell<[u8; MAX_ARGS]>);
+
+// SAFETY: programs have a single thread.
+unsafe impl Sync for ArgsBuffer {}
+
+static ARGS: ArgsBuffer = ArgsBuffer(UnsafeCell::new([0; MAX_ARGS]));
+static ARGS_LEN: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// Everything typed after the program's name.
+pub fn args() -> &'static str {
+    if ARGS_LEN.load(Relaxed) == usize::MAX {
+        // SAFETY: filled once, before anything has borrowed it.
+        let buffer = unsafe { &mut *ARGS.0.get() };
+        let total = unsafe { syscall(call::ARGS, buffer.as_mut_ptr() as u64, MAX_ARGS as u64, 0, 0) };
+        ARGS_LEN.store((total as usize).min(MAX_ARGS), Relaxed);
+    }
+    let buffer = unsafe { &*ARGS.0.get() };
+    core::str::from_utf8(&buffer[..ARGS_LEN.load(Relaxed)]).unwrap_or("")
+}
+
+/// A file on disk. Paths may be absolute ("/data/notes.txt") or relative
+/// to the folder the program was started in. Changes are saved when the
+/// file is closed, or dropped.
+pub struct File {
+    descriptor: u64,
+}
+
+impl File {
+    /// Opens a file for reading.
+    pub fn open(path: &str) -> Result<File> {
+        File::open_with(path, READ)
+    }
+
+    /// Creates a file for writing, emptying it if it already exists.
+    pub fn create(path: &str) -> Result<File> {
+        File::open_with(path, WRITE)
+    }
+
+    /// Opens a file for writing at its end, creating it if needed.
+    pub fn append(path: &str) -> Result<File> {
+        File::open_with(path, APPEND)
+    }
+
+    fn open_with(path: &str, mode: u64) -> Result<File> {
+        let descriptor = check(unsafe { syscall(call::OPEN, path.as_ptr() as u64, path.len() as u64, mode, 0) })?;
+        Ok(File { descriptor })
+    }
+
+    /// Reads into `buffer` and returns how many bytes were read, which is 0
+    /// at the end of the file.
+    pub fn read(&mut self, buffer: &mut [u8]) -> Result<usize> {
+        let call = unsafe { syscall(call::READ, self.descriptor, buffer.as_mut_ptr() as u64, buffer.len() as u64, 0) };
+        Ok(check(call)? as usize)
+    }
+
+    pub fn write_bytes(&mut self, mut data: &[u8]) -> Result<()> {
+        while !data.is_empty() {
+            let call = unsafe { syscall(call::WRITE, self.descriptor, data.as_ptr() as u64, data.len() as u64, 0) };
+            data = &data[check(call)? as usize..];
+        }
+        Ok(())
+    }
+
+    /// Closes the file and saves it, reporting any problem saving.
+    pub fn close(self) -> Result<()> {
+        let result = check(unsafe { syscall(call::CLOSE, self.descriptor, 0, 0, 0) });
+        core::mem::forget(self);
+        result.map(|_| ())
+    }
+}
+
+/// Lets `write!` and `writeln!` write text into files.
+impl Write for File {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.write_bytes(text.as_bytes()).map_err(|_| fmt::Error)
+    }
+}
+
+impl Drop for File {
+    fn drop(&mut self) {
+        unsafe { syscall(call::CLOSE, self.descriptor, 0, 0, 0) };
+    }
+}
+
+/// Reads a whole file.
+pub fn read_file(path: &str) -> Result<Vec<u8>> {
+    let mut file = File::open(path)?;
+    let mut contents = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut chunk)?;
+        if count == 0 {
+            return Ok(contents);
+        }
+        contents.extend_from_slice(&chunk[..count]);
+    }
+}
+
+/// Puts `text` on the clipboard, for this or another program to paste.
+pub fn set_clipboard(text: &str) {
+    unsafe { syscall(call::CLIPBOARD_SET, text.as_ptr() as u64, text.len() as u64, 0, 0) };
+}
+
+/// What's on the clipboard.
+pub fn clipboard() -> String {
+    let length = unsafe { syscall(call::CLIPBOARD_GET, 0, 0, 0, 0) };
+    if length == FAILED || length == 0 {
+        return String::new();
+    }
+    let mut buffer = vec![0u8; length as usize];
+    let copied = unsafe { syscall(call::CLIPBOARD_GET, buffer.as_mut_ptr() as u64, length, 0, 0) };
+    if copied != length {
+        return String::new();
+    }
+    String::from_utf8_lossy(&buffer).into_owned()
+}
+
+/// Text the kernel hands out with a call that takes (buffer, capacity) and
+/// returns the full length: asks for the length first, then the text.
+fn fetch_text(number: u64) -> String {
+    let length = unsafe { syscall(number, 0, 0, 0, 0) };
+    if length == FAILED || length == 0 {
+        return String::new();
+    }
+    let mut buffer = vec![0u8; length as usize];
+    let copied = unsafe { syscall(number, buffer.as_mut_ptr() as u64, length, 0, 0) };
+    if copied != length {
+        return String::new();
+    }
+    String::from_utf8_lossy(&buffer).into_owned()
+}
+
+/// The user's settings, as "name=value" lines: `appearance` (dark, light),
+/// `accent` (orange, blue, green, graphite), `wallpaper` (contours, dots,
+/// plain), `pointer` (slow, normal, fast), `clock` (24, 12), `volume`
+/// (0 to 100) and `sounds` (on, off: the startup chime).
+pub fn settings() -> String {
+    fetch_text(call::SETTINGS_GET)
+}
+
+/// Changes settings, given "name=value" lines; the desktop applies them at
+/// once and saves them. Every window then gets `Event::SettingsChanged`.
+pub fn change_settings(changes: &str) -> Result<()> {
+    check(unsafe { syscall(call::SETTINGS_SET, changes.as_ptr() as u64, changes.len() as u64, 0, 0) }).map(|_| ())
+}
+
+/// Facts about the computer, as "name=value" lines: `version`, `cores`,
+/// `memory` and `memory_used` (MiB), `screen` ("1920x1080") and `uptime`
+/// (seconds).
+pub fn system_info() -> String {
+    fetch_text(call::SYSTEM_INFO)
+}
+
+/// The user's account, as "name=value" lines: `name`, and `password`
+/// (yes or no). Empty if there's no account (no data disk).
+pub fn account_info() -> String {
+    fetch_text(call::ACCOUNT_INFO)
+}
+
+/// Changes the account's password; `current` must be right ("" for none).
+pub fn change_password(current: &str, new: &str) -> Result<()> {
+    let call = unsafe {
+        syscall(call::ACCOUNT_PASSWORD, current.as_ptr() as u64, current.len() as u64, new.as_ptr() as u64, new.len() as u64)
+    };
+    check(call).map(|_| ())
+}
+
+/// Changes the account's name.
+pub fn rename_account(name: &str) -> Result<()> {
+    check(unsafe { syscall(call::ACCOUNT_RENAME, name.as_ptr() as u64, name.len() as u64, 0, 0) }).map(|_| ())
+}
+
+/// Whether the files on the data drive are encrypted, as "name=value"
+/// lines: `state` (off, on, or working while the files already there are
+/// being encrypted, with `done` and `total`).
+pub fn files_encryption() -> String {
+    fetch_text(call::VAULT_STATE)
+}
+
+/// Turns encryption of the files on; `password` is the account's.
+pub fn encrypt_files(password: &str) -> Result<()> {
+    check(unsafe { syscall(call::VAULT_ENABLE, password.as_ptr() as u64, password.len() as u64, 0, 0) }).map(|_| ())
+}
+
+/// Sound: 48,000 stereo samples a second, 16 bits each, left and right
+/// interleaved.
+pub mod audio {
+    use super::{Result, call, check, syscall};
+
+    pub const RATE: u32 = 48_000;
+
+    /// Queues samples to play, waiting while half a second is already
+    /// waiting. Fails if there's no sound card.
+    pub fn play(samples: &[i16]) -> Result<()> {
+        let call = unsafe { syscall(call::AUDIO_WRITE, samples.as_ptr() as u64, samples.len() as u64, 0, 0) };
+        check(call).map(|_| ())
+    }
+
+    /// Genesis's chime (the startup sound), at the current volume.
+    pub fn chime() {
+        unsafe { syscall(call::AUDIO_CHIME, 0, 0, 0, 0) };
+    }
+}
+
+/// The network.
+pub mod net {
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    use super::{FAILED, Result, call, check, syscall};
+
+    /// Sends a form's answer (`name=value&...`, already encoded) to `url`
+    /// (a POST), and returns the whole response, as `fetch` does.
+    pub fn post(url: &str, form: &str) -> Result<Vec<u8>> {
+        fetch(&alloc::format!("{url}\n{form}"))
+    }
+
+    /// Asks for `url`, sending `form` (a POST) if there's one, and the
+    /// site's cookies (a `Cookie` header's value) if there are some.
+    pub fn request(url: &str, form: Option<&str>, cookies: Option<&str>) -> Result<Vec<u8>> {
+        let mut text = alloc::string::String::from(url);
+        if let Some(form) = form {
+            text.push('\n');
+            text.push_str(form);
+        }
+        if let Some(cookies) = cookies {
+            text.push_str("\nCookie: ");
+            text.push_str(cookies);
+        }
+        fetch(&text)
+    }
+
+    /// Downloads `url` (https:// or http://) and returns the whole
+    /// response, headers first (unpacked, if the server compressed it).
+    /// Waits until it's all here.
+    pub fn fetch(url: &str) -> Result<Vec<u8>> {
+        let mut buffer = vec![0u8; 1 << 20];
+        loop {
+            let call = unsafe { syscall(call::NET_FETCH, url.as_ptr() as u64, url.len() as u64, buffer.as_mut_ptr() as u64, buffer.len() as u64) };
+            let length = check(call)? as usize;
+            if length <= buffer.len() || call == FAILED {
+                buffer.truncate(length);
+                return Ok(buffer);
+            }
+            buffer = vec![0u8; length];
+        }
+    }
+}
+
+/// Deletes a file or an empty folder.
+pub fn delete(path: &str) -> Result<()> {
+    check(unsafe { syscall(call::DELETE, path.as_ptr() as u64, path.len() as u64, 0, 0) }).map(|_| ())
+}
+
+pub fn make_dir(path: &str) -> Result<()> {
+    check(unsafe { syscall(call::MAKE_DIR, path.as_ptr() as u64, path.len() as u64, 0, 0) }).map(|_| ())
+}
+
+/// A file or folder in a listing.
+pub struct DirEntry<'a> {
+    pub name: &'a str,
+    pub is_dir: bool,
+    pub size: u64,
+}
+
+/// Lists the folder at `path`, using `buffer` to hold the names.
+pub fn list<'a>(path: &str, buffer: &'a mut [u8]) -> Result<impl Iterator<Item = DirEntry<'a>> + use<'a>> {
+    let (address, capacity) = (buffer.as_mut_ptr() as u64, buffer.len() as u64);
+    let call = unsafe { syscall(call::LIST, path.as_ptr() as u64, path.len() as u64, address, capacity) };
+    let needed = check(call)? as usize;
+    if needed > buffer.len() {
+        return Err(Error::new("the folder has too many entries for the buffer"));
+    }
+    let buffer: &'a [u8] = buffer;
+    let text = core::str::from_utf8(&buffer[..needed]).unwrap_or("");
+    // One line per entry: "D name" for a folder, "F size name" for a file.
+    Ok(text.lines().filter_map(|line| match line.split_once(' ')? {
+        ("D", name) => Some(DirEntry { name, is_dir: true, size: 0 }),
+        ("F", rest) => {
+            let (size, name) = rest.split_once(' ')?;
+            Some(DirEntry { name, is_dir: false, size: size.parse().ok()? })
+        }
+        _ => None,
+    }))
+}
+
+struct Screen;
+
+impl Write for Screen {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        write(text);
+        Ok(())
+    }
+}
+
+#[doc(hidden)]
+pub fn _print(args: fmt::Arguments) {
+    let _ = Screen.write_fmt(args);
+}
+
+#[macro_export]
+macro_rules! print {
+    ($($arg:tt)*) => ($crate::_print(format_args!($($arg)*)));
+}
+
+#[macro_export]
+macro_rules! println {
+    () => ($crate::print!("\n"));
+    ($($arg:tt)*) => ($crate::print!("{}\n", format_args!($($arg)*)));
+}
+
+/// Makes `$main` the program's entry point. The program exits with code 0
+/// when it returns.
+#[macro_export]
+macro_rules! entry {
+    ($main:path) => {
+        #[unsafe(no_mangle)]
+        extern "C" fn _start() -> ! {
+            $main();
+            $crate::exit(0)
+        }
+    };
+}
+
+#[panic_handler]
+fn panic(info: &PanicInfo) -> ! {
+    println!("panic: {info}");
+    exit(101)
+}
