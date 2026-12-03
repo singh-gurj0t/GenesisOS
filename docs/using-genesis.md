@@ -92,14 +92,16 @@ The Dynamic Island is the black pill at the top in the middle, showing the
 time. It grows smoothly into whatever it has to say:
 
 - point at it (or click it) for a glance at the time, the date, the
-  network, the volume and the open apps. Drag the volume slider (or
-  click along it) to set the volume, and click the speaker to mute; the
-  mouse wheel over the island or the speaker at the top right turns it
-  up and down too;
+  battery (how full, and how long it lasts or that it's charging), the
+  volume and the open apps. On a PC without a battery, Focus takes the
+  battery's place: click it to hold notices back, or let them through.
+  Drag the volume slider (or click along it) to set the volume, and
+  click the speaker to mute; the mouse wheel over the island or the
+  speaker at the top right turns it up and down too;
 - while an app opens, it says so, with a spinner until the window
-  appears; it also says when the network connects or its cable comes
-  out, when a drive is plugged in or taken out, and when the volume
-  changes;
+  appears; it also says when a drive is plugged in or taken out, when
+  the volume changes, and when Wi-Fi fails. The network itself shows in
+  the top bar (`net` in the terminal says more);
 - and it grows into the [launcher](#the-launcher).
 
 ![The Dynamic Island opened by pointing at it: the time, the network, the volume](island.png)
@@ -225,7 +227,8 @@ windows, and **Alt+F4** closes the one in front. With the **Windows key**:
 on its own it opens Start; **+ arrows** snap windows, **+ Tab** opens Task
 View, **+ A** Control Center, **+ N** notifications, **+ S** search,
 **+ D** shows the desktop (and again brings the windows back), **+ E**
-opens Files, and **+ L** locks the computer. All together:
+opens Files, **+ L** locks the computer, and **+ Space** switches to
+typing Hindi or Punjabi. All together:
 
 | Keys | What they do |
 |---|---|
@@ -239,6 +242,7 @@ opens Files, and **+ L** locks the computer. All together:
 | Windows key + D | Show the desktop (again: bring the windows back) |
 | Windows key + E | [Files](#files) |
 | Windows key + L | Lock |
+| Windows key + Space | [Typing in Hindi or Punjabi](#typing-in-hindi-and-punjabi), and back to English |
 | Alt+Tab | Switch windows |
 | Alt+F4 | Close the window in front |
 | Print Screen, Alt+Print Screen | [Screenshot](#screenshots) of the screen, or of the window in front |
@@ -248,10 +252,34 @@ opens Files, and **+ L** locks the computer. All together:
 
 [Browser](browser.md#keys) and the [apps](#apps) have keys of their own.
 
+### Typing in Hindi and Punjabi
+
+**Windows key + Space** switches what the keys type: English, then Hindi
+(Devanagari), then Punjabi (Gurmukhi), then English again. The island says
+which, and while it isn't English the top bar shows **HI** or **PA**
+(click it to switch too). The layouts are **InScript**, India's standard
+one, with every key where Windows' "Hindi Traditional" and "Punjabi"
+keyboards have it: K types क (ਕ), Shift+K ख (ਖ), D the halant ् (੍)
+that joins letters, F the vowel sign ि (ਿ); क्ष, त्र, ज्ञ and श्र have keys
+of their own (Shift+7, 6, 5 and 8). So **vcmdls** types नमस्ते, and in
+Punjabi **mlf m#r Dken** types ਸਤਿ ਸ੍ਰੀ ਅਕਾਲ. Backspace takes back one
+letter or vowel sign at a time.
+
+The letters go to apps' text boxes: Notes, Browser's address bar and
+pages' forms, Settings. They're shaped as they should be (joined letters,
+vowel signs in their places) with the Noto fonts. The terminal, Start's
+search, Files and the lock screen keep typing English letters, so your
+password always types the same.
+
 ### A laptop's keys, battery and power button
 
 The volume keys (and mute) and the brightness keys work wherever you are,
-even locked, and the island shows the level. The battery shows along the
+even locked, and the island shows the level. Caps Lock's light comes on
+with Caps Lock, and on laptops whose mute key has a light that Genesis
+knows how to set (so far HP's Victus 15, board 8A4F), it shows when the
+sound is muted (the volume at 0). After two minutes without a key or a
+move (and nothing playing), the screen dims to a third of its
+brightness; the first key or move brings it back. The battery shows along the
 top, and the island warns at 20%, 10% and 5%. The power button opens the
 launcher with **Shut down** ready to confirm; press it again to shut down.
 Locked, or at the sign-in screen, it shuts down at once, unless a program's
@@ -372,6 +400,35 @@ says how fast. Double-clicking a `.webm` (or `.ivf`) file in Files opens it
 here. YouTube itself is the goal: [Video in Genesis](video.md) says where
 each stage stands.
 
+### Music
+
+Plays the songs in a folder, one after another: MP3 (MPEG-1 Layer III, at
+32, 44.1 and 48 kHz, gapless where the file says how: LAME's header or
+iTunes' note), FLAC (16 and 24 bits, any rate), WAV, and Opus in Ogg
+(`.opus`, `.ogg`), each decoded by Genesis's own decoders and changed to
+the sound card's 48 kHz. It opens on
+`/data/Music` (or `/data`); `music song.flac` plays a song and lists its
+folder, `music folder` lists another. Double-clicking a song in Files, or
+dropping one on Music or its dock icon, plays it. The song's name and
+artist come from its tags (ID3 in MP3s, in any script: a Hindi title shows
+in Devanagari). **Space** plays and pauses, **←** and **→** jump
+5 seconds, **Enter** plays the song chosen, and a click on the bar jumps
+there; Back goes to the start of the song (or, near its start, the one
+before). The sound is fed from a thread of its own, so drawing the window
+never leaves a gap.
+
+### PDF
+
+Shows a PDF's pages, one under another, at the window's width:
+`pdf file.pdf`, or double-click a `.pdf` in Files (or drop one on the
+window or its dock icon). The mouse wheel, the arrow keys, **Page Up** and
+**Page Down** (or Space), **Home** and **End** scroll; **+** and **-** (or
+the toolbar) zoom from 50% to 200%, and **0** or Fit goes back to the
+width. Pages are drawn by Genesis's own PDF reader (`pdf/`): paths,
+colours (CMYK as Windows shows it), images (JPEG, CMYK too, and the PDF's
+own), gradients, and text in the fonts the PDF embeds (TrueType and
+OpenType), or in Noto where it doesn't.
+
 ### Paint
 
 Pick a colour and a brush from the toolbar and drag to paint. **C** clears,
@@ -386,7 +443,10 @@ ball, and **C** to start over.
 ## Files
 
 - Click to select, double-click to open: a folder opens, a text file
-  opens in Notes, a picture in Photos, and a program (`.elf`) runs.
+  opens in Notes, a picture in Photos, a program (`.elf`) runs, and a zip
+  archive is unpacked into a folder beside it (named after it). Paths in
+  an archive that would lead outside that folder are skipped, and one that
+  would unpack to more than 512 MB or 10,000 files isn't unpacked.
 - The toolbar makes a **New folder** (then type its name), **Renames**,
   **Cuts**, **Copies** and **Pastes** (folders with everything in them;
   paste into another folder, or the same one for a copy; pasting what
@@ -395,6 +455,18 @@ ball, and **C** to start over.
 - By keyboard: arrow keys to move, Enter to open, Backspace to go up a
   folder; **Ctrl+N** new folder, **F2** rename, **Ctrl+X** cut,
   **Ctrl+C** copy, **Ctrl+V** paste, **Delete** delete, **Esc** cancels.
+- **Drag and drop.** Drag a file or folder (from Files, or an icon off the
+  desktop) and let go:
+  - on a folder (a row in Files, a place in its sidebar, a folder or
+    drive icon on the desktop), or anywhere in a Files window to put it in
+    the folder that window shows;
+  - on the desktop, to put it in the Desktop folder (`/data/Desktop`);
+  - on Notes, Photos or Video, or their dock icons, to open it there.
+
+  On the same drive it's moved; onto another drive (or from the Genesis
+  drive, which can't change) it's copied, and holding **Ctrl** copies it
+  anywhere, as "name (copy)" if the name's taken. A label by the pointer
+  says what letting go will do, or why it can't; **Esc** puts it back.
 
 ![Files, with its toolbar for organizing](files-organize.png)
 
@@ -441,8 +513,19 @@ commands:
 - `cp /boot/genesis/programs/counter.elf counter.elf`, then
   `run counter.elf`, installs an app on the data disk and runs it from
   there.
+- `a | b` sends what `a` prints to `b`; `> file` saves the output to a
+  file, and `>> file` adds it to the end. `grep` (lines with some words;
+  `-i` ignores case), `head` and `tail` (the first or last 10 lines, or as
+  many as you say), `sort` (`-r` backwards) and `wc` (lines, words and
+  bytes) read what's piped in, or a file:
+  - `help | grep wifi`
+  - `ls /boot/genesis/programs | sort -r | head 3`
+  - `grep -i todo notes.txt`, `wc notes.txt`
+  - `help > help.txt`, then `uptime >> help.txt`
+
+  A program started with `run` reads a pipe as its input: `cat notes.txt |
+  run wc`.
 - Type an app's name to run it, with arguments after it:
-  - `wc notes.txt` counts lines, words and bytes.
   - `journal Bought milk` adds an entry to `journal.txt`, which stays on
     disk between restarts.
   - `tree` draws the current folder (or `tree /boot`) as a tree.

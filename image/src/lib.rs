@@ -16,6 +16,7 @@ pub mod inflate;
 pub mod jpeg;
 pub mod png;
 pub mod webp;
+pub mod zip;
 
 /// SVG, for drawing one at a size of your choosing ([`parse_svg`], then
 /// `draw`); [`decode`] draws them at their own size.
