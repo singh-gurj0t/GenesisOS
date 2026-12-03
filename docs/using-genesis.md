@@ -92,14 +92,16 @@ The Dynamic Island is the black pill at the top in the middle, showing the
 time. It grows smoothly into whatever it has to say:
 
 - point at it (or click it) for a glance at the time, the date, the
-  network, the volume and the open apps. Drag the volume slider (or
-  click along it) to set the volume, and click the speaker to mute; the
-  mouse wheel over the island or the speaker at the top right turns it
-  up and down too;
+  battery (how full, and how long it lasts or that it's charging), the
+  volume and the open apps. On a PC without a battery, Focus takes the
+  battery's place: click it to hold notices back, or let them through.
+  Drag the volume slider (or click along it) to set the volume, and
+  click the speaker to mute; the mouse wheel over the island or the
+  speaker at the top right turns it up and down too;
 - while an app opens, it says so, with a spinner until the window
-  appears; it also says when the network connects or its cable comes
-  out, when a drive is plugged in or taken out, and when the volume
-  changes;
+  appears; it also says when a drive is plugged in or taken out, when
+  the volume changes, and when Wi-Fi fails. The network itself shows in
+  the top bar (`net` in the terminal says more);
 - and it grows into the [launcher](#the-launcher).
 
 ![The Dynamic Island opened by pointing at it: the time, the network, the volume](island.png)
@@ -251,7 +253,12 @@ opens Files, and **+ L** locks the computer. All together:
 ### A laptop's keys, battery and power button
 
 The volume keys (and mute) and the brightness keys work wherever you are,
-even locked, and the island shows the level. The battery shows along the
+even locked, and the island shows the level. Caps Lock's light comes on
+with Caps Lock, and on laptops whose mute key has a light that Genesis
+knows how to set (so far HP's Victus 15, board 8A4F), it shows when the
+sound is muted (the volume at 0). After two minutes without a key or a
+move (and nothing playing), the screen dims to a third of its
+brightness; the first key or move brings it back. The battery shows along the
 top, and the island warns at 20%, 10% and 5%. The power button opens the
 launcher with **Shut down** ready to confirm; press it again to shut down.
 Locked, or at the sign-in screen, it shuts down at once, unless a program's
@@ -386,7 +393,10 @@ ball, and **C** to start over.
 ## Files
 
 - Click to select, double-click to open: a folder opens, a text file
-  opens in Notes, a picture in Photos, and a program (`.elf`) runs.
+  opens in Notes, a picture in Photos, a program (`.elf`) runs, and a zip
+  archive is unpacked into a folder beside it (named after it). Paths in
+  an archive that would lead outside that folder are skipped, and one that
+  would unpack to more than 512 MB or 10,000 files isn't unpacked.
 - The toolbar makes a **New folder** (then type its name), **Renames**,
   **Cuts**, **Copies** and **Pastes** (folders with everything in them;
   paste into another folder, or the same one for a copy; pasting what

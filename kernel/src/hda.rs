@@ -58,6 +58,31 @@ const SET_PIN_CONTROL: u32 = 0x707;
 const SET_EAPD: u32 = 0x70C;
 const SET_FORMAT: u32 = 0x2; // a 4-bit verb with a 16-bit payload
 const SET_AMP: u32 = 0x3; // likewise
+// Realtek codecs' processing coefficients, on their vendor widget.
+const SET_COEF_INDEX: u32 = 0x5; // a 4-bit verb with a 16-bit payload
+const SET_PROC_COEF: u32 = 0x4; // likewise
+const GET_PROC_COEF: u32 = 0xC00;
+const REALTEK_COEF_NODE: u8 = 0x20;
+
+/// Laptops whose mute key's light is a bit in their Realtek codec's
+/// coefficients, by the controller's PCI subsystem and the codec: as Linux
+/// knows them (ALC245_FIXUP_HP_MUTE_LED_COEFBIT: coefficient 0x0B, bits 2
+/// and 3: 2 when muted, 1 when not).
+const MUTE_LIGHTS: [(u32, u32, MuteLight); 1] = [
+    // HP Victus 15-fa0xxx (board 8A4F), with an ALC245.
+    (0x103C_8A4F, 0x10EC_0245, MuteLight { codec: 0, index: 0x0B, mask: 3 << 2, on: 2 << 2, off: 1 << 2 }),
+];
+
+/// A mute light in a codec's coefficients: which codec, which coefficient,
+/// and its bits when muted and when not.
+#[derive(Clone, Copy)]
+struct MuteLight {
+    codec: u8,
+    index: u16,
+    mask: u16,
+    on: u16,
+    off: u16,
+}
 const VENDOR: u32 = 0x00;
 const SUB_NODES: u32 = 0x04;
 const FUNCTION_TYPE: u32 = 0x05;
@@ -103,6 +128,8 @@ pub struct Hda {
     pub description: String,
     /// Who made the controller (its PCI vendor).
     pub vendor: u16,
+    /// The mute key's light, if this laptop's is the codec's to set.
+    mute_light: Option<MuteLight>,
 }
 
 fn read8(address: u64) -> u8 {
@@ -189,12 +216,24 @@ impl Hda {
             bdl: 0,
             description: String::new(),
             vendor: controller.vendor,
+            mute_light: None,
         };
         hda.start_rings();
-        let playing = (0..15u8).filter(|bit| codecs & (1 << bit) != 0).any(|codec| hda.setup_codec(codec, analog_only).is_some());
-        if !playing || hda.start_stream().is_none() {
+        let playing = (0..15u8).filter(|bit| codecs & (1 << bit) != 0).find(|&codec| hda.setup_codec(codec, analog_only).is_some());
+        let Some(codec) = playing else {
             hda.shut_down();
             return None;
+        };
+        if hda.start_stream().is_none() {
+            hda.shut_down();
+            return None;
+        }
+        // (The subsystem register holds the vendor in its low half.)
+        let subsystem = controller.read(0x2C).rotate_left(16);
+        let codec_id = hda.parameter(codec, 0, VENDOR);
+        if let Some(&(_, _, light)) = MUTE_LIGHTS.iter().find(|&&(board, chip, _)| board == subsystem && chip == codec_id) {
+            hda.mute_light = Some(MuteLight { codec, ..light });
+            hda.description.push_str(", and the mute key's light");
         }
         Some(hda)
     }
@@ -281,6 +320,19 @@ impl Hda {
     /// A 4-bit verb with a 16-bit payload.
     fn verb16(&mut self, codec: u8, node: u8, verb: u32, payload: u32) -> Option<u32> {
         self.command(codec, node, verb << 16 | (payload & 0xFFFF))
+    }
+
+    /// Lights the mute key's light, or puts it out, if it's the codec's to
+    /// set: reads the coefficient, changes its bits and writes it back, as
+    /// Linux's `alc_update_coef_idx` does.
+    pub fn show_muted(&mut self, muted: bool) {
+        let Some(light) = self.mute_light else { return };
+        let (codec, node) = (light.codec, REALTEK_COEF_NODE);
+        self.verb16(codec, node, SET_COEF_INDEX, light.index as u32);
+        let Some(value) = self.verb(codec, node, GET_PROC_COEF, 0) else { return };
+        let value = (value & !(light.mask as u32)) | if muted { light.on } else { light.off } as u32;
+        self.verb16(codec, node, SET_COEF_INDEX, light.index as u32);
+        self.verb16(codec, node, SET_PROC_COEF, value);
     }
 
     fn parameter(&mut self, codec: u8, node: u8, parameter: u32) -> u32 {

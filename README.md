@@ -37,8 +37,7 @@ underneath. We wrote all of it ourselves:
   (floats and positioning included) and runs their scripts on Genesis's
   own JavaScript engine. ([Browser](docs/browser.md))
 - **Networking**: its own TCP/IP and TLS 1.3 and 1.2, over a network
-  cable, a phone's USB tethering, or (new, still being tried) Wi-Fi on
-  Intel's AX211.
+  cable, a phone's USB tethering, or (new) Wi-Fi on Intel's AX211.
   ([Networking](docs/networking.md))
 - **Security**: programs kept apart, a lock screen, encrypted files, a
   firewall with no open ports, and Secure Boot with Genesis's own key.
