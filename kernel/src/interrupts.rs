@@ -23,6 +23,8 @@ pub const MOUSE_VECTOR: u8 = 34;
 pub const SPURIOUS_VECTOR: u8 = 0xFF;
 /// Another core unmapped memory: forget the old translations.
 pub const FLUSH_VECTOR: u8 = 0xFD;
+/// Wakes a core sleeping in tickless idle: there's work for it.
+pub const WAKE_VECTOR: u8 = 0xFC;
 
 const NON_MASKABLE: u64 = 2;
 const BREAKPOINT: u64 = 3;
@@ -32,6 +34,7 @@ const TIMER: u64 = TIMER_VECTOR as u64;
 const KEYBOARD: u64 = KEYBOARD_VECTOR as u64;
 const MOUSE: u64 = MOUSE_VECTOR as u64;
 const FLUSH: u64 = FLUSH_VECTOR as u64;
+const WAKE: u64 = WAKE_VECTOR as u64;
 
 const EXCEPTION_NAMES: [&str; 22] = [
     "Divide Error",
@@ -200,6 +203,12 @@ extern "sysv64" fn dispatch(frame: &mut InterruptFrame) {
         FLUSH => {
             memory::flush_requested();
             apic::end_of_interrupt();
+        }
+        WAKE => {
+            apic::end_of_interrupt();
+            smp::current().reschedule.store(true, Ordering::Relaxed);
+            scheduler::on_interrupt_exit();
+            stop_if_ended(frame);
         }
         // The keyboard and mouse share one controller and one handler.
         KEYBOARD | MOUSE => {

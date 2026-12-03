@@ -124,6 +124,8 @@ pub static {name}: Face = Face {{
     descent: {descent},
     line_height: {line_height},
     cap_height: {cap_height},
+    size: {size},
+    bold: {is_bold},
     extra: {extra:?},
     glyphs: &[
 {glyphs}    ],
