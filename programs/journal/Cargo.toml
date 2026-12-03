@@ -1,0 +1,7 @@
+[package]
+name = "journal"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+genesis = { path = "../../user" }
