@@ -145,6 +145,76 @@ pub fn enable_protections() -> &'static str {
     }
 }
 
+const IA32_APERF: u32 = 0xE8;
+const IA32_PM_ENABLE: u32 = 0x770;
+const IA32_HWP_CAPABILITIES: u32 = 0x771;
+const IA32_HWP_REQUEST: u32 = 0x774;
+/// The energy-performance preference asked for: 0 is all speed, 255 all
+/// saving power; 128 is "balanced", Windows' and Linux's usual choice.
+const BALANCED: u64 = 0x80;
+
+/// Lets the processor choose its own speed (Intel's Speed Shift, "hardware
+/// P-states"), anywhere from its slowest to its fastest (turbo), balanced
+/// between speed and power. Without it a core stays at whatever speed the
+/// firmware left it, often its base speed or less. Every core calls this.
+/// Returns the range of performance levels allowed, if the processor has
+/// Speed Shift.
+pub fn enable_speed_shift() -> Option<(u8, u8)> {
+    if cpuid(0).0 < 6 {
+        return None;
+    }
+    let features = cpuid(6).0;
+    if features & (1 << 7) == 0 {
+        return None;
+    }
+    unsafe {
+        write_msr(IA32_PM_ENABLE, 1);
+        let capabilities = read_msr(IA32_HWP_CAPABILITIES);
+        let (highest, lowest) = (capabilities as u8, (capabilities >> 24) as u8);
+        // (The preference only where the processor takes one.)
+        let preference = if features & (1 << 10) != 0 { BALANCED << 24 } else { 0 };
+        // Desired 0: the processor decides, within lowest..highest.
+        write_msr(IA32_HWP_REQUEST, lowest as u64 | (highest as u64) << 8 | preference);
+        Some((lowest, highest))
+    }
+}
+
+/// How fast this core runs while busy, in MHz: its count of cycles actually
+/// run (APERF) over a few milliseconds of work, against the cycle counter's
+/// steady rate. `None` if the processor doesn't count them.
+pub fn busy_speed_mhz(milliseconds: u64) -> Option<u64> {
+    if cpuid(0).0 < 6 || cpuid(6).2 & 1 == 0 {
+        return None;
+    }
+    let mhz = cycle_counter_mhz();
+    let (from, start) = (unsafe { read_msr(IA32_APERF) }, cycles());
+    while cycles() - start < mhz * 1000 * milliseconds {
+        core::hint::spin_loop();
+    }
+    let (to, end) = (unsafe { read_msr(IA32_APERF) }, cycles());
+    let elapsed = end - start;
+    (elapsed > 0 && to > from).then(|| (to - from) * mhz / elapsed)
+}
+
+/// Which kind of core this is on a processor with two kinds: "a P-core"
+/// (performance) or "an E-core" (efficient), else "".
+pub fn core_kind() -> &'static str {
+    if cpuid(0).0 < 0x1A || cpuid_count(7, 0).3 & (1 << 15) == 0 {
+        return "";
+    }
+    match cpuid(0x1A).0 >> 24 {
+        0x40 => "a P-core",
+        0x20 => "an E-core",
+        _ => "",
+    }
+}
+
+/// "2.3 GHz" for 2300 MHz.
+pub fn ghz_text(mhz: u64) -> String {
+    let tenths = (mhz + 50) / 100;
+    alloc::format!("{}.{} GHz", tenths / 10, tenths % 10)
+}
+
 /// The processor's cycle counter (its time-stamp counter).
 pub fn cycles() -> u64 {
     let (low, high): (u32, u32);

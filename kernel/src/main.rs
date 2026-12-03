@@ -203,6 +203,19 @@ extern "sysv64" fn _start(raw: *const BootInfo) -> ! {
         "" => console::warn(format_args!("This processor has no SMEP or UMIP protections to turn on")),
         on => ok(format_args!("Processor protections on: {on}")),
     }
+    // The processor's speed: up to turbo, with Speed Shift (the other
+    // cores do the same as they start).
+    let before = cpu::busy_speed_mhz(10);
+    match (cpu::enable_speed_shift(), before, cpu::busy_speed_mhz(10)) {
+        (Some((lowest, highest)), Some(before), Some(after)) => ok(format_args!(
+            "Processor speed: Speed Shift on, balanced (performance {lowest} to {highest}); busy, this core ran at {} and now runs at {}",
+            cpu::ghz_text(before),
+            cpu::ghz_text(after)
+        )),
+        (Some((lowest, highest)), _, _) => ok(format_args!("Processor speed: Speed Shift on, balanced (performance {lowest} to {highest})")),
+        (None, Some(speed), _) => ok(format_args!("Processor speed: {} when busy (no Speed Shift: the firmware's choice)", cpu::ghz_text(speed))),
+        (None, None, _) => {}
+    }
     process::init(boot_info.modules());
     ok(format_args!(
         "User mode ready: {} programs found on the boot drive",

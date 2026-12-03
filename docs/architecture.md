@@ -260,10 +260,20 @@ to 5 times faster, well inside the 6.9 ms a frame lasts at 144 Hz.
 - The PCI bus is scanned once, at startup (tens of thousands of slow
   port reads), so Task Manager opens at once instead of freezing the
   desktop for a tenth of a second.
+- Every core lets the processor choose its own speed, up to turbo
+  (Intel's Speed Shift, balanced between speed and power as Windows and
+  Linux have it): without it a core stays at whatever speed the firmware
+  left, often its base speed or less. The boot log says how fast the
+  first core ran when busy before and after, and the hardware report how
+  fast the core writing it runs.
+- The touchpad is read every 2 ms while a finger's on it: it sends about
+  every 8 ms, and a report read a whole wait late moves the pointer
+  unevenly. The hardware report says how evenly its reports came.
 - `frames` in the terminal shows how long the desktop took to draw
   since you last asked, part by part (wallpaper, windows, shadows, the
-  shelf, the island...), with the longest frame, and how long each app
-  took to open; and `.\tests\frames-bench.ps1` measures four everyday
+  shelf, the island...), with the longest frame, how many took longer
+  than a 144 Hz refresh, the waits between frames while things moved,
+  and how long each app took to open (the hardware report includes it); and `.\tests\frames-bench.ps1` measures four everyday
   situations headless. In QEMU on that i7, a frame takes about 0.5 ms
   while the pointer moves along the shelf or drags a window, and the
   first frame after signing in about 4 ms (it was 150 ms while it read
