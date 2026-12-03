@@ -189,6 +189,14 @@ impl Running {
             } else {
                 0
             };
+            // Several packets in one frame (an A-MSDU).
+            if let Some(packets) = ieee80211::amsdu(frame, header) {
+                for ethernet in packets {
+                    joined.traffic.delivered = joined.traffic.delivered.saturating_add(1);
+                    joined.link.deliver(ethernet);
+                }
+                continue;
+            }
             let Some(ethernet) = ieee80211::ethernet(frame, header) else {
                 traffic.other = traffic.other.saturating_add(1);
                 continue;
@@ -199,7 +207,8 @@ impl Running {
                 for step in joined.joiner.frame(frame, header) {
                     match step {
                         Step::SendEapol(reply) => {
-                            if let Some(mut data) = ieee80211::data(&reply, &router) {
+                            let qos = joined.network.ht_in_use().is_some();
+                            if let Some(mut data) = if qos { ieee80211::qos_data(&reply, &router) } else { ieee80211::data(&reply, &router) } {
                                 data[1] |= PROTECTED;
                                 let _ = driver.send(tx::DATA_TID, &data, None, true);
                             }
@@ -222,7 +231,8 @@ impl Running {
         loop {
             let next = joined.link.to_send.lock().pop_front();
             let Some(ethernet) = next else { break };
-            let Some(mut data) = ieee80211::data(&ethernet, &router) else { continue };
+            let made = if joined.network.ht_in_use().is_some() { ieee80211::qos_data(&ethernet, &router) } else { ieee80211::data(&ethernet, &router) };
+            let Some(mut data) = made else { continue };
             if joined.protected {
                 data[1] |= PROTECTED;
             }
@@ -291,8 +301,8 @@ fn join_network(driver: &mut Driver, own: &Address, network: &Network, pmk: Opti
         ("pointing the link at it", scan::LINK_CONFIG, 0, station::link_modify(own, 0, &link_info(network, false)).to_vec()),
         ("making the link active", scan::LINK_CONFIG, 0, station::link_modify(own, station::LINK_ACTIVE | station::LINK_RATES, &link_info(network, true)).to_vec()),
         ("power", station::MAC_POWER, 0, station::mac_power().to_vec()),
-        ("the router as a station", station::STA_CONFIG, 0, station::sta_config(&network.bssid, 0, true).to_vec()),
-        ("rate control", tx::TLC_CONFIG, 0, tx::tlc_config(STATION, rates, 3).to_vec()),
+        ("the router as a station", station::STA_CONFIG, 0, station::sta_config(&network.bssid, 0, true, network.ht_in_use()).to_vec()),
+        ("rate control", tx::TLC_CONFIG, 0, tx::tlc_config(STATION, rates, 3, network.ht_in_use()).to_vec()),
     ];
     for (what, id, version, payload) in setup {
         driver.command_v(id, version, &payload).map_err(|why| format!("{what}: {why}"))?;
@@ -322,13 +332,15 @@ fn join_network(driver: &mut Driver, own: &Address, network: &Network, pmk: Opti
                     deadline = now_ms() + ANSWER_MS;
                 }
                 Step::SendEapol(ethernet) => {
-                    let frame = ieee80211::data(&ethernet, &network.bssid).ok_or("an EAPOL frame that didn't fit")?;
+                    let made = if network.ht_in_use().is_some() { ieee80211::qos_data(&ethernet, &network.bssid) } else { ieee80211::data(&ethernet, &network.bssid) };
+                    let frame = made.ok_or("an EAPOL frame that didn't fit")?;
                     driver.send(tx::DATA_TID, &frame, Some(rate), false)?;
                     tally.sent += 1;
                 }
                 Step::Associated(aid) => {
                     after_association(driver, own, network, aid)?;
-                    log.push(format!("   Authenticated and associated (ID {aid})."));
+                    let kind = if network.ht_in_use().is_some() { ", Wi-Fi 4 (HT, 20 MHz)" } else { ", the older rates (no HT)" };
+                    log.push(format!("   Authenticated and associated (ID {aid}{kind})."));
                     deadline = now_ms() + HANDSHAKE_MS;
                 }
                 // (Message 4 went out first, unencrypted: the keys apply
@@ -373,8 +385,8 @@ fn join_network(driver: &mut Driver, own: &Address, network: &Network, pmk: Opti
     // 3. Authorized: data can flow.
     let authorized: [(&str, (u8, u8), Vec<u8>); 3] = [
         ("authorizing the MAC", scan::MAC_CONFIG, station::mac_modify(own, Some(aid_of(driver)), true).to_vec()),
-        ("authorizing the station", station::STA_CONFIG, station::sta_config(&network.bssid, aid_of(driver), false).to_vec()),
-        ("rate control", tx::TLC_CONFIG, tx::tlc_config(STATION, rates, 3).to_vec()),
+        ("authorizing the station", station::STA_CONFIG, station::sta_config(&network.bssid, aid_of(driver), false, network.ht_in_use()).to_vec()),
+        ("rate control", tx::TLC_CONFIG, tx::tlc_config(STATION, rates, 3, network.ht_in_use()).to_vec()),
     ];
     for (what, id, payload) in authorized {
         driver.command(id, &payload).map_err(|why| format!("{what}: {why}"))?;
@@ -402,7 +414,7 @@ fn after_association(driver: &mut Driver, own: &Address, network: &Network, aid:
     driver.aid = aid;
     let steps: [(&str, (u8, u8), Vec<u8>); 4] = [
         ("telling the link about the network", scan::LINK_CONFIG, station::link_modify(own, station::LINK_AFTER_ASSOC, &link_info(network, true)).to_vec()),
-        ("the station's association", station::STA_CONFIG, station::sta_config(&network.bssid, aid, true).to_vec()),
+        ("the station's association", station::STA_CONFIG, station::sta_config(&network.bssid, aid, true, network.ht_in_use()).to_vec()),
         ("the MAC's association", scan::MAC_CONFIG, station::mac_modify(own, Some(aid), false).to_vec()),
         ("multicast", station::MCAST_FILTER, station::mcast_filter(&network.bssid).to_vec()),
     ];

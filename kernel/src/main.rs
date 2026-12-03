@@ -203,6 +203,12 @@ extern "sysv64" fn _start(raw: *const BootInfo) -> ! {
         "" => console::warn(format_args!("This processor has no SMEP or UMIP protections to turn on")),
         on => ok(format_args!("Processor protections on: {on}")),
     }
+    // The processor's speed, as the firmware left it. (Speed Shift,
+    // balanced, held the Victus's cores at 2.9 GHz; the firmware runs them
+    // at turbo, 4.6.)
+    if let Some(speed) = cpu::busy_speed_mhz(10) {
+        ok(format_args!("Processor speed: {} when busy", cpu::ghz_text(speed)));
+    }
     process::init(boot_info.modules());
     ok(format_args!(
         "User mode ready: {} programs found on the boot drive",
