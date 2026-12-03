@@ -251,7 +251,10 @@ opens Files, and **+ L** locks the computer. All together:
 ### A laptop's keys, battery and power button
 
 The volume keys (and mute) and the brightness keys work wherever you are,
-even locked, and the island shows the level. The battery shows along the
+even locked, and the island shows the level. Caps Lock's light comes on
+with Caps Lock, and on laptops whose mute key has a light that Genesis
+knows how to set (so far HP's Victus 15, board 8A4F), it shows when the
+sound is muted (the volume at 0). The battery shows along the
 top, and the island warns at 20%, 10% and 5%. The power button opens the
 launcher with **Shut down** ready to confirm; press it again to shut down.
 Locked, or at the sign-in screen, it shuts down at once, unless a program's

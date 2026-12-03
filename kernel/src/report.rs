@@ -150,8 +150,12 @@ pub fn text() -> String {
 ")));
     let unknown = keyboard::unknown_keys();
     if !unknown.is_empty() {
-        let codes: Vec<String> = unknown.iter().map(|code| format!("E0 {code:02X}")).collect();
+        let codes: Vec<String> = unknown.iter().map(|&(code, at)| format!("E0 {code:02X} at {}.{:02} s", at / 1000, at % 1000 / 10)).collect();
         let _ = writeln!(out, "Keys pressed that Genesis doesn't know: {}", codes.join(", "));
+    }
+    let (asked, taken) = keyboard::lights_counts();
+    if asked > 0 {
+        let _ = writeln!(out, "Keyboard lights (Caps Lock): set {asked} times, taken {taken} times");
     }
 
     section(&mut out, "ACPI tables");
