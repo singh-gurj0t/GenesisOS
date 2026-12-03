@@ -26,7 +26,7 @@ use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 
 pub use card::Found;
 pub use genesis_wifi::ieee80211::{Network, Security};
@@ -142,8 +142,8 @@ pub fn request(request: Request) {
     }
 }
 
-/// News for the island: a title and a line (the scan's results, joining,
-/// what went wrong).
+/// News for the island: a title and a line (what went wrong; the top bar
+/// and the Wi-Fi panel show the rest).
 static NEWS: Mutex<VecDeque<(String, String)>> = Mutex::new(VecDeque::new());
 
 fn tell(title: &str, detail: String) {
@@ -221,7 +221,18 @@ pub fn present() -> bool {
 
 /// Turns Wi-Fi on: a thread of its own starts the card and scans. Returns
 /// whether it's on (or turning on): not without a card.
+/// The log of a run whose firmware stopped, carried into the next run's
+/// (so the report keeps it), and how often the card was started again.
+static CARRIED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static RESTARTS: AtomicUsize = AtomicUsize::new(0);
+
 pub fn turn_on() -> bool {
+    RESTARTS.store(0, SeqCst);
+    start_thread()
+}
+
+/// Starts Wi-Fi's thread, unless it's running.
+fn start_thread() -> bool {
     if CARD.lock().is_none() {
         return false;
     }
@@ -281,21 +292,9 @@ fn furthest(log: &[String]) -> String {
     step.or(log.last()).cloned().unwrap_or_default()
 }
 
-/// The networks found, by name (once each), for the island.
-fn names(found: &[Found]) -> String {
-    let mut names: Vec<String> = Vec::new();
-    for f in found {
-        let name = f.network.name();
-        if !name.is_empty() && !names.contains(&name) {
-            names.push(name);
-        }
-    }
-    if names.is_empty() { String::from("No networks found") } else { format!("{} networks: {}", names.len(), names.join(", ")) }
-}
-
 /// Wi-Fi's thread: starts the card, scans, then does what it's asked.
 fn run(_: usize) {
-    let mut log = Vec::new();
+    let mut log = core::mem::take(&mut *CARRIED.lock());
     let running = boot(&mut log);
     let Some(mut running) = running else {
         keep(&log);
@@ -306,7 +305,6 @@ fn run(_: usize) {
         return;
     };
     let found = running.scan(&mut log);
-    tell("Wi-Fi is on", names(&found));
     // Networks left by hand aren't joined again by themselves (until Wi-Fi
     // is next turned on).
     let mut left: Vec<Vec<u8>> = Vec::new();
@@ -367,7 +365,6 @@ fn run(_: usize) {
                 match result {
                     Ok(now) => {
                         log.push(format!("   {}", crate::net::attach_link(now.link.clone())));
-                        tell("Wi-Fi", format!("Joined {name}"));
                         set_state(State::Joined(name));
                         joined = Some(now);
                         joined_at = now_ms();
@@ -443,6 +440,17 @@ fn run(_: usize) {
                 old.link.alive.store(false, SeqCst);
             }
             running.stop(&mut log);
+            // As Linux does: start the card again (a few times at most),
+            // which scans and joins a known network again.
+            if RESTARTS.fetch_add(1, SeqCst) < 3 {
+                log.push(String::from("Starting the card again, as Linux does when its firmware stops."));
+                keep(&log);
+                *CARRIED.lock() = core::mem::take(&mut log);
+                RUNNING.store(false, SeqCst);
+                if start_thread() {
+                    return;
+                }
+            }
             keep(&log);
             tell("Wi-Fi stopped", String::from("its firmware reported an error"));
             set_state(State::Failed(String::from("its firmware reported an error")));
