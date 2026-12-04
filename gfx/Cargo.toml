@@ -1,0 +1,11 @@
+[package]
+name = "genesis-gfx"
+version.workspace = true
+edition.workspace = true
+
+# The desktop's pixel maths on whole rows: mixing, tinting, stretching and
+# shrinking, each in plain Rust and in SSE2 assembly that gives exactly the
+# same pixels. The tests check they match on the build machine:
+#   cargo test -p genesis-gfx
+
+[dependencies]

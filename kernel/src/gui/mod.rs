@@ -1,0 +1,33 @@
+//! The graphical desktop: windows you move with the mouse, a menu bar with
+//! the Dynamic Island, a dock with Start, Task Manager, a terminal window running the
+//! shell, and windows for programs.
+
+mod anim;
+mod apps;
+mod assets;
+pub mod client;
+mod cursor;
+mod desktop;
+mod icons;
+mod lock;
+pub mod settings;
+pub mod surface;
+mod taskman;
+mod theme;
+mod wallpaper;
+
+use alloc::boxed::Box;
+
+use crate::scheduler;
+
+/// Starts the desktop. The console moves into the terminal window right
+/// away, so nothing printed after this is lost; the desktop then runs in a
+/// thread of its own.
+pub fn start() {
+    let desktop = Box::new(desktop::Desktop::new());
+    let desktop = Box::into_raw(desktop) as usize;
+    match scheduler::spawn("desktop", desktop::run, desktop) {
+        Some(id) => scheduler::detach(id),
+        None => drop(unsafe { Box::from_raw(desktop as *mut desktop::Desktop) }),
+    }
+}
