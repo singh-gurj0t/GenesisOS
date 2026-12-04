@@ -2,14 +2,13 @@
 //! run time: vector code only when these say the processor (and Genesis,
 //! which saves those registers for each thread) has it.
 //!
-//! Programs are built for `x86_64-unknown-none`, a soft-float target on
-//! which the compiler has no vector registers: `core::arch` intrinsics
-//! compile there, even in `#[target_feature(enable = "avx2")]` functions,
-//! but into plain scalar code, and `asm!` can't name vector registers. So
-//! vector code goes in assembly functions (`#[unsafe(naked)]` with
-//! `naked_asm!`, or `global_asm!`) called through the System V convention
-//! (`extern "sysv64"`), which may change every vector register: they're
-//! all caller-saved, and the compiler keeps nothing in them anyway.
+//! Programs are built with hardware floating point (SSE2, the x86-64
+//! baseline), so `core::arch` intrinsics give real vector code: wider ones
+//! go in `#[target_feature(enable = "avx2")]` functions, called only when
+//! these say so. Assembly functions (`#[unsafe(naked)]` with `naked_asm!`)
+//! called through the System V convention may change every vector
+//! register, as all are caller-saved; ones using YMM registers should end
+//! with `vzeroupper`, so the compiler's SSE code after them stays quick.
 
 use core::arch::asm;
 

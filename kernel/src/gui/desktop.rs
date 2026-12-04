@@ -26,6 +26,7 @@
 //! the part of the screen that changed is drawn again.
 
 mod bar;
+mod carry;
 mod dock;
 mod island;
 mod overview;
@@ -136,6 +137,17 @@ fn pinned() -> [Launcher; 11] {
     ]
 }
 
+/// Apps with windows of their own that aren't pinned: in Start and search
+/// with the pinned ones, rather than among the terminal's programs.
+fn other_apps() -> [Launcher; 4] {
+    [
+        launcher("Code", Icon::Code, Launch::Window("code")),
+        launcher("Music", Icon::Music, Launch::Window("music")),
+        launcher("PDF", Icon::Pdf, Launch::Window("pdf")),
+        launcher("Video", Icon::Video, Launch::Window("video")),
+    ]
+}
+
 /// sin of `degrees`, times 1024 (Bhaskara's approximation, within 0.2%).
 fn sin(degrees: i32) -> i32 {
     let d = degrees.rem_euclid(360);
@@ -179,6 +191,8 @@ enum Drag {
     Volume,
     /// Dragging a slider in Control Center.
     Panel(popup::Slider),
+    /// Carrying a file or folder (see `carry`).
+    Carry,
 }
 
 struct Window {
@@ -486,6 +500,12 @@ pub struct Desktop {
     cursor: (i32, i32),
     buttons: u8,
     dragging: Option<Drag>,
+    /// The file or folder being dragged, while it is.
+    carried: Option<carry::Carried>,
+    /// When the last key or mouse movement came (in ticks), and the
+    /// brightness to go back to if the screen was dimmed since.
+    last_input: u64,
+    dimmed_from: Option<u8>,
     /// The window whose title bar was clicked last, and when.
     last_title_click: Option<(usize, u64)>,
     start: Start,
@@ -574,11 +594,11 @@ impl Desktop {
         net::with(|net| net.firewall.answer_pings = settings.answer_pings);
         let Scenery { look, wallpaper, glass } = Scenery::render(settings.wallpaper, settings.appearance, settings.accent, screen.width, screen.height);
 
-        let pinned = pinned();
+        let apps: Vec<Launcher> = pinned().into_iter().chain(other_apps()).collect();
         let mut console_programs: Vec<String> = process::programs()
             .iter()
             .map(|p| p.name().to_string())
-            .filter(|name| !pinned.iter().any(|l| matches!(l.launch, Launch::Window(pinned) if pinned == name)))
+            .filter(|name| !apps.iter().any(|l| matches!(l.launch, Launch::Window(app) if app == name)))
             .collect();
         console_programs.sort();
 
@@ -601,6 +621,9 @@ impl Desktop {
             cursor: (width / 2, height / 2),
             buttons: 0,
             dragging: None,
+            carried: None,
+            last_input: 0,
+            dimmed_from: None,
             last_title_click: None,
             start: Start::new(),
             island: Island::new(),
@@ -802,7 +825,7 @@ impl Desktop {
                 // says it's coming.
                 let asked = crate::cpu::cycles();
                 if start_program(name) {
-                    let label = pinned().into_iter().find(|l| l.launch == *launch).map_or(String::from(*name), |l| l.name);
+                    let label = pinned().into_iter().chain(other_apps()).find(|l| l.launch == *launch).map_or(String::from(*name), |l| l.name);
                     let icon = Icon::for_program(name);
                     self.notify(Notice::opening(icon, format!("Opening {label}")), 8000);
                     self.opening.retain(|(i, ..)| *i != icon);
@@ -820,6 +843,7 @@ impl Desktop {
     /// Puts the windows programs opened on screen, in front.
     fn adopt_new_windows(&mut self) {
         for new_window in client::take_new() {
+            self.cancel_carry();
             self.dragging = None;
             self.add(new_window);
         }
@@ -903,8 +927,22 @@ impl Desktop {
     /// Sends typing to the terminal when it's in front, otherwise to us.
     fn route_keyboard(&self) {
         let terminal_in_front = self.focused().is_some_and(|i| self.windows[i].kind == Some(Kind::Terminal));
-        let ours = self.lock.is_some() || self.start.open || self.popup_open() || self.overview_open();
+        let ours = self.lock.is_some() || self.start.open || self.popup_open() || self.overview_open() || self.carried.is_some();
         keyboard::send_to_desktop(ours || !terminal_in_front);
+        // Hindi and Punjabi letters only go to programs, which can show them.
+        keyboard::wants_text(!ours && self.focused().is_some_and(|i| self.windows[i].app.is_program()));
+    }
+
+    /// The next keyboard layout (Win+Space, or the menu bar's label): says
+    /// which in the island.
+    fn switch_layout(&mut self) {
+        let layout = keyboard::next_layout();
+        let detail = match layout {
+            keyboard::Layout::English => String::from("Win+Space switches"),
+            _ => String::from("In apps; Win+Space switches"),
+        };
+        self.notify(Notice::new(island::Badge::Symbol(Symbol::Search), format!("Typing in {}", layout.name()), detail), 1500);
+        self.damage(self.bar_reach());
     }
 
     /// Locks the computer (Win+L, or Lock in Control Center).
@@ -919,6 +957,7 @@ impl Desktop {
         if self.overview.is_some() {
             self.overview = None;
         }
+        self.cancel_carry();
         self.dragging = None;
         self.show_snap_preview(None);
         self.lock = Lock::now();
@@ -940,6 +979,7 @@ impl Desktop {
                 self.damage(content);
             }
             Action::Open(new_window) => self.add(new_window),
+            Action::Carry(path) => self.start_carry(path),
         }
     }
 
@@ -1084,6 +1124,7 @@ impl Desktop {
     fn start_power(&mut self, power: Power) {
         self.open_start(false);
         self.powering = Some((power, self.next_id));
+        self.cancel_carry();
         self.dragging = None;
         for index in (0..self.windows.len()).rev() {
             if self.windows[index].app.close() {
@@ -1162,7 +1203,24 @@ impl Desktop {
     }
 
     fn handle_keys(&mut self) {
-        while let Some(key) = keyboard::next_desktop_key() {
+        while let Some(input) = keyboard::next_desktop_input() {
+            // (A key that opened Start, say, changes where the next ones go.)
+            self.route_keyboard();
+            self.input_seen();
+            let key = match input {
+                keyboard::Input::Key(key) => key,
+                keyboard::Input::Text(c) => {
+                    // (Start's search and the menus take English letters only.)
+                    let ours = self.lock.is_some() || self.start.open || self.popup_open() || self.overview_open();
+                    if !ours
+                        && let Some(index) = self.focused()
+                    {
+                        let action = self.windows[index].app.text(c);
+                        self.apply(index, action);
+                    }
+                    continue;
+                }
+            };
             // The volume, brightness and power keys work whatever's in front,
             // even locked.
             match key {
@@ -1193,9 +1251,17 @@ impl Desktop {
                 self.lock_now();
                 continue;
             }
+            if key == keyboard::ESCAPE && self.carried.is_some() {
+                self.cancel_carry();
+                continue;
+            }
             match key {
                 keyboard::WIN_TAB => {
                     self.toggle_overview();
+                    continue;
+                }
+                keyboard::WIN_SPACE => {
+                    self.switch_layout();
                     continue;
                 }
                 keyboard::PRINT_SCREEN | keyboard::PRINT_WINDOW => {
@@ -1373,6 +1439,7 @@ impl Desktop {
 
     fn handle_mouse(&mut self) {
         while let Some(event) = mouse::next_event() {
+            self.input_seen();
             let (dx, dy) = self.pointer_step(event.dx, event.dy);
             let x = (self.cursor.0 + dx).clamp(0, self.width - 1);
             let y = (self.cursor.1 + dy).clamp(0, self.height - 1);
@@ -1464,6 +1531,20 @@ impl Desktop {
     }
 
     fn drag_to(&mut self, x: i32, y: i32) {
+        if matches!(self.dragging, Some(Drag::Carry)) {
+            return self.carry_to(x, y);
+        }
+        // Held on a desktop icon and moved: picked up (not a drive).
+        if self.dragging.is_none()
+            && let Some((index, px, py)) = self.shelf.press
+            && (x - px).abs() + (y - py).abs() > carry::CARRY_DISTANCE
+        {
+            self.shelf.press = None;
+            if let Some(item) = self.shelf.items.get(index).filter(|item| item.kind != shelf::ItemKind::Drive) {
+                let path = item.path.clone();
+                return self.start_carry(path);
+            }
+        }
         if matches!(self.dragging, Some(Drag::Volume)) {
             return self.volume_drag(x);
         }
@@ -1512,7 +1593,7 @@ impl Desktop {
                 *width = (right.max(0) as usize).max(min_width).max(MIN_SIZE.0);
                 *height = (bottom.max(0) as usize).max(min_height).max(MIN_SIZE.1);
             }
-            Some(Drag::Content { .. } | Drag::Volume | Drag::Panel(_)) | None => return,
+            Some(Drag::Content { .. } | Drag::Volume | Drag::Panel(_) | Drag::Carry) | None => return,
         }
         let after = self.drag_area(index);
         self.damage(before);
@@ -1534,6 +1615,7 @@ impl Desktop {
     }
 
     fn release(&mut self) {
+        self.shelf.press = None;
         match self.dragging.take() {
             Some(Drag::Resize { width, height }) => {
                 if let Some(index) = self.focused() {
@@ -1559,6 +1641,7 @@ impl Desktop {
                     self.snap(index, Some(snap));
                 }
             }
+            Some(Drag::Carry) => self.drop_carried(),
             Some(Drag::Volume | Drag::Panel(_)) | None => {}
         }
     }
@@ -1682,6 +1765,7 @@ impl Desktop {
             }
             self.update_clock();
             self.watch_devices();
+            self.dim_when_idle();
             self.rescan_shelf();
         }
         for index in 0..self.windows.len() {
@@ -1740,8 +1824,32 @@ impl Desktop {
         }
     }
 
-    /// Tells the island when the network connects or goes, and when a
-    /// drive is plugged in or taken out.
+    /// After two minutes without a key or a move (and nothing playing, as
+    /// a video would be), the screen dims to a third of its brightness.
+    fn dim_when_idle(&mut self) {
+        const DIM_AFTER_MS: u64 = 120_000;
+        if self.dimmed_from.is_some() || !crate::backlight::available() || crate::audio::playing() {
+            return;
+        }
+        let idle_ms = interrupts::ticks().saturating_sub(self.last_input) * 1000 / interrupts::TIMER_HZ;
+        if idle_ms >= DIM_AFTER_MS
+            && let Some(level) = crate::backlight::level()
+        {
+            self.dimmed_from = Some(level);
+            crate::backlight::set((level / 3).max(1));
+        }
+    }
+
+    /// A key or a move: the screen comes back if it was dimmed.
+    fn input_seen(&mut self) {
+        self.last_input = interrupts::ticks();
+        if let Some(level) = self.dimmed_from.take() {
+            crate::backlight::set(level);
+        }
+    }
+
+    /// Tells the island when a drive is plugged in or taken out, and Wi-Fi's
+    /// failures; keeps the top bar's network up to date.
     fn watch_devices(&mut self) {
         // A screenshot saved (or not).
         match super::screenshot::finished() {
@@ -1765,23 +1873,12 @@ impl Desktop {
         if self.popup.as_ref().is_some_and(|p| matches!(p.kind, popup::Kind2::Wifi(_) | popup::Kind2::Control)) {
             self.damage(self.popup_reach());
         }
+        // The network connecting or going shows in the top bar's symbol,
+        // not the island.
         let network = net::with(|net| (net.link_up(), net.ip()));
         if let (Some(before), Some(now)) = (self.network, network)
             && before != now
         {
-            let (link, ip) = now;
-            let notice = match () {
-                _ if ip != [0; 4] && before.1 == [0; 4] => {
-                    Some(Notice::new(island::Badge::Symbol(Symbol::Network), String::from("Connected"), format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])))
-                }
-                _ if !link && before.0 => {
-                    Some(Notice::new(island::Badge::Symbol(Symbol::Network), String::from("Network cable unplugged"), String::new()))
-                }
-                _ => None,
-            };
-            if let Some(notice) = notice {
-                self.notify(notice, 3000);
-            }
             self.damage(self.bar_reach());
         }
         if network.is_some() {
@@ -2132,6 +2229,7 @@ impl Desktop {
             let _time = profile::span(Part::Island);
             self.draw_island();
         }
+        self.draw_carried(area);
         // Switching looks: the last one fading away over the new.
         if let Some(fade) = &self.fade {
             self.frame.mix_part(&fade.from, area, fade.amount());

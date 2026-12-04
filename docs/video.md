@@ -69,9 +69,9 @@ Where the time goes now (`--features profile`), inside Genesis on the
 motion vectors 15%, the loop filter 14%, inverse transforms 10%, intra
 prediction under 1% (on the keyframe-heavy 4K clip: motion compensation
 53%, intra 5%). On the build machine, the compiler vectorises some plain
-Rust with SSE2 for free; Genesis programs are built for
+Rust with SSE2 for free; Genesis programs were built for
 `x86_64-unknown-none`, which has no SSE at all, so the parts still in plain
-Rust cost more there.
+Rust cost more there. (Since part 67 programs are built with SSE2 too.)
 
 One finding from profiling that matters beyond video: the `memcpy` and
 `memset` Genesis programs get (compiler_builtins') run three `rep movs`
@@ -140,6 +140,8 @@ What was done, and what's left:
    of this page said they'd give AVX2; they don't.) The decoder's SIMD
    must be written in assembly: `#[unsafe(naked)]` functions with
    `naked_asm!`, as `programs/simdtest` does, chosen at run time by CPUID.
+   (Since part 67, programs are built for a target with hardware floating
+   point, where intrinsics do give vector code; the assembly stays.)
    The alternative, a hard-float custom target, would change how every
    program is built.
 3. **Decoder threads. Done for tile columns and the loop filter.** The
@@ -193,9 +195,10 @@ decodes at 48 kHz, which is what Genesis's mixer plays, so no resampling.
 
 `audio/` (crate `genesis-audio`, `no_std`, no dependencies) is an Opus
 decoder: RFC 6716 with the RFC 8251 updates, a port of libopus 1.5.2's
-**fixed-point** decoder, since Genesis programs run without the FPU's
-vector registers (all integer: the `x86_64-unknown-none` build has no
-floating-point calls at all).
+**fixed-point** decoder, chosen when Genesis programs ran without the
+FPU's vector registers (all integer: the `x86_64-unknown-none` build had
+no floating-point calls at all). Programs have hardware floating point
+since part 67; the fixed-point decoder stays, bit-exact.
 
 - `opus/range.rs` — the range decoder.
 - `opus/celt/` — CELT: band energies (coarse, fine, final), the bit

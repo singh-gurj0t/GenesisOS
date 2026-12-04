@@ -179,11 +179,34 @@ let doubled: Vec<usize> = workers.into_iter().map(|w| w.join()).collect();
 `genesis::sync` also has `Condvar`, and the futexes they're built on
 (`futex_wait`, `futex_wake`). An app may start 32 threads of its own.
 
-Vector code (SSE, AVX2) has to be assembly: apps are built for
-`x86_64-unknown-none`, where the compiler has no vector registers, so
-`core::arch` intrinsics compile into plain scalar code. Write it as an
-`extern "sysv64"` function with `#[unsafe(naked)]` and `naked_asm!`
-(which may use every vector register freely), and call it only when
-`genesis::cpu::has_avx2()` (or `has_sse41()`...) says so. `programs/simdtest`
-does both: AVX2 on several threads, checked against plain code, and every
-YMM register checked to survive the thread being switched away.
+For work that splits into independent parts, `thread::parallel(count,
+&|i| ...)` runs part `i` for every `i` below `count` on all the cores at
+once (the app's shared `thread::pool()`: a thread per core, started the
+first time, with the caller working too) and returns once every part is
+done. Parts that write should each write their own piece of a result
+(a `Mutex` each, say). A part that itself calls `parallel`, or a second
+thread calling it while the pool is busy, gets its parts run one after
+another instead, so nothing waits on itself. Libraries that can't use
+threads themselves take the pool as a `Run`: `genesis_image::decode_with`
+(a JPEG's last stage in parallel), `genesis_pdf::render_with`, and the
+video decoders' `set_pool`.
+
+```rust
+let rows: Vec<Mutex<Vec<u32>>> = (0..height).map(|_| Mutex::new(Vec::new())).collect();
+thread::parallel(height, &|y| *rows[y].lock() = draw_row(y));
+```
+
+Apps use the processor's floating point and vector registers: they're
+built for `x86_64-unknown-linux-gnu` (for its SSE2 code and its prebuilt
+`core` and `alloc` only: they're `no_std` and nothing of Linux is in
+them; see `.cargo/config.toml` and `run.ps1`), and the kernel keeps each
+thread's registers. So `f32` and `f64` maths is the processor's own, the
+compiler vectorises loops with SSE2, and `core::arch` intrinsics give real
+vector code: wider ones (AVX2, SSE4.1) in `#[target_feature(enable =
+"avx2")]` functions, called only when `genesis::cpu::has_avx2()` (or
+`has_sse41()`...) says so. Assembly works too: an `extern "sysv64"`
+function with `#[unsafe(naked)]` and `naked_asm!` may use every vector
+register (all are caller-saved), and one that uses YMM registers should
+end with `vzeroupper`, or the SSE code after it slows down.
+`programs/simdtest` checks AVX2 on several threads against plain code, and
+every YMM register surviving the thread being switched away.
