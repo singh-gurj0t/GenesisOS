@@ -92,9 +92,64 @@ impl Aes128 {
     }
 
     pub fn encrypt(&self, block: &mut [u8; 16]) {
+        encrypt_rounds(&self.round_keys, block);
+    }
+
+    /// The inverse of [`encrypt`](Self::encrypt).
+    pub fn decrypt(&self, block: &mut [u8; 16]) {
+        decrypt_rounds(&self.round_keys, block);
+    }
+}
+
+/// AES-256 (FIPS 197): for PDF's newest encryption.
+pub struct Aes256 {
+    round_keys: [[u8; 16]; 15],
+}
+
+impl Aes256 {
+    pub fn new(key: &[u8; 32]) -> Aes256 {
+        let mut words = [[0u8; 4]; 60];
+        for (i, word) in words.iter_mut().take(8).enumerate() {
+            word.copy_from_slice(&key[4 * i..4 * i + 4]);
+        }
+        let mut round_constant = 1u8;
+        for i in 8..60 {
+            let mut t = words[i - 1];
+            if i % 8 == 0 {
+                t = [SBOX[t[1] as usize] ^ round_constant, SBOX[t[2] as usize], SBOX[t[3] as usize], SBOX[t[0] as usize]];
+                round_constant = xtime(round_constant);
+            } else if i % 8 == 4 {
+                t = [SBOX[t[0] as usize], SBOX[t[1] as usize], SBOX[t[2] as usize], SBOX[t[3] as usize]];
+            }
+            for j in 0..4 {
+                words[i][j] = words[i - 8][j] ^ t[j];
+            }
+        }
+        let mut round_keys = [[0u8; 16]; 15];
+        for (round, round_key) in round_keys.iter_mut().enumerate() {
+            for j in 0..4 {
+                round_key[4 * j..4 * j + 4].copy_from_slice(&words[4 * round + j]);
+            }
+        }
+        Aes256 { round_keys }
+    }
+
+    pub fn encrypt(&self, block: &mut [u8; 16]) {
+        encrypt_rounds(&self.round_keys, block);
+    }
+
+    pub fn decrypt(&self, block: &mut [u8; 16]) {
+        decrypt_rounds(&self.round_keys, block);
+    }
+}
+
+/// AES's rounds, as many as there are round keys less one (10 or 14).
+fn encrypt_rounds(round_keys: &[[u8; 16]], block: &mut [u8; 16]) {
+    let rounds = round_keys.len() - 1;
+    {
         let add = |block: &mut [u8; 16], key: &[u8; 16]| block.iter_mut().zip(key).for_each(|(b, k)| *b ^= k);
-        add(block, &self.round_keys[0]);
-        for round in 1..=10 {
+        add(block, &round_keys[0]);
+        for round in 1..=rounds {
             // SubBytes and ShiftRows (row r turns left by r).
             let s = *block;
             for column in 0..4 {
@@ -102,7 +157,7 @@ impl Aes128 {
                     block[row + 4 * column] = SBOX[s[row + 4 * ((column + row) % 4)] as usize];
                 }
             }
-            if round < 10 {
+            if round < rounds {
                 for column in block.chunks_mut(4) {
                     let [a0, a1, a2, a3] = [column[0], column[1], column[2], column[3]];
                     column[0] = xtime(a0) ^ xtime(a1) ^ a1 ^ a2 ^ a3;
@@ -111,15 +166,17 @@ impl Aes128 {
                     column[3] = xtime(a0) ^ a0 ^ a1 ^ a2 ^ xtime(a3);
                 }
             }
-            add(block, &self.round_keys[round]);
+            add(block, &round_keys[round]);
         }
     }
+}
 
-    /// The inverse of [`encrypt`](Self::encrypt).
-    pub fn decrypt(&self, block: &mut [u8; 16]) {
+fn decrypt_rounds(round_keys: &[[u8; 16]], block: &mut [u8; 16]) {
+    let rounds = round_keys.len() - 1;
+    {
         let add = |block: &mut [u8; 16], key: &[u8; 16]| block.iter_mut().zip(key).for_each(|(b, k)| *b ^= k);
-        add(block, &self.round_keys[10]);
-        for round in (0..10).rev() {
+        add(block, &round_keys[rounds]);
+        for round in (0..rounds).rev() {
             // ShiftRows and SubBytes undone (row r turns right by r).
             let s = *block;
             for column in 0..4 {
@@ -127,7 +184,7 @@ impl Aes128 {
                     block[row + 4 * column] = INVERSE_SBOX[s[row + 4 * ((column + 4 - row) % 4)] as usize];
                 }
             }
-            add(block, &self.round_keys[round]);
+            add(block, &round_keys[round]);
             if round > 0 {
                 for column in block.chunks_mut(4) {
                     let [a0, a1, a2, a3] = [column[0], column[1], column[2], column[3]];
@@ -390,6 +447,18 @@ impl Aead {
 mod tests {
     use super::*;
     use crate::hex;
+
+    #[test]
+    fn aes_256() {
+        // FIPS-197, appendix C.3.
+        let key: [u8; 32] = hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f").try_into().unwrap();
+        let aes = Aes256::new(&key);
+        let mut block: [u8; 16] = hex("00112233445566778899aabbccddeeff").try_into().unwrap();
+        aes.encrypt(&mut block);
+        assert_eq!(block.to_vec(), hex("8ea2b7ca516745bfeafc49904b496089"));
+        aes.decrypt(&mut block);
+        assert_eq!(block.to_vec(), hex("00112233445566778899aabbccddeeff"));
+    }
 
     #[test]
     fn aes() {

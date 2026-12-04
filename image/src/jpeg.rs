@@ -1,5 +1,6 @@
 //! JPEG (ITU T.81, with JFIF's colours): baseline and progressive, any
-//! sampling, restart markers, greyscale and YCbCr (and Adobe's RGB). Every
+//! sampling, restart markers, greyscale and YCbCr (and Adobe's RGB, CMYK
+//! and YCCK). Every
 //! scan's coefficients are collected first; then each 8×8 block is
 //! dequantized and turned back into pixels (an inverse DCT), and the colour
 //! planes are combined, chroma smoothly upsampled as libjpeg does.
@@ -163,12 +164,52 @@ struct Decoder {
     restart_interval: usize,
     max_h: usize,
     max_v: usize,
-    /// Adobe's marker said the colours are RGB, not YCbCr.
-    rgb: bool,
+    /// Adobe's marker's colour transform (0: none, RGB or CMYK; 1: YCbCr;
+    /// 2: YCCK), if it has one.
+    adobe: Option<u8>,
     eob_run: u32,
 }
 
+/// A picture's samples, before they're colours: grey (1 per pixel), RGB
+/// (3) or CMYK (4), as stored. (Adobe's programs store CMYK inverted.)
+pub struct Samples {
+    pub width: usize,
+    pub height: usize,
+    pub channels: usize,
+    pub data: Vec<u8>,
+    /// It had Adobe's marker (so CMYK in it is inverted).
+    pub adobe: bool,
+}
+
+impl Samples {
+    /// As colours.
+    pub fn to_image(&self) -> Image {
+        let n = self.channels;
+        let pixels = self
+            .data
+            .chunks_exact(n)
+            .map(|p| {
+                let (r, g, b) = match n {
+                    1 => (p[0] as u32, p[0] as u32, p[0] as u32),
+                    3 => (p[0] as u32, p[1] as u32, p[2] as u32),
+                    _ => {
+                        let (c, m, y, k) = if self.adobe { (p[0] as u32, p[1] as u32, p[2] as u32, p[3] as u32) } else { (255 - p[0] as u32, 255 - p[1] as u32, 255 - p[2] as u32, 255 - p[3] as u32) };
+                        (c * k / 255, m * k / 255, y * k / 255)
+                    }
+                };
+                0xFF00_0000 | r << 16 | g << 8 | b
+            })
+            .collect();
+        Image { width: self.width, height: self.height, pixels }
+    }
+}
+
 pub fn decode(data: &[u8]) -> Result<Image> {
+    decode_samples(data).map(|s| s.to_image())
+}
+
+/// The picture's samples, without turning CMYK into colours.
+pub fn decode_samples(data: &[u8]) -> Result<Samples> {
     if data.get(..2) != Some(&[0xFF, 0xD8]) {
         return Err("it isn't a JPEG picture");
     }
@@ -183,7 +224,7 @@ pub fn decode(data: &[u8]) -> Result<Image> {
         restart_interval: 0,
         max_h: 1,
         max_v: 1,
-        rgb: false,
+        adobe: None,
         eob_run: 0,
     };
     let mut at = 2;
@@ -210,7 +251,7 @@ pub fn decode(data: &[u8]) -> Result<Image> {
             0xC4 => decoder.huffman_tables(body)?,
             0xDB => decoder.quantization_tables(body)?,
             0xDD => decoder.restart_interval = u16::from_be_bytes([body[0], body[1]]) as usize,
-            0xEE if body.starts_with(b"Adobe") && body.len() >= 12 => decoder.rgb = body[11] == 0,
+            0xEE if body.starts_with(b"Adobe") && body.len() >= 12 => decoder.adobe = Some(body[11]),
             0xDA => {
                 at += length;
                 at = decoder.scan(body, data, at)?;
@@ -236,8 +277,8 @@ impl Decoder {
         check_size(self.width, self.height)?;
         self.progressive = progressive;
         let count = body[5] as usize;
-        if !matches!(count, 1 | 3) {
-            return Err("only greyscale and colour JPEGs are supported (not CMYK)");
+        if !matches!(count, 1 | 3 | 4) {
+            return Err("only greyscale, colour and CMYK JPEGs are supported");
         }
         for i in 0..count {
             let c = body.get(6 + i * 3..9 + i * 3).ok_or(DAMAGED)?;
@@ -477,8 +518,8 @@ impl Decoder {
         Ok(())
     }
 
-    /// Turns the coefficients into pixels.
-    fn finish(self) -> Image {
+    /// Turns the coefficients into samples.
+    fn finish(self) -> Samples {
         let cosines = idct_table();
         // Each component's samples, a plane of its padded size.
         let planes: Vec<(usize, usize, Vec<u8>)> = self
@@ -502,16 +543,14 @@ impl Decoder {
             })
             .collect();
 
-        let mut pixels = vec![0u32; self.width * self.height];
+        let adobe = self.adobe.is_some();
         if planes.len() == 1 {
             let (wide, _, plane) = &planes[0];
+            let mut data = vec![0u8; self.width * self.height];
             for y in 0..self.height {
-                for x in 0..self.width {
-                    let v = plane[y * wide + x] as u32;
-                    pixels[y * self.width + x] = 0xFF00_0000 | v << 16 | v << 8 | v;
-                }
+                data[y * self.width..(y + 1) * self.width].copy_from_slice(&plane[y * wide..y * wide + self.width]);
             }
-            return Image { width: self.width, height: self.height, pixels };
+            return Samples { width: self.width, height: self.height, channels: 1, data, adobe };
         }
         // Each plane at full size (chroma smoothly upsampled), then combined.
         let full: Vec<Vec<u8>> = self
@@ -520,18 +559,34 @@ impl Decoder {
             .zip(&planes)
             .map(|(c, (wide, high, plane))| upsample(plane, *wide, *high, self.max_h / c.h, self.max_v / c.v, self.width, self.height))
             .collect();
+        let n = full.len().min(4);
+        // Adobe's transform: none for RGB or CMYK; YCbCr (or YCCK, with K
+        // as it is) otherwise, and by default for three components.
+        let ycc = match (self.adobe, n) {
+            (Some(t), _) => t != 0,
+            (None, 3) => true,
+            (None, _) => false,
+        };
+        let mut data = vec![0u8; self.width * self.height * n];
         for i in 0..self.width * self.height {
             let (a, b, c) = (full[0][i] as i32, full[1][i] as i32, full[2][i] as i32);
-            let (r, g, b) = if self.rgb {
-                (a, b, c)
-            } else {
+            let (r, g, b) = if ycc {
                 // JFIF YCbCr, in 16.16 fixed point.
                 let (cb, cr) = (b - 128, c - 128);
                 (a + ((91881 * cr + 32768) >> 16), a - ((22554 * cb + 46802 * cr - 32768) >> 16), a + ((116130 * cb + 32768) >> 16))
+            } else {
+                (a, b, c)
             };
-            pixels[i] = 0xFF00_0000 | (r.clamp(0, 255) as u32) << 16 | (g.clamp(0, 255) as u32) << 8 | b.clamp(0, 255) as u32;
+            let out = &mut data[i * n..i * n + n];
+            if n == 4 {
+                // YCCK holds the inverse of CMY (libjpeg's convention).
+                let (r, g, b) = if ycc { (255 - r, 255 - g, 255 - b) } else { (r, g, b) };
+                out.copy_from_slice(&[r.clamp(0, 255) as u8, g.clamp(0, 255) as u8, b.clamp(0, 255) as u8, full[3][i]]);
+            } else {
+                out.copy_from_slice(&[r.clamp(0, 255) as u8, g.clamp(0, 255) as u8, b.clamp(0, 255) as u8]);
+            }
         }
-        Image { width: self.width, height: self.height, pixels }
+        Samples { width: self.width, height: self.height, channels: n, data, adobe }
     }
 }
 

@@ -33,6 +33,18 @@ use alloc::vec::Vec;
 pub use color::Color;
 pub use render::Svg;
 
+/// The drawing underneath, for other formats that draw vector pictures
+/// (PDF): paths and transforms, the rasterizer, the stroker, gradients and
+/// a canvas of premultiplied pixels with clip masks.
+pub mod paint {
+    pub use crate::canvas::{Canvas, Gradient, Sampler, Shape, Source, Spread, add_mask, intersect, premultiply};
+    pub use crate::path::{Path, Point, Transform, point};
+    pub use crate::math::{ceil, floor, round, sqrt};
+    pub use crate::raster::{FillRule, Mask, fill};
+    pub use crate::stroke::{Stroke, stroke};
+    pub use crate::style::{LineCap, LineJoin};
+}
+
 /// A picture: 0xAARRGGBB pixels (alpha 255 is opaque, not premultiplied),
 /// row after row, as `genesis_image::Image` has them.
 #[derive(Clone, Debug, PartialEq, Eq)]
