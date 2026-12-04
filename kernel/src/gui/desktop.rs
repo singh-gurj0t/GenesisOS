@@ -1,0 +1,2067 @@
+//! The window manager and compositor. It keeps the windows, follows the
+//! mouse and keyboard, and draws each frame off-screen before copying it to
+//! the screen in one go, so nothing flickers.
+//!
+//! The look is "Glass" (see `theme`), part Mac and part Windows:
+//! - A frosted menu bar along the top (`bar`): the Genesis mark, which
+//!   opens Start, the name of the app in front, and the network, volume,
+//!   date and time on the right.
+//! - The Dynamic Island (`island`), a black pill in the middle of the menu
+//!   bar that grows smoothly into a small panel: when you point at it, while
+//!   something is happening (an app opening, a drive plugged in, the network
+//!   connecting), and while the computer shuts down.
+//! - A frosted dock along the bottom (`dock`): Start, then the pinned apps
+//!   and any other open windows. Icons swell under the pointer, and a pill
+//!   under each shows which apps are open, a longer one for the app in front.
+//! - The Start menu (`start`), rising from the dock: search, the pinned
+//!   apps, the other programs, and Restart and Shut down.
+//! - Windows with traffic-light buttons at the left of their title bar,
+//!   which is frosted glass over the wallpaper in the window in front, and
+//!   soft deep shadows. They snap to half the screen or all of it, dragged
+//!   to an edge or with the Windows key and the arrows.
+//!
+//! Everything that moves does it on springs (see `anim`): windows grow in
+//! and shrink away, slide between places, and minimize into the dock. Only
+//! the part of the screen that changed is drawn again.
+
+mod bar;
+mod dock;
+mod island;
+mod overview;
+mod popup;
+mod shelf;
+mod start;
+
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
+use super::anim::{self, Spring, lerp};
+use super::apps::{self, Action, App, Kind, NewWindow};
+use super::client;
+use super::cursor;
+use super::icons::{Icon, Symbol};
+use super::lock::Lock;
+use super::surface::{BLACK, SUBTITLE, Surface, UI, WHITE, corners, shape};
+use super::settings::{self, Settings};
+use super::theme::{self, palette};
+use super::wallpaper;
+use crate::{accounts, console, fs, interrupts, keyboard, mouse, net, power, process, rtc, scheduler};
+
+use dock::Dock;
+use island::{Island, Notice};
+use popup::{Action as MenuAction, Item as MenuItem, Kind2 as PopupKind};
+use shelf::Shelf;
+use start::Start;
+
+/// The menu bar along the top; windows stay below it.
+const BAR_HEIGHT: i32 = 30;
+const WORK_TOP: i32 = BAR_HEIGHT;
+/// The dock: the size of its icons (they swell to `DOCK_ICON +
+/// DOCK_SWELL` under the pointer), the space round them, and how far it
+/// floats above the bottom of the screen.
+const DOCK_ICON: i32 = 48;
+const DOCK_SWELL: i32 = 26;
+const DOCK_PAD: i32 = 9;
+const DOCK_GAP: i32 = 6;
+const DOCK_MARGIN: i32 = 8;
+const DOCK_HEIGHT: i32 = DOCK_ICON + 2 * DOCK_PAD + 4;
+
+const TITLE_HEIGHT: i32 = 38;
+const TITLE_ICON: i32 = 16;
+const WINDOW_RADIUS: i32 = 12;
+/// The traffic lights: their size, the distance between their centres,
+/// and the first one's centre from the window's left edge.
+const LIGHT: i32 = 12;
+const LIGHT_STEP: i32 = 20;
+const LIGHT_LEFT: i32 = 20;
+const GRIP: i32 = 16;
+const MIN_SIZE: (usize, usize) = (240, 120);
+/// Two clicks on a title bar this close together (in timer ticks) maximize.
+const DOUBLE_CLICK: u64 = 400 * interrupts::TIMER_HZ / 1000;
+/// Rows the mouse wheel scrolls per click.
+const WHEEL_ROWS: i32 = 3;
+/// Up to about 200 frames a second while something moves; the desktop
+/// only redraws when something changed, so this costs nothing when nothing
+/// does.
+const FRAME_MS: u64 = 5;
+
+/// How far the pointer can reach from its hot spot, in pixels (the arrow
+/// goes right and down; the resize arrows go both ways).
+const CURSOR_REACH: i32 = 10;
+/// How far a window's shadow reaches beyond it.
+const HALO: i32 = 62;
+
+/// What starts an app: a built-in one, a program that opens a window, or
+/// a program that prints in the terminal.
+#[derive(Clone, PartialEq, Eq)]
+enum Launch {
+    App(Kind),
+    Window(&'static str),
+    Console(String),
+}
+
+/// An app with a name and an icon.
+#[derive(Clone)]
+struct Launcher {
+    name: String,
+    icon: Icon,
+    launch: Launch,
+}
+
+fn launcher(name: &str, icon: Icon, launch: Launch) -> Launcher {
+    Launcher { name: String::from(name), icon, launch }
+}
+
+/// The pinned apps, in the dock and at the top of Start.
+fn pinned() -> [Launcher; 11] {
+    [
+        launcher("Files", Icon::Files, Launch::App(Kind::Files)),
+        launcher("Terminal", Icon::Terminal, Launch::App(Kind::Terminal)),
+        launcher("Browser", Icon::Browser, Launch::Window("browser")),
+        launcher("Notes", Icon::Notes, Launch::Window("notes")),
+        launcher("Photos", Icon::Photos, Launch::Window("photos")),
+        launcher("Calculator", Icon::Calculator, Launch::Window("calculator")),
+        launcher("Task Manager", Icon::Monitor, Launch::App(Kind::Monitor)),
+        launcher("Paint", Icon::Paint, Launch::Window("paint")),
+        launcher("Bounce", Icon::Bounce, Launch::Window("bounce")),
+        launcher("Settings", Icon::Settings, Launch::Window("settings")),
+        launcher("About Genesis", Icon::About, Launch::App(Kind::About)),
+    ]
+}
+
+/// sin of `degrees`, times 1024 (Bhaskara's approximation, within 0.2%).
+fn sin(degrees: i32) -> i32 {
+    let d = degrees.rem_euclid(360);
+    let (d, sign) = if d < 180 { (d, 1) } else { (d - 180, -1) };
+    let p = d * (180 - d);
+    sign * 4096 * p / (40500 - p)
+}
+
+fn cos(degrees: i32) -> i32 {
+    sin(degrees + 90)
+}
+
+/// The day of the week, 0 for Sunday (Sakamoto's method).
+fn weekday(year: i32, month: i32, day: i32) -> usize {
+    const OFFSETS: [i32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    let year = if month < 3 { year - 1 } else { year };
+    (year + year / 4 - year / 100 + year / 400 + OFFSETS[(month - 1).clamp(0, 11) as usize] + day).rem_euclid(7) as usize
+}
+
+/// The traffic lights, left to right.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TitleButton {
+    Close,
+    Minimize,
+    Maximize,
+}
+
+const TITLE_BUTTONS: [TitleButton; 3] = [TitleButton::Close, TitleButton::Minimize, TitleButton::Maximize];
+
+/// What a held-down mouse button is doing.
+#[derive(Clone, Copy)]
+enum Drag {
+    /// Moving the front window, grabbed at this point of its title bar.
+    Move { grab_x: i32, grab_y: i32 },
+    /// Resizing the front window; this is the size it will get on release.
+    Resize { width: usize, height: usize },
+    /// Pressed inside window `id`'s content: it follows the mouse until
+    /// the button comes up.
+    Content { id: usize },
+    /// Dragging the volume slider in the island.
+    Volume,
+    /// Dragging a slider in Control Center.
+    Panel(popup::Slider),
+}
+
+struct Window {
+    /// Stays the same while the window lives.
+    id: usize,
+    title: String,
+    kind: Option<Kind>,
+    icon: Icon,
+    x: i32,
+    y: i32,
+    content: Surface,
+    app: Box<dyn App>,
+    resizable: bool,
+    minimized: bool,
+    /// Filling the screen, or half of it.
+    snap: Option<Snap>,
+    /// Where and how big the window was before it was snapped or maximized.
+    restore: Option<(i32, i32, usize, usize)>,
+    /// Fading and growing in, from 0 to 1000.
+    appear: Spring,
+    /// Moving from somewhere else (when it snaps, or comes back from the
+    /// dock): where from, and how far it's got (0 to 1000).
+    morph: Option<(Rect, Spring)>,
+    /// How the window looked when it started moving, while it moves.
+    snapshot: Option<Surface>,
+}
+
+/// Where a window can be snapped: half the screen, a quarter, a third, or
+/// all of it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Snap {
+    Left,
+    Right,
+    Full,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+    LeftThird,
+    MiddleThird,
+    RightThird,
+}
+
+type Rect = (i32, i32, i32, i32);
+
+fn inside((x, y, w, h): Rect, px: i32, py: i32) -> bool {
+    (x..x + w).contains(&px) && (y..y + h).contains(&py)
+}
+
+fn overlap((ax, ay, aw, ah): Rect, (bx, by, bw, bh): Rect) -> bool {
+    ax < bx + bw && bx < ax + aw && ay < by + bh && by < ay + ah
+}
+
+/// The smallest rectangle holding both.
+fn union((ax, ay, aw, ah): Rect, (bx, by, bw, bh): Rect) -> Rect {
+    if aw <= 0 || ah <= 0 {
+        return (bx, by, bw, bh);
+    }
+    if bw <= 0 || bh <= 0 {
+        return (ax, ay, aw, ah);
+    }
+    let (left, top) = (ax.min(bx), ay.min(by));
+    let (right, bottom) = ((ax + aw).max(bx + bw), (ay + ah).max(by + bh));
+    (left, top, right - left, bottom - top)
+}
+
+fn grow((x, y, w, h): Rect, by: i32) -> Rect {
+    (x - by, y - by, w + 2 * by, h + 2 * by)
+}
+
+/// `amount` (0-1000) of the way from rectangle `a` to `b`.
+fn lerp_rect(a: Rect, b: Rect, amount: i32) -> Rect {
+    (lerp(a.0, b.0, amount), lerp(a.1, b.1, amount), lerp(a.2, b.2, amount), lerp(a.3, b.3, amount))
+}
+
+impl Window {
+    fn width(&self) -> i32 {
+        self.content.width as i32 + 2
+    }
+
+    fn height(&self) -> i32 {
+        self.content.height as i32 + TITLE_HEIGHT + 1
+    }
+
+    fn rect(&self) -> Rect {
+        (self.x, self.y, self.width(), self.height())
+    }
+
+    fn contains(&self, x: i32, y: i32) -> bool {
+        !self.minimized && inside(self.rect(), x, y)
+    }
+
+    fn maximized(&self) -> bool {
+        self.snap == Some(Snap::Full)
+    }
+
+    /// Snapped or maximized: lined up with the screen's edges, so drawn
+    /// with square corners and no shadow.
+    fn tiled(&self) -> bool {
+        self.snap.is_some()
+    }
+
+    fn radius(&self) -> i32 {
+        if self.tiled() { 0 } else { WINDOW_RADIUS }
+    }
+
+    /// Where a traffic light is, with room round it for clicking.
+    fn title_button(&self, button: TitleButton) -> Rect {
+        let index = TITLE_BUTTONS.iter().position(|&b| b == button).unwrap_or(0) as i32;
+        let (cx, cy) = (self.x + LIGHT_LEFT + index * LIGHT_STEP, self.y + TITLE_HEIGHT / 2);
+        (cx - LIGHT_STEP / 2, cy - LIGHT_STEP / 2, LIGHT_STEP, LIGHT_STEP)
+    }
+
+    /// All three traffic lights: pointing at them shows what they do.
+    fn lights(&self) -> Rect {
+        let (x, y, _, h) = self.title_button(TitleButton::Close);
+        (x, y, 3 * LIGHT_STEP, h)
+    }
+
+    /// The button under (x, y). A window that can't change size has a
+    /// grey maximize button that does nothing.
+    fn title_button_at(&self, x: i32, y: i32) -> Option<TitleButton> {
+        TITLE_BUTTONS
+            .iter()
+            .copied()
+            .filter(|&b| b != TitleButton::Maximize || self.resizable)
+            .find(|&button| inside(self.title_button(button), x, y))
+    }
+
+    fn grip(&self) -> Rect {
+        (self.x + self.width() - GRIP, self.y + self.height() - GRIP, GRIP, GRIP)
+    }
+
+    /// The window with its shadow: everything drawing it touches.
+    fn halo(&self) -> Rect {
+        grow(self.rect(), HALO)
+    }
+
+    /// Everything drawing it touches, including while it moves.
+    fn reach(&self) -> Rect {
+        match &self.morph {
+            Some((from, _)) => union(self.halo(), grow(*from, HALO)),
+            None => self.halo(),
+        }
+    }
+
+    fn title_bar(&self) -> Rect {
+        (self.x, self.y, self.width(), TITLE_HEIGHT)
+    }
+
+    /// Where the app's picture is.
+    fn content_rect(&self) -> Rect {
+        (self.x + 1, self.y + TITLE_HEIGHT, self.content.width as i32, self.content.height as i32)
+    }
+
+    /// Where screen point (x, y) falls in the window's content.
+    fn content_point(&self, x: i32, y: i32) -> (i32, i32) {
+        (x - self.x - 1, y - self.y - TITLE_HEIGHT)
+    }
+
+    fn content_contains(&self, x: i32, y: i32) -> bool {
+        let (cx, cy) = self.content_point(x, y);
+        !self.minimized && (0..self.content.width as i32).contains(&cx) && (0..self.content.height as i32).contains(&cy)
+    }
+
+    /// Gives the window's content a new size and lets the app redraw.
+    fn resize(&mut self, width: usize, height: usize) {
+        self.content = Surface::new(width, height);
+        self.app.resized(width, height);
+        self.app.paint(&mut self.content);
+    }
+
+    /// Still growing in or moving.
+    fn animating(&self) -> bool {
+        self.appear.moving() || self.morph.is_some()
+    }
+
+    /// Where it's drawn now, and how solid: while it moves, somewhere
+    /// between where it was and where it's going, a little smaller as it
+    /// fades in.
+    fn drawn(&self) -> (Rect, u8) {
+        let mut rect = self.rect();
+        if let Some((from, progress)) = &self.morph {
+            rect = lerp_rect(*from, rect, progress.get().clamp(-100, 1100));
+        }
+        let appear = self.appear.get().clamp(0, 1000);
+        if appear < 1000 {
+            // From 94% of its size, growing about its centre.
+            let scale = 940 + appear * 60 / 1000;
+            let (w, h) = (rect.2 * scale / 1000, rect.3 * scale / 1000);
+            rect = (rect.0 + (rect.2 - w) / 2, rect.1 + (rect.3 - h) / 2, w, h);
+        }
+        (rect, (appear * 255 / 1000) as u8)
+    }
+}
+
+/// A window that has gone, still shrinking away (closed) or flying into
+/// the dock (minimized).
+struct Ghost {
+    picture: Surface,
+    from: Rect,
+    to: Rect,
+    progress: Spring,
+    radius: i32,
+    focused: bool,
+}
+
+impl Ghost {
+    fn drawn(&self) -> (Rect, u8) {
+        let p = self.progress.get().clamp(0, 1000);
+        (lerp_rect(self.from, self.to, p), (255 - p * 255 / 1000) as u8)
+    }
+
+    fn reach(&self) -> Rect {
+        union(grow(self.from, HALO), grow(self.to, HALO))
+    }
+}
+
+/// Restarting, or turning the computer off.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Power {
+    Restart,
+    ShutDown,
+}
+
+impl Power {
+    /// Asking to be sure, after the first click.
+    fn confirm(self) -> &'static str {
+        match self {
+            Power::Restart => "Restart now?",
+            Power::ShutDown => "Shut down now?",
+        }
+    }
+
+    fn progress(self) -> &'static str {
+        match self {
+            Power::Restart => "Restarting",
+            Power::ShutDown => "Shutting down",
+        }
+    }
+
+    fn now(self) -> ! {
+        match self {
+            Power::Restart => power::restart(),
+            Power::ShutDown => power::shut_down(),
+        }
+    }
+}
+
+pub struct Desktop {
+    screen: Surface,
+    /// The frame being drawn.
+    frame: Surface,
+    /// Where a part of the frame gets the pointer drawn on it before going
+    /// to the screen (see `present`).
+    scratch: Surface,
+    wallpaper: Surface,
+    /// The wallpaper blurred and covered by the title bar colour, for the
+    /// title bar of the window in front.
+    glass: Surface,
+    /// The wallpaper blurred, for the lock screen.
+    backdrop: Surface,
+    width: i32,
+    height: i32,
+    /// Back to front: the last window that isn't minimized has the focus.
+    windows: Vec<Window>,
+    /// Windows that have gone, while they shrink away.
+    ghosts: Vec<Ghost>,
+    next_id: usize,
+    cursor: (i32, i32),
+    buttons: u8,
+    dragging: Option<Drag>,
+    /// The window whose title bar was clicked last, and when.
+    last_title_click: Option<(usize, u64)>,
+    start: Start,
+    island: Island,
+    dock: Dock,
+    /// Programs on the boot drive that print rather than open a window.
+    console_programs: Vec<String>,
+    /// The part of the screen that has changed and must be drawn again.
+    damage: Option<Rect>,
+    /// Only the pointer moved since the screen was last updated.
+    cursor_moved: bool,
+    /// Where the pointer is drawn on the screen.
+    drawn_cursor: (i32, i32),
+    /// What was under the pointer when the frame was drawn (`hover_key`),
+    /// and the part of the screen its highlight is in.
+    hover: u64,
+    hover_area: Rect,
+    clock: String,
+    date: String,
+    long_date: String,
+    next_second: u64,
+    /// The settings in effect.
+    settings: Settings,
+    /// What's left over when the pointer's speed scales a mouse step, so
+    /// slow movements still add up.
+    pointer_rest: (i32, i32),
+    /// Where the window being dragged will snap if let go now.
+    snap_preview: Option<Snap>,
+    /// The windows Windows key + D minimized, to bring back.
+    hidden_for_desktop: Vec<usize>,
+    /// The lock screen, while it's up.
+    lock: Option<Lock>,
+    /// Restarting or shutting down once every window has closed, and the
+    /// first window id opened since (those are asked to close too).
+    powering: Option<(Power, usize)>,
+    /// The account's name, for Start and the welcome.
+    user: String,
+    /// What the network and drives looked like a second ago, to say when
+    /// they change.
+    network: Option<(bool, net::Ip)>,
+    drives: Option<Vec<String>>,
+    /// The popup open (Control Center, notifications, search, a menu or
+    /// snap layouts), if any, and Task View.
+    popup: Option<popup::Popup>,
+    overview: Option<overview::Overview>,
+    /// The desktop's icons.
+    shelf: Shelf,
+    /// What the island has said, newest first, for the notification center.
+    past: Vec<popup::Past>,
+    /// News waits in the notification center instead of the island.
+    do_not_disturb: bool,
+    /// The window whose green button the pointer rests on, and since when.
+    layout_hover: Option<(usize, u64)>,
+}
+
+impl Desktop {
+    /// Sets up the desktop, with the terminal and Task Manager open.
+    pub fn new() -> Desktop {
+        // Typing goes to the desktop from now on, so nothing typed before
+        // the lock screen appears can reach the shell.
+        // Anything typed while Genesis was starting is dropped too.
+        keyboard::send_to_desktop(true);
+        keyboard::discard_terminal_keys();
+        let screen = console::screen_surface();
+        let (width, height) = (screen.width as i32, screen.height as i32);
+        settings::load();
+        let settings = settings::current();
+        theme::set(settings.appearance, settings.accent);
+        crate::audio::set_volume(settings.volume);
+        crate::audio::set_system_sounds(settings.sounds);
+        net::with(|net| net.firewall.answer_pings = settings.answer_pings);
+        let mut wallpaper = Surface::new(screen.width, screen.height);
+        let mut glass = Surface::new(screen.width, screen.height);
+        let mut backdrop = Surface::new(screen.width, screen.height);
+        let colors = palette();
+        wallpaper::draw(&mut wallpaper, &mut glass, settings.wallpaper, &colors);
+        backdrop.blur_from(&wallpaper, colors.glass, 70);
+
+        let pinned = pinned();
+        let mut console_programs: Vec<String> = process::programs()
+            .iter()
+            .map(|p| p.name().to_string())
+            .filter(|name| !pinned.iter().any(|l| matches!(l.launch, Launch::Window(pinned) if pinned == name)))
+            .collect();
+        console_programs.sort();
+
+        let lock = Lock::at_start();
+        let mut desktop = Desktop {
+            frame: Surface::new(screen.width, screen.height),
+            scratch: Surface::new(screen.width, screen.height),
+            screen,
+            wallpaper,
+            glass,
+            backdrop,
+            width,
+            height,
+            windows: Vec::new(),
+            ghosts: Vec::new(),
+            next_id: 0,
+            cursor: (width / 2, height / 2),
+            buttons: 0,
+            dragging: None,
+            last_title_click: None,
+            start: Start::new(),
+            island: Island::new(),
+            dock: Dock::new(),
+            console_programs,
+            damage: Some((0, 0, width, height)),
+            cursor_moved: false,
+            drawn_cursor: (width / 2, height / 2),
+            hover: 0,
+            hover_area: (0, 0, 0, 0),
+            clock: String::new(),
+            date: String::new(),
+            long_date: String::new(),
+            next_second: 0,
+            settings,
+            pointer_rest: (0, 0),
+            powering: None,
+            snap_preview: None,
+            hidden_for_desktop: Vec::new(),
+            user: accounts::load().map_or(String::new(), |account| account.name),
+            lock,
+            network: None,
+            drives: None,
+            popup: None,
+            overview: None,
+            shelf: Shelf::new(),
+            past: Vec::new(),
+            do_not_disturb: false,
+            layout_hover: None,
+        };
+        desktop.rescan_shelf();
+        desktop.open(Kind::Monitor);
+        desktop.open(Kind::Terminal);
+        if desktop.lock.is_none() {
+            desktop.welcome();
+        }
+        desktop
+    }
+
+    /// The window in front, which gets the keyboard.
+    fn focused(&self) -> Option<usize> {
+        self.windows.iter().rposition(|w| !w.minimized)
+    }
+
+    /// Marks part of the screen to be drawn again.
+    fn damage(&mut self, rect: Rect) {
+        if rect.2 > 0 && rect.3 > 0 {
+            self.damage = Some(self.damage.map_or(rect, |damage| union(damage, rect)));
+        }
+    }
+
+    fn damage_all(&mut self) {
+        self.damage((0, 0, self.width, self.height));
+    }
+
+    /// A window, with its shadow.
+    fn damage_window(&mut self, index: usize) {
+        let reach = self.windows[index].reach();
+        self.damage(reach);
+    }
+
+    /// The parts of the screen that are frosted glass: what's behind them
+    /// shows through, blurred, so when anything behind changes, all of the
+    /// glass must be drawn again.
+    fn glass_areas(&self) -> [Rect; 4] {
+        let start = if self.start.visible() { self.start_panel_drawn() } else { (0, 0, 0, 0) };
+        [self.bar_rect(), self.dock_plate(), start, self.popup_drawn().unwrap_or((0, 0, 0, 0))]
+    }
+
+    /// Grows `area` to take in all of any glass it touches.
+    fn with_glass(&self, mut area: Rect) -> Rect {
+        for _ in 0..3 {
+            for glass in self.glass_areas() {
+                if glass.2 > 0 && overlap(glass, area) {
+                    area = union(area, glass);
+                }
+            }
+        }
+        area
+    }
+
+    /// The part of the screen windows go in: below the menu bar, above the
+    /// dock.
+    fn work_area(&self) -> Rect {
+        let bottom = self.height - DOCK_HEIGHT - DOCK_MARGIN - 6;
+        (0, WORK_TOP, self.width, bottom - WORK_TOP)
+    }
+
+    /// Opens an app, or brings forward the window it already has if only
+    /// one of it may be open.
+    fn open(&mut self, kind: Kind) {
+        if kind == Kind::Terminal
+            && let Some(index) = self.windows.iter().position(|w| w.kind == Some(kind))
+        {
+            self.unminimize(index);
+            return;
+        }
+        let new_window = apps::create(kind);
+        self.add(new_window);
+    }
+
+    fn add(&mut self, new_window: NewWindow) {
+        let NewWindow { title, width, height, mut app, kind, icon } = new_window;
+        let (_, top, _, work_height) = self.work_area();
+        // The terminal starts on the left, Task Manager on the right, and
+        // everything else cascades from the top left.
+        let (x, y) = match kind {
+            Some(Kind::Terminal) => (40, top + 22),
+            // (Beside the desktop icons, which run down the right edge.)
+            Some(Kind::Monitor) => (self.width - width as i32 - 40 - 112, top + 22),
+            _ => {
+                let step = 30 * (self.windows.len() as i32 % 8);
+                (140 + step, top + 60 + step)
+            }
+        };
+        // Keep as much of the window on screen as possible.
+        let x = x.min(self.width - width as i32 - 2).max(0);
+        let y = y.min(top + work_height - TITLE_HEIGHT - height as i32 - 1).max(top);
+        let mut content = Surface::new(width, height);
+        app.paint(&mut content);
+        let id = self.next_id;
+        self.next_id += 1;
+        let resizable = app.resizable();
+        // The island stops saying the app is opening.
+        self.island.window_opened(icon);
+        self.windows.push(Window {
+            id,
+            title,
+            kind,
+            icon,
+            x,
+            y,
+            content,
+            app,
+            resizable,
+            minimized: false,
+            snap: None,
+            restore: None,
+            appear: Spring::new(0, anim::SMOOTH),
+            morph: None,
+            snapshot: None,
+        });
+        self.windows.last_mut().unwrap().appear.set(1000);
+        // The window that was in front loses its focus.
+        if let Some(previous) = self.windows.len().checked_sub(2) {
+            self.damage_window(previous);
+        }
+        self.damage_window(self.windows.len() - 1);
+        self.damage(self.bar_rect());
+    }
+
+    /// Starts an app.
+    fn launch(&mut self, launch: &Launch) {
+        self.dock_hop(launch);
+        match launch {
+            Launch::App(kind) => self.open(*kind),
+            Launch::Window(name) => {
+                // Programs take a moment to open their window: the island
+                // says it's coming.
+                if start_program(name) {
+                    let label = pinned().into_iter().find(|l| l.launch == *launch).map_or(String::from(*name), |l| l.name);
+                    let icon = Icon::for_program(name);
+                    self.notify(Notice::opening(icon, format!("Opening {label}")), 8000);
+                }
+            }
+            Launch::Console(name) => {
+                // Its output appears in the terminal, so show that.
+                start_program(name);
+                self.open(Kind::Terminal);
+            }
+        }
+    }
+
+    /// Puts the windows programs opened on screen, in front.
+    fn adopt_new_windows(&mut self) {
+        for new_window in client::take_new() {
+            self.dragging = None;
+            self.add(new_window);
+        }
+    }
+
+    /// Moves window `index` to the front.
+    fn focus(&mut self, index: usize) {
+        if let Some(previous) = self.focused() {
+            self.damage_window(previous);
+        }
+        let window = self.windows.remove(index);
+        self.windows.push(window);
+        self.damage_window(self.windows.len() - 1);
+        self.damage(self.bar_rect());
+    }
+
+    /// Brings back window `index` if it's minimized (out of the dock), and
+    /// moves it to the front.
+    fn unminimize(&mut self, index: usize) {
+        if self.windows[index].minimized {
+            let from = self.dock_icon_for(index);
+            let window = &mut self.windows[index];
+            window.minimized = false;
+            if let Some(from) = from {
+                let mut progress = Spring::new(0, anim::SNAPPY);
+                progress.set(1000);
+                window.morph = Some((from, progress));
+            }
+            window.appear.jump(0);
+            window.appear.set(1000);
+        }
+        self.focus(index);
+    }
+
+    /// Takes window `index` off the screen, leaving a picture of it to
+    /// shrink away (or fly to `to`).
+    fn leave_ghost(&mut self, index: usize, to: Option<Rect>, feel: anim::Feel) {
+        let focused = self.focused() == Some(index);
+        let window = &self.windows[index];
+        let (rect, _) = window.drawn();
+        let picture = render_window(&self.glass, window, focused);
+        let to = to.unwrap_or_else(|| {
+            // Closing: shrinks a little as it fades.
+            let (w, h) = (rect.2 * 92 / 100, rect.3 * 92 / 100);
+            (rect.0 + (rect.2 - w) / 2, rect.1 + (rect.3 - h) / 2, w, h)
+        });
+        let mut progress = Spring::new(0, feel);
+        progress.set(1000);
+        let ghost = Ghost { picture, from: rect, to, progress, radius: window.radius(), focused };
+        self.damage(ghost.reach());
+        self.ghosts.push(ghost);
+    }
+
+    /// What the close button does: asks the app, and takes the window away
+    /// if it agrees.
+    fn close_window(&mut self, index: usize) {
+        if self.windows[index].app.close() {
+            self.leave_ghost(index, None, anim::SMOOTH);
+            self.damage_window(index);
+            self.windows.remove(index);
+            if let Some(next) = self.focused() {
+                self.damage_window(next);
+            }
+            self.damage(self.bar_rect());
+        }
+    }
+
+    /// Minimizes window `index` into the dock; the next one comes to the
+    /// front.
+    fn minimize(&mut self, index: usize) {
+        let target = self.dock_icon_for(index);
+        self.leave_ghost(index, target, anim::SNAPPY);
+        self.damage_window(index);
+        self.windows[index].minimized = true;
+        if let Some(next) = self.focused() {
+            self.damage_window(next);
+        }
+        self.damage(self.bar_rect());
+    }
+
+    /// Sends typing to the terminal when it's in front, otherwise to us.
+    fn route_keyboard(&self) {
+        let terminal_in_front = self.focused().is_some_and(|i| self.windows[i].kind == Some(Kind::Terminal));
+        let ours = self.lock.is_some() || self.start.open || self.popup_open() || self.overview_open();
+        keyboard::send_to_desktop(ours || !terminal_in_front);
+    }
+
+    /// Locks the computer (Win+L, or Lock in Control Center).
+    fn lock_now(&mut self) {
+        if self.start.open {
+            self.open_start(false);
+        }
+        if self.popup.is_some() {
+            self.damage(self.popup_reach());
+            self.popup = None;
+        }
+        if self.overview.is_some() {
+            self.overview = None;
+        }
+        self.dragging = None;
+        self.show_snap_preview(None);
+        self.lock = Lock::now();
+        self.damage_all();
+    }
+
+    /// Carries out what an app asked for.
+    fn apply(&mut self, index: usize, action: Action) {
+        match action {
+            Action::Nothing => {}
+            Action::Repaint => {
+                let window = &mut self.windows[index];
+                window.app.paint(&mut window.content);
+                let content = window.content_rect();
+                self.damage(content);
+            }
+            Action::Open(new_window) => self.add(new_window),
+        }
+    }
+
+    fn toggle_maximize(&mut self, index: usize) {
+        let full = self.windows[index].maximized();
+        self.snap(index, if full { None } else { Some(Snap::Full) });
+    }
+
+    /// The whole of a window snapped to `snap`, title bar included.
+    fn snap_frame(&self, snap: Snap) -> Rect {
+        let (_, top, width, height) = self.work_area();
+        let (half, middle) = (width / 2, top + height / 2);
+        let (third, two_thirds) = (width / 3, width * 2 / 3);
+        match snap {
+            Snap::Full => (0, top, width, height),
+            Snap::Left => (0, top, half, height),
+            Snap::Right => (half, top, width - half, height),
+            Snap::TopLeft => (0, top, half, middle - top),
+            Snap::TopRight => (half, top, width - half, middle - top),
+            Snap::BottomLeft => (0, middle, half, top + height - middle),
+            Snap::BottomRight => (half, middle, width - half, top + height - middle),
+            Snap::LeftThird => (0, top, third, height),
+            Snap::MiddleThird => (third, top, two_thirds - third, height),
+            Snap::RightThird => (two_thirds, top, width - two_thirds, height),
+        }
+    }
+
+    /// Snaps window `index` to half the screen or all of it, or with `None`
+    /// puts it back where it was before. It slides there.
+    fn snap(&mut self, index: usize, snap: Option<Snap>) {
+        if !self.windows[index].resizable {
+            return;
+        }
+        let frame = snap.map(|snap| self.snap_frame(snap));
+        self.damage_window(index);
+        let window = &mut self.windows[index];
+        let before = window.drawn().0;
+        match frame {
+            None => {
+                window.snap = None;
+                if let Some((x, y, width, height)) = window.restore.take() {
+                    (window.x, window.y) = (x, y);
+                    window.resize(width, height);
+                }
+            }
+            Some((x, y, w, h)) => {
+                if window.restore.is_none() {
+                    window.restore = Some((window.x, window.y, window.content.width, window.content.height));
+                }
+                window.snap = snap;
+                // An app that can't be that narrow sticks out past the edge.
+                let (min_width, min_height) = window.app.min_size();
+                let width = ((w - 2).max(1) as usize).max(min_width);
+                let height = ((h - TITLE_HEIGHT - 1).max(1) as usize).max(min_height);
+                (window.x, window.y) = (x, y);
+                window.resize(width, height);
+            }
+        }
+        let mut progress = Spring::new(0, anim::SNAPPY);
+        progress.set(1000);
+        window.morph = Some((before, progress));
+        window.snapshot = None;
+        self.damage_window(index);
+    }
+
+    /// Where a window dragged with the pointer at (x, y) would snap: into a
+    /// quarter in a corner, to a side against the left or right edge, or
+    /// full screen at the top.
+    fn snap_target(&self, x: i32, y: i32) -> Option<Snap> {
+        const CORNER: i32 = 80;
+        let (left, right) = (x <= 0, x >= self.width - 1);
+        let (high, low) = (y <= WORK_TOP + CORNER, y >= self.height - CORNER);
+        match () {
+            _ if left && high => Some(Snap::TopLeft),
+            _ if left && low => Some(Snap::BottomLeft),
+            _ if right && high => Some(Snap::TopRight),
+            _ if right && low => Some(Snap::BottomRight),
+            _ if left => Some(Snap::Left),
+            _ if right => Some(Snap::Right),
+            _ if y <= 0 => Some(Snap::Full),
+            _ => None,
+        }
+    }
+
+    /// Shows or hides where the dragged window will snap.
+    fn show_snap_preview(&mut self, preview: Option<Snap>) {
+        if preview != self.snap_preview {
+            for snap in [self.snap_preview, preview].into_iter().flatten() {
+                self.damage(self.snap_frame(snap));
+            }
+            self.snap_preview = preview;
+        }
+    }
+
+    /// Windows key + D: minimizes every window, or brings back the ones it
+    /// minimized.
+    fn show_desktop(&mut self) {
+        if self.windows.iter().any(|w| !w.minimized) {
+            self.hidden_for_desktop = self.windows.iter().filter(|w| !w.minimized).map(|w| w.id).collect();
+            for index in (0..self.windows.len()).rev() {
+                if !self.windows[index].minimized {
+                    self.minimize(index);
+                }
+            }
+        } else {
+            let hidden = core::mem::take(&mut self.hidden_for_desktop);
+            for id in hidden {
+                if let Some(index) = self.windows.iter().position(|w| w.id == id) {
+                    self.unminimize(index);
+                }
+            }
+        }
+        self.damage_all();
+    }
+
+    /// The Windows key shortcuts.
+    fn shortcut(&mut self, key: u8) {
+        if key == keyboard::WIN_E {
+            return self.open(Kind::Files);
+        }
+        if key == keyboard::WIN_D {
+            return self.show_desktop();
+        }
+        let Some(index) = self.focused() else { return };
+        let snap = self.windows[index].snap;
+        match key {
+            keyboard::WIN_LEFT if snap == Some(Snap::Right) => self.snap(index, None),
+            keyboard::WIN_LEFT => self.snap(index, Some(Snap::Left)),
+            keyboard::WIN_RIGHT if snap == Some(Snap::Left) => self.snap(index, None),
+            keyboard::WIN_RIGHT => self.snap(index, Some(Snap::Right)),
+            keyboard::WIN_UP => self.snap(index, Some(Snap::Full)),
+            keyboard::WIN_DOWN if snap.is_some() => self.snap(index, None),
+            keyboard::WIN_DOWN => self.minimize(index),
+            _ => {}
+        }
+    }
+
+    /// Starts restarting or shutting down: every window is asked to close,
+    /// and once they all have, the power goes. Programs with unsaved work
+    /// can ask about it first; meanwhile the island says what it's
+    /// waiting for, with buttons to cancel or go ahead anyway.
+    fn start_power(&mut self, power: Power) {
+        self.open_start(false);
+        self.powering = Some((power, self.next_id));
+        self.dragging = None;
+        for index in (0..self.windows.len()).rev() {
+            if self.windows[index].app.close() {
+                self.leave_ghost(index, None, anim::SMOOTH);
+                self.windows.remove(index);
+            }
+        }
+        self.damage_all();
+    }
+
+    /// The last thing on screen before the power goes.
+    fn power_now(&mut self, power: Power) -> ! {
+        let (cx, cy) = (self.width / 2, self.height / 2);
+        let frame = &mut self.frame;
+        frame.blit(&self.backdrop, 0, 0);
+        super::icons::draw(frame, Icon::Logo, cx - 36, cy - 84, 72);
+        let text = power.progress();
+        frame.draw_text(cx - SUBTITLE.width(text) as i32 / 2, cy + 8, text, SUBTITLE, palette().text, None);
+        let note = "Saving everything to disk";
+        frame.draw_text(cx - UI.width(note) as i32 / 2, cy + 44, note, UI, palette().text_secondary, None);
+        self.screen.blit(&self.frame, 0, 0);
+        // A moment for programs that just closed their windows to finish.
+        scheduler::sleep(600);
+        power.now()
+    }
+
+    /// The lock screen has gone: says hello.
+    fn unlocked(&mut self) {
+        self.lock = None;
+        if self.user.is_empty() {
+            self.user = accounts::load().map_or(String::new(), |account| account.name);
+        }
+        self.welcome();
+        self.damage_all();
+    }
+
+    fn welcome(&mut self) {
+        let text = if self.user.is_empty() { String::from("Welcome to Genesis") } else { format!("Welcome, {}", self.user) };
+        self.notify(Notice::new(island::Badge::App(Icon::Logo), text, String::new()), 2600);
+    }
+
+    fn handle_keys(&mut self) {
+        while let Some(key) = keyboard::next_desktop_key() {
+            // Locked: every key goes to the lock screen.
+            if let Some(lock) = &mut self.lock {
+                if lock.key(key) {
+                    self.unlocked();
+                } else {
+                    self.damage_all();
+                }
+                continue;
+            }
+            if key == keyboard::WIN_L {
+                self.lock_now();
+                continue;
+            }
+            match key {
+                keyboard::WIN_TAB => {
+                    self.toggle_overview();
+                    continue;
+                }
+                keyboard::SEARCH => {
+                    if self.overview_open() {
+                        self.close_overview(None);
+                    }
+                    self.open_search();
+                    continue;
+                }
+                keyboard::WIN_A => {
+                    self.open_popup(PopupKind::Control);
+                    continue;
+                }
+                keyboard::WIN_N => {
+                    self.open_popup(PopupKind::Notifications);
+                    continue;
+                }
+                _ => {}
+            }
+            if self.overview_open() {
+                self.overview_key(key);
+                continue;
+            }
+            if key == keyboard::START {
+                if self.popup_open() {
+                    self.close_popup();
+                }
+                self.open_start(!self.start.open);
+                continue;
+            }
+            if self.popup_key(key) {
+                continue;
+            }
+            if (keyboard::WIN_LEFT..=keyboard::WIN_E).contains(&key) {
+                if self.start.open {
+                    self.open_start(false);
+                }
+                self.shortcut(key);
+                continue;
+            }
+            if self.start.open {
+                self.start_key(key);
+                continue;
+            }
+            if key == keyboard::ALT_F4 {
+                if let Some(index) = self.focused() {
+                    self.close_window(index);
+                }
+                continue;
+            }
+            if key == keyboard::ALT_TAB {
+                // Send the front window to the back, so the next comes forward.
+                if let Some(index) = self.focused() {
+                    let window = self.windows.remove(index);
+                    self.windows.insert(0, window);
+                    if let Some(front) = self.focused() {
+                        let window = &mut self.windows[front];
+                        window.appear.jump(600);
+                        window.appear.set(1000);
+                    }
+                }
+                self.damage_all();
+                continue;
+            }
+            if let Some(index) = self.focused() {
+                let action = self.windows[index].app.key(key);
+                self.apply(index, action);
+            }
+        }
+    }
+
+    /// Scales a mouse step by the pointer speed setting.
+    fn pointer_step(&mut self, dx: i32, dy: i32) -> (i32, i32) {
+        let (times, over) = self.settings.pointer.factor();
+        let (rest_x, rest_y) = self.pointer_rest;
+        let (x, y) = (dx * times + rest_x, dy * times + rest_y);
+        self.pointer_rest = (x.rem_euclid(over), y.rem_euclid(over));
+        (x.div_euclid(over), y.div_euclid(over))
+    }
+
+    /// Puts changed settings into effect: colours, wallpaper, pointer
+    /// speed and clock, and lets every window know.
+    fn apply_settings(&mut self) {
+        let settings = settings::current();
+        theme::set(settings.appearance, settings.accent);
+        crate::audio::set_volume(settings.volume);
+        crate::audio::set_system_sounds(settings.sounds);
+        net::with(|net| net.firewall.answer_pings = settings.answer_pings);
+        let scenery = settings.wallpaper != self.settings.wallpaper
+            || settings.appearance != self.settings.appearance
+            || settings.accent != self.settings.accent;
+        if scenery {
+            let colors = palette();
+            wallpaper::draw(&mut self.wallpaper, &mut self.glass, settings.wallpaper, &colors);
+            self.backdrop.blur_from(&self.wallpaper, colors.glass, 70);
+        }
+        if settings.volume != self.settings.volume {
+            let notice = Notice::new(island::Badge::Symbol(volume_symbol(settings.volume)), String::from("Volume"), format!("{}%", settings.volume));
+            self.notify(notice.with_meter(settings.volume), 1600);
+            self.damage(self.bar_rect());
+        }
+        // Only a change in how things look means drawing everything again
+        // (not, say, the volume); programs hear about every change.
+        let look = scenery || settings.clock_24 != self.settings.clock_24;
+        if look {
+            // The logo takes the accent's colours.
+            super::icons::forget();
+        }
+        for window in &mut self.windows {
+            window.app.settings_changed();
+            if look {
+                window.app.paint(&mut window.content);
+                window.snapshot = None;
+            }
+        }
+        self.settings = settings;
+        if look {
+            // Draw the clock again, in case its style changed.
+            (self.clock, self.next_second) = (String::new(), 0);
+            self.damage_all();
+        }
+    }
+
+    fn handle_mouse(&mut self) {
+        while let Some(event) = mouse::next_event() {
+            let (dx, dy) = self.pointer_step(event.dx, event.dy);
+            let x = (self.cursor.0 + dx).clamp(0, self.width - 1);
+            let y = (self.cursor.1 + dy).clamp(0, self.height - 1);
+            if let Some(lock) = &mut self.lock {
+                // Locked: only the pointer moves, and clicks go to the lock screen.
+                if (x, y) != self.cursor {
+                    (self.cursor, self.cursor_moved) = ((x, y), true);
+                }
+                let pressed = event.buttons & mouse::LEFT_BUTTON != 0 && self.buttons & mouse::LEFT_BUTTON == 0;
+                self.buttons = event.buttons;
+                if pressed {
+                    if lock.click(x, y, self.width, self.height) {
+                        self.unlocked();
+                    } else {
+                        self.damage_all();
+                    }
+                }
+                continue;
+            }
+            if (x, y) != self.cursor {
+                self.cursor = (x, y);
+                self.cursor_moved = true;
+                let hover = self.hover_key(x, y);
+                if hover != self.hover {
+                    // The old highlight goes, and the new one appears.
+                    self.damage(self.hover_area);
+                    self.hover = hover;
+                    self.hover_area = self.hover_area(hover);
+                    self.damage(self.hover_area);
+                    self.start_hovered(hover);
+                }
+                self.drag_to(x, y);
+                self.hover(x, y);
+            }
+            if event.wheel != 0 && !self.start.open && self.wheel_volume(x, y, event.wheel) {
+                // The wheel over the island or the speaker changed the volume.
+            } else if event.wheel != 0
+                && !self.start.open
+                && let Some(index) = self.windows.iter().rposition(|w| w.contains(x, y))
+            {
+                let action = self.windows[index].app.scroll(event.wheel * WHEEL_ROWS);
+                self.apply(index, action);
+            }
+            let was_down = self.buttons & mouse::LEFT_BUTTON != 0;
+            let down = event.buttons & mouse::LEFT_BUTTON != 0;
+            let right_pressed = event.buttons & mouse::RIGHT_BUTTON != 0 && self.buttons & mouse::RIGHT_BUTTON == 0;
+            self.buttons = event.buttons;
+            if right_pressed {
+                self.right_click(x, y);
+            }
+            if down && !was_down {
+                self.click(x, y);
+            }
+            if !down && was_down {
+                self.release();
+            }
+        }
+    }
+
+    /// Whether (x, y) is on the menu bar, the island, the dock or Start,
+    /// rather than on a window.
+    fn over_shell(&self, x: i32, y: i32) -> bool {
+        inside(self.bar_rect(), x, y)
+            || inside(self.island_rect(), x, y)
+            || inside(self.dock_plate(), x, y)
+            || (self.start.visible() && inside(self.start_panel_drawn(), x, y))
+    }
+
+    /// Tells the window in front where the mouse is, when it's over its
+    /// content and no button is held.
+    fn hover(&mut self, x: i32, y: i32) {
+        if self.dragging.is_some() || self.buttons & mouse::LEFT_BUTTON != 0 || self.start.open {
+            return;
+        }
+        if let Some(index) = self.focused()
+            && self.windows[index].content_contains(x, y)
+            && !self.over_shell(x, y)
+        {
+            let (cx, cy) = self.windows[index].content_point(x, y);
+            let action = self.windows[index].app.mouse_move(cx, cy);
+            self.apply(index, action);
+        }
+    }
+
+    fn drag_to(&mut self, x: i32, y: i32) {
+        if matches!(self.dragging, Some(Drag::Volume)) {
+            return self.volume_drag(x);
+        }
+        if matches!(self.dragging, Some(Drag::Panel(_))) {
+            return self.drag_popup(x);
+        }
+        if let Some(Drag::Content { id }) = self.dragging {
+            if let Some(index) = self.windows.iter().position(|w| w.id == id) {
+                let (cx, cy) = self.windows[index].content_point(x, y);
+                let action = self.windows[index].app.mouse_move(cx, cy);
+                self.apply(index, action);
+            }
+            return;
+        }
+        let (max_y, screen_width, screen_height) = (self.height - TITLE_HEIGHT, self.width, self.height);
+        let Some(index) = self.focused() else { return };
+        let before = self.drag_area(index);
+        let target = self.snap_target(x, y).filter(|_| self.windows[index].resizable);
+        let window = &mut self.windows[index];
+        match &mut self.dragging {
+            Some(Drag::Move { grab_x, grab_y }) => {
+                // Pulling a snapped window away gives it back its size, still
+                // held at the same place along its title bar.
+                let pressed_at = (window.x + *grab_x, window.y + *grab_y);
+                if window.snap.is_some()
+                    && (x - pressed_at.0).abs() + (y - pressed_at.1).abs() > 4
+                    && let Some((_, _, width, height)) = window.restore.take()
+                {
+                    *grab_x = (*grab_x * (width as i32 + 2) / window.width().max(1)).clamp(0, width as i32);
+                    window.snap = None;
+                    window.morph = None;
+                    window.snapshot = None;
+                    window.resize(width, height);
+                }
+                if window.snap.is_some() {
+                    return;
+                }
+                window.x = x - *grab_x;
+                // Keep the title bar below the menu bar, where it can be grabbed.
+                window.y = (y - *grab_y).clamp(WORK_TOP, max_y);
+            }
+            Some(Drag::Resize { width, height }) => {
+                let right = x.min(screen_width - 1) - window.x - 1;
+                let bottom = y.min(screen_height - 1) - window.y - TITLE_HEIGHT;
+                let (min_width, min_height) = window.app.min_size();
+                *width = (right.max(0) as usize).max(min_width).max(MIN_SIZE.0);
+                *height = (bottom.max(0) as usize).max(min_height).max(MIN_SIZE.1);
+            }
+            Some(Drag::Content { .. } | Drag::Volume | Drag::Panel(_)) | None => return,
+        }
+        let after = self.drag_area(index);
+        self.damage(before);
+        self.damage(after);
+        let preview = if matches!(self.dragging, Some(Drag::Move { .. })) { target } else { None };
+        self.show_snap_preview(preview);
+    }
+
+    /// What moving or resizing window `index` affects: the window, and the
+    /// outline showing its new size.
+    fn drag_area(&self, index: usize) -> Rect {
+        let window = &self.windows[index];
+        match self.dragging {
+            Some(Drag::Resize { width, height }) => {
+                union(window.reach(), grow((window.x, window.y, width as i32 + 2, height as i32 + TITLE_HEIGHT + 1), 2))
+            }
+            _ => window.reach(),
+        }
+    }
+
+    fn release(&mut self) {
+        match self.dragging.take() {
+            Some(Drag::Resize { width, height }) => {
+                if let Some(index) = self.focused() {
+                    let outline = (self.windows[index].x, self.windows[index].y, width as i32 + 2, height as i32 + TITLE_HEIGHT + 1);
+                    self.damage(grow(outline, 2));
+                    self.damage_window(index);
+                    let window = &mut self.windows[index];
+                    (window.restore, window.snap) = (None, None);
+                    window.resize(width, height);
+                    self.damage_window(index);
+                }
+            }
+            Some(Drag::Content { id }) => {
+                if let Some(index) = self.windows.iter().position(|w| w.id == id) {
+                    let (cx, cy) = self.windows[index].content_point(self.cursor.0, self.cursor.1);
+                    let action = self.windows[index].app.mouse_up(cx, cy);
+                    self.apply(index, action);
+                }
+            }
+            Some(Drag::Move { .. }) => {
+                if let (Some(snap), Some(index)) = (self.snap_preview, self.focused()) {
+                    self.show_snap_preview(None);
+                    self.snap(index, Some(snap));
+                }
+            }
+            Some(Drag::Volume | Drag::Panel(_)) | None => {}
+        }
+    }
+
+    fn click(&mut self, x: i32, y: i32) {
+        if self.overview_open() {
+            return self.overview_click(x, y);
+        }
+        if self.popup_click(x, y) {
+            return;
+        }
+        if self.start.open {
+            if inside(self.start_panel(), x, y) {
+                return self.start_click(x, y);
+            }
+            // A click anywhere else closes Start (the Start button in the
+            // dock too, which would otherwise open it again).
+            return self.open_start(false);
+        }
+        if self.island_click(x, y) || self.bar_click(x, y) || self.dock_click(x, y) {
+            return;
+        }
+
+        let Some(index) = self.windows.iter().rposition(|w| w.contains(x, y)) else {
+            // The desktop itself: its icons.
+            return self.shelf_click(x, y);
+        };
+        self.focus(index);
+        let index = self.windows.len() - 1;
+        let window = &mut self.windows[index];
+        match window.title_button_at(x, y) {
+            Some(TitleButton::Close) => return self.close_window(index),
+            Some(TitleButton::Maximize) => return self.toggle_maximize(index),
+            Some(TitleButton::Minimize) => return self.minimize(index),
+            None => {}
+        }
+        if window.resizable && inside(window.grip(), x, y) {
+            let (width, height) = (window.content.width, window.content.height);
+            self.dragging = Some(Drag::Resize { width, height });
+            return;
+        }
+        if y < window.y + TITLE_HEIGHT {
+            let now = interrupts::ticks();
+            let id = window.id;
+            let (grab_x, grab_y) = (x - window.x, y - window.y);
+            if window.resizable
+                && self.last_title_click.is_some_and(|(last, at)| last == id && now - at <= DOUBLE_CLICK)
+            {
+                self.last_title_click = None;
+                return self.toggle_maximize(index);
+            }
+            self.last_title_click = Some((id, now));
+            self.dragging = Some(Drag::Move { grab_x, grab_y });
+            return;
+        }
+        if window.content_contains(x, y) {
+            self.dragging = Some(Drag::Content { id: window.id });
+            let (cx, cy) = window.content_point(x, y);
+            let action = window.app.click(cx, cy);
+            self.apply(index, action);
+        }
+    }
+
+    /// A window's dock icon: restores the window if minimized, minimizes it
+    /// if it's in front, and brings it forward otherwise.
+    fn window_clicked(&mut self, index: usize) {
+        if self.windows[index].minimized {
+            self.unminimize(index);
+        } else if self.focused() == Some(index) {
+            self.minimize(index);
+        } else {
+            self.focus(index);
+        }
+    }
+
+    /// Lets apps update and removes windows their programs closed; once a
+    /// second, also updates the clock and looks for news for the island.
+    fn refresh(&mut self) {
+        self.adopt_new_windows();
+        self.save_volume();
+        if let Some((power, first_new)) = self.powering {
+            // Windows opened since shutting down began are asked to close too.
+            for index in (0..self.windows.len()).rev() {
+                if self.windows[index].id >= first_new && self.windows[index].app.close() {
+                    self.leave_ghost(index, None, anim::SMOOTH);
+                    self.windows.remove(index);
+                    self.damage_all();
+                }
+            }
+            self.powering = Some((power, self.next_id));
+            if self.windows.iter().all(|w| w.app.closed()) && self.ghosts.is_empty() {
+                self.power_now(power);
+            }
+        }
+        let focused_id = self.focused().map(|i| self.windows[i].id);
+        for index in (0..self.windows.len()).rev() {
+            if self.windows[index].app.closed() {
+                if !self.windows[index].minimized {
+                    self.leave_ghost(index, None, anim::SMOOTH);
+                }
+                self.damage_window(index);
+                self.windows.remove(index);
+                self.damage(self.bar_rect());
+                if let Some(front) = self.focused() {
+                    self.damage_window(front);
+                }
+            }
+        }
+        if self.focused().map(|i| self.windows[i].id) != focused_id {
+            self.dragging = None;
+        }
+        let now = interrupts::ticks();
+        let second = now >= self.next_second;
+        if second {
+            self.next_second = now + interrupts::TIMER_HZ;
+            // Waiting for the drive with the account (a USB stick starting
+            // up): once it's there, the lock screen for it.
+            if let Some(next) = self.lock.as_ref().and_then(Lock::recheck) {
+                self.lock = next;
+                self.damage_all();
+            }
+            self.update_clock();
+            self.watch_devices();
+            self.rescan_shelf();
+        }
+        for index in 0..self.windows.len() {
+            let window = &mut self.windows[index];
+            // A program can allow resizing after its window appears.
+            let resizable = window.app.resizable();
+            if resizable != window.resizable {
+                window.resizable = resizable;
+                let title_bar = window.title_bar();
+                self.damage(title_bar);
+            }
+            let window = &mut self.windows[index];
+            if let Some(title) = window.app.title() {
+                window.title = title;
+                let title_bar = window.title_bar();
+                self.damage(title_bar);
+                self.damage(self.bar_rect());
+            }
+            let window = &mut self.windows[index];
+            if window.app.refresh(second) {
+                window.app.paint(&mut window.content);
+                let content = window.content_rect();
+                self.damage(content);
+            }
+        }
+    }
+
+    fn update_clock(&mut self) {
+        let time = rtc::now();
+        let clock = if self.settings.clock_24 {
+            format!("{:02}:{:02}", time.hour, time.minute)
+        } else {
+            let hour = match time.hour % 12 {
+                0 => 12,
+                hour => hour,
+            };
+            format!("{hour}:{:02} {}", time.minute, if time.hour < 12 { "AM" } else { "PM" })
+        };
+        if clock != self.clock {
+            const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+            const MONTHS: [&str; 12] = [
+                "January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
+                "November", "December",
+            ];
+            let day = DAYS[weekday(time.year as i32, time.month as i32, time.day as i32)];
+            let month = MONTHS.get(time.month as usize - 1).copied().unwrap_or("?");
+            self.date = format!("{} {} {}", &day[..3], time.day, &month[..3]);
+            self.long_date = format!("{day}, {} {month}", time.day);
+            self.clock = clock;
+            if self.lock.is_some() {
+                self.damage_all();
+            } else {
+                self.damage(self.bar_rect());
+                self.damage(self.island_reach());
+            }
+        }
+    }
+
+    /// Tells the island when the network connects or goes, and when a
+    /// drive is plugged in or taken out.
+    fn watch_devices(&mut self) {
+        let network = net::with(|net| (net.link_up(), net.ip()));
+        if let (Some(before), Some(now)) = (self.network, network)
+            && before != now
+        {
+            let (link, ip) = now;
+            let notice = match () {
+                _ if ip != [0; 4] && before.1 == [0; 4] => {
+                    Some(Notice::new(island::Badge::Symbol(Symbol::Network), String::from("Connected"), format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3])))
+                }
+                _ if !link && before.0 => {
+                    Some(Notice::new(island::Badge::Symbol(Symbol::Network), String::from("Network cable unplugged"), String::new()))
+                }
+                _ => None,
+            };
+            if let Some(notice) = notice {
+                self.notify(notice, 3000);
+            }
+            self.damage(self.bar_rect());
+        }
+        if network.is_some() {
+            self.network = network;
+        }
+        let drives: Vec<String> = fs::mounts().iter().map(|m| m.name.to_string()).collect();
+        if let Some(before) = &self.drives {
+            let added = drives.iter().find(|d| !before.contains(d)).cloned();
+            let removed = before.iter().find(|d| !drives.contains(d)).cloned();
+            if let Some(drive) = added {
+                self.notify(Notice::new(island::Badge::Symbol(Symbol::Drive), String::from("Drive connected"), format!("/{drive}")), 3000);
+            } else if let Some(drive) = removed {
+                self.notify(Notice::new(island::Badge::Symbol(Symbol::Drive), String::from("Drive removed"), format!("/{drive}")), 3000);
+            }
+        }
+        self.drives = Some(drives);
+    }
+
+    /// Moves everything that's moving on to now, and marks where it was and
+    /// is to be drawn again.
+    fn animate(&mut self) {
+        let focused = self.focused();
+        for index in 0..self.windows.len() {
+            let before = self.windows[index].reach();
+            let window = &mut self.windows[index];
+            let mut moved = window.appear.step();
+            if let Some((_, progress)) = &mut window.morph {
+                moved |= progress.step();
+                if !progress.moving() {
+                    window.morph = None;
+                }
+            }
+            if !moved {
+                window.snapshot = None;
+                continue;
+            }
+            if window.animating() && window.snapshot.is_none() {
+                let picture = render_window(&self.glass, &self.windows[index], focused == Some(index));
+                self.windows[index].snapshot = Some(picture);
+            }
+            let after = self.windows[index].reach();
+            self.damage(union(before, after));
+        }
+        let mut gone = Vec::new();
+        for (index, ghost) in self.ghosts.iter_mut().enumerate() {
+            if !ghost.progress.step() || ghost.progress.get() >= 995 {
+                gone.push(index);
+            }
+        }
+        let reaches: Vec<Rect> = self.ghosts.iter().map(Ghost::reach).collect();
+        for reach in reaches {
+            self.damage(reach);
+        }
+        for index in gone.into_iter().rev() {
+            self.ghosts.remove(index);
+        }
+        if let Some(area) = self.animate_island() {
+            self.damage(area);
+        }
+        if let Some(area) = self.animate_dock() {
+            self.damage(area);
+        }
+        if let Some(area) = self.animate_start() {
+            self.damage(area);
+        }
+        if let Some(area) = self.animate_popup() {
+            self.damage(area);
+        }
+        self.animate_overview();
+        self.watch_green_buttons();
+    }
+
+    /// Resting the pointer on a window's green button offers snap layouts;
+    /// moving away from both closes them.
+    fn watch_green_buttons(&mut self) {
+        let (x, y) = self.cursor;
+        let under = (self.dragging.is_none() && self.lock.is_none() && !self.start.open && !self.overview_open())
+            .then(|| self.windows.iter().rev().find(|w| w.contains(x, y)))
+            .flatten()
+            .filter(|w| w.resizable && w.title_button_at(x, y) == Some(TitleButton::Maximize))
+            .map(|w| w.id);
+        let showing = match &self.popup {
+            Some(popup) if !popup.closing => match popup.kind {
+                PopupKind::Layouts { window } => Some(window),
+                _ => return,
+            },
+            _ => None,
+        };
+        match (under, showing) {
+            (Some(id), None) => {
+                let now = interrupts::ticks();
+                match self.layout_hover {
+                    Some((hovered, since)) if hovered == id => {
+                        if now >= since + popup::LAYOUT_DELAY_MS * interrupts::TIMER_HZ / 1000 {
+                            self.layout_hover = None;
+                            self.open_popup(PopupKind::Layouts { window: id });
+                        }
+                    }
+                    _ => self.layout_hover = Some((id, now)),
+                }
+            }
+            (None, Some(_)) => {
+                self.layout_hover = None;
+                let near = self.popup_drawn().is_some_and(|r| inside(grow(r, 12), x, y));
+                if !near {
+                    self.close_popup();
+                }
+            }
+            (None, None) => self.layout_hover = None,
+            (Some(_), Some(_)) => {}
+        }
+    }
+
+    /// The right mouse button: a menu of what can be done with whatever is
+    /// under the pointer.
+    fn right_click(&mut self, x: i32, y: i32) {
+        if self.lock.is_some() || self.overview_open() || self.start.open {
+            return;
+        }
+        if self.popup_open() {
+            return self.close_popup();
+        }
+        let item = |label: &str, action: Option<MenuAction>| MenuItem { label: String::from(label), action, divider: false };
+        let mut items: Vec<MenuItem> = Vec::new();
+        if let Some(slot) = self.dock_slot_at(x, y) {
+            items = self.dock_menu(slot);
+        } else if inside(self.bar_rect(), x, y) || inside(self.island_rect(), x, y) {
+            return;
+        } else if let Some(window) = self.windows.iter().rev().find(|w| w.contains(x, y)) {
+            if y >= window.y + TITLE_HEIGHT {
+                return; // apps don't have menus of their own yet
+            }
+            let id = window.id;
+            items.push(item("Minimize", Some(MenuAction::Minimize(id))));
+            if window.resizable {
+                items.push(item(if window.maximized() { "Restore" } else { "Maximize" }, Some(MenuAction::ToggleMaximize(id))));
+                items.push(item("Snap to the left half", Some(MenuAction::Snap(id, Snap::Left))));
+                items.push(item("Snap to the right half", Some(MenuAction::Snap(id, Snap::Right))));
+            }
+            if let Some(last) = items.last_mut() {
+                last.divider = true;
+            }
+            items.push(item("Close", Some(MenuAction::Close(id))));
+        } else if let Some(index) = self.shelf_at(x, y) {
+            let icon = self.shelf.items[index].clone();
+            self.shelf.selected = Some(index);
+            self.damage(self.shelf_reach());
+            let mut heading = item(&icon.name, None);
+            heading.divider = true;
+            items.push(heading);
+            items.push(item("Open", Some(MenuAction::Open(icon.path.clone()))));
+            if icon.kind == shelf::ItemKind::File
+                && let Some((folder, _)) = icon.path.rsplit_once('/')
+            {
+                items.push(item("Show in Files", Some(MenuAction::Open(String::from(folder)))));
+            }
+        } else {
+            items.push(item("New folder", Some(MenuAction::NewFolder)));
+            items.push(item("Open Terminal", Some(MenuAction::Launch(Launch::App(Kind::Terminal)))));
+            let mut wallpaper = item("Change wallpaper…", Some(MenuAction::Launch(Launch::Window("settings"))));
+            wallpaper.divider = true;
+            items.push(wallpaper);
+            items.push(item(if self.shelf.shown { "Hide desktop icons" } else { "Show desktop icons" }, Some(MenuAction::ToggleIcons)));
+        }
+        if !items.is_empty() {
+            self.open_popup(PopupKind::Menu(popup::Menu { at: (x, y), items }));
+        }
+    }
+
+    /// Draws the `area` of the frame that changed: the wallpaper, the
+    /// windows that reach into it, and the menu bar, dock, Start and island
+    /// on top.
+    fn compose(&mut self, area: Rect) {
+        let (x, y, w, h) = area;
+        self.frame.set_clip(x, y, w, h);
+        if let Some(lock) = &self.lock {
+            lock.draw(&mut self.frame, &self.backdrop, &self.clock, &self.long_date, self.cursor);
+            self.frame.reset_clip();
+            return;
+        }
+        self.frame.blit_part(&self.wallpaper, area, x, y);
+        let focused = self.focused();
+        if self.overview_visible() {
+            self.draw_overview();
+        } else {
+            if overlap(self.shelf_reach(), area) {
+                self.draw_shelf();
+            }
+            for (index, window) in self.windows.iter().enumerate().filter(|(_, w)| !w.minimized) {
+                if overlap(window.reach(), area) {
+                    draw_window(&mut self.frame, &self.glass, window, Some(index) == focused, self.cursor);
+                }
+            }
+        }
+        for ghost in self.ghosts.iter().filter(|_| self.overview.is_none()) {
+            if overlap(ghost.reach(), area) {
+                let (rect, alpha) = ghost.drawn();
+                let radius = ghost.radius * rect.2 / ghost.from.2.max(1);
+                draw_window_shadow(&mut self.frame, rect, radius, ghost.focused, alpha);
+                self.frame.blit_scaled(&ghost.picture, rect, radius, alpha);
+            }
+        }
+        if let Some(snap) = self.snap_preview {
+            // Where the dragged window will go: a tinted pane, outlined.
+            let (x, y, w, h) = grow(self.snap_frame(snap), -8);
+            let p = palette();
+            self.frame.round_rect(x, y, w, h, WINDOW_RADIUS, p.accent, 46, corners::ALL);
+            self.frame.round_outline(x, y, w, h, WINDOW_RADIUS, p.accent, 200);
+            self.frame.round_outline(x + 1, y + 1, w - 2, h - 2, WINDOW_RADIUS - 1, WHITE, 40);
+        }
+        if let (Some(Drag::Resize { width, height }), Some(index)) = (self.dragging, focused) {
+            let window = &self.windows[index];
+            let (w, h) = (width as i32 + 2, height as i32 + TITLE_HEIGHT + 1);
+            self.frame.round_rect(window.x, window.y, w, h, WINDOW_RADIUS, palette().accent, 24, corners::ALL);
+            self.frame.round_outline(window.x, window.y, w, h, WINDOW_RADIUS, palette().accent, 255);
+        }
+        self.draw_bar();
+        self.draw_dock();
+        if self.start.visible() {
+            self.draw_start();
+        }
+        if self.popup.is_some() {
+            self.draw_popup();
+        }
+        self.draw_island();
+        self.frame.reset_clip();
+    }
+
+    /// The part of the screen that lights up when `hover` (a `hover_key`)
+    /// is under the mouse.
+    fn hover_area(&self, hover: u64) -> Rect {
+        match hover {
+            2999..4000 => (0, 0, self.width, self.height),
+            4000..5000 => self.popup_reach(),
+            1..900 => self.start_panel_drawn(),
+            900..950 => self.island_reach(),
+            950..2000 => self.bar_rect(),
+            2000..10_000 => self.dock_reach(),
+            10_000.. => {
+                let id = ((hover - 10_000) / 8) as usize;
+                self.windows.iter().find(|w| w.id == id).map_or((0, 0, 0, 0), Window::title_bar)
+            }
+            _ => (0, 0, 0, 0),
+        }
+    }
+
+    /// Copies the `area` of the frame to the screen, with the pointer on
+    /// top. They're put together in the scratch surface first, so the
+    /// screen is written once, never read (reading screen memory is very
+    /// slow on real PCs), and never shows the area without its pointer.
+    fn present(&mut self, area: Rect) {
+        let (x, y, w, h) = area;
+        self.scratch.blit_part(&self.frame, area, x, y);
+        self.scratch.set_clip(x, y, w, h);
+        let (cx, cy) = self.cursor;
+        let over_grip = self.dragging.is_none()
+            && !self.start.open
+            && self.focused().is_some_and(|i| self.windows[i].resizable && inside(self.windows[i].grip(), cx, cy));
+        let resizing = matches!(self.dragging, Some(Drag::Resize { .. })) || over_grip;
+        draw_cursor(&mut self.scratch, cx, cy, resizing);
+        self.scratch.reset_clip();
+        self.screen.blit_part(&self.scratch, area, x, y);
+    }
+
+    /// Moves the pointer on the screen: the frame never has it, so this
+    /// only means putting back the frame where it was, and the frame with
+    /// the pointer where it is (in one go when the two overlap).
+    fn show_cursor(&mut self) {
+        let size = 2 * CURSOR_REACH + 20;
+        let around = |(x, y): (i32, i32)| (x - CURSOR_REACH, y - CURSOR_REACH, size, size);
+        let (old, new) = (around(self.drawn_cursor), around(self.cursor));
+        if overlap(old, new) {
+            self.present(union(old, new));
+        } else {
+            self.present(old);
+            self.present(new);
+        }
+        self.drawn_cursor = self.cursor;
+    }
+
+    /// What's under the mouse that lights up when hovered: when it changes,
+    /// the frame must be drawn again; otherwise only the pointer moves.
+    /// Start's power buttons are 1 and 2, its search box 3 and its apps 10
+    /// on; the island 900 on, the menu bar 950 on, the dock's icons 2000
+    /// on, and windows 10,000 on.
+    fn hover_key(&self, x: i32, y: i32) -> u64 {
+        if self.overview_open() {
+            return self.overview_hover_key(x, y);
+        }
+        if let Some(key) = self.popup_hover_key(x, y) {
+            return key;
+        }
+        if self.start.open {
+            return self.start_hover_key(x, y);
+        }
+        if let Some(key) = self.island_hover_key(x, y) {
+            return key;
+        }
+        if inside(self.bar_rect(), x, y) {
+            return self.bar_hover_key(x, y);
+        }
+        if let Some(key) = self.dock_hover_key(x, y) {
+            return key;
+        }
+        if let Some(window) = self.windows.iter().rev().find(|w| w.contains(x, y)) {
+            let id = window.id as u64 * 8 + 10_000;
+            return match () {
+                _ if inside(window.lights(), x, y) => id + 5,
+                _ if window.resizable && inside(window.grip(), x, y) => id + 4,
+                _ => id,
+            };
+        }
+        0
+    }
+}
+
+/// The mouse pointer at (x, y): an arrow, or a diagonal double arrow while
+/// resizing.
+fn draw_cursor(target: &mut Surface, x: i32, y: i32, resizing: bool) {
+    if !resizing {
+        return cursor::draw(target, x, y);
+    }
+    // Drawn white, then black on top.
+    let p = |dx: i32, dy: i32| ((x + dx) * shape::PX + 8, (y + dy) * shape::PX + 8);
+    let strokes = [((-6, -6), (6, 6)), ((-6, -6), (-6, -1)), ((-6, -6), (-1, -6)), ((6, 6), (6, 1)), ((6, 6), (1, 6))];
+    for (width, color) in [(4 * shape::PX, WHITE), (shape::PX + 6, BLACK)] {
+        for (from, to) in strokes {
+            target.line(p(from.0, from.1), p(to.0, to.1), width, color);
+        }
+    }
+}
+
+/// The soft shadow under a window drawn at `rect`, faded by `alpha`: a
+/// wide one that makes it float, and a close one that grounds it.
+fn draw_window_shadow(frame: &mut Surface, (x, y, w, h): Rect, radius: i32, focused: bool, alpha: u8) {
+    let fade = |strength: u32| (strength * alpha as u32 / 255) as u8;
+    let dark = palette().dark;
+    let covered = (x, y, w, h - radius);
+    if focused {
+        frame.drop_shadow((x, y + 18, w, h), radius, 44, fade(if dark { 150 } else { 95 }), covered);
+        frame.drop_shadow((x, y + 2, w, h), radius, 7, fade(if dark { 90 } else { 50 }), covered);
+    } else {
+        frame.drop_shadow((x, y + 8, w, h), radius, 26, fade(if dark { 110 } else { 60 }), covered);
+        frame.drop_shadow((x, y + 1, w, h), radius, 4, fade(if dark { 70 } else { 36 }), covered);
+    }
+}
+
+fn draw_window(frame: &mut Surface, glass: &Surface, window: &Window, focused: bool, cursor: (i32, i32)) {
+    if window.animating()
+        && let Some(picture) = &window.snapshot
+    {
+        let (rect, alpha) = window.drawn();
+        let radius = window.radius() * rect.2 / window.width().max(1);
+        if !window.tiled() || window.morph.is_some() {
+            draw_window_shadow(frame, rect, radius.max(if window.morph.is_some() { 6 } else { 0 }), focused, alpha);
+        }
+        frame.blit_scaled(picture, rect, radius, alpha);
+        return;
+    }
+    let radius = window.radius();
+    if !window.tiled() {
+        draw_window_shadow(frame, window.rect(), radius, focused, 255);
+    }
+    draw_window_body(frame, glass, window, (window.x, window.y), radius, focused, cursor);
+}
+
+/// A picture of the window as it looks now, with square corners (they're
+/// rounded as it's drawn).
+fn render_window(glass: &Surface, window: &Window, focused: bool) -> Surface {
+    let mut picture = Surface::new(window.width() as usize, window.height() as usize);
+    draw_window_body(&mut picture, glass, window, (0, 0), 0, focused, (-1000, -1000));
+    picture
+}
+
+/// The window itself, with its top-left corner at `at` on `target`: the
+/// title bar (frosted glass in the window in front, which lines up with the
+/// wallpaper wherever the window is) with its traffic lights and title, and
+/// the app's picture.
+#[allow(clippy::too_many_arguments)]
+fn draw_window_body(target: &mut Surface, glass: &Surface, window: &Window, (x, y): (i32, i32), radius: i32, focused: bool, cursor: (i32, i32)) {
+    let p = palette();
+    let (w, h) = (window.width(), window.height());
+    // Where things are on the screen, for the glass and the pointer.
+    let (dx, dy) = (window.x - x, window.y - y);
+    let title_bar = (x, y, w, TITLE_HEIGHT);
+    if focused {
+        target.blit_round(glass, (title_bar.0 + dx, title_bar.1 + dy), title_bar, radius, corners::TOP);
+    } else {
+        target.round_rect(title_bar.0, title_bar.1, title_bar.2, title_bar.3, radius, p.chrome, 255, corners::TOP);
+    }
+    target.blend_rect(x, y + TITLE_HEIGHT - 1, w, 1, if p.dark { BLACK } else { p.stroke_strong }, if p.dark { 110 } else { 120 });
+
+    // The traffic lights: red, amber and green in the window in front,
+    // grey behind, showing what they do when pointed at.
+    let lights_hovered = inside(window.lights(), cursor.0, cursor.1);
+    for (index, button) in TITLE_BUTTONS.into_iter().enumerate() {
+        let (cx, cy) = (x + LIGHT_LEFT + index as i32 * LIGHT_STEP, y + TITLE_HEIGHT / 2);
+        let enabled = button != TitleButton::Maximize || window.resizable;
+        let color = match button {
+            _ if !focused && !lights_hovered || !enabled => {
+                if p.dark { super::surface::Color(78, 78, 86) } else { super::surface::Color(208, 208, 214) }
+            }
+            TitleButton::Close => p.close_red,
+            TitleButton::Minimize => super::surface::Color(254, 188, 46),
+            TitleButton::Maximize => super::surface::Color(40, 200, 64),
+        };
+        let px = shape::PX;
+        target.fill_circle(cx * px, cy * px, LIGHT * px / 2, color);
+        target.faint_circle(cx * px, cy * px, LIGHT * px / 2 - px / 2, px, BLACK, 36);
+        if lights_hovered && enabled {
+            let ink = super::surface::Color(80, 30, 20).mix(color, 60);
+            let point = |ox: i32, oy: i32| (cx * px + ox * px / 4, cy * px + oy * px / 4);
+            match button {
+                TitleButton::Close => {
+                    target.line(point(-11, -11), point(11, 11), px * 3 / 2, ink);
+                    target.line(point(-11, 11), point(11, -11), px * 3 / 2, ink);
+                }
+                TitleButton::Minimize => target.line(point(-13, 0), point(13, 0), px * 3 / 2, ink),
+                TitleButton::Maximize => {
+                    target.line(point(-13, 0), point(13, 0), px * 3 / 2, ink);
+                    target.line(point(0, -13), point(0, 13), px * 3 / 2, ink);
+                }
+            }
+        }
+    }
+
+    // The title, with the app's icon, in the middle.
+    let lights_end = x + LIGHT_LEFT + 2 * LIGHT_STEP + LIGHT;
+    let room = (w - 2 * (lights_end - x) - TITLE_ICON - 16).max(0) as usize;
+    let title = UI.ellipsize(&window.title, room);
+    let span = TITLE_ICON + 8 + UI.width(&title) as i32;
+    let left = (x + (w - span) / 2).max(lights_end + 8);
+    super::icons::draw(target, window.icon, left, y + (TITLE_HEIGHT - TITLE_ICON) / 2, TITLE_ICON);
+    let text_color = if focused { p.text } else { p.text_tertiary };
+    target.draw_text(left + TITLE_ICON + 8, UI.centered_top(y, TITLE_HEIGHT), &title, UI, text_color, None);
+
+    let (cw, ch) = (window.content.width as i32, window.content.height as i32);
+    target.blit_round(&window.content, (0, 0), (x + 1, y + TITLE_HEIGHT, cw, ch), (radius - 1).max(0), corners::BOTTOM);
+    // An app's sidebar is glass in the window in front, as its title bar is.
+    if focused {
+        target.see_through((x + 1, y + TITLE_HEIGHT, cw, ch), p.sidebar, glass, (dx, dy));
+    }
+    // The edge: a hairline, a little lighter along the top in dark mode,
+    // like the rim of a pane of glass.
+    if p.dark {
+        target.round_outline(x, y, w, h, radius, BLACK, 140);
+        target.round_outline(x + 1, y + 1, w - 2, h - 2, (radius - 1).max(0), WHITE, if focused { 30 } else { 16 });
+    } else {
+        target.round_outline(x, y, w, h, radius, BLACK, if focused { 44 } else { 30 });
+    }
+}
+
+/// The symbol for the volume: muted, or with one to three waves.
+fn volume_symbol(volume: u8) -> Symbol {
+    Symbol::Speaker(match volume {
+        0 => 0,
+        1..=33 => 1,
+        34..=66 => 2,
+        _ => 3,
+    })
+}
+
+/// Starts a program from the boot drive, in the background. Returns
+/// whether it started.
+fn start_program(name: &str) -> bool {
+    let cwd = if fs::mounts().iter().any(|m| m.name == "data") { "/data" } else { "/" };
+    let started = process::find(name)
+        .ok_or("it isn't on the boot drive")
+        .and_then(|program| process::spawn(name, process::module_file(program), "", cwd));
+    match started {
+        Ok(id) => {
+            scheduler::detach(id);
+            true
+        }
+        Err(problem) => {
+            console::warn(format_args!("Couldn't start {name}: {problem}."));
+            false
+        }
+    }
+}
+
+/// The desktop's thread: follows the mouse and keyboard, keeps the windows
+/// up to date, and redraws whenever something changed.
+pub fn run(desktop: usize) {
+    let mut desktop = unsafe { Box::from_raw(desktop as *mut Desktop) };
+    crate::audio::startup();
+    loop {
+        if settings::take_changed() {
+            desktop.apply_settings();
+        }
+        desktop.handle_mouse();
+        desktop.handle_keys();
+        desktop.refresh();
+        desktop.route_keyboard();
+        desktop.animate();
+        if let Some(area) = desktop.damage.take() {
+            // Only what changed is drawn, and only that is copied out (with
+            // the pointer, if it's there). Glass shows what's behind it, so
+            // any glass touched is drawn whole.
+            let (w, h) = (desktop.width, desktop.height);
+            let area = desktop.with_glass(area);
+            let (x0, y0) = (area.0.max(0), area.1.max(0));
+            let area = (x0, y0, (area.0 + area.2).min(w) - x0, (area.1 + area.3).min(h) - y0);
+            if area.2 > 0 && area.3 > 0 {
+                desktop.cursor_moved = false;
+                desktop.compose(area);
+                desktop.present(area);
+            }
+            desktop.show_cursor();
+        } else if desktop.cursor_moved {
+            desktop.cursor_moved = false;
+            desktop.show_cursor();
+        }
+        scheduler::sleep(FRAME_MS);
+    }
+}
