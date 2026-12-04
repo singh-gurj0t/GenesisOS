@@ -1,0 +1,10 @@
+[package]
+name = "genesis-fonts"
+version.workspace = true
+edition.workspace = true
+
+# The fonts are turned into glyph bitmaps while building, on the build
+# machine, so the OS itself never has to read font files.
+[build-dependencies]
+fontdue = "0.9"
+ttf-noto-sans = { version = "0.1", features = ["bold"] }

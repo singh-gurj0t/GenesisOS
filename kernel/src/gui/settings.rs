@@ -1,0 +1,168 @@
+//! The user's settings: how the desktop looks and behaves. They're kept in
+//! /data/genesis/settings.txt as "name=value" lines, read when the desktop
+//! starts, and changed by the Settings app through a system call; the
+//! desktop applies changes as they come.
+
+use alloc::format;
+use alloc::string::String;
+use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+use spin::Mutex;
+
+use super::theme::{Accent, Appearance};
+use super::wallpaper::Scene;
+use crate::fs;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PointerSpeed {
+    Slow,
+    Normal,
+    Fast,
+}
+
+impl PointerSpeed {
+    /// How far the pointer moves for each step of the mouse, as a fraction.
+    pub fn factor(self) -> (i32, i32) {
+        match self {
+            PointerSpeed::Slow => (3, 5),
+            PointerSpeed::Normal => (1, 1),
+            PointerSpeed::Fast => (8, 5),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Settings {
+    pub appearance: Appearance,
+    pub accent: Accent,
+    pub wallpaper: Scene,
+    pub pointer: PointerSpeed,
+    /// The clock shows 24-hour time ("20:38") rather than 12 ("8:38 PM").
+    pub clock_24: bool,
+    /// How loud sound plays, 0 to 100.
+    pub volume: u8,
+    /// Genesis plays its startup chime.
+    pub sounds: bool,
+    /// The firewall answers pings from other computers.
+    pub answer_pings: bool,
+}
+
+impl Settings {
+    pub const DEFAULT: Settings = Settings {
+        appearance: Appearance::Dark,
+        accent: Accent::Blue,
+        wallpaper: Scene::Aurora,
+        pointer: PointerSpeed::Normal,
+        clock_24: true,
+        volume: 70,
+        sounds: true,
+        answer_pings: false,
+    };
+
+    /// Applies the "name=value" lines in `text`; anything it doesn't
+    /// recognise is left alone.
+    pub fn update(&mut self, text: &str) {
+        for line in text.lines() {
+            let Some((name, value)) = line.split_once('=') else { continue };
+            match (name.trim(), value.trim()) {
+                ("appearance", "dark") => self.appearance = Appearance::Dark,
+                ("appearance", "light") => self.appearance = Appearance::Light,
+                // (The names before Graphite still work.)
+                ("accent", "orange" | "aurora" | "sunset") => self.accent = Accent::Orange,
+                ("accent", "blue" | "ocean") => self.accent = Accent::Blue,
+                ("accent", "green" | "forest") => self.accent = Accent::Green,
+                ("accent", "graphite") => self.accent = Accent::Graphite,
+                ("wallpaper", "contours" | "dawn" | "ember" | "midnight" | "daylight") => self.wallpaper = Scene::Contours,
+                ("wallpaper", "aurora") => self.wallpaper = Scene::Aurora,
+                ("wallpaper", "dots") => self.wallpaper = Scene::Dots,
+                ("wallpaper", "plain") => self.wallpaper = Scene::Plain,
+                ("pointer", "slow") => self.pointer = PointerSpeed::Slow,
+                ("pointer", "normal") => self.pointer = PointerSpeed::Normal,
+                ("pointer", "fast") => self.pointer = PointerSpeed::Fast,
+                ("clock", "24") => self.clock_24 = true,
+                ("clock", "12") => self.clock_24 = false,
+                ("volume", volume) => {
+                    if let Ok(volume) = volume.parse::<u8>() {
+                        self.volume = volume.min(100);
+                    }
+                }
+                ("sounds", "on") => self.sounds = true,
+                ("sounds", "off") => self.sounds = false,
+                ("pings", "on") => self.answer_pings = true,
+                ("pings", "off") => self.answer_pings = false,
+                _ => {}
+            }
+        }
+    }
+
+    pub fn to_text(&self) -> String {
+        let appearance = match self.appearance {
+            Appearance::Dark => "dark",
+            Appearance::Light => "light",
+        };
+        let accent = match self.accent {
+            Accent::Orange => "orange",
+            Accent::Blue => "blue",
+            Accent::Green => "green",
+            Accent::Graphite => "graphite",
+        };
+        let wallpaper = match self.wallpaper {
+            Scene::Aurora => "aurora",
+            Scene::Contours => "contours",
+            Scene::Dots => "dots",
+            Scene::Plain => "plain",
+        };
+        let pointer = match self.pointer {
+            PointerSpeed::Slow => "slow",
+            PointerSpeed::Normal => "normal",
+            PointerSpeed::Fast => "fast",
+        };
+        let clock = if self.clock_24 { 24 } else { 12 };
+        let sounds = if self.sounds { "on" } else { "off" };
+        let pings = if self.answer_pings { "on" } else { "off" };
+        format!(
+            "appearance={appearance}\naccent={accent}\nwallpaper={wallpaper}\npointer={pointer}\nclock={clock}\nvolume={}\nsounds={sounds}\npings={pings}\n",
+            self.volume
+        )
+    }
+}
+
+const FOLDER: &str = "/data/genesis";
+const FILE: &str = "/data/genesis/settings.txt";
+
+static SETTINGS: Mutex<Settings> = Mutex::new(Settings::DEFAULT);
+/// The settings changed since the desktop last looked.
+static CHANGED: AtomicBool = AtomicBool::new(false);
+
+/// Reads the saved settings, if there are any.
+pub fn load() {
+    if let Ok(bytes) = fs::read(FILE)
+        && let Ok(text) = core::str::from_utf8(&bytes)
+    {
+        SETTINGS.lock().update(text);
+    }
+}
+
+pub fn current() -> Settings {
+    *SETTINGS.lock()
+}
+
+/// Changes settings (from "name=value" lines) and saves them. The change
+/// takes effect even if saving fails.
+pub fn change(text: &str) -> Result<(), &'static str> {
+    let settings = {
+        let mut settings = SETTINGS.lock();
+        settings.update(text);
+        *settings
+    };
+    CHANGED.store(true, Relaxed);
+    if !fs::is_dir(FOLDER) {
+        fs::make_dir(FOLDER)?;
+    }
+    fs::write(FILE, settings.to_text().as_bytes())
+}
+
+/// Whether the settings changed since the last call.
+pub fn take_changed() -> bool {
+    CHANGED.swap(false, Relaxed)
+}
