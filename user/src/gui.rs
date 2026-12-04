@@ -130,6 +130,13 @@ pub enum Event {
     /// window's pixels already have the new size, and hold nothing yet:
     /// draw everything and `present`.
     Resize { width: usize, height: usize },
+    /// A file was dropped on the window at (x, y) (see
+    /// `Window::take_files`): `Window::dropped` says which.
+    Drop { x: i32, y: i32 },
+    /// A character typed in a layout like Hindi's or Punjabi's (Win+Space
+    /// switches): insert it as it is. Keys typing English letters come as
+    /// `Key`.
+    Text(char),
 }
 
 /// An event as the kernel hands it over; it must match kernel/src/gui/client.rs.
@@ -157,6 +164,8 @@ impl RawEvent {
             6 => Event::Close,
             7 => Event::SettingsChanged,
             8 => Event::Resize { width: x.max(1) as usize, height: y.max(1) as usize },
+            9 => Event::Drop { x, y },
+            10 => Event::Text(char::from_u32(self.key)?),
             _ => return None,
         })
     }
@@ -229,6 +238,24 @@ impl Window {
     pub fn set_resizable(&self, min_width: usize, min_height: usize) {
         let (min_width, min_height) = (min_width.max(1), min_height.max(1));
         unsafe { syscall(call::WINDOW_SET_RESIZABLE, self.handle, min_width as u64, min_height as u64, 0) };
+    }
+
+    /// Asks for files dropped on the window (dragged from Files or the
+    /// desktop): each comes as `Event::Drop`, and `dropped` says which.
+    pub fn take_files(&self) {
+        unsafe { syscall(call::WINDOW_TAKE_FILES, self.handle, 0, 0, 0) };
+    }
+
+    /// The path of the file dropped on the window, after `Event::Drop`
+    /// (the first of those not read yet).
+    pub fn dropped(&self) -> Option<alloc::string::String> {
+        let length = unsafe { syscall(call::WINDOW_DROPPED, self.handle, 0, 0, 0) };
+        if length == FAILED || length == 0 {
+            return None;
+        }
+        let mut buffer = alloc::vec![0u8; length as usize];
+        let copied = unsafe { syscall(call::WINDOW_DROPPED, self.handle, buffer.as_mut_ptr() as u64, length, 0) };
+        (copied == length).then(|| alloc::string::String::from_utf8_lossy(&buffer).into_owned())
     }
 
     /// Closes the window.

@@ -270,3 +270,27 @@ fn promises_and_async() {
     assert_eq!(run("const p = new Promise(() => {}); await p"), "error: Error: await is waiting for a promise that nothing will ever settle");
     assert_eq!(value("Promise.resolve(5)"), "Promise { 5 }");
 }
+
+#[test]
+fn typeof_of_a_missing_name_in_a_module() {
+    // A module asking `typeof` of a global that isn't there (as Supabase
+    // asks of `crypto`) gets "undefined", not a ReferenceError.
+    let mut interp = Interp::new();
+    let result = interp.run_module(
+        "m.js",
+        "globalThis.seen = typeof crypto; globalThis.guard = (\"undefined\" == typeof crypto || void 0 === crypto.subtle); export const x = 1;",
+    );
+    assert!(result.is_ok(), "{result:?}");
+    let value = interp.run_script("seen + ' ' + guard", "check").ok().expect("the check runs");
+    assert!(interp.describe(&value).ends_with("undefined true"));
+}
+
+#[test]
+fn object_literal_after_a_spread_that_has_the_key() {
+    // `{...a, x}` where `a` has `x` already: run twice (the second time
+    // through the literal's inline cache), the object stays whole.
+    assert_eq!(
+        value("let out = []; for (let i = 0; i < 3; i++) { const o = { ...{ a: 1, x: 2 }, x: 3, y: i }; out.push(Object.keys(o).join() + ':' + o.x + o.y); for (const k in o) {} } out.join(' ')"),
+        "a,x,y:30 a,x,y:31 a,x,y:32"
+    );
+}

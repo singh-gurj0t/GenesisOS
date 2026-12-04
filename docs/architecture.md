@@ -233,6 +233,34 @@ Apps make them through the `genesis` library (`user/`), where every call
 that can fail returns a `Result`: [Writing an app](writing-apps.md) lists
 what it offers.
 
+## Floating point in apps
+
+The kernel is built for `x86_64-unknown-none`, without SSE: it never has
+vector registers of its own to save, and the few routines that use them
+(the desktop's pixel code, SHA) save the program's first. Apps are built
+for `x86_64-unknown-linux-gnu` instead, only for its hardware floating
+point (SSE2) and its prebuilt `core` and `alloc`: they're `no_std`, linked
+by Rust's own lld with no C library or dynamic loader, into the same
+position-independent ELF files as before (`.cargo/config.toml`,
+`run.ps1`). The kernel keeps each app thread's x87, SSE and AVX registers
+(`vectors.rs`), new threads start with every floating-point exception
+masked, and stacks start aligned as the ABI wants, so the compiler's SSE
+code just works. Code shared with the kernel picks hardware instructions
+with `#[cfg(target_feature = "sse")]` (genesis-svg's square root).
+
+In QEMU on the i7-12650H (release builds, the same steps run back to back
+twice, QEMU on the performance cores), against the soft-float builds
+before part 67:
+
+| | Soft float | Hardware |
+|---|---|---|
+| JavaScript number loop (`js/bench/loops.js`) | 1232 ms | 523 ms |
+| JavaScript calls, closures, arrays, properties | 201-737 ms | 158-612 ms (1.2-1.3x) |
+| JavaScript JSON, regex, strings | 169-574 ms | about the same |
+| A LaTeX paper's pages 1-3 in PDF | 103, 63, 85 ms | 58, 42, 48 ms |
+| A spec's page 2 in PDF | 188 ms | 108 ms |
+| Release notes' pages 1-2 in PDF | 125, 58 ms | 102, 42 ms |
+
 ## Smooth drawing
 
 The heaviest drawing (frosted glass, fading popups in and out, dimming the
@@ -260,10 +288,19 @@ to 5 times faster, well inside the 6.9 ms a frame lasts at 144 Hz.
 - The PCI bus is scanned once, at startup (tens of thousands of slow
   port reads), so Task Manager opens at once instead of freezing the
   desktop for a tenth of a second.
+- The processor runs at the speed the firmware left it: on the Victus,
+  turbo (4.6 GHz busy). Turning on Intel's Speed Shift, balanced, held it
+  at 2.9 GHz, so Genesis leaves it off. The boot log and the hardware
+  report say how fast a core runs when busy.
+- The touchpad is read every 2 ms while a finger's on it: it sends about
+  every 8 ms, and a report read a whole wait late moves the pointer
+  unevenly. The hardware report says how evenly its reports came and how
+  long each read took.
 - `frames` in the terminal shows how long the desktop took to draw
   since you last asked, part by part (wallpaper, windows, shadows, the
-  shelf, the island...), with the longest frame, and how long each app
-  took to open; and `.\tests\frames-bench.ps1` measures four everyday
+  shelf, the island...), with the longest frame, how many took longer
+  than a 144 Hz refresh, the waits between frames while things moved,
+  and how long each app took to open (the hardware report includes it); and `.\tests\frames-bench.ps1` measures four everyday
   situations headless. In QEMU on that i7, a frame takes about 0.5 ms
   while the pointer moves along the shelf or drags a window, and the
   first frame after signing in about 4 ms (it was 150 ms while it read

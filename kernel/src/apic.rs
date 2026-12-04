@@ -135,6 +135,21 @@ pub fn interrupt_other_cores() {
     send_ipi(0, IPI_NMI_TO_OTHERS);
 }
 
+/// Interrupts the core with APIC ID `apic_id` with `vector`.
+pub fn interrupt_core(apic_id: u32, vector: u8) {
+    send_ipi(apic_id, vector as u32);
+}
+
+/// Stops this core's tick (tickless idle).
+pub fn stop_tick() {
+    write(TIMER_INITIAL_COUNT, 0);
+}
+
+/// Starts this core's tick again.
+pub fn start_tick() {
+    write(TIMER_INITIAL_COUNT, TICKS_PER_PERIOD.load(Relaxed));
+}
+
 /// Interrupts every other core with `vector`, an ordinary interrupt.
 pub fn interrupt_others(vector: u8) {
     send_ipi(0, (0b11 << 18) | (1 << 14) | vector as u32);

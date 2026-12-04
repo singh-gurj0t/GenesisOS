@@ -93,8 +93,15 @@ Push-Location $PSScriptRoot
 try {
     cargo build -p genesis-boot --target x86_64-unknown-uefi @profileArgs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    # The kernel and every program in programs\ run on bare metal.
-    cargo build --workspace --exclude genesis-boot --target x86_64-unknown-none @profileArgs
+    # The kernel runs on bare metal without SSE, so it never has vector
+    # registers of its own to save.
+    cargo build -p genesis-kernel --target x86_64-unknown-none @profileArgs
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    # Programs (everything in programs\) use the processor's floating point
+    # and vector registers, which the kernel keeps for each thread: they're
+    # built for a target that has them (see .cargo\config.toml).
+    $programs = Get-ChildItem "$PSScriptRoot\programs" -Directory | ForEach-Object { '-p'; $_.Name }
+    cargo build @programs --target x86_64-unknown-linux-gnu @profileArgs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 } finally {
     Pop-Location
@@ -123,7 +130,7 @@ function Copy-Elf($from, $to) {
 }
 Copy-Elf "$targetDir\x86_64-unknown-none\$profileDir\genesis-kernel" "$esp\genesis\kernel.elf"
 foreach ($program in Get-ChildItem "$PSScriptRoot\programs" -Directory) {
-    Copy-Elf "$targetDir\x86_64-unknown-none\$profileDir\$($program.Name)" "$esp\genesis\programs\$($program.Name).elf"
+    Copy-Elf "$targetDir\x86_64-unknown-linux-gnu\$profileDir\$($program.Name)" "$esp\genesis\programs\$($program.Name).elf"
 }
 # Pictures for the desktop: the wallpapers and app icons (see assets\README.md).
 # (Their contents go into the folder, so a folder left over can't end up

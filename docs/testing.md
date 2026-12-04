@@ -97,6 +97,14 @@ name and password there.
 If the OS shuts down or restarts during a test, QEMU closes and the test
 ends there.
 
+## Trying a site's scripts on the build machine
+
+`cargo run -p genesis-web --release --example sitecheck -- <folder> <address>` runs
+a saved page (`index.html`, with its scripts and modules under the same
+paths as on the site) through Browser's script engine and DOM, and prints
+what the scripts logged and the body they left: quicker than QEMU for
+finding what a site needs, and a panic comes with a backtrace.
+
 ## Measuring the desktop's speed
 
 `.\tests\frames-bench.ps1` measures four everyday situations headless, and
@@ -123,6 +131,28 @@ wrote its table once per cluster, those were 8, 9 and 2 MB/s writing and
 42, 84 and 250 MB/s reading. QEMU doesn't hold a drive to its real speed,
 so these show the overhead left, not what a real stick does: run
 `diskbench` on the laptop for that.
+
+## Checking PDFs
+
+`cargo run -p genesis-pdf --release --example pdfcheck -- file.pdf <page> out.ppm [width]`
+draws a page as the PDF app does and says how long it took; with
+`--fonts` or `--xobjects` in place of the picture it lists the page's
+fonts (and what draws each) or images. `.\pdf\tools\compare.ps1 file.pdf
+<pages> <folder>` puts Genesis's pages beside Windows' own PDF engine's,
+and `python pdf/tools/make_font_tests.py` writes Type 1 and CFF font test
+files.
+
+Drawing a page, in QEMU (release build, the PDF app's window at its
+first size, timed in the app), before and after part 65 (glyphs drawn once per size and
+quarter-pixel position, clips over the whole page skipped, a table-driven
+inflate, images' repeated colours not worked out again, fonts kept from
+page to page):
+
+| Page | Before | After |
+|---|---|---|
+| A LaTeX paper (Type 1 fonts), pages 1 to 4 | 294, 373, 160, 202 ms | 77, 55, 63, 36 ms |
+| A spec that clips to its page 91 times | 611 ms | 29 ms |
+| Release notes with a CMYK picture | 708 ms | 127 ms |
 
 ## Test data and where it comes from
 

@@ -300,14 +300,15 @@ impl Canvas {
     /// Paints `source` where `mask` covers, times `opacity` (0 to 255) and,
     /// if given, a clip (one value per canvas pixel).
     pub fn fill(&mut self, mask: &Mask, source: &Source, opacity: u32, clip: Option<&[u8]>) {
-        let mut colors = vec![0u32; mask.width];
+        // A solid colour's row is filled once.
+        let mut colors = vec![if let Source::Solid(color) = source { *color } else { 0 }; mask.width];
         for row in 0..mask.height {
             let y = mask.y + row;
             let coverage = &mask.data[row * mask.width..(row + 1) * mask.width];
             let line = &mut self.pixels[y * self.width + mask.x..y * self.width + mask.x + mask.width];
             let clip_row = clip.map(|c| &c[y * self.width + mask.x..y * self.width + mask.x + mask.width]);
             match source {
-                Source::Solid(color) => colors.fill(*color),
+                Source::Solid(_) => {}
                 Source::Gradient(gradient) => gradient.row(mask.x, y, &mut colors),
                 Source::Picture(sampler) => sampler.row(mask.x, y, &mut colors),
             }
