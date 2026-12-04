@@ -28,7 +28,12 @@ const KIB: usize = 1024;
 const MIB: u64 = 1024 * 1024;
 
 const COMMANDS: &[(&str, &str)] = &[
-    ("help", "Show this list"),
+    ("help", "Show this list; 'a | b' sends a's output to b, '> file' saves it ('>>' adds to it)"),
+    ("grep", "Lines with some words, of what's piped in or a file: 'help | grep wifi'; -i ignores case"),
+    ("head", "The first lines (10, or as many as you say): 'ls | head 5'"),
+    ("tail", "The last lines: 'cat notes.txt | tail 3'"),
+    ("sort", "Lines in order (-r backwards): 'programs | sort'"),
+    ("wc", "Counts lines, words and bytes: 'ls /boot | wc'"),
     ("about", "Show the OS version"),
     ("uptime", "Show how long the computer has been running"),
     ("mem", "Show memory usage"),
@@ -83,7 +88,194 @@ pub fn run() -> ! {
         let len = read_line(&mut line, &cwd);
         // Only printable ASCII gets into the buffer, so this never fails.
         let text = core::str::from_utf8(&line[..len]).unwrap_or_default();
-        execute(text.trim(), &mut cwd);
+        run_line(text.trim(), &mut cwd);
+    }
+}
+
+/// A line as typed: commands joined by pipes (`a | b`: what `a` prints is
+/// what `b` reads), and its last output saved to a file (`> file`, or
+/// `>> file` to add to it). Stages run one after another.
+fn run_line(line: &str, cwd: &mut String) {
+    let (commands, target) = match line.split_once('>') {
+        Some((commands, rest)) => {
+            let (append, path) = match rest.strip_prefix('>') {
+                Some(path) => (true, path.trim()),
+                None => (false, rest.trim()),
+            };
+            if path.is_empty() {
+                return error(format_args!("Say which file to save to, e.g. 'help > help.txt'."));
+            }
+            (commands.trim(), Some((fs::absolute(cwd, path), append)))
+        }
+        None => (line, None),
+    };
+    let stages: Vec<&str> = commands.split('|').map(str::trim).collect();
+    let first = stages[0].split(' ').next().unwrap_or("");
+    if stages.len() == 1 && target.is_none() && !FILTERS.contains(&first) {
+        return execute(commands, cwd);
+    }
+    if stages.iter().any(|s| s.is_empty()) {
+        return error(format_args!("A pipe needs a command on each side of it, e.g. 'help | grep wifi'."));
+    }
+    let mut input: Option<String> = None;
+    for (i, stage) in stages.iter().enumerate() {
+        let shown = i + 1 == stages.len() && target.is_none();
+        match run_stage(stage, input.take(), shown, cwd) {
+            Some(output) => input = Some(output),
+            None => return, // it went wrong (and said so)
+        }
+    }
+    if let (Some((path, append)), Some(output)) = (target, input) {
+        let contents = if append {
+            let mut old = fs::read(&path).unwrap_or_default();
+            old.extend_from_slice(output.as_bytes());
+            old
+        } else {
+            output.into_bytes()
+        };
+        if let Err(problem) = fs::write(&path, &contents) {
+            error(format_args!("Couldn't save to {path}: {problem}."));
+        }
+    }
+}
+
+/// One stage of a pipe, given what the one before printed (`input`):
+/// shown on the screen if it's the last (`shown`), else returned to be
+/// the next one's input. None if it couldn't run.
+fn run_stage(stage: &str, input: Option<String>, shown: bool, cwd: &mut String) -> Option<String> {
+    let (command, rest) = stage.split_once(' ').unwrap_or((stage, ""));
+    let output = if FILTERS.contains(&command) {
+        // (Reading a file, its name isn't part of what the filter's told.)
+        let told = match (&input, filter_file(command, rest)) {
+            (None, Some(path)) => rest.trim_end().strip_suffix(path).unwrap_or(rest),
+            _ => rest,
+        };
+        let text = match input {
+            Some(text) => text,
+            // A filter with no pipe reads a file: 'grep wifi notes.txt'.
+            None => match filter_file(command, rest).map(|path| fs::read(&fs::absolute(cwd, path))) {
+                Some(Ok(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
+                Some(Err(problem)) => {
+                    error(format_args!("{command}: {problem}."));
+                    return None;
+                }
+                None => {
+                    error(format_args!("{command} reads what's piped into it, e.g. 'help | {command}'."));
+                    return None;
+                }
+            },
+        };
+        filter(command, told, &text)?
+    } else if command == "run" && input.is_some() {
+        run_piped(cwd, rest.trim(), input.unwrap_or_default())?
+    } else if input.is_some() {
+        error(format_args!("'{command}' doesn't read a pipe: try grep, head, tail, sort, wc, or a program with 'run'."));
+        return None;
+    } else if command == "run" {
+        // A program first in a pipe: its output caught.
+        run_piped(cwd, rest.trim(), String::new())?
+    } else {
+        console::catch_start();
+        execute(stage, cwd);
+        console::catch_end()
+    };
+    if shown {
+        print!("{output}");
+        if !output.is_empty() && !output.ends_with('\n') {
+            println!();
+        }
+    }
+    Some(output)
+}
+
+/// Commands that read what's piped into them.
+const FILTERS: [&str; 5] = ["grep", "head", "tail", "sort", "wc"];
+
+/// The file a filter given no pipe reads: its last word ('grep wifi
+/// notes.txt'), if it names one.
+fn filter_file<'a>(command: &str, rest: &'a str) -> Option<&'a str> {
+    let words: Vec<&str> = rest.split_whitespace().collect();
+    let needed = match command {
+        "grep" => 2,
+        _ => 1,
+    };
+    let last = *words.last()?;
+    (words.len() >= needed && last.parse::<usize>().is_err() && !last.starts_with('-')).then_some(last)
+}
+
+/// A filter over `text`: grep (lines with some words; `-i` ignores case),
+/// head and tail (the first or last lines, 10 unless told), sort (`-r`
+/// backwards) and wc (lines, words and bytes).
+fn filter(command: &str, rest: &str, text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let words: Vec<&str> = rest.split_whitespace().collect();
+    let count = || words.iter().find_map(|w| w.trim_start_matches('-').parse::<usize>().ok()).unwrap_or(10);
+    let joined = |lines: &[&str]| lines.iter().map(|l| alloc::format!("{l}\n")).collect::<String>();
+    Some(match command {
+        "grep" => {
+            let ignore_case = words.first() == Some(&"-i");
+            let words = if ignore_case { &words[1..] } else { &words[..] };
+            // (With no pipe, the last word was the file.)
+            let pattern = match words.len() {
+                0 => {
+                    error(format_args!("grep needs something to look for, e.g. 'help | grep wifi'."));
+                    return None;
+                }
+                _ => words.join(" "),
+            };
+            let pattern = if ignore_case { pattern.to_ascii_lowercase() } else { pattern };
+            let found: Vec<&str> = lines
+                .iter()
+                .copied()
+                .filter(|line| if ignore_case { line.to_ascii_lowercase().contains(&pattern) } else { line.contains(&pattern) })
+                .collect();
+            joined(&found)
+        }
+        "head" => joined(&lines[..count().min(lines.len())]),
+        "tail" => joined(&lines[lines.len() - count().min(lines.len())..]),
+        "sort" => {
+            let mut sorted = lines.clone();
+            sorted.sort_unstable();
+            if words.first() == Some(&"-r") {
+                sorted.reverse();
+            }
+            joined(&sorted)
+        }
+        _ => {
+            let word_count = text.split_whitespace().count();
+            alloc::format!("{} lines, {word_count} words, {} bytes\n", lines.len(), text.len())
+        }
+    })
+}
+
+/// A program in a pipe ('run name args'): `input` is what it reads (its
+/// standard input; none if empty), and what it prints is returned.
+fn run_piped(cwd: &str, command_line: &str, input: String) -> Option<String> {
+    let (target, args) = command_line.split_once(' ').unwrap_or((command_line, ""));
+    let (name, file) = match load_program(cwd, target) {
+        Ok(program) => program,
+        Err(problem) => {
+            error(format_args!("Couldn't run '{target}': {problem}."));
+            return None;
+        }
+    };
+    let caught = alloc::sync::Arc::new(spin::Mutex::new(Vec::new()));
+    let piped = (!input.is_empty()).then(|| input.into_bytes());
+    let files = crate::files::FileTable::piped(piped, Some(caught.clone()));
+    match process::spawn_with(&name, file.bytes(), args.trim(), cwd, files) {
+        Err(problem) => {
+            error(format_args!("Couldn't start {name}: {problem}."));
+            None
+        }
+        Ok(id) => {
+            if let Some(code) = scheduler::wait(id)
+                && code != 0
+            {
+                error(format_args!("{name} exited with code {code}."));
+            }
+            let bytes = core::mem::take(&mut *caught.lock());
+            Some(String::from_utf8_lossy(&bytes).into_owned())
+        }
     }
 }
 

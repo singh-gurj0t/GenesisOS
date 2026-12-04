@@ -1,0 +1,16 @@
+[package]
+name = "genesis-pdf"
+version.workspace = true
+edition.workspace = true
+
+# PDF, our own: reading the file (cross-reference tables and streams,
+# object streams, filters), and drawing its pages (paths, colours, images,
+# shadings, and text with the fonts it embeds, or Noto) with genesis-svg's
+# rasterizer. Checked against Windows' own PDF renderer:
+#   cargo run -p genesis-pdf --example pdfcheck -- file.pdf page out.ppm
+# (pdf/tools/render_windows.ps1 draws the same page with Windows.)
+
+[dependencies]
+genesis-image = { path = "../image" }
+genesis-text = { path = "../text" }
+genesis-tls = { path = "../tls" }

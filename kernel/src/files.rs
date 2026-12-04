@@ -6,8 +6,11 @@
 //! programs use today.
 
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+
+use spin::Mutex;
 
 use crate::fs;
 
@@ -22,11 +25,17 @@ pub const APPEND: u64 = 2;
 
 const MAX_OPEN: usize = 16;
 const MAX_FILE_SIZE: usize = 64 * 1024 * 1024;
+/// The most a program's output caught for a pipe may hold.
+const MAX_CAUGHT: usize = 16 * 1024 * 1024;
 
 enum OpenFile {
     Keyboard,
     Screen,
     Disk(DiskFile),
+    /// What the terminal piped in (`a | b`), read from the start.
+    Piped { data: Vec<u8>, position: usize },
+    /// Output caught for a pipe or a file (`a | b`, `a > file`).
+    Caught(Arc<Mutex<Vec<u8>>>),
 }
 
 struct DiskFile {
@@ -54,6 +63,20 @@ pub struct FileTable {
 impl FileTable {
     pub fn new() -> FileTable {
         FileTable { files: vec![Some(OpenFile::Keyboard), Some(OpenFile::Screen), Some(OpenFile::Screen)] }
+    }
+
+    /// For a program in a pipe: its input `piped` in (else the keyboard),
+    /// and its output `caught` (else the screen). Errors (descriptor 2)
+    /// still go to the screen.
+    pub fn piped(piped: Option<Vec<u8>>, caught: Option<Arc<Mutex<Vec<u8>>>>) -> FileTable {
+        let input = piped.map_or(OpenFile::Keyboard, |data| OpenFile::Piped { data, position: 0 });
+        let output = caught.map_or(OpenFile::Screen, OpenFile::Caught);
+        FileTable { files: vec![Some(input), Some(output), Some(OpenFile::Screen)] }
+    }
+
+    /// Whether descriptor 0 is text piped in, not the keyboard.
+    pub fn input_is_piped(&mut self) -> bool {
+        matches!(self.get(0), Ok(OpenFile::Piped { .. }))
     }
 
     /// Opens the file at the absolute `path` and returns its descriptor.
@@ -111,7 +134,14 @@ impl FileTable {
                 file.position += count;
                 Ok(count)
             }
-            OpenFile::Screen => Err("the screen can't be read"),
+            OpenFile::Piped { data, position } => {
+                let available = &data[(*position).min(data.len())..];
+                let count = available.len().min(buffer.len());
+                buffer[..count].copy_from_slice(&available[..count]);
+                *position += count;
+                Ok(count)
+            }
+            OpenFile::Screen | OpenFile::Caught(_) => Err("the screen can't be read"),
             OpenFile::Keyboard => Err("the keyboard is read with is_keyboard and read_key"),
         }
     }
@@ -146,7 +176,15 @@ impl FileTable {
                 Ok(data.len())
             }
             OpenFile::Disk(_) => Err("the file was opened for reading only"),
-            OpenFile::Keyboard => Err("the keyboard can't be written to"),
+            OpenFile::Caught(caught) => {
+                let mut caught = caught.lock();
+                if caught.len() + data.len() > MAX_CAUGHT {
+                    return Err("the output is too big for a pipe");
+                }
+                caught.extend_from_slice(data);
+                Ok(data.len())
+            }
+            OpenFile::Keyboard | OpenFile::Piped { .. } => Err("the keyboard can't be written to"),
         }
     }
 
