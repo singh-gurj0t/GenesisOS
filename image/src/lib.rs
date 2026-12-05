@@ -1,0 +1,173 @@
+//! Reading pictures: PNG, JPEG (baseline and progressive), GIF (its first
+//! frame) and BMP, into 32-bit pixels. Each decoder is our own; PNG's
+//! compression (DEFLATE) is in [`inflate`].
+
+#![cfg_attr(not(test), no_std)]
+
+extern crate alloc;
+
+pub mod bmp;
+pub mod gif;
+pub mod inflate;
+pub mod jpeg;
+pub mod png;
+
+use alloc::vec;
+use alloc::vec::Vec;
+
+/// The biggest picture read: 16384 pixels each way, 40 million in all.
+pub const MAX_SIDE: usize = 16384;
+pub const MAX_PIXELS: usize = 40 << 20;
+
+/// A picture: 0xAARRGGBB pixels (alpha 255 is opaque), row after row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Image {
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<u32>,
+}
+
+pub type Result<T> = core::result::Result<T, &'static str>;
+
+/// Which kind of picture `data` holds, from its first bytes.
+pub fn format(data: &[u8]) -> Option<&'static str> {
+    Some(match data {
+        [0x89, b'P', b'N', b'G', ..] => "PNG",
+        [0xFF, 0xD8, 0xFF, ..] => "JPEG",
+        [b'G', b'I', b'F', b'8', ..] => "GIF",
+        [b'B', b'M', ..] => "BMP",
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => "WebP",
+        _ if data.starts_with(b"<svg") || data.starts_with(b"<?xml") => "SVG",
+        _ => return None,
+    })
+}
+
+/// Reads a picture of any kind Genesis knows.
+pub fn decode(data: &[u8]) -> Result<Image> {
+    match format(data) {
+        Some("PNG") => png::decode(data),
+        Some("JPEG") => jpeg::decode(data),
+        Some("GIF") => gif::decode(data),
+        Some("BMP") => bmp::decode(data),
+        Some("WebP") => Err("WebP pictures aren't supported yet"),
+        Some("SVG") => Err("SVG pictures aren't supported yet"),
+        _ => Err("it isn't a picture Genesis knows"),
+    }
+}
+
+/// Checks a picture's size before decoding it.
+pub(crate) fn check_size(width: usize, height: usize) -> Result<()> {
+    if width == 0 || height == 0 {
+        return Err("the picture has no size");
+    }
+    if width > MAX_SIDE || height > MAX_SIDE || width * height > MAX_PIXELS {
+        return Err("the picture is too big");
+    }
+    Ok(())
+}
+
+impl Image {
+    /// The picture at `width` by `height`: each pixel the average of those
+    /// it covers when shrinking, the nearest when growing.
+    pub fn resized(&self, width: usize, height: usize) -> Image {
+        let (width, height) = (width.max(1), height.max(1));
+        let mut pixels = vec![0u32; width * height];
+        for y in 0..height {
+            let y0 = y * self.height / height;
+            let y1 = ((y + 1) * self.height / height).max(y0 + 1).min(self.height);
+            for x in 0..width {
+                let x0 = x * self.width / width;
+                let x1 = ((x + 1) * self.width / width).max(x0 + 1).min(self.width);
+                let mut sum = [0u32; 4];
+                for row in y0..y1 {
+                    for &pixel in &self.pixels[row * self.width + x0..row * self.width + x1] {
+                        for (channel, total) in sum.iter_mut().enumerate() {
+                            *total += pixel >> (24 - 8 * channel) & 0xFF;
+                        }
+                    }
+                }
+                let count = ((y1 - y0) * (x1 - x0)) as u32;
+                pixels[y * width + x] = sum.iter().fold(0, |out, total| out << 8 | (total + count / 2) / count);
+            }
+        }
+        Image { width, height, pixels }
+    }
+
+    /// The picture over a `background` colour (0x00RRGGBB), as opaque
+    /// 0x00RRGGBB pixels.
+    pub fn over(&self, background: u32) -> Vec<u32> {
+        self.pixels
+            .iter()
+            .map(|&pixel| {
+                let alpha = pixel >> 24;
+                match alpha {
+                    255 => pixel & 0xFF_FFFF,
+                    0 => background,
+                    _ => (0..3).fold(0, |out, channel| {
+                        let shift = 16 - 8 * channel;
+                        let (front, back) = (pixel >> shift & 0xFF, background >> shift & 0xFF);
+                        out << 8 | (front * alpha + back * (255 - alpha) + 127) / 255
+                    }),
+                }
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+
+    /// A test picture's file, and what Pillow decoded it to.
+    pub fn load(name: &str) -> (Vec<u8>, Vec<u32>) {
+        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/");
+        let file = std::fs::read(alloc::format!("{folder}{name}")).unwrap();
+        let rgba = std::fs::read(alloc::format!("{folder}{name}.rgba")).unwrap();
+        let expected = rgba.chunks(4).map(|p| (p[3] as u32) << 24 | (p[0] as u32) << 16 | (p[1] as u32) << 8 | p[2] as u32).collect();
+        (file, expected)
+    }
+
+    /// Decodes a test picture and compares it with Pillow's decoding: the
+    /// average and largest difference in any channel must be within those
+    /// given (0, 0 for lossless formats).
+    pub fn check(name: &str, mean: f64, max: u32) {
+        let (file, expected) = load(name);
+        let image = decode(&file).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!((image.width, image.height), (61, 37), "{name}");
+        let (mut total, mut worst) = (0u64, 0u32);
+        for (&got, &want) in image.pixels.iter().zip(&expected) {
+            // Colour doesn't matter where it's fully see-through.
+            let (got, want) = if want >> 24 == 0 { (got & 0xFF00_0000, 0) } else { (got, want) };
+            for shift in [0, 8, 16, 24] {
+                let difference = ((got >> shift & 0xFF) as i32 - (want >> shift & 0xFF) as i32).unsigned_abs();
+                total += difference as u64;
+                worst = worst.max(difference);
+            }
+        }
+        let average = total as f64 / (expected.len() * 4) as f64;
+        assert!(average <= mean && worst <= max, "{name}: average difference {average:.2}, largest {worst}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn knows_formats() {
+        assert_eq!(format(&testing::load("rgba.png").0), Some("PNG"));
+        assert_eq!(format(&testing::load("baseline.jpg").0), Some("JPEG"));
+        assert_eq!(format(&testing::load("plain.gif").0), Some("GIF"));
+        assert_eq!(format(b"RIFF\0\0\0\0WEBPVP8 "), Some("WebP"));
+        assert!(decode(b"RIFF\0\0\0\0WEBPVP8 ").is_err());
+    }
+
+    #[test]
+    fn resizes_and_blends() {
+        let image = Image { width: 2, height: 2, pixels: alloc::vec![0xFF00_0000, 0xFFFF_FFFF, 0xFF00_0000, 0xFFFF_FFFF] };
+        assert_eq!(image.resized(1, 1).pixels, [0xFF80_8080]);
+        assert_eq!(image.resized(4, 2).pixels.len(), 8);
+        let half = Image { width: 1, height: 1, pixels: alloc::vec![0x80FF_0000] };
+        assert_eq!(half.over(0x0000_00FF), [0x0080_007F]);
+    }
+}
