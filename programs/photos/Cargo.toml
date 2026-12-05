@@ -1,0 +1,8 @@
+[package]
+name = "photos"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+genesis = { path = "../../user" }
+genesis-image = { path = "../../image" }
