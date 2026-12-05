@@ -1,0 +1,11 @@
+[package]
+name = "genesis-image"
+version.workspace = true
+edition.workspace = true
+
+# Reading pictures: PNG (with our own DEFLATE), JPEG (baseline and
+# progressive), GIF and BMP, for Photos and Browser. Tested on the build
+# machine against Pillow's decoding of the same files:
+#   cargo test -p genesis-image
+
+[dependencies]
