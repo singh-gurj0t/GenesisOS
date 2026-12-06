@@ -1,0 +1,232 @@
+//! Sound: a mixer between whatever wants to make a sound (programs, and
+//! Genesis's own startup chime) and the sound card. Each program gets a
+//! queue of samples; a kernel thread adds the queues together, scales them
+//! by the volume, and writes the result just ahead of where the card is
+//! playing.
+//!
+//! Everything is 48,000 stereo samples a second, 16 bits each, left and
+//! right interleaved.
+
+use alloc::collections::VecDeque;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
+
+use spin::{Mutex, Once};
+
+use crate::hda::{Hda, RING_BYTES};
+use crate::{memory, pci, scheduler};
+
+pub const RATE: usize = 48_000;
+/// How far ahead of the card the mixer writes, at least: 48 ms.
+const AHEAD: usize = 9 * CHUNK;
+/// The mixer works in pieces of 256 stereo samples.
+const CHUNK: usize = 1024;
+/// How much a program may queue before writing more waits: half a second.
+pub const MAX_QUEUED: usize = RATE;
+
+struct Mixer {
+    hda: Hda,
+    /// Where in the ring the next piece goes, in bytes.
+    write: usize,
+    /// Where the card was playing last time, and the biggest step it has
+    /// taken lately.
+    last_position: usize,
+    biggest_step: usize,
+}
+
+/// One program's sound (or the system's, owner 0): samples still to play.
+struct Queue {
+    owner: usize,
+    samples: VecDeque<i16>,
+}
+
+static MIXER: Once<Mutex<Mixer>> = Once::new();
+static QUEUES: Mutex<Vec<Queue>> = Mutex::new(Vec::new());
+static DESCRIPTION: Once<String> = Once::new();
+static VOLUME: AtomicU8 = AtomicU8::new(70);
+static SYSTEM_SOUNDS: AtomicBool = AtomicBool::new(true);
+
+/// Finds the sound card and starts playing (silence, to begin with).
+/// Returns what was found, for the boot log.
+pub fn init(devices: &[pci::Device]) -> Option<&'static str> {
+    // HD Audio controllers. Intel's own come first: on laptops, theirs has
+    // the speakers and headphone jack, while a graphics card's only reaches
+    // its HDMI and DisplayPort outputs. Intel's audio DSP ("Smart Sound",
+    // class 04:01 rather than 04:03 from Skylake on) works as a plain HD
+    // Audio controller too.
+    let mut controllers: Vec<&pci::Device> = devices
+        .iter()
+        .filter(|d| d.class == 0x04 && (d.subclass == 0x03 || (d.vendor == 0x8086 && d.subclass == 0x01)))
+        .collect();
+    controllers.sort_by_key(|d| d.vendor != 0x8086);
+    // The first that plays through speakers, headphones or a line out;
+    // failing that, the first that plays at all (HDMI, say).
+    let hda = controllers
+        .iter()
+        .find_map(|controller| Hda::init(controller, true))
+        .or_else(|| controllers.iter().find_map(|controller| Hda::init(controller, false)))?;
+    let maker = match hda.vendor {
+        0x8086 => "Intel",
+        0x10DE => "NVIDIA",
+        0x1002 | 0x1022 => "AMD",
+        _ => "",
+    };
+    DESCRIPTION.call_once(|| format!("{maker} HD Audio, {}", hda.description).trim_start().into());
+    MIXER.call_once(|| Mutex::new(Mixer { hda, write: 0, last_position: 0, biggest_step: 0 }));
+    let thread = scheduler::spawn("audio", run, 0)?;
+    scheduler::detach(thread);
+    DESCRIPTION.get().map(String::as_str)
+}
+
+/// The sound card, as the boot log described it, if there is one.
+pub fn description() -> Option<&'static str> {
+    DESCRIPTION.get().map(String::as_str)
+}
+
+/// 0 to 100.
+pub fn set_volume(percent: u8) {
+    VOLUME.store(percent.min(100), Relaxed);
+}
+
+/// Whether Genesis plays its own sounds (the startup chime).
+pub fn set_system_sounds(on: bool) {
+    SYSTEM_SOUNDS.store(on, Relaxed);
+}
+
+/// Adds samples to `owner`'s queue.
+pub fn queue(owner: usize, samples: &[i16]) {
+    let mut queues = QUEUES.lock();
+    match queues.iter_mut().find(|q| q.owner == owner) {
+        Some(queue) => queue.samples.extend(samples),
+        None => queues.push(Queue { owner, samples: samples.iter().copied().collect() }),
+    }
+}
+
+/// How many samples `owner` has waiting.
+pub fn queued(owner: usize) -> usize {
+    QUEUES.lock().iter().find(|q| q.owner == owner).map_or(0, |q| q.samples.len())
+}
+
+/// Genesis's chime: two soft bell tones, rising.
+pub fn chime() {
+    static CHIME: Once<Vec<i16>> = Once::new();
+    if MIXER.get().is_some() {
+        queue(0, CHIME.call_once(make_chime));
+    }
+}
+
+/// The startup chime, if system sounds are on.
+pub fn startup() {
+    if SYSTEM_SOUNDS.load(Relaxed) {
+        chime();
+    }
+}
+
+/// The mixer thread: tops the ring up every few milliseconds.
+fn run(_: usize) {
+    loop {
+        if let Some(mixer) = MIXER.get() {
+            fill(&mut mixer.lock());
+        }
+        scheduler::sleep(4);
+    }
+}
+
+fn fill(mixer: &mut Mixer) {
+    let playing = mixer.hda.position();
+    // Some cards (QEMU's) move through the ring in big steps rather than
+    // smoothly: stay ahead of the biggest step lately seen.
+    let step = (playing + RING_BYTES - mixer.last_position) % RING_BYTES;
+    mixer.last_position = playing;
+    mixer.biggest_step = (mixer.biggest_step - mixer.biggest_step / 512).max(step);
+    let lead = (2 * mixer.biggest_step + CHUNK).next_multiple_of(CHUNK).clamp(AHEAD, RING_BYTES - 4 * CHUNK);
+    let mut ahead = (mixer.write + RING_BYTES - playing) % RING_BYTES;
+    if ahead > RING_BYTES - 2 * CHUNK {
+        // The card caught up with us (we were held up): start again just
+        // ahead of it.
+        mixer.write = (playing / CHUNK + 1) * CHUNK % RING_BYTES;
+        ahead = (mixer.write + RING_BYTES - playing) % RING_BYTES;
+    }
+    // A squared curve, so the volume steps sound even.
+    let volume = VOLUME.load(Relaxed) as i32;
+    let scale = volume * volume; // out of 10,000
+    while ahead < lead {
+        let mut mixed = [0i32; CHUNK / 2];
+        {
+            let mut queues = QUEUES.lock();
+            for queue in queues.iter_mut() {
+                for (out, sample) in mixed.iter_mut().zip(queue.samples.drain(..(CHUNK / 2).min(queue.samples.len()))) {
+                    *out += sample as i32;
+                }
+            }
+            queues.retain(|q| !q.samples.is_empty());
+        }
+        let page = memory::phys_to_virt(mixer.hda.ring[mixer.write / 4096]) + (mixer.write % 4096) as u64;
+        for (i, &value) in mixed.iter().enumerate() {
+            let sample = (value * scale / 10_000).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            unsafe { (page as *mut i16).add(i).write_volatile(sample) };
+        }
+        mixer.write = (mixer.write + CHUNK) % RING_BYTES;
+        ahead += CHUNK;
+    }
+}
+
+/// sin(2π i / 4096) for i in 0..4096, out of 32767, from the recurrence
+/// sin((n+1)x) = 2 cos(x) sin(nx) - sin((n-1)x) in 30-bit fixed point.
+fn sine_table() -> Vec<i16> {
+    const ONE: i64 = 1 << 30;
+    // 2cos(x) and sin(x) for x = 2π/4096 (x² · 2³⁰ = 4π² · 64).
+    let two_cos = 2 * ONE - 2527;
+    let mut previous: i64 = 0;
+    let mut current: i64 = 1_647_099;
+    let mut table = Vec::with_capacity(4096);
+    table.push(0);
+    for _ in 1..4096 {
+        table.push((current * 32767 / ONE) as i16);
+        let next = (two_cos * current >> 30) - previous;
+        (previous, current) = (current, next);
+    }
+    table
+}
+
+fn make_chime() -> Vec<i16> {
+    let sine = sine_table();
+    let length = RATE * 13 / 10;
+    let mut left = alloc::vec![0i32; length];
+    let mut right = alloc::vec![0i32; length];
+    // (frequency in hundredths of a hertz, start in ms, loudness out of
+    // 32767, left and right shares out of 100)
+    let notes = [(78_399, 0, 7_000, (100, 78)), (104_650, 120, 6_200, (80, 100))];
+    for (frequency, start, loudness, (to_left, to_right)) in notes {
+        // The tone and a faint octave above it, like a struck bell.
+        for (multiple, share) in [(1, 100), (2, 22), (3, 6)] {
+            let step = frequency as u64 * multiple * 4096 * 65536 / (RATE as u64 * 100);
+            let mut phase: u64 = 0;
+            let first = RATE * start / 1000;
+            // Fades by about a third every 0.12 s: higher partials faster.
+            let decay: i64 = match multiple {
+                1 => 16_775_890,
+                2 => 16_774_000,
+                _ => 16_771_000,
+            };
+            let mut envelope: i64 = 1 << 24;
+            for (i, (l, r)) in left[first..].iter_mut().zip(&mut right[first..]).enumerate() {
+                let attack = (i as i64 * 1000 / (RATE as i64 * 6 / 1000)).min(1000);
+                let wave = sine[(phase >> 16) as usize % 4096] as i64;
+                let value = wave * loudness as i64 / 32767 * share / 100 * envelope / (1 << 24) * attack / 1000;
+                *l += (value * to_left / 100) as i32;
+                *r += (value * to_right / 100) as i32;
+                phase += step;
+                envelope = envelope * decay >> 24;
+            }
+        }
+    }
+    let mut samples = Vec::with_capacity(length * 2);
+    for (l, r) in left.into_iter().zip(right) {
+        samples.push(l.clamp(-32767, 32767) as i16);
+        samples.push(r.clamp(-32767, 32767) as i16);
+    }
+    samples
+}
