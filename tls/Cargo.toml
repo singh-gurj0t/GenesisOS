@@ -1,0 +1,15 @@
+[package]
+name = "genesis-tls"
+version.workspace = true
+edition.workspace = true
+
+# TLS 1.3 and 1.2 (HTTPS) for Genesis, and the cryptography under it:
+# SHA-2, HMAC, HKDF and TLS 1.2's PRF, AES-GCM, ChaCha20-Poly1305, X25519
+# and ECDH on P-256 and P-384, RSA and ECDSA signature checks, and X.509
+# certificates. Nothing in here touches hardware, so it's tested on the
+# build machine:
+#   cargo test -p genesis-tls
+# and tried against real servers with:
+#   cargo run -p genesis-tls --example get -- xkcd.com
+
+[dependencies]
