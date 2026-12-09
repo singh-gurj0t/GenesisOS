@@ -1,0 +1,9 @@
+[package]
+name = "browser"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+genesis = { path = "../../user" }
+genesis-web = { path = "../../web" }
+genesis-image = { path = "../../image" }
