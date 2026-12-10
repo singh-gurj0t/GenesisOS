@@ -1,0 +1,237 @@
+# Genesis on a real PC
+
+Genesis has now run on a real PC, the HP Victus 15 these steps were written
+for (its hardware reports are in `hardware-reports\`). These steps put it on
+a real PC: first from a USB stick, which changes nothing on the PC's own
+drive, then, if you like, next to Windows in the boot menu.
+
+They're written for an HP Victus 15 (Intel Core i7-12650H), but work the same
+on most PCs from the last ten years; only the keys for the firmware setup and
+boot menu differ.
+
+## What to expect
+
+| | |
+|---|---|
+| Screen | Works, at the panel's resolution, through the firmware's framebuffer (no graphics acceleration yet) |
+| Built-in keyboard | Should work: laptop keyboards behave like PS/2 ones |
+| Touchpad | **Not working yet; being worked on.** Genesis has a driver for touchpads on I2C, like the Victus's ELAN one: tap to click (two fingers for a right click), two fingers to scroll, press the pad to click (on the right with two fingers, or in the bottom right corner). On the Victus (30 Nov) it found the pad in the ACPI tables, woke its I2C controller and gave the controller an address for its registers, but the registers then read as nothing. This build places them beside the chipset's other devices' registers instead, takes the controller out of its idle state (D0i3) if it's in it, forces its clock on if needed, looks three times, and logs every register it reads. Keep a USB mouse to hand; `touchpad` (and the hardware report) says how it went |
+| USB keyboard and mouse | Should work (xHCI), plugged into the laptop or into a USB hub |
+| SSD (NVMe) | Should work. Windows' EFI partition shows up read-only; Genesis only ever writes to a partition labelled GENESIS |
+| Ethernet | **Works** (30 Nov: the Victus's Realtek RTL8111H got an address from the router at 100 Mb/s). Plug in a cable: Genesis gets an address by itself, and `net` shows the chip, the link speed and the address |
+| Wi-Fi | **Not yet**: the Victus has Intel Wi-Fi 6E (AX211), which needs a much bigger driver and the chip's firmware. The `wifi` command names the card and reads which chip and radio it has. It then checks the firmware, which is now on the stick in `genesis\firmware` (`iwlwifi-so-a0-gf-a0-89.ucode` and its radio settings, `iwlwifi-so-a0-gf-a0.pnvm`, from linux-firmware), and whether the radio settings fit the card. `wifi start` (new, not tried on the card yet) starts the card with that firmware, as far as the firmware running and taking its radio settings, then stops it; see *Trying `wifi start`* below. The hardware report has a Wi-Fi section with all of this |
+| Phone tethering | **Should work, untried with a real phone** (tested with QEMU's emulated one). To get online without a cable: plug an Android phone in with a USB cable and turn on *USB tethering* (*Settings → Network & internet → Hotspot & tethering*). Genesis uses the phone's Wi-Fi or mobile data; `net` says so, and `usb` counts the frames going each way |
+| Sound | **Should work now.** On the first try the sound went to the NVIDIA card's HDMI output. Genesis now prefers Intel's audio (the "Smart Sound" controller works as plain HD Audio) and the codec with the speakers: on 30 Nov it chose the Victus's Realtek ALC245, "playing through the speaker and headphones" (whether it was heard isn't in the report). The microphones need firmware Genesis doesn't load |
+| Secure Boot | **Works** (30 Nov: "Secure Boot on: the bootloader, kernel and programs are all signed with Genesis's key"); see [secure-boot.md](secure-boot.md) |
+| USB stick | Genesis starts from it and reads it while running. Named GENESIS, it also keeps your account, settings and files |
+| Other USB drives | Show up when plugged in, even while Genesis is running: at `/data2` if named GENESIS, otherwise read-only at `/disk2` (and so on). Sticks formatted FAT32 only, for now |
+
+Every time it starts, Genesis saves a **hardware report** on the GENESIS
+drive: the boot log, every device it found, and how each driver got on. If
+you let `make-usb.ps1` name the stick GENESIS, it's on the stick: back in
+Windows, open `genesis\hardware-report.txt` on it. That one file says
+nearly everything about how Genesis did on this PC.
+
+If Genesis crashes, it shows what went wrong on screen: take a photo of it
+(the report can't be saved after a crash).
+
+## Before you start
+
+1. **Get your BitLocker recovery key** from aka.ms/myrecoverykey (or your
+   Microsoft account's Devices page) and keep it somewhere other than this PC.
+   Turning Secure Boot off, or changing how the PC starts, can make Windows
+   ask for it at the next start.
+3. Know your Windows **PIN or password**: each time Secure Boot is turned on
+   or off, Windows Hello forgets the PIN and asks you to set it up again
+   (see "Windows after Genesis" below).
+2. Back up anything you can't lose. Nothing here touches Windows' files, but
+   it's good practice whenever you change how a PC starts.
+
+## 1. Try it from a USB stick
+
+1. Format a USB stick as **FAT32** in File Explorer (right-click it, Format).
+   This erases it. Sticks up to 32 GB can be formatted FAT32 there.
+2. In this folder, run (with your stick's letter):
+
+   ```powershell
+   .\make-usb.ps1 -Drive E:
+   ```
+
+   It only accepts a USB drive formatted FAT32, shows you which drive it's
+   about to write to, and asks first. Nothing on the stick is erased.
+   It then offers to name the stick **GENESIS**: say yes, and Genesis keeps
+   your account and files on the stick (see below).
+3. Restart and press **F10** repeatedly to open the firmware setup. Under
+   *Security* (or *Boot Options*), turn **Secure Boot** off. Genesis's
+   bootloader isn't signed by Microsoft, so with Secure Boot on the PC
+   refuses to start it. Save and exit.
+4. Press **F9** repeatedly while it starts, to open the boot menu, and pick
+   the USB stick (it may say "UEFI: SanDisk ..." or similar).
+
+Windows starts as usual whenever you don't pick the stick. Leave Secure Boot
+off while you're trying Genesis: turning it back on and off again each time
+makes Windows forget its PIN every time (below). Better: Genesis is signed,
+so Secure Boot can stay **on** once you've enrolled its key, which
+[secure-boot.md](secure-boot.md) walks through.
+
+## 2. Keep your account and files
+
+Genesis keeps your account, settings and files on a FAT32 drive or partition
+named **GENESIS**, which becomes `/data`. There are two places it can be:
+
+- **The stick itself**, if you let `make-usb.ps1` name it GENESIS. The stick
+  is then both `/boot`, where Genesis's own files are and can't be changed,
+  and `/data`, for yours. Everything goes wherever the stick goes, and the PC's
+  SSD isn't touched at all. Don't unplug it while Genesis is running.
+- **A partition on the SSD**, which you'll want for dual boot (section 3),
+  since then there's no stick. To make one, in Windows:
+
+  1. Open **Disk Management** (right-click Start).
+  2. Right-click the C: partition, **Shrink Volume**, and shrink it by 16384 MB
+     (16 GB).
+  3. Right-click the new *Unallocated* space, **New Simple Volume**: use all of
+     it, choose **FAT32**, and type **GENESIS** as the volume label.
+
+  Windows can read and write it too: if it has a drive letter, turn off
+  Windows' *Fast Startup*, in Control Panel → Power Options → "Choose what the
+  power buttons do", so Windows never leaves it half-written when you switch
+  to Genesis.
+
+With both, the drive Genesis started from comes first: starting from a
+GENESIS stick, the stick is `/data` and the SSD's partition `/data2`. Each has
+its own account, so you'd set one up on each.
+
+## Sharing a pendrive with Linux (Ventoy)
+
+[Ventoy](https://www.ventoy.net) turns a pendrive into a menu of whatever
+ISO files you copy onto it: Kali, Ubuntu and so on. Genesis can sit next to
+them on a small partition of its own, and appear in Ventoy's menu too.
+(This setup is new and hasn't been tried on the Victus yet.)
+
+**Installing Ventoy erases the pendrive**, Genesis and its account included.
+To keep the same account, first copy `genesis\account.txt` and
+`genesis\settings.txt` off it.
+
+1. Download Ventoy for Windows from ventoy.net (or its GitHub releases page),
+   extract the zip and run **Ventoy2Disk.exe**.
+2. Choose the pendrive (check its size). Under **Option → Partition
+   Configuration**, tick **Preserve some space at the end of the disk** and
+   keep **1 GB**. Click **Install**, and confirm. (Or, from an
+   administrator command prompt in Ventoy's folder, with the pendrive's
+   disk number from Disk Management:
+   `Ventoy2Disk.exe VTOYCLI /I /PhyDrive:2 /R:1024`.)
+3. Copy ISO files onto the new **Ventoy** drive, such as Kali's *Live Boot*
+   image (kali.org/get-kali) or Ubuntu Desktop (ubuntu.com). Each site lists
+   a SHA256 checksum; `Get-FileHash file.iso` should match it.
+4. For Genesis: in **Disk Management** (right-click Start), right-click the
+   pendrive's 1 GB of *Unallocated* space, **New Simple Volume**, choose
+   **FAT32**, and name it **GENESIS**. Then, with its drive letter:
+
+   ```powershell
+   .\make-usb.ps1 -Drive G:
+   ```
+
+5. Copy Genesis's bootloader onto the Ventoy drive as `genesis.efi` (from
+   `target\esp\EFI\BOOT\BOOTX64.EFI`, after a build), make a folder named
+   `ventoy` there, and copy `tools\ventoy\ventoy.json` and
+   `tools\ventoy\ventoy_grub.cfg` into it. (Put `account.txt` and
+   `settings.txt` back into `genesis\` on the GENESIS drive, if you kept
+   them.)
+
+Then press **F9** at power-on and pick the pendrive: Ventoy lists **Genesis
+OS** next to the ISOs (choose *Boot in normal mode*). Started from there,
+Genesis's bootloader finds the rest of Genesis on the GENESIS partition by
+itself. **F6** also shows Genesis OS, another way in, and **F4** finds
+Windows on the SSD. The firmware's own boot menu may list Genesis's
+partition separately too.
+
+To put a newer Genesis on it later, run `make-usb.ps1` on the GENESIS
+partition's letter: it only replaces Genesis's own files there (your
+account and settings stay), and the ISOs on the Ventoy partition aren't
+touched. If the bootloader changed, copy it to `genesis.efi` on the
+Ventoy drive again too.
+
+## 3. Put Genesis in the boot menu (dual boot)
+
+Once it works from the stick, you can install it next to Windows, so it
+starts without the stick. In an **administrator** PowerShell, in this folder:
+
+```powershell
+.\install-dual-boot.ps1
+```
+
+It copies Genesis (about 3 MB) into the EFI system partition, in folders of
+its own (`\genesis` and `\EFI\Genesis`; Windows' files aren't touched), and
+adds a "Genesis OS" entry to the boot menu with `bcdedit`. Windows stays the
+default: press **F9** at power-on and choose *Genesis OS* to start Genesis.
+Run it again after building a new version to update it.
+
+## Taking it out again
+
+```powershell
+.\install-dual-boot.ps1 -Uninstall
+```
+
+removes Genesis's folders and its boot entry. The GENESIS partition can be
+deleted in Disk Management and C: extended back over the space. Turn Secure
+Boot back on in the firmware setup if you like.
+
+## Windows after Genesis
+
+Genesis never changes Windows, its drive, its clock or the firmware's
+settings: it only reads the PC's clock, and mounts Windows' EFI partition
+read-only. Three things can still look odd back in Windows:
+
+- **Windows asks you to set up your PIN again.** Windows Hello ties the PIN
+  to the PC's security chip (TPM), and forgets it whenever Secure Boot is
+  turned on or off. Pick one setting and leave it, and it stops asking:
+  on, with Genesis's key enrolled ([secure-boot.md](secure-boot.md)), or
+  off. Changing it can also bring up the BitLocker recovery screen once.
+- **Windows' clock is 5 hours 30 minutes behind** (in India; elsewhere, your
+  time zone's difference from UTC). That's Linux: Ubuntu and Kali, started
+  from a Ventoy stick, set the PC's clock to UTC, while Windows (and
+  Genesis) read it as local time. Windows puts it right once it syncs
+  (Settings, Time & language, Date & time, *Sync now*).
+- **A drive letter moved** (D: became G:, say). With a Ventoy stick plugged
+  in while Windows starts, its little VTOYEFI partition can take a letter
+  first. Unplug the stick and restart, or set the letters back in Disk
+  Management.
+
+## When something doesn't work
+
+First, the hardware report (above): `genesis\hardware-report.txt` on the
+GENESIS drive. Typing `report` saves it again with whatever has happened
+since. In Genesis's terminal, too:
+
+- `disks` lists the drives and partitions it found,
+- `usb` lists what's plugged into each USB port (and each hub's ports, as
+  "9.2" for port 2 of a hub on port 9), and why anything isn't used,
+- `lspci` lists all the hardware (send it to whoever is helping, along with a
+  photo of anything on screen),
+- `net` shows the network card, if any (or the phone, when tethering),
+- `wifi` names the Wi-Fi card, and checks the firmware on the stick fits it;
+  `wifi start` tries starting the card with that firmware (see below),
+- `touchpad` says how the touchpad was looked for, step by step, and what it
+  answered (a photo of this is the most useful thing if it doesn't work).
+
+### Trying `wifi start`
+
+`wifi start` is the first step of a Wi-Fi driver, and hasn't met a real
+card yet (QEMU has none). On the AX211 it:
+
+1. takes over the card and resets it,
+2. starts its clock,
+3. puts the firmware, its loader and the rings the card talks through in
+   memory,
+4. starts the card, which loads the firmware from there itself,
+5. waits for the firmware to say it's running, and reads what it says
+   (its versions and which radio module the laptop has),
+6. gives it its radio settings, and waits for it to take them,
+7. stops the card again and switches off its access to memory.
+
+It writes down each step, with the card's registers if one fails, and
+saves the hardware report. Run it, then bring back
+`genesis\hardware-report.txt`: its Wi-Fi section has all of it. It
+doesn't connect to anything yet: scanning, joining and WPA2 come later.
+If the laptop stops responding, hold the power button. Nothing is
+written to the stick while it runs, and Windows isn't touched.
