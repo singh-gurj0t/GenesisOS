@@ -1,0 +1,12 @@
+[package]
+name = "genesis-hid"
+version.workspace = true
+edition.workspace = true
+
+# What the kernel's touchpad driver needs that doesn't touch hardware:
+# reading HID report descriptors, turning finger positions into pointer
+# movement, clicks and scrolling, and finding the touchpad in the ACPI
+# tables. Kept apart so it can be tested on the build machine:
+#   cargo test -p genesis-hid
+
+[dependencies]
