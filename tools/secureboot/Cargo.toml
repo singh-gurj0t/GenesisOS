@@ -1,0 +1,22 @@
+[package]
+name = "genesis-secureboot"
+version = "0.3.0"
+edition = "2024"
+
+# Signing Genesis for Secure Boot, on the build machine: the bootloader as
+# an EFI program (Authenticode, as shim and firmware check it), and a
+# signed list of the kernel's and programs' hashes, which the bootloader
+# checks. Built on Genesis's own SHA-256, RSA and X.509 code.
+#
+#   cargo run --release --manifest-path tools\secureboot\Cargo.toml -- help
+#
+# (Not part of the main workspace: it runs on Windows, not in Genesis.)
+
+[[bin]]
+name = "genesis-sign"
+path = "src/main.rs"
+
+[dependencies]
+genesis-tls = { path = "../../tls" }
+
+[workspace]
