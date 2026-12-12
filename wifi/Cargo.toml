@@ -1,0 +1,11 @@
+[package]
+name = "genesis-wifi"
+version.workspace = true
+edition.workspace = true
+
+# The start of Wi-Fi support, the part that doesn't touch hardware: which
+# Intel Wi-Fi card a laptop has, which firmware file it runs, and reading
+# that file. Tested on the build machine:
+#   cargo test -p genesis-wifi
+
+[dependencies]
