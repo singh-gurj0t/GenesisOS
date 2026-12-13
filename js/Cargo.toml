@@ -1,0 +1,12 @@
+[package]
+name = "genesis-js"
+version.workspace = true
+edition.workspace = true
+
+# A JavaScript engine: reading scripts, and running them, with the
+# language's own built-in objects (Object, Array, String, Math, JSON...).
+# The browser and the `js` program use it. Tested on the build machine:
+#   cargo test -p genesis-js
+
+[dependencies]
+libm = "0.2"
