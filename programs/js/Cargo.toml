@@ -1,0 +1,8 @@
+[package]
+name = "js"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+genesis = { path = "../../user" }
+genesis-js = { path = "../../js" }
