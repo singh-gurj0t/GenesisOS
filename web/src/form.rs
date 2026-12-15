@@ -20,7 +20,7 @@ pub fn submit(document: &Document, form: usize, typed: &dyn Fn(usize) -> Option<
         }
         let value = match field.control {
             Control::Submit if button == Some(i) => field.value.clone(),
-            Control::Submit => continue,
+            Control::Submit | Control::Button => continue,
             Control::Check if !field.checked => continue,
             Control::Text { .. } => typed(i).unwrap_or_else(|| field.value.clone()),
             _ => field.value.clone(),

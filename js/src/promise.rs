@@ -197,7 +197,16 @@ impl Interp {
     /// Runs the timer due first, after waiting for it. Returns whether
     /// there was one.
     pub fn run_timer(&mut self) -> Thrown<bool> {
+        self.run_timer_waiting(true)
+    }
+
+    /// Runs the timer due first: waiting for it if `wait`, or only if it's
+    /// due already.
+    fn run_timer_waiting(&mut self, wait: bool) -> Thrown<bool> {
         let Some(next) = self.queue.timers.iter().enumerate().min_by(|a, b| a.1.due.total_cmp(&b.1.due).then(a.1.id.cmp(&b.1.id))).map(|(i, _)| i) else { return Ok(false) };
+        if !wait && self.queue.timers[next].due > self.queue.time {
+            return Ok(false);
+        }
         let timer = self.queue.timers.remove(next);
         if timer.due > self.queue.time {
             (self.wait)(timer.due - self.queue.time);
@@ -216,7 +225,7 @@ impl Interp {
         loop {
             let ran = match self.run_job() {
                 Ok(true) => true,
-                Ok(false) => match self.run_timer() {
+                Ok(false) => match self.run_timer_waiting(!self.hold_timers) {
                     Ok(ran) => ran,
                     Err(thrown) => {
                         self.report(&thrown, "Uncaught");
@@ -249,7 +258,20 @@ impl Interp {
         }
     }
 
-    fn report(&mut self, thrown: &Value, prefix: &str) {
+    /// For a host whose timers wait (`hold_timers`): runs the jobs, and
+    /// the timers due by `now` (milliseconds since it began), with a fresh
+    /// count of statements. Returns when the next timer is due, if any.
+    pub fn run_ready(&mut self, now: f64) -> Option<f64> {
+        if now > self.queue.time {
+            self.queue.time = now;
+        }
+        self.reset_steps();
+        self.run_event_loop();
+        self.queue.timers.iter().map(|t| t.due).min_by(f64::total_cmp)
+    }
+
+    /// Reports something thrown and not caught, as a console would.
+    pub fn report(&mut self, thrown: &Value, prefix: &str) {
         let text = self.describe(thrown);
         let text = text.strip_prefix("Uncaught ").unwrap_or(&text);
         let line = format!("{prefix} {text}");

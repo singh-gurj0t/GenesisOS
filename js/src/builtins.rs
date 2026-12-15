@@ -330,6 +330,7 @@ pub fn install(interp: &mut Interp) {
                 Kind::Date(_) => "Date",
                 Kind::RegExp(_) => "RegExp",
                 Kind::Promise(_) => "Promise",
+                Kind::Host(_) => "HTMLElement",
                 Kind::Boxed(Value::String(_)) => "String",
                 Kind::Boxed(Value::Number(_)) => "Number",
                 Kind::Boxed(_) => "Boolean",
@@ -2006,6 +2007,7 @@ pub fn inspect(interp: &mut Interp, value: &Value, depth: usize) -> String {
                 /// A promise: pending (None), or its outcome (rejected?).
                 Promise(Option<(bool, Value)>),
                 Plain,
+                Host,
             }
             let shape = match &o.borrow().kind {
                 Kind::Array(items) => Shape::Array(items.clone()),
@@ -2021,6 +2023,7 @@ pub fn inspect(interp: &mut Interp, value: &Value, depth: usize) -> String {
                 Kind::Promise(PromiseState::Fulfilled(v)) => Shape::Promise(Some((false, v.clone()))),
                 Kind::Promise(PromiseState::Rejected(v)) => Shape::Promise(Some((true, v.clone()))),
                 Kind::Plain => Shape::Plain,
+                Kind::Host(_) => Shape::Host,
             };
             let nested = |interp: &mut Interp, v: &Value| inspect(interp, v, depth + 1);
             match shape {
@@ -2033,6 +2036,10 @@ pub fn inspect(interp: &mut Interp, value: &Value, depth: usize) -> String {
                     }
                 }
                 Shape::Error => interp.describe(value),
+                Shape::Host => match interp.describe_host {
+                    Some(describe) => describe(interp, value),
+                    None => String::from("[object]"),
+                },
                 Shape::Date(ms) => iso(ms).unwrap_or_else(|| String::from("Invalid Date")),
                 Shape::Promise(None) => String::from("Promise { <pending> }"),
                 Shape::Promise(Some((rejected, value))) => format!("Promise {{ {}{} }}", if rejected { "<rejected> " } else { "" }, nested(interp, &value)),

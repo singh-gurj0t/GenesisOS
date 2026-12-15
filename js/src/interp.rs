@@ -65,6 +65,15 @@ pub struct Interp {
     /// Waits this many milliseconds, for the next timer (doesn't, unless
     /// the host says how).
     pub wait: Box<dyn FnMut(f64)>,
+    /// Timers wait until they're due (the browser runs them as time
+    /// passes, with [`Interp::run_ready`]), rather than the loop waiting
+    /// for them; `await` still waits.
+    pub hold_timers: bool,
+    /// The host program's own state, for its native functions (a web
+    /// page's tree).
+    pub host: Option<Box<dyn core::any::Any>>,
+    /// How a console shows the host's objects (`Kind::Host`).
+    pub describe_host: Option<fn(&mut Interp, &Value) -> String>,
     steps: u64,
     depth: usize,
 }
@@ -211,6 +220,9 @@ impl Interp {
             max_steps: 50_000_000,
             queue: crate::promise::Queue::new(),
             wait: Box::new(|_| {}),
+            hold_timers: false,
+            host: None,
+            describe_host: None,
             steps: 0,
             depth: 0,
         };
@@ -242,6 +254,35 @@ impl Interp {
 
     pub fn out_of_steps(&self) -> bool {
         self.steps > self.max_steps
+    }
+
+    /// How many statements have run since the count began (each `run`,
+    /// or [`Interp::reset_steps`]).
+    pub fn steps(&self) -> u64 {
+        self.steps
+    }
+
+    /// Starts counting statements afresh, for code the host runs itself
+    /// (an event handler, say).
+    pub fn reset_steps(&mut self) {
+        self.steps = 0;
+    }
+
+    /// A function made from source: `function (params) { body }`, made in
+    /// the global scope (as for an `onclick="..."` attribute).
+    pub fn function_from(&mut self, params: &str, body: &str) -> Result<Value, String> {
+        let source = format!("(function ({params}) {{
+{body}
+}})");
+        let program = parser::parse(&source).map_err(|e| format!("SyntaxError: {e}"))?;
+        let scope = self.scope.clone();
+        let saved = core::mem::replace(&mut self.completion, Value::Undefined);
+        let result = self.exec_body(&program.body, &scope);
+        let function = core::mem::replace(&mut self.completion, saved);
+        match result {
+            Ok(_) => Ok(function),
+            Err(thrown) => Err(self.describe(&thrown)),
+        }
     }
 
     /// A thrown value, for people: "Name: message" for errors.

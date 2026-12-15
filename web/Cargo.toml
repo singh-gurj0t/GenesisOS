@@ -4,9 +4,10 @@ version.workspace = true
 edition.workspace = true
 
 # The Browser's hardware-free half: addresses, HTTP responses, reading
-# HTML into a simple document, and laying it out in lines of text. Tested
-# on the build machine:
+# HTML into a tree and a simple document, running the page's scripts, and
+# laying it out in lines of text. Tested on the build machine:
 #   cargo test -p genesis-web
 
 [dependencies]
 genesis-fonts = { path = "../fonts" }
+genesis-js = { path = "../js" }
