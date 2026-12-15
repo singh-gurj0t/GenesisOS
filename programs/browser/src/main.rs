@@ -3,11 +3,16 @@
 //!
 //! Pages are shown the way a reader view shows them: their text, headings,
 //! lists, links and code, in the desktop's fonts and colours, without
-//! JavaScript or style sheets. Pictures (PNG, JPEG, GIF) come in after the
-//! page, one by one. Forms work: type in their boxes and press Enter or
-//! their button (search boxes, mostly). Type an address, or words to search
-//! for, in the bar at the top; it suggests bookmarks and pages visited
-//! before as you type.
+//! style sheets. Pictures (PNG, JPEG, GIF) come in after the page, one by
+//! one. Forms work: type in their boxes and press Enter or their button
+//! (search boxes, mostly). Type an address, or words to search for, in the
+//! bar at the top; it suggests bookmarks and pages visited before as you
+//! type.
+//!
+//! Pages' scripts run, on Genesis's own JavaScript engine (see
+//! genesis_web::script): they can change the page, clicks and forms go to
+//! them first, and their timers run while the page is shown. Ctrl+J shows
+//! what they logged, and their errors.
 //!
 //! Like other browsers: Ctrl+click opens a link in a new tab, Ctrl+F finds
 //! words on the page, the star (or Ctrl+D) bookmarks it, Ctrl+H shows the
@@ -24,6 +29,7 @@ extern crate alloc;
 
 mod saved;
 
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -35,10 +41,12 @@ use genesis::ui::{Rect, Style, TextField, Ui};
 use genesis::{Event, Window};
 use genesis_image::Image;
 use genesis_web::cookies::{self, Context};
+use genesis_web::dom;
 use genesis_web::form;
-use genesis_web::html::{self, Block, Control, Document, Kind, Run};
+use genesis_web::html::{self, Block, Control, Document, Field, Kind, Run};
 use genesis_web::http::Response;
 use genesis_web::layout::{self, Decoration, Page, Role, Shown};
+use genesis_web::script::{self, Scripts};
 use genesis_web::url::{self, Url};
 use genesis_web::youtube;
 use saved::{Entry, Saved};
@@ -102,7 +110,7 @@ const NEW_TAB_REST: &str = r#"<h3>Search a site</h3>
 <form action="https://en.wikipedia.org/w/index.php"><input name=search placeholder="Search Wikipedia"><input type=submit value="Wikipedia"></form>
 <form action="https://www.youtube.com/results"><input name=search_query placeholder="Search YouTube"><input type=submit value="YouTube"></form>
 <h3>Sites that read well</h3>
-<p>Pages show as their text, without JavaScript or style sheets, so sites made of text read best.</p>
+<p>Pages show as their text, without style sheets, so sites made of text read best. Their scripts run on Genesis's own JavaScript engine, though big sites' scripts mostly need more than it has yet.</p>
 <ul>
 <li><a href="https://en.wikipedia.org/wiki/Special:Random">Wikipedia: a random article</a></li>
 <li><a href="https://lite.cnn.com/">CNN, text only</a></li>
@@ -118,6 +126,7 @@ const NEW_TAB_REST: &str = r#"<h3>Search a site</h3>
 <li>Ctrl+F finds words on the page: Enter goes to the next, Shift+Enter the one before, Esc stops.</li>
 <li>Ctrl+D (or the star) bookmarks the page; Ctrl+H shows the pages you've visited. Sites' cookies (which keep you signed in) are at <a href="genesis://cookies">genesis://cookies</a>.</li>
 <li>Alt+Left and Alt+Right go back and forward; Ctrl+R loads the page again.</li>
+<li>Ctrl+J shows what the page's scripts logged, and their errors.</li>
 <li>Page Up, Page Down, Space and the arrow keys scroll.</li>
 </ul>
 <p>Files that aren't pages (a PDF, say) are saved in the Downloads folder; open them from Files.</p>"#;
@@ -156,6 +165,11 @@ struct Tab {
     /// What's typed in the page's boxes, by field (`None` for fields that
     /// aren't boxes).
     boxes: Vec<Option<TextField>>,
+    /// The page's scripts (if it has some), when they started (uptime, in
+    /// milliseconds), and when their next timer is due (from then).
+    scripts: Option<Scripts>,
+    opened: u64,
+    next_timer: Option<f64>,
 }
 
 /// Finding words on the page (Ctrl+F).
@@ -195,6 +209,9 @@ struct Browser {
     overlays: Vec<Rect>,
     /// Drawing changed something that should show at once.
     redraw: bool,
+    /// What genesis://console shows: the page it's for, and what its
+    /// scripts logged (`None` if it has none).
+    console: (String, Option<Vec<String>>),
 }
 
 fn main() {
@@ -223,6 +240,7 @@ fn main() {
         find: Find { open: false, field: TextField::new("Find on the page"), matches: Vec::new(), current: 0, found_for: None },
         overlays: Vec::new(),
         redraw: false,
+        console: (String::new(), None),
     };
     let typed = genesis::args().trim();
     browser.open_tab(if typed.is_empty() { None } else { Some(url::from_typed(typed)) });
@@ -233,16 +251,24 @@ fn main() {
             browser.draw();
             continue;
         }
-        // While pictures are still to come, fetch one whenever nothing else
-        // is happening.
-        let event = if browser.tab().queue.is_empty() {
+        // While pictures are still to come, or the page's scripts are
+        // waiting for a timer, do that whenever nothing else is happening.
+        let busy = !browser.tab().queue.is_empty() || browser.tab().next_timer.is_some();
+        let event = if !busy {
             browser.ui.next_event()
         } else {
             match browser.ui.poll_event() {
                 Some(event) => event,
                 None => {
-                    browser.tab().load_next_picture();
-                    browser.draw();
+                    let tab = browser.tab();
+                    if tab.run_timers() {
+                        browser.draw();
+                    } else if !tab.queue.is_empty() {
+                        tab.load_next_picture();
+                        browser.draw();
+                    } else {
+                        genesis::sleep(8);
+                    }
                     continue;
                 }
             }
@@ -257,25 +283,80 @@ fn main() {
 
 /// A document saying something went wrong.
 fn message(title: &str, lines: &[String]) -> Document {
-    let run = |text: &str| Run { text: text.to_string(), bold: false, italic: false, code: false, link: None, image: false };
+    let run = |text: &str| Run { text: text.to_string(), bold: false, italic: false, code: false, link: None, image: false, node: None };
     let mut blocks = vec![Block { kind: Kind::Heading(2), runs: vec![run(title)], depth: 0, quote: 0 }];
     blocks.extend(lines.iter().map(|line| Block { kind: Kind::Paragraph, runs: vec![run(line)], depth: 0, quote: 0 }));
     Document { title: title.to_string(), blocks, ..Document::default() }
 }
 
-/// What to show for a page with nothing to read: one that JavaScript puts
-/// together, which Browser doesn't run.
+/// What to show for a page with nothing to read: one its scripts put
+/// together, which they couldn't do here.
 fn made_by_scripts(url: &Url, page: Document) -> Document {
     let title = if page.title.is_empty() { url.host().to_string() } else { page.title.clone() };
     let mut lines = Vec::new();
     lines.extend(page.description.clone());
     lines.push(String::from(
-        "This page is put together by JavaScript, which Browser doesn't run yet, so there's nothing on it to read here.",
+        "This page is put together by its scripts, which need more than Browser's JavaScript has yet, so there's nothing on it to read here. Ctrl+J shows what went wrong.",
     ));
     lines.push(String::from("Sites made of text read best: try searching for a text version, or another site on the same subject."));
     let mut document = message(&title, &lines);
     document.title = title;
     document
+}
+
+/// Runs a page's scripts (fetching those it gives the address of), with
+/// Genesis's clock.
+fn start_scripts(tree: dom::Tree, url: &Url) -> Scripts {
+    let mut scripts = Scripts::new(tree, &url.to_string());
+    scripts.interp.clock = Box::new(|| genesis::clock() as f64 * 1000.0);
+    // (Waiting is only for `await`ing a timer.)
+    scripts.interp.wait = Box::new(|ms| genesis::sleep(ms as u64));
+    scripts.interp.random ^= genesis::uptime_ms().wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    scripts.run_page(&mut |address| fetch_script(address));
+    scripts
+}
+
+/// A script's text, from its address (fetched without cookies, as
+/// pictures are).
+fn fetch_script(address: &str) -> Option<String> {
+    let mut target = Url::parse(address)?;
+    for _ in 0..4 {
+        let raw = genesis::net::fetch(&target.to_string()).ok()?;
+        let response = Response::parse(&raw)?;
+        match response.redirect().and_then(|location| target.join(location)) {
+            Some(next) => target = next,
+            None if response.status == 200 && response.body.len() <= script::MAX_SCRIPT_SIZE => return Some(response.text()),
+            None => return None,
+        }
+    }
+    None
+}
+
+/// Undoes %-escapes (as in a javascript: link), leaving + as it is.
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'%'
+            && let Some(hex) = text.get(at + 1..at + 3)
+            && let Ok(byte) = u8::from_str_radix(hex, 16)
+        {
+            out.push(byte);
+            at += 3;
+        } else {
+            out.push(bytes[at]);
+            at += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// A box to type in, holding a field's words to start with.
+fn new_box(field: &Field, secret: bool) -> TextField {
+    let mut text = if secret { TextField::secret(&field.hint) } else { TextField::new(&field.hint) };
+    text.set_text(&field.value);
+    text
 }
 
 /// `text` made safe to put in HTML.
@@ -446,6 +527,9 @@ impl Tab {
             queued: 0,
             scaled: Vec::new(),
             boxes: Vec::new(),
+            scripts: None,
+            opened: 0,
+            next_timer: None,
         }
     }
 
@@ -516,6 +600,7 @@ impl Tab {
         // the user's.)
         let cross_site = from.is_some_and(|from| from.scheme != INTERNAL && cookies::site(from.host()) != cookies::site(url.host()));
         for _ in 0..8 {
+            let mut page_scripts = None;
             url = url::unwrap_redirect(url);
             let address = url.to_string();
             // (Only the first request sends the form; a redirect after it
@@ -547,11 +632,30 @@ impl Tab {
             let document = if kind.contains("html") || kind.contains("xml") {
                 let text = response.text();
                 // Sites that are only scripts and data are read from the
-                // data (YouTube); other pages as their HTML.
-                let document = youtube::read(&url, &text).unwrap_or_else(|| html::parse(&text));
+                // data (YouTube); other pages as their HTML, once their
+                // scripts have run.
+                let document = match youtube::read(&url, &text) {
+                    Some(document) => document,
+                    None => {
+                        let tree = dom::parse(&text);
+                        if Scripts::wanted(&tree) && response.status < 400 {
+                            let mut scripts = start_scripts(tree, &url);
+                            // A page whose script sends the reader on.
+                            if let Some(next) = scripts.take_navigation().and_then(|target| Url::parse(&target)) {
+                                url = next;
+                                continue;
+                            }
+                            let document = html::document_of(&scripts.page.borrow().tree);
+                            page_scripts = Some(scripts);
+                            document
+                        } else {
+                            html::document_of(&tree)
+                        }
+                    }
+                };
                 if document.blocks.is_empty() && document.refresh.is_none() { made_by_scripts(&url, document) } else { document }
             } else if kind.starts_with("text/") || kind.contains("json") || kind.contains("javascript") {
-                let run = Run { text: response.text(), bold: false, italic: false, code: true, link: None, image: false };
+                let run = Run { text: response.text(), bold: false, italic: false, code: true, link: None, image: false, node: None };
                 Document { blocks: vec![Block { kind: Kind::Preformatted, runs: vec![run], depth: 0, quote: 0 }], ..Document::default() }
             } else if kind.starts_with("image/") && response.status < 400 {
                 // A picture on its own: shown as a page of just it.
@@ -597,6 +701,9 @@ impl Tab {
             let size = size_text(raw.len());
             let note = if response.status >= 400 { format!("The server said {} · {size}", response.status) } else { format!("Done · {size}") };
             self.show(Some(url), document, note);
+            if let Some(scripts) = page_scripts {
+                self.attach_scripts(scripts);
+            }
             return page;
         }
         self.show(Some(url), message("Too many redirects", &[String::from("The site kept sending Browser elsewhere.")]), String::new());
@@ -604,6 +711,8 @@ impl Tab {
     }
 
     fn show(&mut self, url: Option<Url>, document: Document, status: String) {
+        self.scripts = None;
+        self.next_timer = None;
         self.url = url;
         self.document = document;
         self.laid_out = 0;
@@ -620,14 +729,139 @@ impl Tab {
             .fields
             .iter()
             .map(|field| match field.control {
+                Control::Text { secret } => Some(new_box(field, secret)),
+                _ => None,
+            })
+            .collect();
+    }
+
+    /// Keeps the page's scripts (they've run), for its events and timers.
+    fn attach_scripts(&mut self, mut scripts: Scripts) {
+        scripts.take_changed();
+        let problems = scripts
+            .page
+            .borrow()
+            .console
+            .iter()
+            .filter(|line| line.contains("Error") || line.starts_with("Uncaught") || line.starts_with("Couldn't load") || line.starts_with("Stopped"))
+            .count();
+        if problems > 0 {
+            let plural = if problems == 1 { "problem" } else { "problems" };
+            self.status = format!("{} · Scripts: {problems} {plural} (Ctrl+J shows them)", self.status);
+        }
+        self.opened = genesis::uptime_ms();
+        self.scripts = Some(scripts);
+        self.after_scripts();
+    }
+
+    /// Puts what's typed in the page's boxes where its scripts read it.
+    fn sync_boxes(&mut self) {
+        let Some(scripts) = &mut self.scripts else { return };
+        for (field, typed) in self.document.fields.iter().zip(&self.boxes) {
+            if let (Some(node), Some(typed)) = (field.node, typed) {
+                scripts.set_value(node, typed.text());
+            }
+        }
+    }
+
+    /// Tells the page's scripts of an event on `node` (a click, say).
+    /// Returns whether to go on and do what it does (follow the link): no
+    /// script prevented it.
+    fn fire(&mut self, node: Option<usize>, kind: &str) -> bool {
+        let Some(node) = node else { return true };
+        if self.scripts.is_none() {
+            return true;
+        }
+        self.sync_boxes();
+        let go = self.scripts.as_mut().is_none_or(|scripts| scripts.fire(node, kind));
+        self.after_scripts();
+        go
+    }
+
+    /// Runs the page's timers that are due. Returns whether the page shows
+    /// differently.
+    fn run_timers(&mut self) -> bool {
+        let now = genesis::uptime_ms().saturating_sub(self.opened) as f64;
+        if self.next_timer.is_none_or(|due| now < due) {
+            return false;
+        }
+        self.sync_boxes();
+        if let Some(scripts) = &mut self.scripts {
+            scripts.tick(now);
+        }
+        self.after_scripts()
+    }
+
+    /// What the scripts did: the page shown again if they changed it, where
+    /// they sent it, what they said. Returns whether that shows.
+    fn after_scripts(&mut self) -> bool {
+        let Some(scripts) = &mut self.scripts else { return false };
+        self.next_timer = scripts.next_timer();
+        let alerts = scripts.take_alerts();
+        let navigation = scripts.take_navigation();
+        let document = scripts.take_changed().then(|| html::document_of(&scripts.page.borrow().tree));
+        let mut shows = false;
+        if let Some(last) = alerts.last() {
+            self.status = format!("The page says: {last}");
+            shows = true;
+        }
+        if let Some(document) = document {
+            self.replace_document(document);
+            shows = true;
+        }
+        if let Some(target) = navigation.and_then(|target| Url::parse(&target)) {
+            self.go(Some(target), None, self.url.clone());
+            shows = true;
+        }
+        shows
+    }
+
+    /// Shows the page again as its scripts left it. Pictures already
+    /// fetched stay, and so do boxes whose words the scripts didn't change.
+    fn replace_document(&mut self, document: Document) {
+        let old_sources: Vec<String> = self.document.images.iter().map(|p| p.source.clone()).collect();
+        let mut old_pictures: Vec<Option<Slot>> = core::mem::take(&mut self.pictures).into_iter().map(Some).collect();
+        let mut old_scaled = core::mem::take(&mut self.scaled);
+        let mut old_boxes: Vec<(Option<usize>, Option<TextField>)> = self.document.fields.iter().map(|f| f.node).zip(core::mem::take(&mut self.boxes)).collect();
+        self.queue.clear();
+        for (i, picture) in document.images.iter().enumerate() {
+            let kept = (0..old_sources.len()).find(|&j| old_sources[j] == picture.source && old_pictures[j].is_some());
+            match kept {
+                Some(j) => {
+                    let slot = old_pictures[j].take().unwrap_or(Slot::Failed);
+                    if matches!(slot, Slot::Waiting) {
+                        self.queue.push_back(i);
+                    }
+                    self.pictures.push(slot);
+                    self.scaled.push(old_scaled.get_mut(j).and_then(Option::take));
+                }
+                None if i < MAX_PICTURES => {
+                    self.pictures.push(Slot::Waiting);
+                    self.queue.push_back(i);
+                    self.scaled.push(None);
+                }
+                None => {
+                    self.pictures.push(Slot::Failed);
+                    self.scaled.push(None);
+                }
+            }
+        }
+        self.queued = self.pictures.iter().filter(|slot| !matches!(slot, Slot::Failed)).count().max(self.queue.len());
+        self.boxes = document
+            .fields
+            .iter()
+            .map(|field| match field.control {
                 Control::Text { secret } => {
-                    let mut text = if secret { TextField::secret(&field.hint) } else { TextField::new(&field.hint) };
-                    text.set_text(&field.value);
-                    Some(text)
+                    let same = |(node, text): &&mut (Option<usize>, Option<TextField>)| *node == field.node && text.as_ref().is_some_and(|t| t.text() == field.value);
+                    let kept = field.node.and_then(|_| old_boxes.iter_mut().find(same)).and_then(|(_, text)| text.take());
+                    Some(kept.unwrap_or_else(|| new_box(field, secret)))
                 }
                 _ => None,
             })
             .collect();
+        self.document = document;
+        self.laid_out = 0;
+        self.hovered = None;
     }
 
     /// Fetches the next picture on the page, and lays the page out again
@@ -841,6 +1075,23 @@ impl Browser {
                 }
                 (internal("cookies", ""), html)
             }
+            "console" => {
+                let (page, lines) = &self.console;
+                let mut html = format!("<title>Console</title><h1>Console</h1><p>What the scripts on {} logged, and their errors, oldest first.</p>", escape(page));
+                match lines {
+                    None => html.push_str("<p>That page has no scripts, or they didn't run.</p>"),
+                    Some(lines) if lines.is_empty() => html.push_str("<p>Its scripts ran without logging anything.</p>"),
+                    Some(lines) => {
+                        html.push_str("<pre>");
+                        for line in lines {
+                            html.push_str(&escape(line));
+                            html.push('\n');
+                        }
+                        html.push_str("</pre>");
+                    }
+                }
+                (internal("console", ""), html)
+            }
             name => {
                 let html = format!("<title>Not found</title><h1>No such page</h1><p>Browser has no page called genesis://{}. It has genesis://history, genesis://bookmarks and genesis://cookies.</p>", escape(name));
                 (url.clone(), html)
@@ -982,14 +1233,34 @@ impl Browser {
             Event::MouseDown { x, y } if on_page(x, y) => {
                 self.ui.focus(PAGE);
                 let tab = &mut self.tabs[self.current];
-                if let Some(link) = layout::link_at(&tab.page, x, y - page.y + tab.scroll) {
-                    let href = tab.document.links[link].clone();
-                    match link_target(tab.base(), &href) {
-                        // Ctrl+click: in a new tab, behind this one.
-                        Some(target) if genesis::gui::click_modifiers().ctrl => self.open_behind(target),
-                        Some(target) => tab.go(Some(target), None, tab.url.clone()),
-                        None => tab.status = format!("Browser can't follow {href}"),
+                let (x, y) = (x, y - page.y + tab.scroll);
+                let link = layout::link_at(&tab.page, x, y).map(|link| tab.document.links[link].clone());
+                // The page's scripts hear of the click first, and may stop
+                // it (or go elsewhere themselves).
+                if !tab.fire(layout::node_at(&tab.page, x, y), "click") || tab.pending.is_some() {
+                    return;
+                }
+                let Some(href) = link else { return };
+                let trimmed = href.trim();
+                if trimmed.len() >= 11 && trimmed[..11].eq_ignore_ascii_case("javascript:") {
+                    match &mut tab.scripts {
+                        Some(scripts) => {
+                            scripts.run_code(&percent_decode(&trimmed[11..]));
+                            tab.after_scripts();
+                        }
+                        None => tab.status = String::from("That link needs the page's scripts, which didn't run"),
                     }
+                    return;
+                }
+                // A place on this page.
+                if trimmed.starts_with('#') {
+                    return;
+                }
+                match link_target(tab.base(), &href) {
+                    // Ctrl+click: in a new tab, behind this one.
+                    Some(target) if genesis::gui::click_modifiers().ctrl => self.open_behind(target),
+                    Some(target) => tab.go(Some(target), None, tab.url.clone()),
+                    None => tab.status = format!("Browser can't follow {href}"),
                 }
             }
             Event::MouseDown { x, y } if x >= page.right() - SCROLLBAR && page.contains((x, y)) => {
@@ -1037,6 +1308,12 @@ impl Browser {
         }
         if self.ui.shortcut(b'h') {
             self.open_tab(Some(internal("history", "")));
+        }
+        if self.ui.shortcut(b'j') {
+            let tab = &self.tabs[self.current];
+            let lines = tab.scripts.as_ref().map(|scripts| scripts.page.borrow().console.clone());
+            self.console = (tab.name(), lines);
+            self.open_tab(Some(internal("console", "")));
         }
         // Esc: away with the suggestions, or the find bar.
         if self.ui.take_key(keys::ESCAPE) {
@@ -1117,6 +1394,9 @@ impl Browser {
             };
             tab.page = layout::layout(&tab.document, width - SCROLLBAR, &shown);
             tab.laid_out = width;
+            if let Some(scripts) = &tab.scripts {
+                scripts.page.borrow_mut().size = (width - SCROLLBAR, page.h);
+            }
             tab.scroll = tab.scroll.clamp(0, tab.max_scroll(page.h));
         }
         if self.find.open {
@@ -1203,6 +1483,7 @@ impl Browser {
         // The page's forms: its boxes and buttons work wherever they're
         // wholly in view (partly hidden ones are just drawn).
         let mut send = None;
+        let mut pressed = None;
         for placed in tab.page.fields.clone() {
             let y = top + placed.y;
             if y + placed.height < page.y || y > page.bottom() {
@@ -1212,11 +1493,15 @@ impl Browser {
             let whole = y >= page.y && y + placed.height <= page.bottom() && !loading && !covered.iter().any(|&over| overlaps(over, rect));
             let field = &tab.document.fields[placed.field];
             let (id, form) = (FIELD + placed.field as u32, field.form);
-            if field.control == Control::Submit {
+            if matches!(field.control, Control::Submit | Control::Button) {
                 let label = layout::button_label(field).to_string();
                 if whole {
                     if self.ui.button(id, rect, &label, Style::Normal) {
-                        send = Some((form, Some(placed.field)));
+                        if field.control == Control::Submit {
+                            send = Some((form, Some(placed.field)));
+                        } else {
+                            pressed = Some(placed.field);
+                        }
                     }
                 } else {
                     let window = self.ui.window();
@@ -1233,11 +1518,32 @@ impl Browser {
                 }
             }
         }
+        // A button for the page's scripts.
+        if let Some(field) = pressed {
+            if tab.scripts.is_none() {
+                tab.status = String::from("That button needs the page's scripts, which didn't run");
+            }
+            tab.fire(tab.document.fields[field].node, "click");
+            self.redraw = true;
+        }
         if let Some((form, button)) = send {
             // Enter in a box sends it as its form's first button would.
             let button = button.or_else(|| tab.default_button(form));
-            tab.submit(form, button);
+            // The page's scripts hear of it first (the button's click, then
+            // the form's submit), and may stop it. They may change the page
+            // meanwhile: the form and button are found again by element.
+            let form_node = tab.document.forms.get(form).and_then(|f| f.node);
+            let button_node = button.and_then(|b| tab.document.fields[b].node);
+            let go = tab.fire(button_node, "click") && tab.fire(form_node, "submit");
+            if go && tab.pending.is_none() {
+                let form = form_node.and_then(|n| tab.document.forms.iter().position(|f| f.node == Some(n))).unwrap_or(form);
+                let button = button_node.and_then(|n| tab.document.fields.iter().position(|f| f.node == Some(n))).or(button);
+                if form < tab.document.forms.len() {
+                    tab.submit(form, button);
+                }
+            }
             self.ui.focus(PAGE);
+            self.redraw = true;
         }
 
         let tab = &self.tabs[current];

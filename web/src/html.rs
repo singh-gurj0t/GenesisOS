@@ -1,14 +1,19 @@
-//! Reading HTML into a [`Document`]: blocks of styled text, the way a
-//! reader view shows a page. It isn't a full HTML parser: tags are read as
-//! they come, with a stack of open elements to know what's bold, what's a
-//! link, how deep a list is, and what's hidden. Scripts, style sheets, and
+//! Reading a page into a [`Document`]: blocks of styled text, the way a
+//! reader view shows a page. The HTML is read into a tree first (see
+//! [`crate::dom`]), which scripts may change; [`document_of`] reads the
+//! tree, with a stack of open elements to know what's bold, what's a link,
+//! how deep a list is, and what's hidden. Scripts, style sheets, and
 //! anything marked hidden are skipped; there's no CSS. Forms are kept: their
 //! boxes to type in and their buttons (each a block of its own), and what
-//! the rest of their fields send.
+//! the rest of their fields send. Text, pictures and fields remember the
+//! element they came from, so a click can go to the page's scripts.
 
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::vec;
 use alloc::vec::Vec;
+
+use crate::dom::{self, DOCUMENT, Data, NodeId, Tree};
 
 /// What kind of block a piece of the page is.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,6 +41,8 @@ pub struct Form {
     pub action: String,
     /// Sent as a POST, rather than added to the address (a GET).
     pub post: bool,
+    /// Its element in the page's tree.
+    pub node: Option<NodeId>,
 }
 
 /// What sort of control a form field is.
@@ -51,7 +58,13 @@ pub enum Control {
     Check,
     /// A list to choose from: sent as what's chosen (not shown).
     Choice,
+    /// A button that does what the page's scripts say, rather than send a
+    /// form.
+    Button,
 }
+
+/// The form a button that isn't in one is said to be in.
+pub const NO_FORM: usize = usize::MAX;
 
 /// One of a form's fields.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,6 +78,8 @@ pub struct Field {
     /// The words shown in an empty box, or on a button.
     pub hint: String,
     pub checked: bool,
+    /// Its element in the page's tree.
+    pub node: Option<NodeId>,
 }
 
 /// A picture on the page.
@@ -79,6 +94,8 @@ pub struct Picture {
     pub height: Option<u32>,
     /// The link it's in, if any.
     pub link: Option<usize>,
+    /// Its element in the page's tree.
+    pub node: Option<NodeId>,
 }
 
 /// A run of text in one style.
@@ -92,6 +109,8 @@ pub struct Run {
     pub link: Option<usize>,
     /// It stands for a picture (its description).
     pub image: bool,
+    /// The element it's in, in the page's tree.
+    pub node: Option<NodeId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -128,7 +147,7 @@ pub struct Document {
 }
 
 /// Elements that never have an end tag.
-const VOID: &[&str] = &["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"];
+pub const VOID: &[&str] = &["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"];
 
 /// Elements that start a new block.
 const BLOCKS: &[&str] = &[
@@ -197,9 +216,16 @@ struct Builder {
     button: Option<usize>,
     /// Blocks that are search boxes, kept even outside the main content.
     search: Vec<bool>,
+    /// The elements being read, outermost first.
+    nodes: Vec<NodeId>,
 }
 
 impl Builder {
+    /// The element being read.
+    fn node(&self) -> Option<NodeId> {
+        self.nodes.last().copied()
+    }
+
     fn depth(&self) -> u8 {
         self.lists.len().min(8) as u8
     }
@@ -244,24 +270,55 @@ impl Builder {
     /// and text around it carries on after.
     fn add_field(&mut self, name: &str, control: Control, value: String, hint: String, checked: bool) -> Option<usize> {
         let form = self.form?;
-        self.document.fields.push(Field { form, name: name.to_string(), control, value, hint, checked });
+        let node = self.node();
+        self.document.fields.push(Field { form, name: name.to_string(), control, value, hint, checked, node });
         let index = self.document.fields.len() - 1;
         if matches!(control, Control::Text { .. } | Control::Submit) && self.hidden == 0 {
-            let kind = if self.runs.iter().any(|r| !r.text.trim().is_empty()) { Kind::Paragraph } else { self.kind.clone() };
-            self.flush();
-            let block = Block { kind: Kind::Field(index), runs: Vec::new(), depth: self.depth(), quote: self.quote };
-            self.push_block(block);
-            self.kind = kind;
+            self.field_block(index);
         }
         Some(index)
+    }
+
+    /// A field's block of its own; text around it carries on after.
+    fn field_block(&mut self, index: usize) {
+        let kind = if self.runs.iter().any(|r| !r.text.trim().is_empty()) { Kind::Paragraph } else { self.kind.clone() };
+        self.flush();
+        let block = Block { kind: Kind::Field(index), runs: Vec::new(), depth: self.depth(), quote: self.quote };
+        self.push_block(block);
+        self.kind = kind;
+    }
+
+    /// A button for the page's scripts (in a form or not), labelled
+    /// `label` (or, for `<button>`, the words in it).
+    fn add_button(&mut self, label: String) -> Option<usize> {
+        let node = self.node();
+        let form = self.form.unwrap_or(NO_FORM);
+        self.document.fields.push(Field { form, name: String::new(), control: Control::Button, value: String::new(), hint: label, checked: false, node });
+        let index = self.document.fields.len() - 1;
+        self.field_block(index);
+        Some(index)
+    }
+
+    /// A button outside any form, if it's shown.
+    fn loose_button(&mut self, name: &str, attributes: &[(String, String)]) {
+        let attribute = |key: &str| attributes.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
+        let label = attribute("aria-label").or_else(|| attribute("title")).unwrap_or("").to_string();
+        match name {
+            "button" => self.button = self.add_button(label),
+            "input" if attribute("type").is_some_and(|t| matches!(t.to_ascii_lowercase().as_str(), "button" | "submit" | "reset")) => {
+                let label = attribute("value").filter(|v| !v.is_empty()).map_or(label, ToString::to_string);
+                self.add_button(if label.is_empty() { String::from("Button") } else { label });
+            }
+            _ => {}
+        }
     }
 
     /// A form's fields, which count even where they're not shown.
     fn form_field(&mut self, name: &str, attributes: &[(String, String)], hidden_here: bool) {
         let attribute = |key: &str| attributes.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
         let field_name = attribute("name").unwrap_or("");
-        let value = attribute("value").map(decode_entities).unwrap_or_default();
-        let hint = attribute("placeholder").or_else(|| attribute("aria-label")).or_else(|| attribute("title")).map(decode_entities).unwrap_or_default();
+        let value = attribute("value").unwrap_or("").to_string();
+        let hint = attribute("placeholder").or_else(|| attribute("aria-label")).or_else(|| attribute("title")).unwrap_or("").to_string();
         let hidden = hidden_here || self.hidden > 0;
         match name {
             "input" => {
@@ -270,13 +327,18 @@ impl Builder {
                     "hidden" => Control::Hidden,
                     "submit" | "image" => Control::Submit,
                     "checkbox" | "radio" => Control::Check,
+                    "button" | "reset" if !hidden => {
+                        let label = if value.is_empty() { String::from("Button") } else { value };
+                        self.add_button(label);
+                        return;
+                    }
                     "button" | "reset" | "file" => return,
                     "password" => Control::Text { secret: true },
                     _ => Control::Text { secret: false },
                 };
                 let control = if hidden && control != Control::Check { Control::Hidden } else { control };
                 let (value, hint) = match (control, kind.as_str()) {
-                    (Control::Submit, "image") => (value, attribute("alt").map(decode_entities).unwrap_or_else(|| String::from("Submit"))),
+                    (Control::Submit, "image") => (value, attribute("alt").map_or_else(|| String::from("Submit"), ToString::to_string)),
                     (Control::Submit, _) if value.is_empty() => (String::from("Submit"), String::from("Submit")),
                     (Control::Submit, _) => (value.clone(), value),
                     (Control::Check, _) if value.is_empty() => (String::from("on"), hint),
@@ -286,9 +348,11 @@ impl Builder {
             }
             "button" => {
                 let kind = attribute("type").unwrap_or("submit").to_ascii_lowercase();
+                let label = attribute("aria-label").or_else(|| attribute("title")).unwrap_or("").to_string();
                 if kind == "submit" && !hidden {
-                    let label = attribute("aria-label").or_else(|| attribute("title")).map(decode_entities).unwrap_or_default();
                     self.button = self.add_field(field_name, Control::Submit, value, label, false);
+                } else if !hidden {
+                    self.button = self.add_button(label);
                 }
             }
             "textarea" => {
@@ -306,7 +370,7 @@ impl Builder {
                 {
                     let selected = attribute("selected").is_some();
                     if selected || (!chosen && self.document.fields[field].value.is_empty()) {
-                        self.document.fields[field].value = decode_entities(value);
+                        self.document.fields[field].value = value.to_string();
                         self.choice = Some((field, chosen || selected));
                     }
                 }
@@ -315,11 +379,11 @@ impl Builder {
         }
     }
 
+    /// Text (its character references already read).
     fn text(&mut self, text: &str) {
         if self.hidden > 0 || text.is_empty() {
             return;
         }
-        let text = decode_entities(text);
         let text = if self.pre > 0 {
             text.replace("\r\n", "\n")
         } else {
@@ -348,22 +412,28 @@ impl Builder {
 
     fn push_run(&mut self, text: String, image: bool) {
         let style = (self.bold > 0, self.italic > 0 || image, self.code > 0 || self.pre > 0, self.link);
+        let node = self.node();
         if let Some(last) = self.runs.last_mut()
             && (last.bold, last.italic, last.code, last.link) == style
             && last.image == image
+            && last.node == node
         {
             last.text.push_str(&text);
             return;
         }
-        self.runs.push(Run { text, bold: style.0, italic: style.1, code: style.2, link: style.3, image });
+        self.runs.push(Run { text, bold: style.0, italic: style.1, code: style.2, link: style.3, image, node });
     }
 
     fn start(&mut self, name: &str, attributes: &[(String, String)]) {
         let attribute = |key: &str| attributes.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
-        if self.form.is_some() && matches!(name, "input" | "button" | "textarea" | "select" | "option") {
+        if matches!(name, "input" | "button" | "textarea" | "select" | "option") {
             let style = attribute("style").unwrap_or("").to_ascii_lowercase().replace(' ', "");
             let hidden_here = attribute("hidden").is_some() || style.contains("display:none");
-            self.form_field(name, attributes, hidden_here);
+            if self.form.is_some() {
+                self.form_field(name, attributes, hidden_here);
+            } else if self.hidden == 0 && !hidden_here {
+                self.loose_button(name, attributes);
+            }
         }
         if name == "button" && self.button.is_some() {
             // Its words are its label, not text on the page.
@@ -412,7 +482,7 @@ impl Builder {
                 let about = attribute("name").or_else(|| attribute("property")).unwrap_or("").to_ascii_lowercase();
                 if (about == "description" || about == "og:description")
                     && self.document.description.is_none()
-                    && let Some(content) = attribute("content").map(|c| collapse(&decode_entities(c)))
+                    && let Some(content) = attribute("content").map(collapse)
                     && !content.is_empty()
                 {
                     self.document.description = Some(content);
@@ -453,7 +523,7 @@ impl Builder {
             }
             "br" => self.push_run(String::from("\n"), false),
             "img" => {
-                let alt = attribute("alt").map(|a| decode_entities(a.trim())).unwrap_or_default();
+                let alt = attribute("alt").map(|a| a.trim().to_string()).unwrap_or_default();
                 let number = |key: &str| attribute(key).and_then(|v| v.trim().trim_end_matches("px").parse::<u32>().ok());
                 let (width, height) = (number("width"), number("height"));
                 // Pages that load pictures late keep the real address in a
@@ -475,7 +545,8 @@ impl Builder {
                         // Its own block; text around it carries on after.
                         let kind = if self.runs.iter().any(|r| !r.text.trim().is_empty()) { Kind::Paragraph } else { self.kind.clone() };
                         self.flush();
-                        self.document.images.push(Picture { source: decode_entities(source), alt, width, height, link: self.link });
+                        let node = self.node();
+                        self.document.images.push(Picture { source: source.to_string(), alt, width, height, link: self.link, node });
                         let block = Block { kind: Kind::Image(self.document.images.len() - 1), runs: Vec::new(), depth: self.depth(), quote: self.quote };
                         self.push_block(block);
                         self.kind = kind;
@@ -487,7 +558,7 @@ impl Builder {
             "a" => {
                 effect = Effect::Link(self.link);
                 if let Some(href) = attribute("href") {
-                    self.document.links.push(decode_entities(href));
+                    self.document.links.push(href.to_string());
                     self.link = Some(self.document.links.len() - 1);
                 }
             }
@@ -506,7 +577,8 @@ impl Builder {
             "td" => self.push_run(String::from("  "), false),
             "form" => {
                 let post = attribute("method").is_some_and(|m| m.eq_ignore_ascii_case("post"));
-                self.document.forms.push(Form { action: attribute("action").map(decode_entities).unwrap_or_default(), post });
+                let node = self.node();
+                self.document.forms.push(Form { action: attribute("action").unwrap_or("").to_string(), post, node });
                 effect = Effect::Form(self.form);
                 self.form = Some(self.document.forms.len() - 1);
             }
@@ -568,6 +640,11 @@ impl Builder {
 
 /// Reads a page's HTML.
 pub fn parse(html: &str) -> Document {
+    document_of(&dom::parse(html))
+}
+
+/// Reads a page from its tree (as scripts have left it).
+pub fn document_of(tree: &Tree) -> Document {
     let mut builder = Builder {
         document: Document::default(),
         runs: Vec::new(),
@@ -588,66 +665,49 @@ pub fn parse(html: &str) -> Document {
         text_area: None,
         button: None,
         search: Vec::new(),
+        nodes: Vec::new(),
     };
-    let bytes = html.as_bytes();
-    let mut at = 0;
-    while at < bytes.len() {
-        let Some(offset) = html[at..].find('<') else {
-            builder.text(&html[at..]);
-            break;
-        };
-        builder.text(&html[at..at + offset]);
-        at += offset;
-        let rest = &html[at..];
-        if rest.starts_with("<!--") {
-            at += rest.find("-->").map_or(rest.len(), |end| end + 3);
-            continue;
-        }
-        if rest.starts_with("<!") || rest.starts_with("<?") {
-            at += rest.find('>').map_or(rest.len(), |end| end + 1);
-            continue;
-        }
-        let closing = rest.starts_with("</");
-        let name_start = if closing { 2 } else { 1 };
-        let name_length = rest[name_start..].find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == ':')).unwrap_or(rest.len() - name_start);
-        if name_length == 0 || !rest.as_bytes()[name_start].is_ascii_alphabetic() {
-            builder.text("<");
-            at += 1;
-            continue;
-        }
-        let name = rest[name_start..name_start + name_length].to_ascii_lowercase();
-        let (attributes, length) = attributes(&rest[name_start + name_length..]);
-        at += name_start + name_length + length;
-        if closing {
-            builder.end(&name);
-            continue;
-        }
-        builder.start(&name, &attributes);
-        // These hold raw text up to their end tag, not more tags.
-        if matches!(name.as_str(), "script" | "style" | "title" | "textarea" | "xmp" | "noembed") {
-            let end_tag = format!("</{name}");
-            let rest = &html[at..];
-            let end = find_ignoring_case(rest, &end_tag).unwrap_or(rest.len());
-            if name == "title" && builder.document.title.is_empty() {
-                builder.document.title = collapse(&decode_entities(&rest[..end]));
+    // Each node, entering it and then leaving it (no recursion: pages nest
+    // deeply).
+    let mut stack: Vec<(NodeId, bool)> = vec![(DOCUMENT, true)];
+    while let Some((id, entering)) = stack.pop() {
+        match &tree.nodes[id].data {
+            Data::Document => stack.extend(tree.children(id).iter().rev().map(|&c| (c, true))),
+            Data::Text(text) => builder.text(text),
+            Data::Element { name, .. } if !entering => {
+                builder.end(name);
+                builder.nodes.pop();
             }
-            if name == "textarea"
-                && let Some(field) = builder.text_area.take()
-            {
-                builder.document.fields[field].value = decode_entities(&rest[..end]);
-            }
-            at += end;
-        }
-        // A button's label is the words in it (if it didn't have one).
-        if name == "button"
-            && let Some(field) = builder.button.take()
-        {
-            let rest = &html[at..];
-            let end = find_ignoring_case(rest, "</button").unwrap_or(0);
-            let words = collapse(&decode_entities(&strip_tags(&rest[..end])));
-            let field = &mut builder.document.fields[field];
-            if field.hint.is_empty() {
-                field.hint = if words.is_empty() { String::from("Submit") } else { words };
+            Data::Element { name, attributes } => {
+                builder.nodes.push(id);
+                builder.start(name, attributes);
+                if name == "title" && builder.document.title.is_empty() {
+                    builder.document.title = collapse(&tree.text_content(id));
+                }
+                if name == "textarea"
+                    && let Some(field) = builder.text_area.take()
+                {
+                    builder.document.fields[field].value = tree.text_content(id);
+                }
+                // A button's label is the words in it (if it didn't have one).
+                if name == "button"
+                    && let Some(field) = builder.button.take()
+                {
+                    let words = tree.words(id);
+                    let field = &mut builder.document.fields[field];
+                    if field.hint.is_empty() {
+                        field.hint = if words.is_empty() { String::from("Submit") } else { words };
+                    }
+                }
+                if VOID.contains(&name.as_str()) {
+                    builder.nodes.pop();
+                    continue;
+                }
+                stack.push((id, false));
+                // (The text in a script or a title isn't the page's.)
+                if !dom::RAW_TEXT.contains(&name.as_str()) {
+                    stack.extend(tree.children(id).iter().rev().map(|&c| (c, true)));
+                }
             }
         }
     }
@@ -661,80 +721,6 @@ pub fn parse(html: &str) -> Document {
         document.blocks.retain(|_| keep.next().is_some_and(|(&main, &search)| main || search));
     }
     document
-}
-
-/// Text without its tags.
-fn strip_tags(html: &str) -> String {
-    let mut out = String::new();
-    let mut inside = false;
-    for c in html.chars() {
-        match c {
-            '<' => inside = true,
-            '>' => {
-                inside = false;
-                out.push(' ');
-            }
-            c if !inside => out.push(c),
-            _ => {}
-        }
-    }
-    out
-}
-
-/// Reads a tag's attributes, up to and including its `>`. Returns them
-/// (names in lowercase, values decoded later) and how much was read.
-fn attributes(text: &str) -> (Vec<(String, String)>, usize) {
-    let bytes = text.as_bytes();
-    let mut list = Vec::new();
-    let mut at = 0;
-    loop {
-        while at < bytes.len() && (bytes[at].is_ascii_whitespace() || bytes[at] == b'/') {
-            at += 1;
-        }
-        if at >= bytes.len() {
-            return (list, at);
-        }
-        if bytes[at] == b'>' {
-            return (list, at + 1);
-        }
-        let start = at;
-        while at < bytes.len() && !bytes[at].is_ascii_whitespace() && !matches!(bytes[at], b'=' | b'>' | b'/') {
-            at += 1;
-        }
-        let name = text[start..at].to_ascii_lowercase();
-        while at < bytes.len() && bytes[at].is_ascii_whitespace() {
-            at += 1;
-        }
-        let mut value = String::new();
-        if at < bytes.len() && bytes[at] == b'=' {
-            at += 1;
-            while at < bytes.len() && bytes[at].is_ascii_whitespace() {
-                at += 1;
-            }
-            if at < bytes.len() && (bytes[at] == b'"' || bytes[at] == b'\'') {
-                let quote = bytes[at];
-                let end = text[at + 1..].find(quote as char).map_or(bytes.len(), |e| at + 1 + e);
-                value = text[at + 1..end].to_string();
-                at = (end + 1).min(bytes.len());
-            } else {
-                let start = at;
-                while at < bytes.len() && !bytes[at].is_ascii_whitespace() && bytes[at] != b'>' {
-                    at += 1;
-                }
-                value = text[start..at].to_string();
-            }
-        }
-        if name.is_empty() {
-            at += 1;
-        } else {
-            list.push((name, value));
-        }
-    }
-}
-
-fn find_ignoring_case(haystack: &str, needle: &str) -> Option<usize> {
-    let (h, n) = (haystack.as_bytes(), needle.as_bytes());
-    (0..h.len().saturating_sub(n.len() - 1)).find(|&i| h[i..i + n.len()].eq_ignore_ascii_case(n))
 }
 
 fn collapse(text: &str) -> String {
@@ -954,7 +940,8 @@ spacing</pre>
             <form method=post action="https://example.com/login"><input type=password name=pw><input type=submit value="Sign in"></form>
             <input name=outside>"#,
         );
-        assert_eq!(doc.forms, [Form { action: String::from("/search"), post: false }, Form { action: String::from("https://example.com/login"), post: true }]);
+        let forms: Vec<(&str, bool)> = doc.forms.iter().map(|f| (f.action.as_str(), f.post)).collect();
+        assert_eq!(forms, [("/search", false), ("https://example.com/login", true)]);
         let fields: Vec<(&str, Control, &str)> = doc.fields.iter().map(|f| (f.name.as_str(), f.control, f.value.as_str())).collect();
         assert_eq!(
             fields,
@@ -980,6 +967,15 @@ spacing</pre>
         let doc = parse("<header><form action=/s><input name=q></form></header><main><p>Article</p></main><footer><form><input name=email></form></footer>");
         let kinds: Vec<&Kind> = doc.blocks.iter().map(|b| &b.kind).collect();
         assert_eq!(kinds, [&Kind::Field(0), &Kind::Paragraph]);
+    }
+
+    #[test]
+    fn shows_buttons_for_scripts() {
+        let doc = parse("<p>Count: 0</p><button onclick='go()'>Add <b>one</b></button><input type=button value=Reset><form><button type=button>Inside</button></form>");
+        let buttons: Vec<(&str, Control, usize)> = doc.fields.iter().map(|f| (f.hint.as_str(), f.control, f.form)).collect();
+        assert_eq!(buttons, [("Add one", Control::Button, NO_FORM), ("Reset", Control::Button, NO_FORM), ("Inside", Control::Button, 0)]);
+        assert!(!doc.blocks.iter().any(|b| b.text().contains("one")));
+        assert!(doc.fields.iter().all(|f| f.node.is_some()));
     }
 
     #[test]
