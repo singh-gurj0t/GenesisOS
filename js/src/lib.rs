@@ -15,6 +15,11 @@
 //! code after an async call runs once the call has finished (the results
 //! are the same; the order of what happens meanwhile can differ).
 //!
+//! A host program can give scripts objects of its own (`Kind::Host`, with
+//! its state in [`Interp::host`]), and run timers as time passes rather
+//! than waiting for them ([`Interp::hold_timers`], `run_ready`): Browser
+//! does, for web pages (genesis-web's `script`).
+//!
 //! Not yet: generators, modules, symbols beyond `Symbol.iterator`, and
 //! getters on arrays.
 //!
