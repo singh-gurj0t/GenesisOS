@@ -243,10 +243,19 @@ Genesis mark is a disc cut by a horizon: something rising.
     A page that marks its main content (Wikipedia's articles, say) shows
     just that, without the site's menus. Pictures (PNG, JPEG and GIF)
     come in after the page, one at a time, while you read; the status bar
-    counts them. There's no JavaScript or CSS, so sites made of text and
-    pictures, like Wikipedia, Hacker News, `lite.cnn.com` and
-    `text.npr.org`, read best. A page that's only put together by
-    JavaScript says so, instead of showing nothing.
+    counts them. There's no CSS, so sites made of text and pictures, like
+    Wikipedia, Hacker News, `lite.cnn.com` and `text.npr.org`, read best.
+    **Pages' scripts run**, on Genesis's own JavaScript engine: the page is
+    read into a tree (a DOM) that scripts change through `document`
+    (`getElementById`, `querySelector`, `createElement`, `textContent`,
+    `innerHTML`, `classList`, `style`, attributes and the rest). Clicks,
+    buttons and forms go to the page's scripts first
+    (`addEventListener`, `onclick`, `preventDefault`), their timers run
+    while the page is shown, and what they change shows at once. Scripts
+    the page links to are fetched too (up to 8, of up to 1 MB each).
+    **Ctrl+J** shows what they logged, and their errors; the status bar
+    says when there were some. A page that's only put together by scripts,
+    which can't do it here, says so, instead of showing nothing.
   - **YouTube in Browser:** YouTube's pages are a script and data, so
     Browser reads the data: search results, channels and playlists show as
     a list of videos with their thumbnails, channel, views, age and length,
@@ -438,8 +447,7 @@ commands:
   runs other waiting work until its promise settles, so code after an
   async call runs once the call has finished (same results; the order of
   what happens meanwhile can differ from a browser's). Not yet: generators
-  and modules. The browser doesn't run pages' scripts with it
-  yet: that needs a document tree (a DOM) for scripts to work on.
+  and modules. Browser runs pages' scripts with the same engine.
 - `net`, `ping`, `dns` and `fetch` use the network (see above). `wifi`
   says which Wi-Fi card the PC has, which firmware file it would run,
   whether that's on the boot drive, and what it and its radio settings
@@ -520,7 +528,7 @@ tools fail on very long paths.
 | `firmware/` | Intel's Wi-Fi firmware for the AX211, from linux-firmware (`firmware/README.md` says where from, its hashes and its licence). The build copies it to `genesis\firmware` |
 | `hid/` | The touchpad driver's hardware-free half: HID report descriptors, touch gestures, and finding touchpads in the ACPI tables. Tested on the build machine with `cargo test -p genesis-hid` |
 | `image/` | Reading pictures, all our own: PNG (with DEFLATE), JPEG (baseline and progressive), GIF and BMP. Tested on the build machine with `cargo test -p genesis-image` against Pillow's decoding of the same files (`image/testdata/make.py` makes them) |
-| `web/` | The Browser's hardware-free half: addresses, HTTP responses, cookies (keeping them, and which to send where), reading HTML into a document (forms included), laying it out in lines, what a form sends and where, a JSON reader (without recursion, so deep nesting can't overflow a stack), and reading YouTube's pages from their data. Tested on the build machine with `cargo test -p genesis-web` |
+| `web/` | The Browser's hardware-free half: addresses, HTTP responses, cookies (keeping them, and which to send where), reading HTML into a tree (a DOM, built the way browsers build it, with CSS selectors) and the tree into a document (forms included), running the page's scripts (`document`, elements, events, `window`, timers), laying it out in lines, what a form sends and where, a JSON reader (without recursion, so deep nesting can't overflow a stack), and reading YouTube's pages from their data. Tested on the build machine with `cargo test -p genesis-web` |
 | `tls/` | TLS 1.3 and 1.2 and their cryptography, all our own: SHA-2, HMAC, HKDF and the TLS 1.2 PRF, AES-GCM, ChaCha20-Poly1305, key exchange on X25519, P-256 and P-384, RSA and ECDSA (P-256, P-384) signature checks, X.509 certificates and chains, and the trusted roots (`tls/roots`, exported by `tools/export-roots.ps1`). Tested on the build machine with `cargo test -p genesis-tls` against published test vectors, signatures made by Windows, and values from OpenSSL (`tls/src/testdata/tls12.py`); `cargo run -p genesis-tls --example get -- xkcd.com` tries the client against a real server |
 | `user/` | `genesis`, the library every app uses: system calls, `println!`, files, memory, the clipboard, windows, the app toolkit, entry point |
 | `js/` | Genesis's JavaScript engine: reading scripts (tokens, then a syntax tree), running them (scopes, closures, classes, exceptions), and the built-in objects. A tree-walking interpreter: each call is a step down the program's stack, so calls may nest 150 deep and a script may run 50 million statements. Tested on the build machine with `cargo test -p genesis-js` |
@@ -825,11 +833,15 @@ Known limits to fix next:
   window's pixels. Resizing would need a canvas of its own.
 - **Rename stays in the same folder.** Moving a file to another folder is
   a copy and a delete for now.
-- **Browser reads pages; it doesn't run them.** No JavaScript and no CSS,
-  so sites that need those don't work. (Genesis has a JavaScript engine
-  now, the `js` command's; pages will need a document tree, a DOM, for it
-  to run their scripts.) (YouTube is read from its
-  data instead, but its videos don't play: Genesis has no video decoder). Pictures are PNG, JPEG
+- **Browser runs small scripts, not big sites' apps.** Pages' scripts
+  run, but there's no CSS and no layout for them to measure (sizes and
+  positions read as 0), no `fetch` or `XMLHttpRequest` (so scripts can't
+  load more from the network), no cookies for scripts, no modules, and
+  the engine is a simple interpreter: sites built as big JavaScript apps
+  (most big ones) still don't work. `localStorage` lasts while the page
+  is open, `alert` shows in the status bar, and `confirm` answers no.
+  (YouTube is read from its data instead, but its videos don't play:
+  Genesis has no video decoder). Pictures are PNG, JPEG
   and GIF (the first frame) only: WebP and SVG ones show their
   descriptions. Each picture comes over a connection of its own, so a page
   with many fills in slowly (Wikipedia's article on cats: about 40 in 40

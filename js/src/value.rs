@@ -136,6 +136,9 @@ pub enum Kind {
     Date(f64),
     RegExp(Rc<crate::regex::Regex>),
     Promise(PromiseState),
+    /// Something of the host program's (a web page's element, say): which
+    /// one, by the host's own numbering.
+    Host(usize),
 }
 
 /// Where a promise has got to: waiting (with what to do when it settles),

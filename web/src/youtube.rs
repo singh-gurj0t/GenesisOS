@@ -267,7 +267,7 @@ fn duration(seconds: u64) -> String {
 
 /// A plain run of text.
 fn plain(text: &str) -> Run {
-    Run { text: text.to_string(), bold: false, italic: false, code: false, link: None, image: false }
+    Run { text: text.to_string(), bold: false, italic: false, code: false, link: None, image: false, node: None }
 }
 
 /// The document being made.
@@ -295,7 +295,7 @@ impl Page {
             self.document.links.push(href.to_string());
             self.document.links.len() - 1
         });
-        self.document.images.push(Picture { source, alt: String::new(), width: Some(width), height: Some(height), link });
+        self.document.images.push(Picture { source, alt: String::new(), width: Some(width), height: Some(height), link, node: None });
         self.block(Kind::Image(self.document.images.len() - 1), Vec::new());
     }
 

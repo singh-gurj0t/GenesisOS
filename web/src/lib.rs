@@ -2,9 +2,13 @@
 //!
 //! - [`url`]: web addresses, and following a link from one page to another.
 //! - [`http`]: taking an HTTP response apart.
-//! - [`html`]: reading a page's HTML into a [`html::Document`]: blocks
+//! - [`dom`]: a page as a tree of elements and text, read from its HTML,
+//!   which scripts change.
+//! - [`html`]: reading a page's tree into a [`html::Document`]: blocks
 //!   (paragraphs, headings, list items...) of styled text and links.
-//!   Scripts and style sheets are skipped.
+//!   Style sheets are skipped.
+//! - [`script`]: running a page's JavaScript (on the genesis-js engine),
+//!   with `document`, its elements and their events.
 //! - [`layout`]: breaking a document into lines that fit a width.
 //! - [`form`]: what a form sends, and where.
 //! - [`cookies`]: what sites ask to be sent back, kept and sent again.
@@ -16,10 +20,12 @@
 extern crate alloc;
 
 pub mod cookies;
+pub mod dom;
 pub mod form;
 pub mod html;
 pub mod http;
 pub mod json;
 pub mod layout;
+pub mod script;
 pub mod url;
 pub mod youtube;

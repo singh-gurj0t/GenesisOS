@@ -52,6 +52,8 @@ pub struct Piece {
     pub text: String,
     pub font: Font,
     pub role: Role,
+    /// The element it's from, in the page's tree.
+    pub node: Option<usize>,
 }
 
 /// Lines and boxes drawn besides the text.
@@ -85,6 +87,8 @@ pub struct Placed {
     pub link: Option<usize>,
     /// It isn't here yet: room is kept for it.
     pub waiting: bool,
+    /// Its element, in the page's tree.
+    pub node: Option<usize>,
 }
 
 /// Where a form's box or button goes: which of the document's fields.
@@ -153,7 +157,8 @@ pub fn layout(document: &Document, width: i32, shown: &dyn Fn(usize) -> Shown) -
             }
             Kind::Item(marker) => {
                 let marker_width = Font::Body.face().width(marker) as i32;
-                page.pieces.push(Piece { x: left - 8 - marker_width, y, width: marker_width, height: line_height, text: marker.clone(), font: Font::Body, role: Role::Faint });
+                let node = block.runs.first().and_then(|r| r.node);
+                page.pieces.push(Piece { x: left - 8 - marker_width, y, width: marker_width, height: line_height, text: marker.clone(), font: Font::Body, role: Role::Faint, node });
             }
             Kind::Image(index) => {
                 let picture = &document.images[*index];
@@ -178,7 +183,7 @@ pub fn layout(document: &Document, width: i32, shown: &dyn Fn(usize) -> Shown) -
                         }
                         let (w, h) = (w.max(1), h.max(1));
                         let waiting = !matches!(state, Shown::Loaded(..));
-                        page.images.push(Placed { index: *index, x: left, y, width: w, height: h, link: picture.link, waiting });
+                        page.images.push(Placed { index: *index, x: left, y, width: w, height: h, link: picture.link, waiting, node: picture.node });
                         y += h + after;
                     }
                     _ => {
@@ -191,7 +196,7 @@ pub fn layout(document: &Document, width: i32, shown: &dyn Fn(usize) -> Shown) -
                         if !text.is_empty() {
                             let width = Font::Small.face().width(&text) as i32;
                             let role = picture.link.map_or(Role::Faint, Role::Link);
-                            page.pieces.push(Piece { x: left, y, width, height: line_height, text, font: Font::Small, role });
+                            page.pieces.push(Piece { x: left, y, width, height: line_height, text, font: Font::Small, role, node: picture.node });
                             y += line_height + after;
                         }
                     }
@@ -201,7 +206,7 @@ pub fn layout(document: &Document, width: i32, shown: &dyn Fn(usize) -> Shown) -
             Kind::Field(index) => {
                 let field = &document.fields[*index];
                 let width = match field.control {
-                    Control::Submit => Font::Bold.face().width(button_label(field)) as i32 + 36,
+                    Control::Submit | Control::Button => Font::Bold.face().width(button_label(field)) as i32 + 36,
                     _ => FIELD_WIDTH,
                 }
                 .min(right - left);
@@ -235,7 +240,8 @@ pub fn layout(document: &Document, width: i32, shown: &dyn Fn(usize) -> Shown) -
                 if !line.is_empty() {
                     let tabbed = line.replace('\t', "    ");
                     let width = Font::Body.face().width(&tabbed) as i32;
-                    page.pieces.push(Piece { x: inner, y, width, height: line_height, text: tabbed, font: Font::Body, role: Role::Code });
+                    let node = block.runs.first().and_then(|r| r.node);
+                    page.pieces.push(Piece { x: inner, y, width, height: line_height, text: tabbed, font: Font::Body, role: Role::Code, node });
                 }
                 y += line_height;
             }
@@ -285,7 +291,7 @@ pub fn layout(document: &Document, width: i32, shown: &dyn Fn(usize) -> Shown) -
                     // Run on from the last piece if it's the same style on the
                     // same line.
                     match page.pieces.last_mut() {
-                        Some(last) if last.y == y && last.font == run_font && last.role == role && last.x + last.width + space >= x && x > last.x && line_used => {
+                        Some(last) if last.y == y && last.font == run_font && last.role == role && last.node == run.node && last.x + last.width + space >= x && x > last.x && line_used => {
                             let gap = x - (last.x + last.width);
                             if gap > 0 {
                                 last.text.push(' ');
@@ -293,7 +299,7 @@ pub fn layout(document: &Document, width: i32, shown: &dyn Fn(usize) -> Shown) -
                             last.text.push_str(word);
                             last.width = x + word_width - last.x;
                         }
-                        _ => page.pieces.push(Piece { x, y, width: word_width, height: line_height, text: String::from(word), font: run_font, role }),
+                        _ => page.pieces.push(Piece { x, y, width: word_width, height: line_height, text: String::from(word), font: run_font, role, node: run.node }),
                     }
                     x += word_width;
                     line_used = true;
@@ -317,6 +323,13 @@ pub fn layout(document: &Document, width: i32, shown: &dyn Fn(usize) -> Shown) -
 /// The form field (box or button) at (x, y) on the page, if any.
 pub fn field_at(page: &Page, x: i32, y: i32) -> Option<usize> {
     page.fields.iter().find(|f| (f.x..f.x + f.width).contains(&x) && (f.y..f.y + f.height).contains(&y)).map(|f| f.field)
+}
+
+/// The element at (x, y) on the page, if any: some text's, or a
+/// picture's.
+pub fn node_at(page: &Page, x: i32, y: i32) -> Option<usize> {
+    let text = page.pieces.iter().find(|p| (p.x..p.x + p.width.max(4)).contains(&x) && (p.y..p.y + p.height).contains(&y)).and_then(|p| p.node);
+    text.or_else(|| page.images.iter().find(|i| (i.x..i.x + i.width).contains(&x) && (i.y..i.y + i.height).contains(&y)).and_then(|i| i.node))
 }
 
 /// The link at (x, y) on the page, if any: on some text, or a picture.
