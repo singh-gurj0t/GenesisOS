@@ -100,7 +100,9 @@ app icons are glossy painted tiles: pictures in `assets\` (see
 [assets/README.md](assets/README.md)), which Genesis replaces with its own
 drawings if they're missing. Everything that moves does
 it on springs, the way things move on a phone: windows grow in and shrink
-away, slide when they snap, and fly into the dock when minimized. The
+away, slide when they snap, and fly into the dock when minimized.
+Switching between dark and light is instant and fades smoothly: the other
+look's wallpaper and glass are drawn ahead of time, on another core. The
 Genesis mark is a disc cut by a horizon: something rising.
 
 - **The mouse.** Click inside QEMU and it takes over your mouse; press
@@ -253,6 +255,14 @@ Genesis mark is a disc cut by a horizon: something rising.
     (`addEventListener`, `onclick`, `preventDefault`), their timers run
     while the page is shown, and what they change shows at once. Scripts
     the page links to are fetched too (up to 8, of up to 1 MB each).
+    Scripts **load data** the way they do in Chrome: `fetch` (with
+    `Response`, `Headers`, JSON), `XMLHttpRequest`, `URL`,
+    `URLSearchParams` and `FormData`, under the same rules: another
+    site's answer only if it allows it (CORS, with preflights), cookies
+    only to the page's own site unless the script asks and the site
+    allows, nothing from an HTTPS page to HTTP, and nothing from a site on
+    the internet to your local network. `document.cookie` works, without
+    the HttpOnly cookies sites keep from scripts.
     **Ctrl+J** shows what they logged, and their errors; the status bar
     says when there were some. A page that's only put together by scripts,
     which can't do it here, says so, instead of showing nothing.
@@ -528,7 +538,7 @@ tools fail on very long paths.
 | `firmware/` | Intel's Wi-Fi firmware for the AX211, from linux-firmware (`firmware/README.md` says where from, its hashes and its licence). The build copies it to `genesis\firmware` |
 | `hid/` | The touchpad driver's hardware-free half: HID report descriptors, touch gestures, and finding touchpads in the ACPI tables. Tested on the build machine with `cargo test -p genesis-hid` |
 | `image/` | Reading pictures, all our own: PNG (with DEFLATE), JPEG (baseline and progressive), GIF and BMP. Tested on the build machine with `cargo test -p genesis-image` against Pillow's decoding of the same files (`image/testdata/make.py` makes them) |
-| `web/` | The Browser's hardware-free half: addresses, HTTP responses, cookies (keeping them, and which to send where), reading HTML into a tree (a DOM, built the way browsers build it, with CSS selectors) and the tree into a document (forms included), running the page's scripts (`document`, elements, events, `window`, timers), laying it out in lines, what a form sends and where, a JSON reader (without recursion, so deep nesting can't overflow a stack), and reading YouTube's pages from their data. Tested on the build machine with `cargo test -p genesis-web` |
+| `web/` | The Browser's hardware-free half: addresses, HTTP responses, cookies (keeping them, and which to send where), reading HTML into a tree (a DOM, built the way browsers build it, with CSS selectors) and the tree into a document (forms included), running the page's scripts (`document`, elements, events, `window`, timers) and their requests (`fetch`, `XMLHttpRequest`, under CORS), laying it out in lines, what a form sends and where, a JSON reader (without recursion, so deep nesting can't overflow a stack), and reading YouTube's pages from their data. Tested on the build machine with `cargo test -p genesis-web` |
 | `tls/` | TLS 1.3 and 1.2 and their cryptography, all our own: SHA-2, HMAC, HKDF and the TLS 1.2 PRF, AES-GCM, ChaCha20-Poly1305, key exchange on X25519, P-256 and P-384, RSA and ECDSA (P-256, P-384) signature checks, X.509 certificates and chains, and the trusted roots (`tls/roots`, exported by `tools/export-roots.ps1`). Tested on the build machine with `cargo test -p genesis-tls` against published test vectors, signatures made by Windows, and values from OpenSSL (`tls/src/testdata/tls12.py`); `cargo run -p genesis-tls --example get -- xkcd.com` tries the client against a real server |
 | `user/` | `genesis`, the library every app uses: system calls, `println!`, files, memory, the clipboard, windows, the app toolkit, entry point |
 | `js/` | Genesis's JavaScript engine: reading scripts (tokens, then a syntax tree), running them (scopes, closures, classes, exceptions), and the built-in objects. A tree-walking interpreter: each call is a step down the program's stack, so calls may nest 150 deep and a script may run 50 million statements. Tested on the build machine with `cargo test -p genesis-js` |
@@ -560,7 +570,7 @@ Inside `kernel/src/`:
 | `gui/assets.rs` | Reading the pictures in `genesis\assets` on the boot drive, and stretching a wallpaper to the screen |
 | `gui/anim.rs` | Springs: how everything on the desktop moves, in fixed point, stepped by the timer |
 | `gui/cursor.rs` | The mouse pointer, drawn once with smooth edges and a soft shadow |
-| `gui/wallpaper.rs` | The wallpapers (Aurora's glows of colour, a contour map of invented terrain, dots, plain), and the blurred title-bar glass made from them |
+| `gui/wallpaper.rs` | The wallpapers (Aurora's glows of colour, a contour map of invented terrain, dots, plain), and the blurred title-bar glass and lock-screen backdrop made from them; drawn ahead of time on a thread of their own, so switching dark and light is instant |
 | `gui/desktop.rs` | Window manager and compositor: windows and their animations, the pointer; redraws only what changed (and any glass it touches) |
 | `gui/desktop/bar.rs`, `island.rs`, `dock.rs`, `start.rs` | The menu bar, the Dynamic Island, the dock and Start |
 | `gui/apps.rs` | Terminal, Files (with file operations), text viewer, About |
@@ -835,11 +845,13 @@ Known limits to fix next:
   a copy and a delete for now.
 - **Browser runs small scripts, not big sites' apps.** Pages' scripts
   run, but there's no CSS and no layout for them to measure (sizes and
-  positions read as 0), no `fetch` or `XMLHttpRequest` (so scripts can't
-  load more from the network), no cookies for scripts, no modules, and
-  the engine is a simple interpreter: sites built as big JavaScript apps
-  (most big ones) still don't work. `localStorage` lasts while the page
-  is open, `alert` shows in the status bar, and `confirm` answers no.
+  positions read as 0), no modules, no WebSockets, and the engine is a
+  simple interpreter: sites built as big JavaScript apps (most big ones)
+  still don't work. Scripts read responses as text or JSON only, and
+  `FormData` is sent as a plain form (not multipart, so no file uploads).
+  Requests are made while the script waits. `localStorage` lasts while
+  the page is open, `alert` shows in the status bar, and `confirm`
+  answers no.
   (YouTube is read from its data instead, but its videos don't play:
   Genesis has no video decoder). Pictures are PNG, JPEG
   and GIF (the first frame) only: WebP and SVG ones show their

@@ -32,6 +32,8 @@ mod saved;
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::format;
+use alloc::rc::Rc;
+use core::cell::RefCell;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -40,7 +42,8 @@ use genesis::gui::{Color, fonts, keys};
 use genesis::ui::{Rect, Style, TextField, Ui};
 use genesis::{Event, Window};
 use genesis_image::Image;
-use genesis_web::cookies::{self, Context};
+use genesis_web::cookies::{self, Context, Jar};
+use genesis_web::fetch::{self as script_fetch, Fetcher, Reply};
 use genesis_web::dom;
 use genesis_web::form;
 use genesis_web::html::{self, Block, Control, Document, Field, Kind, Run};
@@ -170,6 +173,8 @@ struct Tab {
     scripts: Option<Scripts>,
     opened: u64,
     next_timer: Option<f64>,
+    /// The cookies, which the page's scripts share.
+    jar: Option<Rc<RefCell<Jar>>>,
 }
 
 /// Finding words on the page (Ctrl+F).
@@ -305,15 +310,61 @@ fn made_by_scripts(url: &Url, page: Document) -> Document {
 }
 
 /// Runs a page's scripts (fetching those it gives the address of), with
-/// Genesis's clock.
-fn start_scripts(tree: dom::Tree, url: &Url) -> Scripts {
+/// Genesis's clock, the cookies, and the network for their requests.
+fn start_scripts(tree: dom::Tree, url: &Url, jar: &Rc<RefCell<Jar>>) -> Scripts {
     let mut scripts = Scripts::new(tree, &url.to_string());
+    scripts.share_jar(jar.clone());
+    scripts.set_fetcher(script_requests(jar.clone(), url.clone()));
     scripts.interp.clock = Box::new(|| genesis::clock() as f64 * 1000.0);
     // (Waiting is only for `await`ing a timer.)
     scripts.interp.wait = Box::new(|ms| genesis::sleep(ms as u64));
     scripts.interp.random ^= genesis::uptime_ms().wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     scripts.run_page(&mut |address| fetch_script(address));
     scripts
+}
+
+/// How a page's scripts' requests (`fetch`, `XMLHttpRequest`) are sent:
+/// following redirects, with the cookies the rules allow (only those a site
+/// marks SameSite=None go with requests from another site's page), keeping
+/// those the answers set. (What may be sent at all, and read, is decided
+/// in genesis_web::fetch.)
+fn script_requests(jar: Rc<RefCell<Jar>>, page: Url) -> Fetcher {
+    Box::new(move |request: &script_fetch::Request| {
+        let mut url = Url::parse(&request.url).ok_or_else(|| String::from("that isn't a web address"))?;
+        let (mut method, mut body, mut headers) = (request.method.clone(), request.body.clone(), request.headers.clone());
+        for _ in 0..10 {
+            let cross_site = cookies::site(page.host()) != cookies::site(url.host());
+            let cookie = if request.credentials { jar.borrow().header(&url, genesis::clock(), Context { cross_site, post: cross_site }) } else { None };
+            let named: Vec<(&str, &str)> = headers.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+            let raw = genesis::net::send(&url.to_string(), &method, &named, body.as_deref(), cookie.as_deref()).map_err(|e| format!("{} couldn't be reached: {}", url, e.message()))?;
+            let response = Response::parse(&raw).ok_or_else(|| format!("{url} didn't answer like a web server"))?;
+            if request.credentials {
+                let now = genesis::clock();
+                let date = response.header("date").and_then(cookies::parse_date);
+                let mut lasting = false;
+                for (name, value) in &response.headers {
+                    if name == "set-cookie" {
+                        lasting |= jar.borrow_mut().store(&url, value, now, date);
+                    }
+                }
+                if lasting {
+                    saved::save_jar(&jar.borrow());
+                }
+            }
+            if let Some(next) = response.redirect().and_then(|location| url.join(location)) {
+                // After a POST, 301, 302 and 303 go on with a GET.
+                if matches!(response.status, 301..=303) && !matches!(method.as_str(), "GET" | "HEAD") {
+                    method = String::from("GET");
+                    body = None;
+                    headers.retain(|(name, _)| !name.eq_ignore_ascii_case("content-type"));
+                }
+                url = next;
+                continue;
+            }
+            return Ok(Reply { status: response.status, status_text: String::new(), headers: response.headers.clone(), body: response.text(), url: url.to_string() });
+        }
+        Err(format!("{} sent Browser round too many redirects", request.url))
+    })
 }
 
 /// A script's text, from its address (fetched without cookies, as
@@ -530,6 +581,7 @@ impl Tab {
             scripts: None,
             opened: 0,
             next_timer: None,
+            jar: None,
         }
     }
 
@@ -639,7 +691,7 @@ impl Tab {
                     None => {
                         let tree = dom::parse(&text);
                         if Scripts::wanted(&tree) && response.status < 400 {
-                            let mut scripts = start_scripts(tree, &url);
+                            let mut scripts = start_scripts(tree, &url, &saved.jar);
                             // A page whose script sends the reader on.
                             if let Some(next) = scripts.take_navigation().and_then(|target| Url::parse(&target)) {
                                 url = next;
@@ -702,7 +754,7 @@ impl Tab {
             let note = if response.status >= 400 { format!("The server said {} · {size}", response.status) } else { format!("Done · {size}") };
             self.show(Some(url), document, note);
             if let Some(scripts) = page_scripts {
-                self.attach_scripts(scripts);
+                self.attach_scripts(scripts, saved.jar.clone());
             }
             return page;
         }
@@ -736,7 +788,8 @@ impl Tab {
     }
 
     /// Keeps the page's scripts (they've run), for its events and timers.
-    fn attach_scripts(&mut self, mut scripts: Scripts) {
+    fn attach_scripts(&mut self, mut scripts: Scripts, jar: Rc<RefCell<Jar>>) {
+        self.jar = Some(jar);
         scripts.take_changed();
         let problems = scripts
             .page
@@ -797,6 +850,12 @@ impl Tab {
     fn after_scripts(&mut self) -> bool {
         let Some(scripts) = &mut self.scripts else { return false };
         self.next_timer = scripts.next_timer();
+        // Cookies a script set to last are saved.
+        if scripts.take_cookies_changed()
+            && let Some(jar) = &self.jar
+        {
+            saved::save_jar(&jar.borrow());
+        }
         let alerts = scripts.take_alerts();
         let navigation = scripts.take_navigation();
         let document = scripts.take_changed().then(|| html::document_of(&scripts.page.borrow().tree));
@@ -1062,7 +1121,7 @@ impl Browser {
                     self.saved.remove_cookies(&url::decode_query(site));
                 }
                 let mut html = String::from("<title>Cookies</title><h1>Cookies</h1>");
-                let sites = self.saved.jar.sites();
+                let sites = self.saved.jar.borrow().sites();
                 if sites.is_empty() {
                     html.push_str("<p>No site has left any cookies.</p>");
                 } else {

@@ -365,22 +365,59 @@ pub struct Fetched {
 /// The most a compressed page is unpacked to.
 const MAX_PLAIN: usize = 24 << 20;
 
-/// The longest Cookie header a program may send.
+/// The longest Cookie header a program may send, and the most other
+/// headers.
 const MAX_COOKIE: usize = 8192;
+const MAX_HEADERS: usize = 40;
 
-/// Fetches `url` (http:// or https://). Lines may follow the address: a
-/// form's answer (it's then sent, a POST, rather than just asked for), and
-/// "Cookie: ..." to send the site's cookies back. Pages may come compressed
-/// (gzip), and are unpacked.
+/// The methods a request may use.
+const METHODS: &[&str] = &["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
+
+/// Headers Genesis writes itself, which a program can't add.
+const OWN_HEADERS: &[&str] = &["host", "content-length", "connection", "transfer-encoding", "accept-encoding", "cookie", "keep-alive", "te", "trailer", "upgrade", "expect", "proxy-connection"];
+
+/// Whether `name` can be a header's name (a token).
+fn header_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 100 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+/// Fetches `url` (http:// or https://). Lines may follow the address:
+///
+/// - a form's answer (it's then sent, a POST, rather than just asked for);
+/// - "Cookie: ..." to send the site's cookies back;
+/// - "Method: PUT" (GET, HEAD, POST, PUT, PATCH, DELETE or OPTIONS);
+/// - "Header: Name: value", for other headers (one each);
+/// - "Body: <length>", last, then a line break and the body itself (any
+///   text).
+///
+/// Pages may come compressed (gzip), and are unpacked.
 pub fn fetch(url: &str) -> Result<Fetched, String> {
-    let mut lines = url.split('\n');
+    // The body comes last, and may hold line breaks of its own.
+    let (head, body) = match url.find("\nBody: ") {
+        Some(at) => {
+            let (length, body) = url[at + 7..].split_once('\n').ok_or("the request's body is missing")?;
+            if length.trim().parse::<usize>().ok() != Some(body.len()) {
+                return Err(String::from("the request's body isn't as long as it says"));
+            }
+            (&url[..at], Some(body))
+        }
+        None => (url, None),
+    };
+    let mut lines = head.split('\n');
     let url = lines.next().unwrap_or("");
-    let (mut form, mut cookie) = (None, None);
+    let (mut form, mut cookie, mut method) = (None, None, None);
+    let mut headers: Vec<(&str, &str)> = Vec::new();
     for line in lines {
-        // (A form's answer is URL-encoded, so it can't look like this.)
-        match line.strip_prefix("Cookie: ") {
-            Some(value) => cookie = Some(value),
-            None => form = Some(line),
+        // (A form's answer is URL-encoded, so it can't look like these.)
+        if let Some(value) = line.strip_prefix("Cookie: ") {
+            cookie = Some(value);
+        } else if let Some(value) = line.strip_prefix("Method: ") {
+            method = Some(value);
+        } else if let Some(header) = line.strip_prefix("Header: ") {
+            let (name, value) = header.split_once(':').ok_or("a header has no value")?;
+            headers.push((name.trim(), value.trim()));
+        } else {
+            form = Some(line);
         }
     }
     // Nothing that could start another header line.
@@ -389,6 +426,27 @@ pub fn fetch(url: &str) -> Result<Fetched, String> {
     {
         return Err(String::from("its cookies are too long, or have characters a header can't"));
     }
+    if let Some(method) = method
+        && !METHODS.contains(&method)
+    {
+        return Err(String::from("that isn't a method Genesis sends"));
+    }
+    if headers.len() > MAX_HEADERS {
+        return Err(String::from("the request has too many headers"));
+    }
+    for (name, value) in &headers {
+        if !header_name(name) || value.len() > MAX_COOKIE || value.chars().any(|c| c.is_control() && c != '\t') {
+            return Err(String::from("a header has a name or value a header can't"));
+        }
+        if OWN_HEADERS.contains(&name.to_ascii_lowercase().as_str()) {
+            return Err(format!("Genesis writes the {name} header itself"));
+        }
+    }
+    let given = |wanted: &str| headers.iter().any(|(name, _)| name.eq_ignore_ascii_case(wanted));
+    // A body of any kind, or a form's answer, and what type it is unless a
+    // header says.
+    let body = body.map(|b| (b, "text/plain;charset=UTF-8")).or(form.map(|f| (f, "application/x-www-form-urlencoded")));
+    let method = method.unwrap_or(if body.is_some() { "POST" } else { "GET" });
     let (secure, rest) = match url.strip_prefix("https://") {
         Some(rest) => (true, rest),
         None => (false, url.strip_prefix("http://").unwrap_or(url)),
@@ -404,17 +462,26 @@ pub fn fetch(url: &str) -> Result<Fetched, String> {
     let ip = resolve(host)?;
     let id = connect(ip, port)?;
     let mut request = String::new();
-    let method = if form.is_some() { "POST " } else { "GET " };
-    for part in [method, path, " HTTP/1.0\r\nHost: ", host, "\r\nUser-Agent: GenesisOS/0.3\r\nAccept: */*\r\nAccept-Encoding: gzip\r\nConnection: close\r\n"] {
+    for part in [method, " ", path, " HTTP/1.0\r\nHost: ", host, "\r\nUser-Agent: GenesisOS/0.3\r\nAccept-Encoding: gzip\r\nConnection: close\r\n"] {
         request.push_str(part);
     }
-    if let Some(value) = cookie {
-        request.push_str(&alloc::format!("Cookie: {value}\r\n"));
+    if !given("accept") {
+        request.push_str("Accept: */*\r\n");
     }
-    if let Some(form) = form {
-        request.push_str(&alloc::format!("Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{form}", form.len()));
-    } else {
-        request.push_str("\r\n");
+    if let Some(value) = cookie {
+        request.push_str(&format!("Cookie: {value}\r\n"));
+    }
+    for (name, value) in &headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    match body {
+        Some((body, kind)) => {
+            if !given("content-type") {
+                request.push_str(&format!("Content-Type: {kind}\r\n"));
+            }
+            request.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
+        }
+        None => request.push_str("\r\n"),
     }
     let result = if secure {
         exchange_tls(id, host, request.as_bytes()).map(|(response, security)| Fetched { response, security: Some(security) })

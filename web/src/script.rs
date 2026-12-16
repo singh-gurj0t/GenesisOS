@@ -12,8 +12,9 @@
 //! passes ([`Scripts::tick`]), and shows the page again when the scripts
 //! have changed it.
 //!
-//! Not here yet: fetching from scripts (`fetch`, `XMLHttpRequest`), cookies
-//! for scripts, modules, and layout (sizes and positions read as 0).
+//! Their requests (`fetch`, `XMLHttpRequest`) and `document.cookie` are in
+//! [`crate::fetch`]. Not here yet: modules, and layout (sizes and positions
+//! read as 0).
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -26,7 +27,9 @@ use core::cell::RefCell;
 use genesis_js::interp::{Interp, Thrown, strict_equals, truthy};
 use genesis_js::value::{Captured, Kind, Native, Obj, Slot, Value};
 
+use crate::cookies::Jar;
 use crate::dom::{DOCUMENT, Data, NodeId, Selector, Tree};
+use crate::fetch::Fetcher;
 use crate::url::Url;
 
 /// The most statements one script (or one event, or one tick of timers)
@@ -64,10 +67,20 @@ pub struct Page {
     protos: Option<Protos>,
     /// localStorage's and sessionStorage's keys and values.
     storage: [Vec<(String, String)>; 2],
+    /// How the browser sends scripts' requests, and its cookies; and
+    /// whether a script set one meant to last (for the browser to save).
+    pub(crate) fetcher: Option<Fetcher>,
+    pub(crate) jar: Option<Rc<RefCell<Jar>>>,
+    pub(crate) cookies_changed: bool,
 }
 
 impl Page {
-    fn log(&mut self, line: &str) {
+    /// The object a script has for node `id`, if it's had it.
+    pub(crate) fn wrapper(&self, id: NodeId) -> Option<Obj> {
+        self.wrappers.get(id).cloned().flatten()
+    }
+
+    pub(crate) fn log(&mut self, line: &str) {
         if self.console.len() >= MAX_CONSOLE {
             self.console.remove(0);
         }
@@ -75,7 +88,7 @@ impl Page {
     }
 }
 
-type Shared = Rc<RefCell<Page>>;
+pub(crate) type Shared = Rc<RefCell<Page>>;
 
 struct Protos {
     element: Obj,
@@ -130,6 +143,9 @@ impl Scripts {
             wrappers: Vec::new(),
             protos: None,
             storage: [Vec::new(), Vec::new()],
+            fetcher: None,
+            jar: None,
+            cookies_changed: false,
         }));
         let mut interp = Interp::new();
         interp.hold_timers = true;
@@ -275,6 +291,22 @@ impl Scripts {
     pub fn log(&mut self, line: &str) {
         self.page.borrow_mut().log(line);
     }
+
+    /// How the page's scripts' requests are to be sent.
+    pub fn set_fetcher(&mut self, fetcher: Fetcher) {
+        self.page.borrow_mut().fetcher = Some(fetcher);
+    }
+
+    /// The browser's cookies, for `document.cookie`.
+    pub fn share_jar(&mut self, jar: Rc<RefCell<Jar>>) {
+        crate::fetch::share_jar(&mut self.page.borrow_mut(), jar);
+    }
+
+    /// Whether a script set a cookie meant to last since this was last
+    /// asked (the browser saves them).
+    pub fn take_cookies_changed(&mut self) -> bool {
+        core::mem::take(&mut self.page.borrow_mut().cookies_changed)
+    }
 }
 
 /// Whether a `<script>` is JavaScript Genesis runs (not data, a template,
@@ -285,21 +317,21 @@ fn runs(tree: &Tree, script: NodeId) -> bool {
 }
 
 /// `link` from the page at `base`, as an address.
-fn resolve(base: &str, link: &str) -> Option<String> {
+pub(crate) fn resolve(base: &str, link: &str) -> Option<String> {
     let base = Url::parse(base)?;
     base.join(link).map(|url| url.to_string())
 }
 
 // Reaching the page and its nodes from native functions.
 
-fn shared(i: &Interp) -> Thrown<Shared> {
+pub(crate) fn shared(i: &Interp) -> Thrown<Shared> {
     match i.host.as_ref().and_then(|host| host.downcast_ref::<Shared>()) {
         Some(page) => Ok(page.clone()),
         None => Err(i.error("TypeError", "this only works on a web page")),
     }
 }
 
-fn node_of(value: &Value) -> Option<NodeId> {
+pub(crate) fn node_of(value: &Value) -> Option<NodeId> {
     let Value::Object(object) = value else { return None };
     match object.borrow().kind {
         Kind::Host(id) => Some(id),
@@ -311,11 +343,11 @@ fn this_node(i: &Interp, this: &Value) -> Thrown<NodeId> {
     node_of(this).ok_or_else(|| i.error("TypeError", "Illegal invocation"))
 }
 
-fn arg(args: &[Value], n: usize) -> Value {
+pub(crate) fn arg(args: &[Value], n: usize) -> Value {
     args.get(n).cloned().unwrap_or(Value::Undefined)
 }
 
-fn text_arg(i: &mut Interp, args: &[Value], n: usize) -> Thrown<String> {
+pub(crate) fn text_arg(i: &mut Interp, args: &[Value], n: usize) -> Thrown<String> {
     Ok(i.to_string(&arg(args, n))?.to_string())
 }
 
@@ -416,11 +448,11 @@ fn selector(i: &mut Interp, args: &[Value]) -> Thrown<Selector> {
 
 // Defining things on prototypes.
 
-fn method(i: &Interp, on: &Obj, name: &str, length: usize, f: Native) {
+pub(crate) fn method(i: &Interp, on: &Obj, name: &str, length: usize, f: Native) {
     on.define(name, Value::Object(i.native(name, length, f)), false);
 }
 
-fn property(i: &Interp, on: &Obj, name: &str, get: Native, set: Option<Native>) {
+pub(crate) fn property(i: &Interp, on: &Obj, name: &str, get: Native, set: Option<Native>) {
     let getter = Value::Object(i.native(name, 0, get));
     let setter = set.map(|f| Value::Object(i.native(name, 1, f)));
     i.define_accessor(on, name, Some(getter), setter, false);
@@ -434,7 +466,7 @@ fn captured_property(i: &Interp, on: &Obj, name: &str, data: Value, get: Capture
 }
 
 /// A constructor whose `prototype` is `proto` (for `instanceof`).
-fn constructor(i: &Interp, name: &str, proto: &Obj, f: Native) {
+pub(crate) fn constructor(i: &Interp, name: &str, proto: &Obj, f: Native) {
     let function = i.native(name, 0, f);
     function.define("prototype", Value::Object(proto.clone()), false);
     proto.define("constructor", Value::Object(function.clone()), false);
@@ -447,7 +479,7 @@ fn illegal(i: &mut Interp, _: &Value, _: &[Value]) -> Thrown<Value> {
 
 // Events.
 
-fn new_event(page: &Shared, kind: &str, bubbles: bool, cancelable: bool) -> Obj {
+pub(crate) fn new_event(page: &Shared, kind: &str, bubbles: bool, cancelable: bool) -> Obj {
     let proto = page.borrow().protos.as_ref().expect("the page's prototypes").event.clone();
     let event = Obj::new(Some(proto), Kind::Plain);
     fill_event(&event, kind, bubbles, cancelable);
@@ -874,6 +906,7 @@ fn install(i: &mut Interp, page: &Shared) {
     i.global.define("HTMLElement", element_constructor, false);
     constructor(i, "Text", &text, illegal);
     constructor(i, "Document", &document, illegal);
+    crate::fetch::install(i, page);
 }
 
 fn install_node(i: &mut Interp, node: &Obj) {
@@ -1738,8 +1771,6 @@ fn install_document(i: &mut Interp, document: &Obj) {
             None,
         );
     }
-    // Scripts don't get cookies yet.
-    property(i, document, "cookie", |_, _, _| Ok(Value::str("")), Some(|_, _, _| Ok(Value::Undefined)));
     property(i, document, "location", |i, _, _| i.get(&Value::Object(i.global.clone()), "location"), None);
     property(i, document, "defaultView", |i, _, _| Ok(Value::Object(i.global.clone())), None);
     property(i, document, "hidden", |_, _, _| Ok(Value::Bool(false)), None);

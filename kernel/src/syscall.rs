@@ -303,7 +303,7 @@ fn process_call(process: &Process, number: u64, [a1, a2, a3, a4, a5]: [u64; 5]) 
         NET_FETCH => {
             // (A form's answer and the cookies may follow the address, each
             // after a line break.)
-            let url = text_arg(a1, a2.min(32768))?;
+            let url = long_text_arg(a1, a2, MAX_REQUEST)?;
             let owner = process as *const Process as usize;
             let kept = {
                 let mut oversized = OVERSIZED.lock();
@@ -445,6 +445,19 @@ fn user_bytes_mut(address: u64, len: u64) -> Result<&'static mut [u8]> {
     }
     check_user_memory(address, len, true)?;
     Ok(unsafe { core::slice::from_raw_parts_mut(address as *mut u8, len as usize) })
+}
+
+/// The longest request a program may send through NET_FETCH: its address,
+/// headers and body together.
+const MAX_REQUEST: u64 = 512 * 1024;
+
+/// Text from the program, up to `max` bytes (longer is refused, not cut
+/// short).
+fn long_text_arg(address: u64, len: u64, max: u64) -> Result<String> {
+    if len > max {
+        return Err("that request is too long");
+    }
+    Ok(String::from(core::str::from_utf8(user_bytes(address, len)?).map_err(|_| "that isn't valid text")?))
 }
 
 /// A short piece of text (a name, a password) from the program.
