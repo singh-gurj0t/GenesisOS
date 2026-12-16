@@ -429,6 +429,32 @@ pub mod net {
         fetch(&text)
     }
 
+    /// Sends a request of any kind: `method` ("PUT"), extra `headers`
+    /// (not those Genesis writes itself: Host, Content-Length, Cookie...),
+    /// a `body` of any text, and `cookies`. Returns the whole response, as
+    /// `fetch` does.
+    pub fn send(url: &str, method: &str, headers: &[(&str, &str)], body: Option<&str>, cookies: Option<&str>) -> Result<Vec<u8>> {
+        // Line breaks would start lines of their own.
+        let broken = |text: &str| text.contains(['\n', '\r']);
+        if broken(url) || broken(method) || headers.iter().any(|(name, value)| broken(name) || broken(value)) || cookies.is_some_and(broken) {
+            return Err(super::Error::new("a request's address, method and headers can't have line breaks"));
+        }
+        let mut text = alloc::string::String::from(url);
+        text.push_str("\nMethod: ");
+        text.push_str(method);
+        if let Some(cookies) = cookies {
+            text.push_str("\nCookie: ");
+            text.push_str(cookies);
+        }
+        for (name, value) in headers {
+            text.push_str(&alloc::format!("\nHeader: {name}: {value}"));
+        }
+        if let Some(body) = body {
+            text.push_str(&alloc::format!("\nBody: {}\n{body}", body.len()));
+        }
+        fetch(&text)
+    }
+
     /// Downloads `url` (https:// or http://) and returns the whole
     /// response, headers first (unpacked, if the server compressed it).
     /// Waits until it's all here.

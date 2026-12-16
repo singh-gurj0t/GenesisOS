@@ -600,6 +600,20 @@ impl Surface {
         x
     }
 
+    /// Mixes the `area` of `source` (a surface the same size) over the
+    /// same area of this one: `t` of 256 of it.
+    pub fn mix_part(&mut self, source: &Surface, (x, y, w, h): (i32, i32, i32, i32), t: u32) {
+        let (rows, columns) = self.clip(x, y, w, h);
+        let columns = columns.start.min(source.width)..columns.end.min(source.width);
+        if columns.is_empty() {
+            return;
+        }
+        for row in rows.filter(|&row| row < source.height) {
+            let from = &source.row(row)[columns.clone()];
+            fast::mix_into(&mut self.row_mut(row)[columns.clone()], from, t);
+        }
+    }
+
     /// Copies all of `source` onto this surface with its top-left corner at
     /// (x, y), cutting off whatever falls outside.
     pub fn blit(&mut self, source: &Surface, x: i32, y: i32) {
