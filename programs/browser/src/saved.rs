@@ -9,8 +9,10 @@
 //! each address's latest visit, and it's written out afresh once it holds
 //! far more lines than that.
 
+use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::cell::RefCell;
 
 use genesis::File;
 use genesis_web::cookies::{self, Context, Jar};
@@ -36,7 +38,8 @@ pub struct Saved {
     pub bookmarks: Vec<Entry>,
     /// Newest first, each address once.
     pub history: Vec<Entry>,
-    pub jar: Jar,
+    /// Shared with pages' scripts (`document.cookie`, and their requests).
+    pub jar: Rc<RefCell<Jar>>,
 }
 
 /// One line per entry: address, tab, title (with any tabs or line breaks
@@ -100,12 +103,12 @@ impl Saved {
         }
         let mut jar = genesis::read_file(COOKIES).map(|bytes| Jar::from_text(&String::from_utf8_lossy(&bytes))).unwrap_or_default();
         jar.forget_expired(genesis::clock());
-        Saved { bookmarks: read(BOOKMARKS), history, jar }
+        Saved { bookmarks: read(BOOKMARKS), history, jar: Rc::new(RefCell::new(jar)) }
     }
 
     /// The cookies to send with a request to `url`.
     pub fn cookie_header(&self, url: &Url, context: Context) -> Option<String> {
-        self.jar.header(url, genesis::clock(), context)
+        self.jar.borrow().header(url, genesis::clock(), context)
     }
 
     /// Keeps the cookies a response to `url` sets (saving those meant to
@@ -116,7 +119,7 @@ impl Saved {
         let mut lasting = false;
         for (name, value) in &response.headers {
             if name == "set-cookie" {
-                lasting |= self.jar.store(url, value, now, server_date);
+                lasting |= self.jar.borrow_mut().store(url, value, now, server_date);
             }
         }
         if lasting {
@@ -125,27 +128,18 @@ impl Saved {
     }
 
     pub fn remove_cookies(&mut self, site: &str) {
-        if self.jar.remove_site(site) {
+        if self.jar.borrow_mut().remove_site(site) {
             self.save_cookies();
         }
     }
 
     pub fn clear_cookies(&mut self) {
-        self.jar.clear();
+        self.jar.borrow_mut().clear();
         self.save_cookies();
     }
 
     fn save_cookies(&self) {
-        let text = self.jar.to_text(genesis::clock());
-        if text.is_empty() {
-            let _ = genesis::delete(COOKIES);
-            return;
-        }
-        let _ = genesis::make_dir(FOLDER);
-        if let Ok(mut file) = File::create(COOKIES) {
-            let _ = file.write_bytes(text.as_bytes());
-            let _ = file.close();
-        }
+        save_jar(&self.jar.borrow());
     }
 
     pub fn is_bookmarked(&self, url: &str) -> bool {
@@ -205,5 +199,20 @@ impl Saved {
             }
         }
         found
+    }
+}
+
+/// Saves the cookies meant to last (in /data/Browser); with none, the file
+/// goes.
+pub fn save_jar(jar: &Jar) {
+    let text = jar.to_text(genesis::clock());
+    if text.is_empty() {
+        let _ = genesis::delete(COOKIES);
+        return;
+    }
+    let _ = genesis::make_dir(FOLDER);
+    if let Ok(mut file) = File::create(COOKIES) {
+        let _ = file.write_bytes(text.as_bytes());
+        let _ = file.close();
     }
 }

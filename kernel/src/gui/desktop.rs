@@ -45,8 +45,8 @@ use super::icons::{Icon, Symbol};
 use super::lock::Lock;
 use super::surface::{BLACK, SUBTITLE, Surface, UI, WHITE, corners, shape};
 use super::settings::{self, Settings};
-use super::theme::{self, palette};
-use super::wallpaper;
+use super::theme::{self, Accent, Appearance, palette};
+use super::wallpaper::{self, Look, Scene, Scenery};
 use crate::{accounts, console, fs, interrupts, keyboard, mouse, net, power, process, rtc, scheduler};
 
 use dock::Dock;
@@ -436,6 +436,13 @@ pub struct Desktop {
     glass: Surface,
     /// The wallpaper blurred, for the lock screen.
     backdrop: Surface,
+    /// What those show; the other appearance's, drawn ahead of time; the
+    /// look being drawn (in the background) to show next; and the fade
+    /// from the last look to this one.
+    look: Look,
+    spare: Option<Scenery>,
+    waiting: Option<(Scene, Appearance, Accent)>,
+    fade: Option<Fade>,
     width: i32,
     height: i32,
     /// Back to front: the last window that isn't minimized has the focus.
@@ -517,12 +524,9 @@ impl Desktop {
         crate::audio::set_volume(settings.volume);
         crate::audio::set_system_sounds(settings.sounds);
         net::with(|net| net.firewall.answer_pings = settings.answer_pings);
-        let mut wallpaper = Surface::new(screen.width, screen.height);
-        let mut glass = Surface::new(screen.width, screen.height);
-        let mut backdrop = Surface::new(screen.width, screen.height);
-        let colors = palette();
-        wallpaper::draw(&mut wallpaper, &mut glass, settings.wallpaper, &colors);
-        backdrop.blur_from(&wallpaper, colors.glass, 70);
+        let Scenery { look, wallpaper, glass, backdrop } = Scenery::render(settings.wallpaper, settings.appearance, settings.accent, screen.width, screen.height);
+        // The other appearance, ready for a switch.
+        wallpaper::prepare(settings.wallpaper, wallpaper::opposite(settings.appearance), settings.accent, screen.width, screen.height);
 
         let pinned = pinned();
         let mut console_programs: Vec<String> = process::programs()
@@ -540,6 +544,10 @@ impl Desktop {
             wallpaper,
             glass,
             backdrop,
+            look,
+            spare: None,
+            waiting: None,
+            fade: None,
             width,
             height,
             windows: Vec::new(),
@@ -1135,9 +1143,7 @@ impl Desktop {
             || settings.appearance != self.settings.appearance
             || settings.accent != self.settings.accent;
         if scenery {
-            let colors = palette();
-            wallpaper::draw(&mut self.wallpaper, &mut self.glass, settings.wallpaper, &colors);
-            self.backdrop.blur_from(&self.wallpaper, colors.glass, 70);
+            self.change_look(settings.wallpaper, settings.appearance, settings.accent);
         }
         if settings.volume != self.settings.volume {
             let notice = Notice::new(island::Badge::Symbol(volume_symbol(settings.volume)), String::from("Volume"), format!("{}%", settings.volume));
@@ -1147,7 +1153,7 @@ impl Desktop {
         // Only a change in how things look means drawing everything again
         // (not, say, the volume); programs hear about every change.
         let look = scenery || settings.clock_24 != self.settings.clock_24;
-        if look {
+        if settings.accent != self.settings.accent {
             // The logo takes the accent's colours.
             super::icons::forget();
         }
@@ -1164,6 +1170,74 @@ impl Desktop {
             (self.clock, self.next_second) = (String::new(), 0);
             self.damage_all();
         }
+    }
+
+    /// Shows the wallpaper for these settings: at once if it's drawn
+    /// already (the other appearance usually is), or once it's been drawn
+    /// in the background.
+    fn change_look(&mut self, scene: Scene, appearance: Appearance, accent: Accent) {
+        if self.look.fits(scene, appearance, accent) {
+            self.waiting = None;
+            return;
+        }
+        if self.spare.as_ref().is_some_and(|spare| spare.look.fits(scene, appearance, accent)) {
+            let spare = self.spare.take().unwrap();
+            self.show_look(spare, accent);
+            return;
+        }
+        self.waiting = Some((scene, appearance, accent));
+        // (It may be ready already.)
+        self.collect_prepared();
+        if self.waiting.is_some() {
+            let (w, h) = (self.width as usize, self.height as usize);
+            wallpaper::prepare(scene, appearance, accent, w, h);
+        }
+    }
+
+    /// Takes a scenery drawn in the background: to show, if it's the one
+    /// waited for, or as the spare, if it's the other appearance's.
+    fn collect_prepared(&mut self) {
+        let Some(made) = wallpaper::take_prepared() else { return };
+        if let Some((scene, appearance, accent)) = self.waiting
+            && made.look.fits(scene, appearance, accent)
+        {
+            self.show_look(made, accent);
+            return;
+        }
+        let s = &self.settings;
+        if made.look.fits(s.wallpaper, wallpaper::opposite(s.appearance), s.accent) {
+            self.spare = Some(made);
+        }
+    }
+
+    /// Puts `scenery` on the screen, fading from how it looked. The look it
+    /// replaces is kept as the spare if it's the other appearance (so
+    /// switching back is instant), or the other appearance is drawn.
+    fn show_look(&mut self, scenery: Scenery, accent: Accent) {
+        let mut from = Surface::new(self.width as usize, self.height as usize);
+        from.blit(&self.frame, 0, 0);
+        self.fade = Some(Fade { from, started: interrupts::ticks() });
+        let Scenery { look, wallpaper, glass, backdrop } = scenery;
+        let old = Scenery {
+            look: core::mem::replace(&mut self.look, look),
+            wallpaper: core::mem::replace(&mut self.wallpaper, wallpaper),
+            glass: core::mem::replace(&mut self.glass, glass),
+            backdrop: core::mem::replace(&mut self.backdrop, backdrop),
+        };
+        self.waiting = None;
+        let other = wallpaper::opposite(look.appearance);
+        if old.look.fits(look.scene, other, accent) {
+            self.spare = Some(old);
+        } else {
+            drop(old);
+            self.spare = None;
+            wallpaper::prepare(look.scene, other, accent, self.width as usize, self.height as usize);
+        }
+        // Windows' title bars show the glass.
+        for window in &mut self.windows {
+            window.snapshot = None;
+        }
+        self.damage_all();
     }
 
     fn handle_mouse(&mut self) {
@@ -1570,6 +1644,12 @@ impl Desktop {
     /// Moves everything that's moving on to now, and marks where it was and
     /// is to be drawn again.
     fn animate(&mut self) {
+        if self.fade.is_some() {
+            if self.fade.as_ref().is_some_and(Fade::over) {
+                self.fade = None;
+            }
+            self.damage_all();
+        }
         let focused = self.focused();
         for index in 0..self.windows.len() {
             let before = self.windows[index].reach();
@@ -1774,6 +1854,10 @@ impl Desktop {
             self.draw_popup();
         }
         self.draw_island();
+        // Switching looks: the last one fading away over the new.
+        if let Some(fade) = &self.fade {
+            self.frame.mix_part(&fade.from, area, fade.amount());
+        }
         self.frame.reset_clip();
     }
 
@@ -2030,6 +2114,29 @@ fn start_program(name: &str) -> bool {
     }
 }
 
+/// How long switching looks (dark and light, wallpapers) takes to fade.
+const FADE_MS: u64 = 260;
+
+/// A switch of looks: the screen as it was, fading away from `started`
+/// (in ticks).
+struct Fade {
+    from: Surface,
+    started: u64,
+}
+
+impl Fade {
+    /// How much of the old screen still shows, in 256ths: easing out.
+    fn amount(&self) -> u32 {
+        let elapsed = (interrupts::ticks().saturating_sub(self.started) * 1000 / interrupts::TIMER_HZ).min(FADE_MS);
+        let left = (FADE_MS - elapsed) * 256 / FADE_MS;
+        (left * left / 256) as u32
+    }
+
+    fn over(&self) -> bool {
+        self.amount() == 0
+    }
+}
+
 /// The desktop's thread: follows the mouse and keyboard, keeps the windows
 /// up to date, and redraws whenever something changed.
 pub fn run(desktop: usize) {
@@ -2039,6 +2146,7 @@ pub fn run(desktop: usize) {
         if settings::take_changed() {
             desktop.apply_settings();
         }
+        desktop.collect_prepared();
         desktop.handle_mouse();
         desktop.handle_keys();
         desktop.refresh();
