@@ -60,6 +60,8 @@ pub struct Cookie {
     pub same_site: SameSite,
     /// When it expires; `None` for one that lasts until the browser closes.
     pub expires: Option<u64>,
+    /// Only for requests: the page's scripts don't see it (`HttpOnly`).
+    pub http_only: bool,
 }
 
 /// Where a request comes from: another site's page (a link or a form on
@@ -183,6 +185,17 @@ impl Jar {
     /// at `now` (with the server's `Date`, if it said). Returns whether a
     /// cookie that lasts beyond this session changed, so it's worth saving.
     pub fn store(&mut self, url: &Url, header: &str, now: u64, server_date: Option<u64>) -> bool {
+        self.keep(url, header, now, server_date, false)
+    }
+
+    /// Keeps a cookie a page's script sets (`document.cookie = ...`), as a
+    /// response would, except that a script can't set an HttpOnly one, or
+    /// replace one. Returns whether it's one meant to last.
+    pub fn store_from_script(&mut self, url: &Url, text: &str, now: u64) -> bool {
+        self.keep(url, text, now, None, true)
+    }
+
+    fn keep(&mut self, url: &Url, header: &str, now: u64, server_date: Option<u64>, script: bool) -> bool {
         let host = url.host().to_ascii_lowercase();
         let mut parts = header.split(';');
         let Some((name, value)) = parts.next().and_then(|pair| pair.split_once('=')) else { return false };
@@ -199,6 +212,7 @@ impl Jar {
             secure: false,
             same_site: SameSite::Lax,
             expires: None,
+            http_only: false,
         };
         let (mut max_age, mut expires_at, mut domain) = (None, None, None);
         for attribute in parts {
@@ -209,6 +223,7 @@ impl Jar {
                 "domain" if !value.is_empty() => domain = Some(value.trim_start_matches('.').to_ascii_lowercase()),
                 "path" if value.starts_with('/') => cookie.path = value.to_string(),
                 "secure" => cookie.secure = true,
+                "httponly" => cookie.http_only = true,
                 "samesite" => {
                     cookie.same_site = match value.to_ascii_lowercase().as_str() {
                         "strict" => SameSite::Strict,
@@ -249,6 +264,17 @@ impl Jar {
             }),
             (None, None) => None,
         };
+        // Scripts can't set cookies kept from them, or shadow one: none of
+        // the same name as an HttpOnly one for this host.
+        if script
+            && (cookie.http_only
+                || self.cookies.iter().any(|c| {
+                    let place = if c.host_only { host == c.domain } else { domain_matches(&host, &c.domain) };
+                    c.http_only && c.name == cookie.name && place
+                }))
+        {
+            return false;
+        }
         // It replaces any of the same name for the same place.
         let old = self
             .cookies
@@ -275,6 +301,16 @@ impl Jar {
     /// The `Cookie` header for a request to `url` at `now`, if there are
     /// cookies to send: the most specific paths first.
     pub fn header(&self, url: &Url, now: u64, context: Context) -> Option<String> {
+        self.matching(url, now, context, false)
+    }
+
+    /// What a page at `url` reads in `document.cookie`: its cookies, but
+    /// not the HttpOnly ones.
+    pub fn for_script(&self, url: &Url, now: u64) -> String {
+        self.matching(url, now, Context::default(), true).unwrap_or_default()
+    }
+
+    fn matching(&self, url: &Url, now: u64, context: Context, script: bool) -> Option<String> {
         let host = url.host().to_ascii_lowercase();
         let path = url.path.split('?').next().unwrap_or("/");
         let https = url.scheme == "https";
@@ -288,7 +324,7 @@ impl Jar {
                     SameSite::Lax => !context.cross_site || !context.post,
                     SameSite::None => true,
                 };
-                place && allowed && path_matches(path, &c.path) && (!c.secure || https) && c.expires.is_none_or(|at| at > now)
+                place && allowed && !(script && c.http_only) && path_matches(path, &c.path) && (!c.secure || https) && c.expires.is_none_or(|at| at > now)
             })
             .collect();
         matching.sort_by(|a, b| b.path.len().cmp(&a.path.len()));
@@ -337,7 +373,8 @@ impl Jar {
     }
 
     /// The cookies that outlast the session, one a line: domain, host-only,
-    /// path, secure, SameSite, expiry, name and value, between tabs.
+    /// path, secure, SameSite, expiry, name, value and HttpOnly, between
+    /// tabs.
     pub fn to_text(&self, now: u64) -> String {
         let mut text = String::new();
         for c in self.cookies.iter().filter(|c| c.expires.is_some_and(|at| at > now)) {
@@ -347,14 +384,15 @@ impl Jar {
                 SameSite::None => "none",
             };
             text.push_str(&format!(
-                "{}\t{}\t{}\t{}\t{same_site}\t{}\t{}\t{}\n",
+                "{}\t{}\t{}\t{}\t{same_site}\t{}\t{}\t{}\t{}\n",
                 c.domain,
                 c.host_only as u8,
                 c.path,
                 c.secure as u8,
                 c.expires.unwrap_or(0),
                 c.name,
-                c.value
+                c.value,
+                c.http_only as u8
             ));
         }
         text
@@ -365,7 +403,12 @@ impl Jar {
             .lines()
             .filter_map(|line| {
                 let fields: Vec<&str> = line.split('\t').collect();
-                let [domain, host_only, path, secure, same_site, expires, name, value] = fields.as_slice() else { return None };
+                // (Files from before HttpOnly was kept have eight fields.)
+                let (fields, http_only) = match fields.as_slice() {
+                    [rest @ .., flag] if rest.len() == 8 => (rest, *flag == "1"),
+                    all => (all, false),
+                };
+                let [domain, host_only, path, secure, same_site, expires, name, value] = fields else { return None };
                 Some(Cookie {
                     name: name.to_string(),
                     value: value.to_string(),
@@ -379,6 +422,7 @@ impl Jar {
                         _ => SameSite::Lax,
                     },
                     expires: Some(expires.parse().ok()?),
+                    http_only,
                 })
             })
             .collect();
@@ -494,6 +538,27 @@ mod tests {
         assert_eq!(sent(&jar, "https://example.com/").as_deref(), Some("a=1; c=1"));
         jar.forget_expired(NOW + 120);
         assert_eq!(jar.cookies.len(), 1);
+    }
+
+    #[test]
+    fn scripts_dont_see_http_only_cookies() {
+        let mut jar = Jar::default();
+        let page = url("https://www.example.com/");
+        jar.store(&page, "session=secret; HttpOnly; Max-Age=60", NOW, None);
+        jar.store(&page, "theme=dark", NOW, None);
+        assert_eq!(jar.for_script(&page, NOW), "theme=dark");
+        assert_eq!(sent(&jar, "https://www.example.com/").as_deref(), Some("session=secret; theme=dark"));
+        // A script can't replace it, or make one.
+        jar.store_from_script(&page, "session=stolen", NOW);
+        jar.store_from_script(&page, "other=x; HttpOnly", NOW);
+        jar.store_from_script(&page, "lang=en", NOW);
+        assert_eq!(jar.for_script(&page, NOW), "theme=dark; lang=en");
+        assert!(sent(&jar, "https://www.example.com/").unwrap().contains("session=secret"));
+        // It's kept as HttpOnly, and files from before that read as they did.
+        let back = Jar::from_text(&jar.to_text(NOW));
+        assert!(back.cookies.iter().any(|c| c.name == "session" && c.http_only));
+        let old = "example.com\t1\t/\t1\tlax\t1900000000\tname\tvalue\n";
+        assert_eq!(Jar::from_text(old).cookies.len(), 1);
     }
 
     #[test]

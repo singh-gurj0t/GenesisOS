@@ -13,13 +13,24 @@
 //! Alongside comes the "glass": the wallpaper blurred and covered by the
 //! title bar colour, for the front window's title bar, which then only
 //! needs copying (it's the wallpaper seen through frosted glass, wherever
-//! the window is).
+//! the window is); and the backdrop, the wallpaper blurred, for the lock
+//! screen. Together they're a [`Scenery`].
+//!
+//! Drawing a scenery takes a while (reading and decoding the picture,
+//! scaling it to the screen, blurring it twice), so the desktop doesn't
+//! wait for it: [`prepare`] draws one on a thread of its own, on another
+//! core, ahead of time (the other appearance, ready for a switch between
+//! dark and light), and [`take_prepared`] hands it over.
 
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use spin::Mutex;
 
 use super::surface::{Color, Surface, WHITE};
-use super::theme::Palette;
+use super::theme::{Accent, Appearance, Palette};
+use crate::scheduler;
 
 /// The wallpapers.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -47,22 +58,120 @@ fn colors(palette: &Palette) -> (Color, Color, Color) {
     (base, line, index)
 }
 
-/// Draws the wallpaper, and the glass to go with it.
-pub fn draw(wallpaper: &mut Surface, glass: &mut Surface, scene: Scene, palette: &Palette) {
-    paint(wallpaper, scene, palette);
-    glass.blur_from(wallpaper, palette.chrome, palette.mica_amount);
+/// What a scenery shows: its wallpaper, in which appearance, and the
+/// accent it was drawn with (`None` where the accent doesn't show: only
+/// Genesis's own Aurora glows use it, not the pictures).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Look {
+    pub scene: Scene,
+    pub appearance: Appearance,
+    pub accent: Option<Accent>,
 }
 
-fn paint(wallpaper: &mut Surface, scene: Scene, palette: &Palette) {
+impl Look {
+    /// Whether it's what these settings show.
+    pub fn fits(&self, scene: Scene, appearance: Appearance, accent: Accent) -> bool {
+        self.scene == scene && self.appearance == appearance && self.accent.is_none_or(|a| a == accent)
+    }
+}
+
+/// The wallpaper, the glass for title bars, and the backdrop for the lock
+/// screen, for one look.
+pub struct Scenery {
+    pub look: Look,
+    pub wallpaper: Surface,
+    pub glass: Surface,
+    pub backdrop: Surface,
+}
+
+impl Scenery {
+    /// Draws it all, `width` by `height`.
+    pub fn render(scene: Scene, appearance: Appearance, accent: Accent, width: usize, height: usize) -> Scenery {
+        let palette = Palette::new(appearance, accent);
+        let mut wallpaper = Surface::new(width, height);
+        let mut glass = Surface::new(width, height);
+        let mut backdrop = Surface::new(width, height);
+        let picture = paint(&mut wallpaper, scene, &palette);
+        glass.blur_from(&wallpaper, palette.chrome, palette.mica_amount);
+        backdrop.blur_from(&wallpaper, palette.glass, 70);
+        let accent = (scene == Scene::Aurora && !picture).then_some(accent);
+        Scenery { look: Look { scene, appearance, accent }, wallpaper, glass, backdrop }
+    }
+}
+
+/// What's to be drawn in the background next (wallpaper, appearance,
+/// accent, size), the scenery drawn last, and whether the thread drawing
+/// them is running.
+type Job = (Scene, Appearance, Accent, usize, usize);
+static WANTED: Mutex<Option<Job>> = Mutex::new(None);
+static MADE: Mutex<Option<Scenery>> = Mutex::new(None);
+static WORKING: AtomicBool = AtomicBool::new(false);
+
+/// Draws a scenery in the background, on a thread of its own (this asks
+/// for it again, if one was asked for and not started yet).
+pub fn prepare(scene: Scene, appearance: Appearance, accent: Accent, width: usize, height: usize) {
+    *WANTED.lock() = Some((scene, appearance, accent, width, height));
+    if !WORKING.swap(true, Ordering::AcqRel) {
+        match scheduler::spawn("scenery", work, 0) {
+            Some(thread) => scheduler::detach(thread),
+            None => WORKING.store(false, Ordering::Release),
+        }
+    }
+}
+
+/// The scenery drawn in the background, once it's ready.
+pub fn take_prepared() -> Option<Scenery> {
+    MADE.lock().take()
+}
+
+fn work(_: usize) {
+    loop {
+        let job = WANTED.lock().take();
+        match job {
+            Some((scene, appearance, accent, width, height)) => {
+                let scenery = Scenery::render(scene, appearance, accent, width, height);
+                *MADE.lock() = Some(scenery);
+            }
+            None => {
+                WORKING.store(false, Ordering::Release);
+                // Asked for again just as it stopped: carry on.
+                if WANTED.lock().is_some() && !WORKING.swap(true, Ordering::AcqRel) {
+                    continue;
+                }
+                return;
+            }
+        }
+    }
+}
+
+/// The other appearance.
+pub fn opposite(appearance: Appearance) -> Appearance {
+    match appearance {
+        Appearance::Dark => Appearance::Light,
+        Appearance::Light => Appearance::Dark,
+    }
+}
+
+/// Paints the wallpaper. Returns whether it's a picture from the boot
+/// drive.
+fn paint(wallpaper: &mut Surface, scene: Scene, palette: &Palette) -> bool {
     let (width, height) = (wallpaper.width, wallpaper.height);
     let (base, line, index) = colors(palette);
     let mut put = |x: usize, y: usize, color: Color| wallpaper.put_pixel(x as i32, y as i32, color);
     match scene {
         // A painting of it on the boot drive, if there is one, or our own.
-        Scene::Aurora => match super::assets::load(if palette.dark { "wallpaper-dark.jpg" } else { "wallpaper-light.jpg" }) {
-            Some(picture) => super::assets::cover(wallpaper, &picture),
-            None => aurora(wallpaper, palette),
-        },
+        Scene::Aurora => {
+            return match super::assets::load(if palette.dark { "wallpaper-dark.jpg" } else { "wallpaper-light.jpg" }) {
+                Some(picture) => {
+                    super::assets::cover(wallpaper, &picture);
+                    true
+                }
+                None => {
+                    aurora(wallpaper, palette);
+                    false
+                }
+            };
+        }
         Scene::Plain => {
             for y in 0..height {
                 for x in 0..width {
@@ -101,6 +210,7 @@ fn paint(wallpaper: &mut Surface, scene: Scene, palette: &Palette) {
             }
         }
     }
+    false
 }
 
 /// Glows of colour over a background that darkens toward the bottom. They

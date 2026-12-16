@@ -8,7 +8,8 @@
 //!   (paragraphs, headings, list items...) of styled text and links.
 //!   Style sheets are skipped.
 //! - [`script`]: running a page's JavaScript (on the genesis-js engine),
-//!   with `document`, its elements and their events.
+//!   with `document`, its elements and their events; and [`fetch`]: what
+//!   scripts reach the network with, under browsers' rules (CORS).
 //! - [`layout`]: breaking a document into lines that fit a width.
 //! - [`form`]: what a form sends, and where.
 //! - [`cookies`]: what sites ask to be sent back, kept and sent again.
@@ -21,6 +22,7 @@ extern crate alloc;
 
 pub mod cookies;
 pub mod dom;
+pub mod fetch;
 pub mod form;
 pub mod html;
 pub mod http;
