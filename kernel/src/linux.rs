@@ -1,0 +1,1925 @@
+//! Linux programs on Genesis. A program file without Genesis's note (see
+//! user/src/lib.rs) is a Linux program: it's started as Linux starts one
+//! (its arguments, environment and what it's told about itself on its
+//! stack), and its system calls are Linux's, which this module answers
+//! with Genesis's own files, memory, time and threads. Nothing of Linux
+//! is in Genesis: only the numbers and structures programs expect.
+//!
+//! Programs built as one file or using shared libraries (their loader,
+//! Linux's "interpreter", is loaded with them and loads the libraries):
+//! files, folders and symbolic links (see `paths`: a Linux system's own
+//! files are in /data/linux), memory (see `memory`), processes that copy
+//! themselves and run other programs, and wait for them (`fork`, `execve`,
+//! `wait4`: see `processes`), signals (`signals`), pipes between them
+//! (`pipes`), the terminal (`terminal`), time, futexes and thread-local
+//! storage. Not yet: sockets, threads (clone that shares memory). A call
+//! Genesis doesn't have answers ENOSYS, and the terminal says so once per
+//! call.
+
+mod memory;
+mod paths;
+mod pipes;
+mod processes;
+mod procfs;
+mod signals;
+mod terminal;
+
+pub use memory::{PROT_READ, PROT_WRITE, prot_of_segment};
+pub use paths::{find_program, program_at, seen};
+pub use pipes::{PipeReader, PipeWriter};
+
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use alloc::format;
+use alloc::sync::Arc;
+
+use common::elf::Elf;
+use spin::Mutex;
+
+use crate::files::{self, OpenFile, Shared};
+use crate::process::{self, Process};
+use crate::scheduler::ThreadId;
+use crate::syscall::{Registers, check_user_memory, user_bytes, user_bytes_mut};
+use crate::memory as ram;
+use crate::{console, cpu, fs, interrupts, random, rtc, scheduler};
+
+use signals::Outcome;
+
+/// A Linux program's state, besides what every program has.
+pub struct State {
+    /// Its name (from the file it runs, at most 15 bytes, as Linux keeps it).
+    name: String,
+    /// Its file, as Linux programs see it (/proc/self/exe).
+    exe: String,
+    /// Its place in the table of processes (see `processes`), which it
+    /// keeps when it runs another program.
+    slot: usize,
+    /// Its memory's areas, and its break.
+    memory: Mutex<memory::Areas>,
+    /// Calls it made that Genesis doesn't have, said once each.
+    told: Mutex<Vec<u64>>,
+    /// The program is ending, as this wait status says (its code, or the
+    /// signal that ends it): it ends once the call that says so has let go
+    /// of the process (ending in the middle of the call would keep the
+    /// process, and all it has, for good).
+    ending: Mutex<Option<u32>>,
+    /// What it does with each signal.
+    signals: Mutex<signals::Handlers>,
+    /// The program it's to run instead (`execve`), loaded: it does once the
+    /// call has let go of this one.
+    exec: Mutex<Option<process::Exec>>,
+}
+
+impl State {
+    /// The state of the program `name` (running the file at `exe`), at
+    /// `slot` in the table of processes, starting with the areas of memory
+    /// in `areas` (see `memory::Areas::new`) and what to do with signals.
+    fn new(name: &str, exe: &str, slot: usize, areas: memory::Areas, signals: signals::Handlers) -> State {
+        State {
+            name: name.chars().take(15).collect(),
+            exe: String::from(exe),
+            slot,
+            memory: Mutex::new(areas),
+            told: Mutex::new(Vec::new()),
+            ending: Mutex::new(None),
+            signals: Mutex::new(signals),
+            exec: Mutex::new(None),
+        }
+    }
+
+    /// The state of a program Genesis's terminal (or a pipe of its) starts:
+    /// a process of its own, in a process group and session of its own,
+    /// which has the terminal if `terminal`.
+    pub fn first(name: &str, exe: &str, areas: &[(u64, u64, u64)], terminal: bool) -> Result<State, &'static str> {
+        let (slot, pid) = processes::add(None).ok_or("too many Linux programs are running")?;
+        if terminal {
+            terminal::give(pid, pid);
+        }
+        Ok(State::new(name, exe, slot, memory::Areas::new(areas), signals::Handlers::new()))
+    }
+
+    /// Its place in the table of processes.
+    pub fn slot(&self) -> usize {
+        self.slot
+    }
+
+    /// The state of the copy `fork` makes, at `slot`: the same memory's
+    /// areas, the same handlers.
+    fn fork(&self, slot: usize) -> State {
+        State::new(&self.name, &self.exe, slot, self.memory.lock().clone(), self.signals.lock().clone())
+    }
+}
+
+/// A program Genesis started (`State::first`) has its thread (or, without
+/// one, never ran: it's forgotten, and the terminal is the shell's again).
+pub fn started(slot: usize, thread: Option<ThreadId>) {
+    let pid = processes::entry(slot).pid;
+    match thread {
+        Some(thread) => processes::set_thread(slot, pid, thread),
+        None => {
+            processes::forget(slot);
+            terminal_back();
+        }
+    }
+}
+
+/// The terminal is Genesis's shell's again: a program it ran has ended.
+pub fn terminal_back() {
+    terminal::back();
+}
+
+/// The terminal's size changed.
+pub fn terminal_resized() {
+    terminal::resized();
+}
+
+/// A key just pressed (in the keyboard's interrupt): whether it's one that
+/// sends a signal to the program with the terminal, which it now has.
+pub fn terminal_signal_key(key: u8) -> bool {
+    terminal::signal_key(key)
+}
+
+/// The running Linux program's process is ending (its first thread is):
+/// its open files go now (a pipe's other end hears), and its parent is
+/// told how it ended: as it said, or by the signal that ended it, or (ended
+/// from outside) killed.
+pub fn ending(code: i64) {
+    let Some(process) = scheduler::current_process() else { return };
+    let Some(state) = &process.linux else { return };
+    let status = state.ending.lock().take().unwrap_or(if code < 0 { signals::SIGKILL } else { ((code as u32) & 0xFF) << 8 });
+    let files = process.files.lock().take_all();
+    drop(files);
+    processes::end(state.slot, status);
+}
+
+/// The running Linux program crashed (CPU exception `vector`): its parent
+/// hears it ended by the signal Linux sends for that.
+pub fn crashed(vector: u64) {
+    let signal = match vector {
+        0 | 16 | 19 => signals::SIGFPE,
+        1 | 3 => signals::SIGTRAP,
+        6 => signals::SIGILL,
+        17 => signals::SIGBUS,
+        _ => signals::SIGSEGV,
+    };
+    if let Some(process) = scheduler::current_process()
+        && let Some(state) = &process.linux
+    {
+        *state.ending.lock() = Some(signal);
+    }
+}
+
+/// Whether the running Linux program has been sent a signal that ends it
+/// (it doesn't catch it): an interrupt that finds it busy ends it.
+pub fn fatal_signal_pending() -> bool {
+    scheduler::current_process().is_some_and(|process| process.linux.as_ref().is_some_and(|state| signals::fatal(state.slot).is_some()))
+}
+
+/// Ends the running Linux program by the signal that ends it.
+pub fn die_of_signal() -> ! {
+    let mut signal = signals::SIGKILL;
+    if let Some(process) = scheduler::current_process()
+        && let Some(state) = &process.linux
+    {
+        signal = signals::fatal(state.slot).unwrap_or(signals::SIGKILL);
+        *state.ending.lock() = Some(signal);
+    }
+    scheduler::exit_program(128 + signal as i64)
+}
+
+/// The code Genesis's shell is told a Linux program ended with: its own,
+/// or 128 and the signal that ended it.
+fn exit_code(status: u32) -> i64 {
+    match status & 0x7F {
+        0 => (status >> 8 & 0xFF) as i64,
+        signal => 128 + signal as i64,
+    }
+}
+
+// What Linux's errors are called: a call fails by returning one, negated.
+type Errno = u64;
+const EPERM: Errno = 1;
+const ENOENT: Errno = 2;
+const ESRCH: Errno = 3;
+const EINTR: Errno = 4;
+const EIO: Errno = 5;
+const E2BIG: Errno = 7;
+const ENOEXEC: Errno = 8;
+const EBADF: Errno = 9;
+const ECHILD: Errno = 10;
+const EAGAIN: Errno = 11;
+const ENOMEM: Errno = 12;
+const EACCES: Errno = 13;
+const EFAULT: Errno = 14;
+const EBUSY: Errno = 16;
+const EEXIST: Errno = 17;
+const ENOTDIR: Errno = 20;
+const EISDIR: Errno = 21;
+const EINVAL: Errno = 22;
+const EMFILE: Errno = 24;
+const ENOTTY: Errno = 25;
+const EFBIG: Errno = 27;
+const ENOSPC: Errno = 28;
+const ESPIPE: Errno = 29;
+const EROFS: Errno = 30;
+const EPIPE: Errno = 32;
+const ERANGE: Errno = 34;
+const ENAMETOOLONG: Errno = 36;
+const ENOSYS: Errno = 38;
+const ENOTEMPTY: Errno = 39;
+const ENODEV: Errno = 19;
+const ELOOP: Errno = 40;
+const EAFNOSUPPORT: Errno = 97;
+const ETIMEDOUT: Errno = 110;
+/// Not Linux's to see: a call that was waiting when a signal came. It
+/// starts again after the handler (if the handler asked), else says EINTR
+/// (see `signals::deliver`).
+const ERESTART: Errno = 512;
+
+/// The Linux error closest to one of Genesis's (which are sentences).
+fn errno(problem: &str) -> Errno {
+    let has = |words: &str| problem.contains(words);
+    if has("no such") || has("wasn't found") {
+        ENOENT
+    } else if has("isn't open") {
+        EBADF
+    } else if has("bad memory address") {
+        EFAULT
+    } else if has("memory") {
+        ENOMEM
+    } else if has("that's a folder") || has("there's a folder") {
+        EISDIR
+    } else if has("not a folder") {
+        ENOTDIR
+    } else if has("already") || has("is already there") {
+        EEXIST
+    } else if has("read-only") {
+        EROFS
+    } else if has("isn't empty") {
+        ENOTEMPTY
+    } else if has("disk is full") {
+        ENOSPC
+    } else if has("too many open files") {
+        EMFILE
+    } else if has("open in a program") || has("being written") {
+        EBUSY
+    } else if has("part of Genesis") || has("your account") || has("locked") {
+        EACCES
+    } else if has("too big") || has("4 GiB") {
+        EFBIG
+    } else if has("valid") || has("can't be moved into itself") {
+        EINVAL
+    } else {
+        EIO
+    }
+}
+
+fn negated(code: Errno) -> u64 {
+    (code as i64).wrapping_neg() as u64
+}
+
+/// Answers a Linux program's system call `number`: a result, or an error
+/// as Linux returns one (negated). `registers` are the program's, as it
+/// made the call, and as it'll go on: running another program (`execve`)
+/// or a signal's handler changes them.
+pub fn call(number: u64, args: [u64; 6], registers: &mut Registers) -> u64 {
+    let Some(process) = scheduler::current_process() else {
+        return negated(ENOSYS);
+    };
+    let Some(state) = &process.linux else {
+        return negated(ENOSYS);
+    };
+    let mut result = match number {
+        nr::RT_SIGRETURN => match signals::sigreturn(state, registers) {
+            Outcome::Return(rax) => rax,
+            Outcome::Die(signal) => {
+                *state.ending.lock() = Some(signal);
+                0
+            }
+        },
+        _ => match answer(&process, state, number, args, registers) {
+            Ok(result) => result,
+            Err(code) => negated(code),
+        },
+    };
+    let exec = state.exec.lock().take();
+    if exec.is_none() && state.ending.lock().is_none() {
+        match signals::deliver(state, registers, number, result) {
+            Outcome::Return(rax) => result = rax,
+            Outcome::Die(signal) => *state.ending.lock() = Some(signal),
+        }
+    }
+    let (ending, slot) = (*state.ending.lock(), state.slot);
+    drop(process);
+    if let Some(status) = ending {
+        scheduler::exit_program(exit_code(status));
+    }
+    if let Some(exec) = exec {
+        // The new program starts afresh: at its entry point, on its new
+        // stack, every register but those zero.
+        let (entry, stack) = process::finish_exec(exec);
+        processes::execed(slot);
+        *registers = Registers { rcx: entry, rsp: stack, r11: 0x202, ..Registers::default() };
+        return 0;
+    }
+    result
+}
+
+/// Ends the program, with wait status `status`, once the call has let go
+/// of it (see `State::ending`).
+fn end(state: &State, status: u32) -> Result<u64, Errno> {
+    *state.ending.lock() = Some(status);
+    Ok(0)
+}
+
+/// Reads the loader a Linux program names (its "interpreter", such as
+/// "/lib/ld-musl-x86_64.so.1"), from the Linux folder.
+pub fn read_loader(path: &[u8]) -> Result<Vec<u8>, &'static str> {
+    const MISSING: &str = "it's a Linux program that uses shared libraries, and its loader isn't in /data/linux (unpack the Linux system it's from there)";
+    const MOST: u64 = 16 << 20;
+    let path = core::str::from_utf8(path).ok().filter(|path| path.starts_with('/')).ok_or("the program's loader is malformed")?;
+    let place = paths::program_at(&fs::absolute("/", path)).ok_or(MISSING)?;
+    if fs::stat(&place)?.size > MOST {
+        return Err("the program's loader is too big");
+    }
+    fs::read(&place)
+}
+
+/// A Linux program touched memory at `address` that it has but hadn't used
+/// yet, or wrote to a page it shares with a copy of itself (the page
+/// fault's `error` code says how): its page is given now (its own copy).
+/// Returns whether it was, for the program to go on.
+pub fn fill_on_fault(address: u64, error: u64) -> bool {
+    const THERE: u64 = 1;
+    const WRITE: u64 = 2;
+    const FETCH: u64 = 16;
+    if error & THERE != 0 && error & WRITE == 0 {
+        return false;
+    }
+    let Some(process) = scheduler::current_process() else { return false };
+    let Some(state) = &process.linux else { return false };
+    memory::fill(&process, &state.memory, address, error & WRITE != 0, error & FETCH != 0)
+}
+
+/// The same, for a system call about to read (or `write`) the program's
+/// memory at `page`.
+pub fn fill_for_call(page: u64, write: bool) -> bool {
+    let Some(process) = scheduler::current_process() else { return false };
+    let Some(state) = &process.linux else { return false };
+    memory::fill(&process, &state.memory, page, write, false)
+}
+
+/// Linux's numbers for the system calls answered here (x86-64).
+mod nr {
+    pub const READ: u64 = 0;
+    pub const WRITE: u64 = 1;
+    pub const OPEN: u64 = 2;
+    pub const CLOSE: u64 = 3;
+    pub const STAT: u64 = 4;
+    pub const FSTAT: u64 = 5;
+    pub const LSTAT: u64 = 6;
+    pub const POLL: u64 = 7;
+    pub const LSEEK: u64 = 8;
+    pub const MMAP: u64 = 9;
+    pub const MPROTECT: u64 = 10;
+    pub const MUNMAP: u64 = 11;
+    pub const BRK: u64 = 12;
+    pub const RT_SIGACTION: u64 = 13;
+    pub const RT_SIGPROCMASK: u64 = 14;
+    pub const RT_SIGRETURN: u64 = 15;
+    pub const IOCTL: u64 = 16;
+    pub const PREAD64: u64 = 17;
+    pub const READV: u64 = 19;
+    pub const WRITEV: u64 = 20;
+    pub const ACCESS: u64 = 21;
+    pub const PIPE: u64 = 22;
+    pub const SELECT: u64 = 23;
+    pub const SCHED_YIELD: u64 = 24;
+    pub const MREMAP: u64 = 25;
+    pub const MSYNC: u64 = 26;
+    pub const MADVISE: u64 = 28;
+    pub const DUP: u64 = 32;
+    pub const DUP2: u64 = 33;
+    pub const PAUSE: u64 = 34;
+    pub const SENDFILE: u64 = 40;
+    pub const NANOSLEEP: u64 = 35;
+    pub const GETPID: u64 = 39;
+    pub const CLONE: u64 = 56;
+    pub const FORK: u64 = 57;
+    pub const VFORK: u64 = 58;
+    pub const EXECVE: u64 = 59;
+    pub const EXIT: u64 = 60;
+    pub const WAIT4: u64 = 61;
+    pub const KILL: u64 = 62;
+    pub const UNAME: u64 = 63;
+    pub const FCNTL: u64 = 72;
+    pub const FSYNC: u64 = 74;
+    pub const FDATASYNC: u64 = 75;
+    pub const FTRUNCATE: u64 = 77;
+    pub const GETCWD: u64 = 79;
+    pub const CHDIR: u64 = 80;
+    pub const FCHDIR: u64 = 81;
+    pub const RENAME: u64 = 82;
+    pub const MKDIR: u64 = 83;
+    pub const RMDIR: u64 = 84;
+    pub const LINK: u64 = 86;
+    pub const UNLINK: u64 = 87;
+    pub const SYMLINK: u64 = 88;
+    pub const LINKAT: u64 = 265;
+    pub const SYMLINKAT: u64 = 266;
+    pub const READLINK: u64 = 89;
+    pub const CHMOD: u64 = 90;
+    pub const FCHMOD: u64 = 91;
+    pub const CHOWN: u64 = 92;
+    pub const FCHOWN: u64 = 93;
+    pub const LCHOWN: u64 = 94;
+    pub const UMASK: u64 = 95;
+    pub const GETTIMEOFDAY: u64 = 96;
+    pub const GETRLIMIT: u64 = 97;
+    pub const GETRUSAGE: u64 = 98;
+    pub const SYSINFO: u64 = 99;
+    pub const TIMES: u64 = 100;
+    pub const GETUID: u64 = 102;
+    pub const GETGID: u64 = 104;
+    pub const SETUID: u64 = 105;
+    pub const SETGID: u64 = 106;
+    pub const GETEUID: u64 = 107;
+    pub const GETEGID: u64 = 108;
+    pub const SETPGID: u64 = 109;
+    pub const GETPPID: u64 = 110;
+    pub const GETPGRP: u64 = 111;
+    pub const SETSID: u64 = 112;
+    pub const GETGROUPS: u64 = 115;
+    pub const GETPGID: u64 = 121;
+    pub const GETSID: u64 = 124;
+    pub const RT_SIGPENDING: u64 = 127;
+    pub const RT_SIGSUSPEND: u64 = 130;
+    pub const SIGALTSTACK: u64 = 131;
+    pub const PRCTL: u64 = 157;
+    pub const ARCH_PRCTL: u64 = 158;
+    pub const GETTID: u64 = 186;
+    pub const TKILL: u64 = 200;
+    pub const TIME: u64 = 201;
+    pub const FUTEX: u64 = 202;
+    pub const SCHED_GETAFFINITY: u64 = 204;
+    pub const GETDENTS64: u64 = 217;
+    pub const SET_TID_ADDRESS: u64 = 218;
+    pub const FADVISE64: u64 = 221;
+    pub const CLOCK_GETTIME: u64 = 228;
+    pub const CLOCK_GETRES: u64 = 229;
+    pub const CLOCK_NANOSLEEP: u64 = 230;
+    pub const EXIT_GROUP: u64 = 231;
+    pub const TGKILL: u64 = 234;
+    pub const WAITID: u64 = 247;
+    pub const OPENAT: u64 = 257;
+    pub const MKDIRAT: u64 = 258;
+    pub const FCHOWNAT: u64 = 260;
+    pub const NEWFSTATAT: u64 = 262;
+    pub const UNLINKAT: u64 = 263;
+    pub const RENAMEAT: u64 = 264;
+    pub const PSELECT6: u64 = 270;
+    pub const READLINKAT: u64 = 267;
+    pub const FCHMODAT: u64 = 268;
+    pub const FACCESSAT: u64 = 269;
+    pub const PPOLL: u64 = 271;
+    pub const UNSHARE: u64 = 272;
+    pub const SET_ROBUST_LIST: u64 = 273;
+    pub const UTIMENSAT: u64 = 280;
+    pub const DUP3: u64 = 292;
+    pub const PIPE2: u64 = 293;
+    pub const PRLIMIT64: u64 = 302;
+    pub const RENAMEAT2: u64 = 316;
+    pub const GETRANDOM: u64 = 318;
+    pub const EXECVEAT: u64 = 322;
+    pub const STATX: u64 = 332;
+    pub const RSEQ: u64 = 334;
+    pub const FACCESSAT2: u64 = 439;
+}
+
+/// Linux's `socket`.
+const SOCKET: u64 = 41;
+
+/// Calls programs try and do without if they're missing: not worth a word.
+const QUIET: [u64; 3] = [nr::STATX, nr::RSEQ, 435 /* clone3, tried before clone */];
+
+fn answer(process: &Arc<Process>, state: &State, number: u64, [a1, a2, a3, a4, a5, a6]: [u64; 6], registers: &Registers) -> Result<u64, Errno> {
+    match number {
+        nr::READ => read(process, state, a1, a2, a3),
+        nr::WRITE => write(process, state, a1, a2, a3),
+        nr::READV | nr::WRITEV => {
+            let mut total = 0;
+            for i in 0..a3.min(1024) {
+                let [base, len]: [u64; 2] = get(a2 + i * 16)?;
+                let done = match if number == nr::READV { read(process, state, a1, base, len) } else { write(process, state, a1, base, len) } {
+                    Ok(done) => done,
+                    // What was done before a failure counts.
+                    Err(_) if total > 0 => break,
+                    Err(code) => return Err(code),
+                };
+                total += done;
+                if done < len {
+                    break;
+                }
+            }
+            Ok(total)
+        }
+        nr::SENDFILE => sendfile(process, a1, a2, a3, a4),
+        nr::PREAD64 => {
+            let buffer = user_bytes_mut(a2, a3.min(MAX_TRANSFER)).map_err(errno)?;
+            let file = file(process, a1)?;
+            let mut file = file.lock();
+            match &mut *file {
+                OpenFile::Reading { file, .. } => file.read_at(a4, buffer).map(|n| n as u64).map_err(errno),
+                _ => Err(ESPIPE),
+            }
+        }
+        nr::OPEN => open(process, AT_FDCWD, a1, a2),
+        nr::OPENAT => open(process, a1 as i64, a2, a3),
+        nr::CLOSE => {
+            let file = process.files.lock().take(a1).map_err(|_| EBADF)?;
+            // The last descriptor for it: closed now, so a problem saving
+            // it can be told.
+            match Arc::try_unwrap(file) {
+                Ok(cell) => {
+                    let result = cell.lock().close();
+                    result.map(|()| 0).map_err(errno)
+                }
+                Err(_) => Ok(0),
+            }
+        }
+        nr::STAT => stat_path(process, AT_FDCWD, a1, a2, true),
+        nr::LSTAT => stat_path(process, AT_FDCWD, a1, a2, false),
+        nr::NEWFSTATAT => {
+            // AT_EMPTY_PATH with "": the descriptor itself.
+            if a4 & 0x1000 != 0 && read_cstr(a2)?.is_empty() {
+                return fstat(process, a1, a3);
+            }
+            stat_path(process, a1 as i64, a2, a3, a4 & AT_SYMLINK_NOFOLLOW == 0)
+        }
+        nr::FSTAT => fstat(process, a1, a2),
+        nr::LSEEK => lseek(process, a1, a2 as i64, a3),
+        nr::GETDENTS64 => getdents(process, a1, a2, a3),
+        nr::IOCTL => ioctl(process, state, a1, a2, a3),
+        nr::FCNTL => fcntl(process, a1, a2, a3),
+        nr::DUP => {
+            let file = file(process, a1)?;
+            process.files.lock().add_shared(file, 0).map_err(errno)
+        }
+        nr::DUP2 | nr::DUP3 => {
+            let file = file(process, a1)?;
+            if a1 == a2 {
+                return if number == nr::DUP3 { Err(EINVAL) } else { Ok(a2) };
+            }
+            let mut files = process.files.lock();
+            let old = files.put(a2, file).map_err(|_| EBADF)?;
+            if number == nr::DUP3 && a3 & O_CLOEXEC != 0 {
+                files.set_close_on_exec(a2, true);
+            }
+            drop(files);
+            drop(old);
+            Ok(a2)
+        }
+        nr::PIPE => pipe(process, a1, 0),
+        nr::PIPE2 => pipe(process, a1, a2),
+        nr::ACCESS => access(process, AT_FDCWD, a1, a2),
+        nr::FACCESSAT | nr::FACCESSAT2 => access(process, a1 as i64, a2, a3),
+        nr::GETCWD => {
+            let mut cwd = paths::seen(&process.cwd()).into_bytes();
+            cwd.push(0);
+            if (cwd.len() as u64) > a2 {
+                return Err(ERANGE);
+            }
+            user_bytes_mut(a1, cwd.len() as u64).map_err(errno)?.copy_from_slice(&cwd);
+            Ok(cwd.len() as u64)
+        }
+        nr::CHDIR => {
+            let path = path_at(process, AT_FDCWD, a1)?;
+            change_folder(process, path)
+        }
+        nr::FCHDIR => {
+            let path = folder_of(process, a1)?;
+            change_folder(process, path)
+        }
+        nr::MKDIR => make_dir(&link_at(process, AT_FDCWD, a1)?),
+        nr::MKDIRAT => make_dir(&link_at(process, a1 as i64, a2)?),
+        nr::RMDIR => remove(&link_at(process, AT_FDCWD, a1)?, true),
+        nr::UNLINK => remove(&link_at(process, AT_FDCWD, a1)?, false),
+        nr::UNLINKAT => remove(&link_at(process, a1 as i64, a2)?, a3 & 0x200 != 0),
+        nr::RENAME => rename(&link_at(process, AT_FDCWD, a1)?, &link_at(process, AT_FDCWD, a2)?),
+        nr::RENAMEAT | nr::RENAMEAT2 => rename(&link_at(process, a1 as i64, a2)?, &link_at(process, a3 as i64, a4)?),
+        nr::READLINK => readlink(process, AT_FDCWD, a1, a2, a3),
+        nr::READLINKAT => readlink(process, a1 as i64, a2, a3, a4),
+        // FAT has no owners or permissions, and keeps no access times.
+        nr::FCHMOD | nr::FCHOWN => file(process, a1).map(|_| 0),
+        nr::CHMOD | nr::CHOWN => exists(process, &path_at(process, AT_FDCWD, a1)?),
+        nr::LCHOWN => exists(process, &link_at(process, AT_FDCWD, a1)?),
+        nr::FCHMODAT => exists(process, &path_at(process, a1 as i64, a2)?),
+        nr::FCHOWNAT => exists(process, &path_at_with(process, a1 as i64, a2, a5 & AT_SYMLINK_NOFOLLOW == 0)?),
+        // (A program that sets a time on a file that isn't there, `touch`
+        // say, then makes it.)
+        nr::UTIMENSAT if a2 == 0 => file(process, a1).map(|_| 0),
+        nr::UTIMENSAT => exists(process, &path_at_with(process, a1 as i64, a2, a4 & AT_SYMLINK_NOFOLLOW == 0)?),
+        nr::UMASK => Ok(0o022),
+        nr::FSYNC | nr::FDATASYNC | nr::FADVISE64 => Ok(0),
+        nr::FTRUNCATE => Err(EINVAL),
+        nr::SYMLINK => symlink(process, a1, AT_FDCWD, a2),
+        nr::SYMLINKAT => symlink(process, a1, a2 as i64, a3),
+        // FAT has no hard links.
+        nr::LINK | nr::LINKAT => Err(EPERM),
+
+        nr::MMAP => memory::mmap(process, &state.memory, a1, a2, a3, a4, a5 as i64, a6),
+        nr::MUNMAP => memory::munmap(process, &state.memory, a1, a2),
+        nr::MREMAP => memory::mremap(process, &state.memory, a1, a2, a3, a4),
+        nr::BRK => Ok(memory::brk(process, &state.memory, a1)),
+        nr::MPROTECT => memory::mprotect(process, &state.memory, a1, a2, a3),
+        nr::MADVISE => memory::madvise(process, &state.memory, a1, a2, a3),
+        nr::MSYNC => Ok(0),
+
+        // A thread's name, and settings a program makes to be safer, are
+        // taken; anything else isn't there.
+        nr::PRCTL => match a1 {
+            // PR_SET_DUMPABLE, PR_SET_NAME, PR_SET_NO_NEW_PRIVS
+            4 | 15 | 38 => Ok(0),
+            // PR_GET_DUMPABLE
+            3 => Ok(1),
+            // PR_GET_NAME: the program's, at most 15 bytes and a NUL.
+            16 => {
+                let mut name = [0u8; 16];
+                let count = state.name.len().min(15);
+                name[..count].copy_from_slice(&state.name.as_bytes()[..count]);
+                put(a2, &name).map(|()| 0)
+            }
+            _ => Err(EINVAL),
+        },
+        // No namespaces to make a program's own.
+        nr::UNSHARE => Err(EPERM),
+        nr::ARCH_PRCTL => match a1 {
+            0x1002 => {
+                scheduler::set_fs_base(a2);
+                Ok(0)
+            }
+            0x1003 => put(a2, &scheduler::fs_base()).map(|()| 0),
+            _ => Err(EINVAL),
+        },
+        // One thread a process: its thread's number is the process's.
+        nr::SET_TID_ADDRESS | nr::GETTID | nr::GETPID => Ok(processes::entry(state.slot).pid as u64),
+        nr::GETPPID => Ok(processes::entry(state.slot).parent as u64),
+        nr::GETPGRP => Ok(processes::entry(state.slot).group as u64),
+        nr::GETPGID | nr::GETSID => {
+            let entry = if a1 == 0 { processes::entry(state.slot) } else { processes::find(a1 as u32).ok_or(ESRCH)? };
+            Ok(if number == nr::GETPGID { entry.group } else { entry.session } as u64)
+        }
+        nr::SETPGID => processes::set_group(state.slot, a1 as u32, a2 as u32).map(|()| 0),
+        nr::SETSID => processes::new_session(state.slot).map(|pid| pid as u64),
+        nr::GETUID | nr::GETEUID | nr::GETGID | nr::GETEGID => Ok(USER_ID),
+        nr::SETUID | nr::SETGID => Ok(0),
+        nr::GETGROUPS => Ok(0),
+        nr::SET_ROBUST_LIST => Ok(0),
+        nr::FORK => fork(process, state, registers, 0, 0, 0),
+        nr::VFORK => fork(process, state, registers, CLONE_VFORK, 0, 0),
+        nr::CLONE => fork(process, state, registers, a1, a2, a3),
+        nr::EXECVE => execve(process, state, AT_FDCWD, a1, a2, a3),
+        nr::EXECVEAT => execve(process, state, a1 as i64, a2, a3, a4),
+        nr::WAIT4 => wait4(state, a1 as i64, a2, a3, a4),
+        nr::WAITID => waitid(state, a1, a2, a3, a4),
+        nr::RT_SIGACTION => signals::sigaction(state, a1, a2, a3, a4),
+        nr::RT_SIGPROCMASK => signals::sigprocmask(state, a1, a2, a3, a4),
+        nr::RT_SIGPENDING => put(a1, &signals::pending(state.slot)).map(|()| 0),
+        nr::SIGALTSTACK => signals::sigaltstack(a2),
+        nr::RT_SIGSUSPEND => {
+            signals::suspend_mask(state, a1)?;
+            wait_for_signal(state)
+        }
+        nr::PAUSE => wait_for_signal(state),
+        nr::KILL => {
+            let target = match a1 as i32 {
+                pid if pid > 0 => processes::Target::Pid(pid as u32),
+                0 => processes::Target::Group(processes::entry(state.slot).group),
+                -1 => processes::Target::AllBut(state.slot),
+                group => processes::Target::Group(group.unsigned_abs()),
+            };
+            send(target, a2)
+        }
+        nr::TKILL => send(processes::Target::Pid(a1 as u32), a2),
+        nr::TGKILL => send(processes::Target::Pid(a2 as u32), a3),
+        nr::EXIT | nr::EXIT_GROUP => end(state, ((a1 & 0xFF) as u32) << 8),
+
+        nr::UNAME => uname(a1),
+        nr::SYSINFO => sysinfo(a1),
+        nr::GETRLIMIT => rlimit(a1, 0, a2),
+        nr::PRLIMIT64 => rlimit(a2, a3, a4),
+        nr::GETRUSAGE => user_bytes_mut(a2, 144).map_err(errno).map(|b| {
+            b.fill(0);
+            0
+        }),
+        nr::TIMES => {
+            if a1 != 0 {
+                user_bytes_mut(a1, 32).map_err(errno)?.fill(0);
+            }
+            Ok(interrupts::ticks() / 10)
+        }
+        nr::SCHED_GETAFFINITY => {
+            let cores = scheduler::cores().iter().flatten().count().min(64);
+            let mask: u64 = if cores == 64 { u64::MAX } else { (1 << cores) - 1 };
+            let size = a2.min(8);
+            if size < 8 {
+                return Err(EINVAL);
+            }
+            put(a3, &mask)?;
+            Ok(8)
+        }
+        nr::SCHED_YIELD => {
+            scheduler::yield_now();
+            Ok(0)
+        }
+        nr::GETRANDOM => {
+            let buffer = user_bytes_mut(a1, a2.min(1 << 20)).map_err(errno)?;
+            random::secure(buffer);
+            Ok(buffer.len() as u64)
+        }
+        nr::FUTEX => futex(a1, a2, a3, a4),
+
+        nr::TIME => {
+            let now = rtc::now().seconds();
+            if a1 != 0 {
+                put(a1, &now)?;
+            }
+            Ok(now)
+        }
+        nr::GETTIMEOFDAY => {
+            if a1 != 0 {
+                let (seconds, nanos) = realtime();
+                put(a1, &[seconds, nanos / 1000])?;
+            }
+            Ok(0)
+        }
+        nr::CLOCK_GETTIME => {
+            let (seconds, nanos) = clock(a1)?;
+            put(a2, &[seconds, nanos]).map(|()| 0)
+        }
+        nr::CLOCK_GETRES => {
+            if a2 != 0 {
+                put(a2, &[0u64, 1_000_000])?;
+            }
+            Ok(0)
+        }
+        nr::NANOSLEEP => {
+            let [seconds, nanos]: [u64; 2] = get(a1)?;
+            sleep(state, seconds.saturating_mul(1000).saturating_add(nanos.div_ceil(1_000_000)), a2)
+        }
+        nr::CLOCK_NANOSLEEP => {
+            let [seconds, nanos]: [u64; 2] = get(a3)?;
+            let mut ms = seconds.saturating_mul(1000).saturating_add(nanos.div_ceil(1_000_000));
+            // TIMER_ABSTIME: until then, by that clock.
+            if a2 & 1 != 0 {
+                let (now_s, now_n) = clock(a1)?;
+                ms = ms.saturating_sub(now_s * 1000 + now_n / 1_000_000);
+            }
+            sleep(state, ms, if a2 & 1 != 0 { 0 } else { a4 })
+        }
+        nr::POLL => pipes::poll(process, state.slot, a1, a2, (a3 as i32 >= 0).then_some(a3 as i32 as u64)),
+        nr::PPOLL => {
+            let ms = if a3 == 0 { None } else { get::<[u64; 2]>(a3).map(|[s, n]| Some(s.saturating_mul(1000).saturating_add(n.div_ceil(1_000_000))))? };
+            pipes::poll(process, state.slot, a1, a2, ms)
+        }
+        nr::SELECT => {
+            let ms = if a5 == 0 { None } else { get::<[u64; 2]>(a5).map(|[s, us]| Some(s.saturating_mul(1000).saturating_add(us.div_ceil(1000))))? };
+            pipes::select(process, state.slot, a1, a2, a3, a4, ms)
+        }
+        nr::PSELECT6 => {
+            let ms = if a5 == 0 { None } else { get::<[u64; 2]>(a5).map(|[s, n]| Some(s.saturating_mul(1000).saturating_add(n.div_ceil(1_000_000))))? };
+            pipes::select(process, state.slot, a1, a2, a3, a4, ms)
+        }
+        // A socket of a program's own machine's kind (AF_UNIX): a C library
+        // asking a name service (nscd) about users, which does without.
+        SOCKET if a1 == 1 => Err(EAFNOSUPPORT),
+        _ => {
+            tell(state, number);
+            Err(ENOSYS)
+        }
+    }
+}
+
+/// What a call Genesis doesn't have yet is, for saying so.
+fn name_of(number: u64) -> &'static str {
+    match number {
+        41..=55 => "network sockets",
+        56 | 435 => "threads (clone sharing memory)",
+        137 | 138 => "a drive's free space (statfs)",
+        _ => "a system call",
+    }
+}
+
+/// The most a read or write moves at once (as Genesis's own calls).
+const MAX_TRANSFER: u64 = 1 << 20;
+/// Linux's "relative to the current folder" for the `*at` calls.
+const AT_FDCWD: i64 = -100;
+/// The `*at` calls' flag for "a link at the end is the link, not where it
+/// points".
+const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+/// The user programs run as (FAT has no owners; this one owns everything).
+const USER_ID: u64 = 1000;
+
+/// A value from the program's memory.
+fn get<T: Copy>(address: u64) -> Result<T, Errno> {
+    let bytes = user_bytes(address, size_of::<T>() as u64).map_err(|_| EFAULT)?;
+    Ok(unsafe { bytes.as_ptr().cast::<T>().read_unaligned() })
+}
+
+/// Puts a value into the program's memory.
+fn put<T: Copy>(address: u64, value: &T) -> Result<(), Errno> {
+    let bytes = user_bytes_mut(address, size_of::<T>() as u64).map_err(|_| EFAULT)?;
+    let from = unsafe { core::slice::from_raw_parts((value as *const T).cast::<u8>(), size_of::<T>()) };
+    bytes.copy_from_slice(from);
+    Ok(())
+}
+
+/// A NUL-terminated string from the program's memory (a path), checked a
+/// page at a time.
+fn read_cstr(address: u64) -> Result<String, Errno> {
+    read_cstr_up_to(address, 4096)
+}
+
+/// The same, of up to `most` bytes.
+fn read_cstr_up_to(address: u64, most: u64) -> Result<String, Errno> {
+    let mut bytes = Vec::new();
+    let mut at = address;
+    while (bytes.len() as u64) < most {
+        let page_left = ram::PAGE_SIZE - at % ram::PAGE_SIZE;
+        check_user_memory(at, page_left, false).map_err(|_| EFAULT)?;
+        let chunk = unsafe { core::slice::from_raw_parts(at as *const u8, page_left as usize) };
+        match chunk.iter().position(|&b| b == 0) {
+            Some(end) => {
+                bytes.extend_from_slice(&chunk[..end]);
+                return String::from_utf8(bytes).map_err(|_| EINVAL);
+            }
+            None => bytes.extend_from_slice(chunk),
+        }
+        at += page_left;
+    }
+    Err(ENAMETOOLONG)
+}
+
+fn file(process: &Process, descriptor: u64) -> Result<Shared, Errno> {
+    process.files.lock().get(descriptor).map_err(|_| EBADF)
+}
+
+/// Where what a `*at` call names is on Genesis's drives (see `paths`):
+/// `address`'s string, relative to the folder `folder` is open on (or the
+/// current one), links followed.
+fn path_at(process: &Process, folder: i64, address: u64) -> Result<String, Errno> {
+    path_at_with(process, folder, address, true)
+}
+
+/// The same, a link at the end not followed: for calls about the link
+/// itself (`lstat`, `unlink`, `rename` ...).
+fn link_at(process: &Process, folder: i64, address: u64) -> Result<String, Errno> {
+    path_at_with(process, folder, address, false)
+}
+
+fn path_at_with(process: &Process, folder: i64, address: u64, follow: bool) -> Result<String, Errno> {
+    let path = read_cstr(address)?;
+    if path.is_empty() {
+        return Err(ENOENT);
+    }
+    // (The current folder, and those descriptors are open on, are kept as
+    // places on Genesis's drives, which are paths a Linux program can use.)
+    let from = if path.starts_with('/') || folder == AT_FDCWD { process.cwd() } else { folder_of(process, folder as u64)? };
+    let place = paths::resolve(&fs::absolute(&from, &path), follow)?;
+    // As for Genesis's programs: Genesis's own folder on a data drive (the
+    // account, the keys) is out of reach.
+    if fs::is_private(&place) {
+        return Err(EACCES);
+    }
+    Ok(place)
+}
+
+/// Files Genesis makes up (/dev's, /proc's: see `procfs`), which aren't on
+/// any drive.
+fn is_special(path: &str) -> bool {
+    matches!(path, "/dev/null" | "/dev/tty" | "/proc") || path.starts_with("/proc/")
+}
+
+/// What's at `path` in /proc, for `process` (a link at the end followed if
+/// `follow`).
+fn proc_node(process: &Process, path: &str, follow: bool) -> Option<procfs::Node> {
+    procfs::lookup(process.linux.as_ref()?, path, follow)
+}
+
+/// The folder the descriptor is open on.
+fn folder_of(process: &Process, descriptor: u64) -> Result<String, Errno> {
+    match &*file(process, descriptor)?.lock() {
+        OpenFile::Folder { path, .. } => Ok(path.clone()),
+        _ => Err(ENOTDIR),
+    }
+}
+
+fn change_folder(process: &Process, path: String) -> Result<u64, Errno> {
+    // (A folder of /proc's is a place a program may be in: `top` is.)
+    if path.starts_with("/proc") {
+        return match proc_node(process, &path, true) {
+            Some(procfs::Node::Folder(_)) => {
+                process.set_cwd(path);
+                Ok(0)
+            }
+            Some(_) => Err(ENOTDIR),
+            None => Err(ENOENT),
+        };
+    }
+    if !fs::exists(&path) {
+        return Err(ENOENT);
+    }
+    if !fs::is_dir(&path) {
+        return Err(ENOTDIR);
+    }
+    process.set_cwd(path);
+    Ok(0)
+}
+
+// Reading and writing.
+
+/// What an open file is, for reading or writing it.
+enum Kind {
+    Terminal,
+    Pipe(Arc<pipes::Pipe>),
+    Other,
+}
+
+fn kind(file: &Shared) -> Kind {
+    match &*file.lock() {
+        OpenFile::Keyboard | OpenFile::Screen => Kind::Terminal,
+        OpenFile::PipeIn(reader) => Kind::Pipe(reader.0.clone()),
+        OpenFile::PipeOut(writer) => Kind::Pipe(writer.0.clone()),
+        _ => Kind::Other,
+    }
+}
+
+fn read(process: &Process, state: &State, descriptor: u64, address: u64, len: u64) -> Result<u64, Errno> {
+    let buffer = user_bytes_mut(address, len.min(MAX_TRANSFER)).map_err(errno)?;
+    let file = file(process, descriptor)?;
+    let nonblocking = file.status() & O_NONBLOCK as u32 != 0;
+    match kind(&file) {
+        Kind::Terminal => terminal::read(buffer, nonblocking, state.slot).map(|n| n as u64),
+        Kind::Pipe(pipe) if matches!(*file.lock(), OpenFile::PipeIn(_)) => pipe.read(buffer, nonblocking, state.slot).map(|n| n as u64),
+        _ => file.lock().read(buffer).map(|n| n as u64).map_err(errno),
+    }
+}
+
+fn write(process: &Process, state: &State, descriptor: u64, address: u64, len: u64) -> Result<u64, Errno> {
+    let data = user_bytes(address, len.min(MAX_TRANSFER)).map_err(errno)?;
+    let file = file(process, descriptor)?;
+    let nonblocking = file.status() & O_NONBLOCK as u32 != 0;
+    match kind(&file) {
+        Kind::Terminal => {
+            terminal::write(data);
+            Ok(data.len() as u64)
+        }
+        Kind::Pipe(pipe) if matches!(*file.lock(), OpenFile::PipeOut(_)) => pipe.write(data, nonblocking, state.slot).map(|n| n as u64),
+        _ => file.lock().write(data).map(|n| n as u64).map_err(errno),
+    }
+}
+
+/// `pipe2`: a new pipe, its reading end's descriptor and its writing
+/// end's put at `address`.
+fn pipe(process: &Process, address: u64, flags: u64) -> Result<u64, Errno> {
+    if flags & !(O_CLOEXEC | O_NONBLOCK | O_DIRECT) != 0 {
+        return Err(EINVAL);
+    }
+    let status = (flags & O_NONBLOCK) as u32;
+    let pipe = pipes::Pipe::new();
+    let mut files = process.files.lock();
+    let reading = files.add_shared(files::shared_with(OpenFile::PipeIn(PipeReader(pipe.clone())), status), 0).map_err(errno)?;
+    let writing = match files.add_shared(files::shared_with(OpenFile::PipeOut(PipeWriter(pipe)), status), 0) {
+        Ok(writing) => writing,
+        Err(problem) => {
+            let _ = files.take(reading);
+            return Err(errno(problem));
+        }
+    };
+    if flags & O_CLOEXEC != 0 {
+        files.set_close_on_exec(reading, true);
+        files.set_close_on_exec(writing, true);
+    }
+    drop(files);
+    if let Err(code) = put(address, &[reading as i32, writing as i32]) {
+        let mut files = process.files.lock();
+        let _ = (files.take(reading), files.take(writing));
+        return Err(code);
+    }
+    Ok(0)
+}
+
+/// Sleeps `ms` milliseconds; a signal cuts it short (EINTR), the time
+/// left put at `left` (if given).
+fn sleep(state: &State, ms: u64, left: u64) -> Result<u64, Errno> {
+    let until = pipes::deadline(Some(ms)).unwrap_or(0);
+    loop {
+        let now = interrupts::ticks();
+        if now >= until || scheduler::should_stop() {
+            return Ok(0);
+        }
+        if signals::interrupted(state.slot) {
+            if left != 0 {
+                let ms = (until - now) * 1000 / interrupts::TIMER_HZ;
+                put(left, &[ms / 1000, ms % 1000 * 1_000_000])?;
+            }
+            return Err(EINTR);
+        }
+        scheduler::block_for(Some(until));
+    }
+}
+
+/// Waits for a signal to come (`pause`, `sigsuspend`): its handler runs,
+/// and the call says EINTR.
+fn wait_for_signal(state: &State) -> Result<u64, Errno> {
+    while !signals::interrupted(state.slot) && !scheduler::should_stop() {
+        scheduler::block_for(None);
+    }
+    Err(EINTR)
+}
+
+/// Sends a signal (`kill`): EINVAL for one that isn't.
+fn send(target: processes::Target, signal: u64) -> Result<u64, Errno> {
+    if signal > signals::SIGNAL_COUNT as u64 {
+        return Err(EINVAL);
+    }
+    processes::send(target, signal as u32).map(|()| 0)
+}
+
+// Processes.
+
+const CLONE_VFORK: u64 = 0x4000;
+const CLONE_THREAD: u64 = 0x10000;
+const CLONE_SETTLS: u64 = 0x80000;
+const CLONE_PARENT_SETTID: u64 = 0x100000;
+const CLONE_CHILD_SETTID: u64 = 0x1000000;
+
+/// `fork` (and `vfork`, and `clone` making a process): a copy of the
+/// program, its memory shared until written (see `Process::linux_fork_memory`),
+/// its open files shared, going on from this call with 0 as its result
+/// (on `stack`, if given). Its parent gets its number. After `vfork`, the
+/// parent waits for the child to run another program or end.
+fn fork(process: &Arc<Process>, state: &State, registers: &Registers, flags: u64, stack: u64, parent_tid: u64) -> Result<u64, Errno> {
+    if flags & CLONE_THREAD != 0 {
+        tell(state, nr::CLONE);
+        return Err(ENOSYS);
+    }
+    let (slot, pid) = processes::add(Some(state.slot)).ok_or(EAGAIN)?;
+    if flags & CLONE_PARENT_SETTID != 0
+        && let Err(code) = put(parent_tid, &pid)
+    {
+        processes::forget(slot);
+        return Err(code);
+    }
+    let vfork = flags & CLONE_VFORK != 0;
+    if vfork {
+        processes::set_vfork_parent(slot, scheduler::current());
+    }
+    let mut copy = *registers;
+    copy.rax = 0;
+    if stack != 0 {
+        copy.rsp = stack;
+    }
+    // (One that would share the memory, as vfork's does on Linux, gets a
+    // copy of it too: the same, for a program that runs another at once.)
+    let fs_base = if flags & CLONE_SETTLS != 0 { registers.r8 } else { scheduler::fs_base() };
+    // (CLONE_CHILD_SETTID: the child's number goes into its own memory.)
+    let child_tid = (flags & CLONE_CHILD_SETTID != 0 && registers.r10 != 0).then_some((registers.r10, pid));
+    let files = process.files.lock().fork();
+    match process::fork_linux(process, state.fork(slot), files, copy, fs_base, child_tid) {
+        Ok(thread) => processes::set_thread(slot, pid, thread),
+        Err(problem) => {
+            processes::forget(slot);
+            return Err(if problem.contains("memory") { ENOMEM } else { EAGAIN });
+        }
+    }
+    while vfork && !processes::vfork_released(slot, pid) && !scheduler::should_stop() {
+        scheduler::block_for(None);
+    }
+    Ok(pid as u64)
+}
+
+/// The most arguments and environment variables a program is given, and
+/// their most bytes (Linux allows a quarter of the stack).
+const MAX_STRINGS: usize = 4096;
+const MAX_ARGUMENT_BYTES: usize = 256 * 1024;
+
+/// The strings a NULL-ended array of pointers at `address` points to.
+fn read_strings(address: u64) -> Result<Vec<String>, Errno> {
+    let mut strings = Vec::new();
+    if address == 0 {
+        return Ok(strings);
+    }
+    let mut total = 0;
+    for i in 0..=MAX_STRINGS {
+        let pointer: u64 = get(address + i as u64 * 8)?;
+        if pointer == 0 {
+            return Ok(strings);
+        }
+        let text = read_cstr_up_to(pointer, MAX_ARGUMENT_BYTES as u64)?;
+        total += text.len() + 1;
+        if total > MAX_ARGUMENT_BYTES {
+            return Err(E2BIG);
+        }
+        strings.push(text);
+    }
+    Err(E2BIG)
+}
+
+/// `execve`: runs another program in this process, the file at the path at
+/// `path` (from `folder`), with the arguments and environment at `argv`
+/// and `envp`. A script ("#!" and its interpreter, at its start) runs its
+/// interpreter, given the script. Nothing comes back if it works: the
+/// program goes on as the new one (once this call has let go of the old).
+fn execve(process: &Arc<Process>, state: &State, folder: i64, path: u64, argv: u64, envp: u64) -> Result<u64, Errno> {
+    let mut asked = read_cstr(path)?;
+    let mut place = path_at(process, folder, path)?;
+    let mut arguments = read_strings(argv)?;
+    let environment = read_strings(envp)?;
+    if arguments.is_empty() {
+        arguments.push(asked.clone());
+    }
+    // A script names its interpreter (at most a few deep: a script's
+    // interpreter can be a script).
+    for _ in 0..4 {
+        if is_special(&place) || !fs::exists(&place) {
+            return Err(ENOENT);
+        }
+        if fs::is_dir(&place) {
+            return Err(EACCES);
+        }
+        let head = fs::read_prefix(&place, 256).map_err(errno)?;
+        let Some(line) = head.strip_prefix(b"#!") else { break };
+        let line = line.split(|&b| b == b'\n').next().unwrap_or_default();
+        let line = core::str::from_utf8(line).map_err(|_| ENOEXEC)?.trim();
+        let (interpreter, argument) = match line.split_once([' ', '\t']) {
+            Some((interpreter, argument)) => (interpreter, Some(argument.trim())),
+            None => (line, None),
+        };
+        if interpreter.is_empty() {
+            return Err(ENOEXEC);
+        }
+        let mut new = vec![String::from(interpreter)];
+        new.extend(argument.filter(|a| !a.is_empty()).map(String::from));
+        new.push(asked.clone());
+        new.extend(arguments.drain(..).skip(1));
+        arguments = new;
+        asked = String::from(interpreter);
+        let from = process.cwd();
+        place = paths::resolve(&fs::absolute(&from, interpreter), true)?;
+    }
+    let file = process::read_program(&place).map_err(|problem| match problem {
+        _ if problem.starts_with("not ") || problem.contains("isn't") || problem.contains("malformed") || problem.contains("unexpected") => ENOEXEC,
+        _ => errno(problem),
+    })?;
+    let name = asked.rsplit('/').next().unwrap_or(&asked);
+    let exe = paths::seen(&place);
+    let start = process::LinuxStart { argv: &arguments, env: &environment, path: &asked };
+    let slot = state.slot;
+    let handlers = state.signals.lock().for_exec(slot);
+    let exec = process::prepare_exec(process, name, &file, &start, |areas| State::new(name, &exe, slot, memory::Areas::new(areas), handlers))
+        .map_err(|problem| match problem {
+            _ if problem.contains("memory") => ENOMEM,
+            _ if problem.contains("arguments") => E2BIG,
+            _ => ENOEXEC,
+        })?;
+    *state.exec.lock() = Some(exec);
+    Ok(0)
+}
+
+const WNOHANG: u64 = 1;
+const WNOWAIT: u64 = 0x0100_0000;
+
+/// `wait4`: waits for a child (`pid`: that one, -1 any, 0 one in the same
+/// process group, below -1 one in that group) to end, and tells how (its
+/// wait status, at `status`). WNOHANG: doesn't wait (0 if none has ended).
+fn wait4(state: &State, pid: i64, status: u64, options: u64, usage: u64) -> Result<u64, Errno> {
+    let which = match pid {
+        -1 => processes::Which::Any,
+        0 => processes::Which::Group(processes::entry(state.slot).group),
+        pid if pid < -1 => processes::Which::Group(pid.unsigned_abs() as u32),
+        pid => processes::Which::Pid(pid as u32),
+    };
+    loop {
+        match processes::collect(state.slot, which, false)? {
+            Some((pid, how)) => {
+                if status != 0 {
+                    put(status, &how)?;
+                }
+                if usage != 0 {
+                    user_bytes_mut(usage, 144).map_err(errno)?.fill(0);
+                }
+                return Ok(pid as u64);
+            }
+            None if options & WNOHANG != 0 => return Ok(0),
+            None => {}
+        }
+        if signals::interrupted(state.slot) {
+            return Err(ERESTART);
+        }
+        if scheduler::should_stop() {
+            return Err(EINTR);
+        }
+        scheduler::block_for(None);
+    }
+}
+
+/// `waitid`: the same, told as a `siginfo` (at `info`); WNOWAIT leaves the
+/// child to be asked about again.
+fn waitid(state: &State, kind: u64, id: u64, info: u64, options: u64) -> Result<u64, Errno> {
+    let which = match kind {
+        0 => processes::Which::Any,
+        1 => processes::Which::Pid(id as u32),
+        2 => processes::Which::Group(if id == 0 { processes::entry(state.slot).group } else { id as u32 }),
+        _ => return Err(EINVAL),
+    };
+    loop {
+        match processes::collect(state.slot, which, options & WNOWAIT != 0)? {
+            Some((pid, how)) => {
+                if info != 0 {
+                    let mut record = [0u8; 128];
+                    let (code, value) = if how & 0x7F == 0 { (1u32, how >> 8 & 0xFF) } else { (2, how & 0x7F) };
+                    record[0..4].copy_from_slice(&signals::SIGCHLD.to_le_bytes());
+                    record[8..12].copy_from_slice(&code.to_le_bytes());
+                    record[16..20].copy_from_slice(&pid.to_le_bytes());
+                    record[20..24].copy_from_slice(&(USER_ID as u32).to_le_bytes());
+                    record[24..28].copy_from_slice(&value.to_le_bytes());
+                    put(info, &record)?;
+                }
+                return Ok(0);
+            }
+            None if options & WNOHANG != 0 => {
+                if info != 0 {
+                    put(info, &[0u8; 128])?;
+                }
+                return Ok(0);
+            }
+            None => {}
+        }
+        if signals::interrupted(state.slot) {
+            return Err(ERESTART);
+        }
+        if scheduler::should_stop() {
+            return Err(EINTR);
+        }
+        scheduler::block_for(None);
+    }
+}
+
+/// Says once that the program asked for a call Genesis doesn't do yet.
+fn tell(state: &State, number: u64) {
+    if QUIET.contains(&number) {
+        return;
+    }
+    let mut told = state.told.lock();
+    if !told.contains(&number) {
+        told.push(number);
+        drop(told);
+        console::warn(format_args!(
+            "Linux program '{}' asked for something Genesis doesn't do yet ({}, Linux's system call {number})",
+            state.name,
+            name_of(number)
+        ));
+    }
+}
+
+// Files and folders.
+
+const O_WRONLY: u64 = 1;
+const O_RDWR: u64 = 2;
+const O_CREAT: u64 = 0o100;
+const O_EXCL: u64 = 0o200;
+const O_TRUNC: u64 = 0o1000;
+const O_APPEND: u64 = 0o2000;
+const O_NONBLOCK: u64 = 0o4000;
+const O_DIRECT: u64 = 0o40000;
+const O_DIRECTORY: u64 = 0o200000;
+const O_NOFOLLOW: u64 = 0o400000;
+const O_CLOEXEC: u64 = 0o2000000;
+
+/// Opens a file or folder. Genesis's files are read, or written from the
+/// start or the end, so one opened for reading and writing (O_RDWR) is
+/// opened to write.
+fn open(process: &Process, folder: i64, address: u64, flags: u64) -> Result<u64, Errno> {
+    // A link at the end is followed, unless the program says not to, or
+    // asks for a new file (O_EXCL), which it then isn't.
+    let exclusive = flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL;
+    let follow = flags & O_NOFOLLOW == 0 && !exclusive;
+    let path = path_at_with(process, folder, address, follow)?;
+    if !follow && let Ok(entry) = fs::stat(&path) && fs::link_target(&path, &entry).is_some() {
+        return Err(if exclusive { EEXIST } else { ELOOP });
+    }
+    let writing = flags & (O_WRONLY | O_RDWR) != 0;
+    let opened = match path.as_str() {
+        "/dev/null" => OpenFile::Nothing,
+        _ if is_special(&path) && path.starts_with("/proc") => {
+            if writing {
+                return Err(EACCES);
+            }
+            match proc_node(process, &path, true).ok_or(ENOENT)? {
+                procfs::Node::File(text) => OpenFile::Piped { data: text.into_bytes(), position: 0 },
+                procfs::Node::Folder(listed) => {
+                    let mut entries = vec![dot(".", &path), dot("..", &path)];
+                    entries.extend(listed);
+                    OpenFile::Folder { path, entries, next: 0 }
+                }
+                procfs::Node::Link(_) => return Err(ELOOP),
+            }
+        }
+        "/dev/tty" if writing => OpenFile::Screen,
+        "/dev/tty" => OpenFile::Keyboard,
+        _ if fs::is_dir(&path) => {
+            if writing {
+                return Err(EISDIR);
+            }
+            let mut entries = vec![dot(".", &path), dot("..", &path)];
+            // (Genesis's own folder on a data drive is out of reach, so it
+            // isn't listed either.)
+            entries.extend(fs::list(&path).map_err(errno)?.iter().filter(|e| !fs::is_private(&fs::absolute(&path, &e.name))).map(fs::Listed::from));
+            // At the top, Genesis's drives and the Linux folder's folders.
+            if path == "/"
+                && let Ok(linux) = fs::list(paths::LINUX_FOLDER)
+            {
+                entries.extend(linux.iter().filter(|e| !fs::is_drive(&e.name)).map(fs::Listed::from));
+            }
+            OpenFile::Folder { path, entries, next: 0 }
+        }
+        _ if flags & O_DIRECTORY != 0 => return Err(if fs::exists(&path) { ENOTDIR } else { ENOENT }),
+        _ => {
+            let exists = fs::exists(&path);
+            if exists && flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL {
+                return Err(EEXIST);
+            }
+            if !exists && flags & O_CREAT == 0 {
+                return Err(ENOENT);
+            }
+            if !writing {
+                if !exists {
+                    fs::write(&path, &[]).map_err(errno)?;
+                }
+                OpenFile::open(&path, files::READ).map_err(errno)?
+            } else {
+                // (O_TRUNC, or a new file: written from the start.)
+                let _ = O_TRUNC;
+                let mode = if flags & O_APPEND != 0 { files::APPEND } else { files::WRITE };
+                OpenFile::open(&path, mode).map_err(errno)?
+            }
+        }
+    };
+    let mut files = process.files.lock();
+    let descriptor = files.add_shared(files::shared_with(opened, (flags & (O_NONBLOCK | O_APPEND)) as u32), 0).map_err(errno)?;
+    files.set_close_on_exec(descriptor, flags & O_CLOEXEC != 0);
+    Ok(descriptor)
+}
+
+/// "." or ".." in a folder's listing.
+fn dot(name: &str, _folder: &str) -> fs::Listed {
+    fs::Listed { name: String::from(name), is_dir: true, size: 0, modified: (0, 0), marked: false }
+}
+
+/// 0 if there's a file or folder at `path`.
+fn exists(process: &Process, path: &str) -> Result<u64, Errno> {
+    if fs::exists(path) || matches!(path, "/dev/null" | "/dev/tty") || proc_node(process, path, true).is_some() { Ok(0) } else { Err(ENOENT) }
+}
+
+fn make_dir(path: &str) -> Result<u64, Errno> {
+    if fs::exists(path) || is_special(path) {
+        return Err(EEXIST);
+    }
+    fs::make_dir(path).map(|()| 0).map_err(errno)
+}
+
+/// Deletes a file (as Linux does, one still open goes once it's closed)
+/// or an empty folder.
+fn remove(path: &str, folder: bool) -> Result<u64, Errno> {
+    if !fs::exists(path) {
+        return Err(ENOENT);
+    }
+    match (folder, fs::is_dir(path)) {
+        (true, false) => Err(ENOTDIR),
+        (false, true) => Err(EISDIR),
+        (false, false) => fs::remove_when_closed(path).map(|()| 0).map_err(errno),
+        (true, true) => fs::remove(path).map(|()| 0).map_err(errno),
+    }
+}
+
+/// Renames or moves, replacing a file already at `to` (as Linux does).
+fn rename(from: &str, to: &str) -> Result<u64, Errno> {
+    if !fs::exists(from) {
+        return Err(ENOENT);
+    }
+    if from.eq_ignore_ascii_case(to) {
+        return Ok(0);
+    }
+    if fs::exists(to) {
+        if fs::is_dir(to) {
+            return Err(if fs::is_dir(from) { ENOTEMPTY } else { EISDIR });
+        }
+        fs::remove(to).map_err(errno)?;
+    }
+    fs::move_to(from, to).map(|()| 0).map_err(errno)
+}
+
+fn access(process: &Process, folder: i64, address: u64, mode: u64) -> Result<u64, Errno> {
+    let path = path_at(process, folder, address)?;
+    if matches!(path.as_str(), "/dev/null" | "/dev/tty") || proc_node(process, &path, true).is_some() {
+        return Ok(0);
+    }
+    if !fs::exists(&path) {
+        return Err(ENOENT);
+    }
+    // W_OK on a read-only drive.
+    if mode & 2 != 0 && !fs::writable(&fs::absolute(&path, "..")) {
+        return Err(EROFS);
+    }
+    Ok(0)
+}
+
+fn readlink(process: &Process, folder: i64, address: u64, buffer: u64, size: u64) -> Result<u64, Errno> {
+    let path = link_at(process, folder, address)?;
+    let target = match proc_node(process, &path, false) {
+        Some(procfs::Node::Link(target)) => target,
+        _ if path.starts_with("/proc") => return Err(EINVAL),
+        _ => {
+            let entry = fs::stat(&path).map_err(errno)?;
+            fs::link_target(&path, &entry).ok_or(EINVAL)?
+        }
+    };
+    let count = (target.len() as u64).min(size);
+    user_bytes_mut(buffer, count).map_err(errno)?.copy_from_slice(&target.as_bytes()[..count as usize]);
+    Ok(count)
+}
+
+/// Makes a symbolic link to `target` (any text: it's only looked at when
+/// it's followed).
+fn symlink(process: &Process, target: u64, folder: i64, address: u64) -> Result<u64, Errno> {
+    let target = read_cstr(target)?;
+    if target.is_empty() {
+        return Err(ENOENT);
+    }
+    let path = link_at(process, folder, address)?;
+    if fs::exists(&path) || is_special(&path) {
+        return Err(EEXIST);
+    }
+    fs::make_link(&path, &target).map(|()| 0).map_err(errno)
+}
+
+fn lseek(process: &Process, descriptor: u64, offset: i64, whence: u64) -> Result<u64, Errno> {
+    let file = file(process, descriptor)?;
+    let mut file = file.lock();
+    match &mut *file {
+        OpenFile::Folder { next, .. } if offset == 0 && whence == 0 => {
+            *next = 0;
+            Ok(0)
+        }
+        OpenFile::Reading { .. } | OpenFile::Piped { .. } | OpenFile::Nothing => {
+            let base = match whence {
+                0 => 0,
+                1 => file.position().map_err(errno)? as i64,
+                2 => file.size().unwrap_or(0) as i64,
+                _ => return Err(EINVAL),
+            };
+            let to = base.checked_add(offset).filter(|&to| to >= 0).ok_or(EINVAL)? as u64;
+            if !matches!(*file, OpenFile::Nothing) {
+                file.seek(to).map_err(errno)?;
+            }
+            Ok(to)
+        }
+        // A file being written is where it ends.
+        OpenFile::Writing(_) if offset == 0 && whence != 0 => file.position().map_err(errno),
+        _ => Err(ESPIPE),
+    }
+}
+
+/// Copies from one open file to another (`cp` does this), through the
+/// kernel: from `offset`'s position if it's given (updating it, not the
+/// file's), else from the file's.
+fn sendfile(process: &Process, to: u64, from: u64, offset: u64, count: u64) -> Result<u64, Errno> {
+    let (source, target) = (file(process, from)?, file(process, to)?);
+    let mut at = if offset != 0 { get::<u64>(offset)? } else { source.lock().position().map_err(|_| EINVAL)? };
+    let mut piece = vec![0u8; count.min(MAX_TRANSFER) as usize];
+    let mut done = 0;
+    while done < count {
+        let want = (count - done).min(piece.len() as u64) as usize;
+        let got = match &mut *source.lock() {
+            OpenFile::Reading { file, .. } => file.read_at(at, &mut piece[..want]).map_err(errno)?,
+            _ => return Err(EINVAL),
+        };
+        if got == 0 {
+            break;
+        }
+        target.lock().write(&piece[..got]).map_err(errno)?;
+        at += got as u64;
+        done += got as u64;
+    }
+    if offset != 0 {
+        put(offset, &at)?;
+    } else {
+        source.lock().seek(at).map_err(errno)?;
+    }
+    Ok(done)
+}
+
+/// Lists a folder into the program's buffer as Linux's `linux_dirent64`s.
+fn getdents(process: &Process, descriptor: u64, address: u64, size: u64) -> Result<u64, Errno> {
+    let buffer = user_bytes_mut(address, size.min(1 << 20)).map_err(errno)?;
+    let file = file(process, descriptor)?;
+    let mut file = file.lock();
+    let OpenFile::Folder { path, entries, next } = &mut *file else {
+        return Err(ENOTDIR);
+    };
+    let mut used = 0;
+    while let Some(entry) = entries.get(*next) {
+        let length = (19 + entry.name.len() + 1).next_multiple_of(8);
+        if used + length > buffer.len() {
+            if used == 0 {
+                return Err(EINVAL);
+            }
+            break;
+        }
+        let record = &mut buffer[used..used + length];
+        record.fill(0);
+        record[0..8].copy_from_slice(&inode(&fs::absolute(path, &entry.name)).to_le_bytes());
+        record[8..16].copy_from_slice(&(*next as u64 + 1).to_le_bytes());
+        record[16..18].copy_from_slice(&(length as u16).to_le_bytes());
+        // DT_DIR, DT_REG; a file marked as a link may be one (DT_UNKNOWN:
+        // the program asks lstat).
+        record[18] = if entry.is_dir { 4 } else if entry.marked { 0 } else { 8 };
+        record[19..19 + entry.name.len()].copy_from_slice(entry.name.as_bytes());
+        used += length;
+        *next += 1;
+    }
+    Ok(used as u64)
+}
+
+/// A number that stands for a file (FAT has none): from its path, without
+/// regard to case, as FAT's names are.
+fn inode(path: &str) -> u64 {
+    path.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, b| (hash ^ b.to_ascii_lowercase() as u64).wrapping_mul(0x100_0000_01b3)).max(2)
+}
+
+/// Seconds since 1970 for FAT's date and time.
+fn fat_seconds((date, time): (u16, u16)) -> u64 {
+    if date == 0 {
+        return 0;
+    }
+    let (year, month, day) = (1980 + (date >> 9) as i64, ((date >> 5) & 0xF) as i64, (date & 0x1F) as i64);
+    // Days since 1970 (Howard Hinnant's days_from_civil).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let seconds = (time >> 11) as i64 * 3600 + ((time >> 5) & 0x3F) as i64 * 60 + (time & 0x1F) as i64 * 2;
+    (days * 86_400 + seconds).max(0) as u64
+}
+
+/// Linux's `struct stat` for a file or folder.
+fn stat_record(mode: u32, size: u64, modified: u64, inode: u64, device: u64) -> [u8; 144] {
+    let mut record = [0u8; 144];
+    let mut put = |at: usize, bytes: &[u8]| record[at..at + bytes.len()].copy_from_slice(bytes);
+    put(0, &1u64.to_le_bytes()); // st_dev
+    put(8, &inode.to_le_bytes());
+    put(16, &(if mode & 0o170000 == 0o040000 { 2u64 } else { 1 }).to_le_bytes());
+    put(24, &mode.to_le_bytes());
+    put(28, &(USER_ID as u32).to_le_bytes());
+    put(32, &(USER_ID as u32).to_le_bytes());
+    put(40, &device.to_le_bytes()); // st_rdev
+    put(48, &size.to_le_bytes());
+    put(56, &4096u64.to_le_bytes());
+    put(64, &size.div_ceil(512).to_le_bytes());
+    for at in [72, 88, 104] {
+        put(at, &modified.to_le_bytes());
+    }
+    record
+}
+
+/// A file's mode: folders and files, readable by all and changeable by
+/// their owner on a drive Genesis writes to; files without a "." in their
+/// name (as Linux's programs are named) runnable too.
+fn mode_for(path: &str, is_dir: bool) -> u32 {
+    let writable = fs::writable(&fs::absolute(path, ".."));
+    let name = path.rsplit('/').next().unwrap_or("");
+    let base = match (is_dir, name.contains('.')) {
+        (true, _) => 0o040755,
+        (false, false) => 0o100755,
+        (false, true) => 0o100644,
+    };
+    if writable { base } else { base & !0o222 }
+}
+
+fn stat_path(process: &Process, folder: i64, address: u64, buffer: u64, follow: bool) -> Result<u64, Errno> {
+    let path = path_at_with(process, folder, address, follow)?;
+    let record = match path.as_str() {
+        "/dev/null" => stat_record(0o020666, 0, 0, 3, 0x103),
+        _ if path.starts_with("/proc") => match proc_node(process, &path, follow).ok_or(ENOENT)? {
+            procfs::Node::File(text) => stat_record(0o100444, text.len() as u64, 0, inode(&path), 0),
+            procfs::Node::Folder(_) => stat_record(0o040555, 0, 0, inode(&path), 0),
+            procfs::Node::Link(target) => stat_record(0o120777, target.len() as u64, 0, inode(&path), 0),
+        },
+        "/dev/tty" => stat_record(0o020620, 0, 0, 4, 0x500),
+        _ => {
+            let entry = fs::stat(&path).map_err(errno)?;
+            match (!follow).then(|| fs::link_target(&path, &entry)).flatten() {
+                Some(target) => stat_record(0o120777, target.len() as u64, fat_seconds(entry.modified), inode(&path), 0),
+                None => stat_record(mode_for(&path, entry.is_dir), entry.size, fat_seconds(entry.modified), inode(&path), 0),
+            }
+        }
+    };
+    put(buffer, &record).map(|()| 0)
+}
+
+fn fstat(process: &Process, descriptor: u64, buffer: u64) -> Result<u64, Errno> {
+    let file = file(process, descriptor)?;
+    let record = match &*file.lock() {
+        OpenFile::Keyboard | OpenFile::Screen => stat_record(0o020620, 0, 0, 4, 0x8800),
+        OpenFile::Nothing => stat_record(0o020666, 0, 0, 3, 0x103),
+        OpenFile::Piped { data, .. } => stat_record(0o010600, data.len() as u64, 0, 5, 0),
+        OpenFile::Caught(_) => stat_record(0o010600, 0, 0, 6, 0),
+        // (The same file has the same number, as a loader checks it hasn't
+        // loaded a library already.)
+        OpenFile::Reading { file, path, .. } => stat_record(mode_for(path, false), file.size(), 0, inode(path), 0),
+        OpenFile::Writing(file) => stat_record(0o100644, file.size(), 0, 7 + descriptor, 0),
+        OpenFile::Folder { path, .. } => stat_record(0o040755, 0, 0, inode(path), 0),
+        OpenFile::PipeIn(end) => stat_record(0o010600, end.0.available() as u64, 0, Arc::as_ptr(&end.0) as u64, 0),
+        OpenFile::PipeOut(end) => stat_record(0o010600, 0, 0, Arc::as_ptr(&end.0) as u64, 0),
+        OpenFile::Closed => return Err(EBADF),
+    };
+    put(buffer, &record).map(|()| 0)
+}
+
+/// `ioctl`: for every open file, whether it waits (FIONBIO) and closes
+/// when another program runs (FIOCLEX); the terminal's settings, size and
+/// process group (see `terminal`; a program asks whether its output is a
+/// terminal this way); what a pipe has to read.
+fn ioctl(process: &Process, state: &State, descriptor: u64, request: u64, argument: u64) -> Result<u64, Errno> {
+    const FIONREAD: u64 = 0x541B;
+    const FIONBIO: u64 = 0x5421;
+    const FIONCLEX: u64 = 0x5450;
+    const FIOCLEX: u64 = 0x5451;
+    let file = file(process, descriptor)?;
+    match request {
+        FIONBIO => {
+            let on: u32 = get(argument)?;
+            let status = file.status() & !(O_NONBLOCK as u32);
+            file.set_status(status | if on != 0 { O_NONBLOCK as u32 } else { 0 });
+            return Ok(0);
+        }
+        FIOCLEX | FIONCLEX => {
+            process.files.lock().set_close_on_exec(descriptor, request == FIOCLEX);
+            return Ok(0);
+        }
+        _ => {}
+    }
+    match kind(&file) {
+        Kind::Terminal => terminal::ioctl(state.slot, request, argument),
+        Kind::Pipe(pipe) if request == FIONREAD => put(argument, &(pipe.available() as u32)).map(|()| 0),
+        _ => Err(ENOTTY),
+    }
+}
+
+fn fcntl(process: &Process, descriptor: u64, command: u64, argument: u64) -> Result<u64, Errno> {
+    const FD_CLOEXEC: u64 = 1;
+    let file = file(process, descriptor)?;
+    match command {
+        // F_DUPFD, F_DUPFD_CLOEXEC
+        0 | 1030 => {
+            let mut files = process.files.lock();
+            let copy = files.add_shared(file, argument as usize).map_err(errno)?;
+            files.set_close_on_exec(copy, command == 1030);
+            Ok(copy)
+        }
+        // F_GETFD, F_SETFD: whether it closes when another program runs.
+        1 => Ok(if process.files.lock().closes_on_exec(descriptor) { FD_CLOEXEC } else { 0 }),
+        2 => {
+            process.files.lock().set_close_on_exec(descriptor, argument & FD_CLOEXEC != 0);
+            Ok(0)
+        }
+        // F_GETFL: how it was opened, and whether it waits.
+        3 => {
+            let access = match &*file.lock() {
+                OpenFile::Writing(_) | OpenFile::Screen | OpenFile::Caught(_) | OpenFile::PipeOut(_) => O_WRONLY,
+                OpenFile::Nothing => O_RDWR,
+                _ => 0,
+            };
+            Ok(access | file.status() as u64)
+        }
+        // F_SETFL: whether it waits (and adds at the end).
+        4 => {
+            file.set_status((argument & (O_NONBLOCK | O_APPEND)) as u32);
+            Ok(0)
+        }
+        // Locks (no one else is writing it), and who hears of input.
+        5..=9 => Ok(0),
+        // F_GETPIPE_SZ
+        1032 => Ok(64 * 1024),
+        _ => Err(EINVAL),
+    }
+}
+
+// Time, and the rest.
+
+/// The time now by the PC's clock, as seconds and nanoseconds since 1970.
+fn realtime() -> (u64, u64) {
+    let ms = interrupts::ticks() * 1000 / interrupts::TIMER_HZ;
+    (rtc::now().seconds(), (ms % 1000) * 1_000_000)
+}
+
+fn clock(which: u64) -> Result<(u64, u64), Errno> {
+    match which {
+        // CLOCK_REALTIME, and its coarse kind.
+        0 | 5 => Ok(realtime()),
+        // Monotonic, raw, coarse, boot time; and processor time (not kept
+        // per program yet: time since starting does).
+        1..=4 | 6 | 7 => {
+            let ms = interrupts::ticks() * 1000 / interrupts::TIMER_HZ;
+            Ok((ms / 1000, (ms % 1000) * 1_000_000))
+        }
+        _ => Err(EINVAL),
+    }
+}
+
+fn futex(address: u64, operation: u64, value: u64, timeout: u64) -> Result<u64, Errno> {
+    match operation & 0x7F {
+        // FUTEX_WAIT, FUTEX_WAIT_BITSET
+        0 | 9 => {
+            let ms = if timeout == 0 {
+                None
+            } else {
+                let [seconds, nanos]: [u64; 2] = get(timeout)?;
+                let mut ms = seconds.saturating_mul(1000).saturating_add(nanos.div_ceil(1_000_000));
+                // WAIT_BITSET's time is when, not how long.
+                if operation & 0x7F == 9 {
+                    let (now_s, now_n) = clock(if operation & 256 != 0 { 0 } else { 1 })?;
+                    ms = ms.saturating_sub(now_s * 1000 + now_n / 1_000_000);
+                }
+                Some(ms)
+            };
+            match scheduler::futex_wait(address, value as u32, ms).map_err(errno)? {
+                scheduler::FutexWait::Woken => Ok(0),
+                scheduler::FutexWait::Changed => Err(EAGAIN),
+                scheduler::FutexWait::TimedOut => Err(ETIMEDOUT),
+            }
+        }
+        // FUTEX_WAKE, FUTEX_WAKE_BITSET
+        1 | 10 => Ok(scheduler::futex_wake(address, value)),
+        _ => Err(ENOSYS),
+    }
+}
+
+fn uname(address: u64) -> Result<u64, Errno> {
+    let mut record = [0u8; 65 * 6];
+    let version = format!("Genesis OS {}", crate::OS_VERSION.trim_start_matches('v'));
+    for (i, field) in ["Linux", "genesis", "6.6.0-genesis", version.as_str(), "x86_64", "(none)"].iter().enumerate() {
+        let bytes = field.as_bytes();
+        let count = bytes.len().min(64);
+        record[i * 65..i * 65 + count].copy_from_slice(&bytes[..count]);
+    }
+    put(address, &record).map(|()| 0)
+}
+
+fn sysinfo(address: u64) -> Result<u64, Errno> {
+    let stats = ram::stats();
+    let mut record = [0u8; 112];
+    record[0..8].copy_from_slice(&(interrupts::ticks() / interrupts::TIMER_HZ).to_le_bytes());
+    record[32..40].copy_from_slice(&stats.total.to_le_bytes());
+    record[40..48].copy_from_slice(&stats.free.to_le_bytes());
+    record[80..82].copy_from_slice(&(processes::all().len() as u16).to_le_bytes()); // procs
+    record[104..108].copy_from_slice(&1u32.to_le_bytes()); // mem_unit
+    put(address, &record).map(|()| 0)
+}
+
+/// Linux's limits: what Genesis allows a program, roughly.
+fn rlimit(resource: u64, _new: u64, old: u64) -> Result<u64, Errno> {
+    if old == 0 {
+        return Ok(0);
+    }
+    let limit = match resource {
+        3 => process::LINUX_STACK, // RLIMIT_STACK
+        4 => 0,                   // RLIMIT_CORE
+        7 => files::MAX_OPEN as u64, // RLIMIT_NOFILE
+        _ => u64::MAX,
+    };
+    put(old, &[limit, limit]).map(|()| 0)
+}
+
+// Starting.
+
+/// What a Linux program finds on its stack when it starts, as Linux leaves
+/// it (the System V ABI): the number of arguments, pointers to them and to
+/// the environment's variables, then the auxiliary vector (where its
+/// program headers are, the page size, its entry point, 16 random bytes
+/// and so on), above them the strings themselves. `loader`: where the
+/// program's loader is, if it has one. Returns the stack's top part, to go
+/// just below `top`, and the stack pointer to start with.
+pub fn initial_stack(elf: &Elf, bias: u64, entry: u64, loader: u64, start: &process::LinuxStart, top: u64) -> Result<(Vec<u8>, u64), &'static str> {
+    let (argv, environment) = (start.argv, start.env);
+
+    // The strings, from the top down: what the pointers point at.
+    let mut strings: Vec<u8> = Vec::new();
+    let mut offsets = Vec::new();
+    for text in argv.iter().chain(environment.iter()).map(String::as_str).chain(["x86_64", start.path]) {
+        offsets.push(strings.len());
+        strings.extend_from_slice(text.as_bytes());
+        strings.push(0);
+    }
+    let random_at = strings.len();
+    let mut random_bytes = [0u8; 16];
+    random::secure(&mut random_bytes);
+    strings.extend_from_slice(&random_bytes);
+    let strings_start = (top - strings.len() as u64) & !0xF;
+    let address = |i: usize| strings_start + offsets[i] as u64;
+
+    let (phdr, phnum) = elf.program_headers_in_memory().ok_or("the program's headers aren't in its memory")?;
+    let (_, _, _, features) = cpu::cpuid(1);
+    let platform = argv.len() + environment.len();
+    let auxv: [(u64, u64); 19] = [
+        (3, bias + phdr),            // AT_PHDR
+        (4, 56),                     // AT_PHENT
+        (5, phnum as u64),           // AT_PHNUM
+        (6, ram::PAGE_SIZE),      // AT_PAGESZ
+        (7, loader),                 // AT_BASE
+        (8, 0),                      // AT_FLAGS
+        (9, entry),                  // AT_ENTRY
+        (11, USER_ID),               // AT_UID
+        (12, USER_ID),               // AT_EUID
+        (13, USER_ID),               // AT_GID
+        (14, USER_ID),               // AT_EGID
+        (15, address(platform)),     // AT_PLATFORM
+        (16, features as u64),       // AT_HWCAP
+        (17, 100),                   // AT_CLKTCK
+        (23, 0),                     // AT_SECURE
+        (25, strings_start + random_at as u64), // AT_RANDOM
+        (26, 0),                     // AT_HWCAP2
+        (31, address(platform + 1)), // AT_EXECFN
+        (0, 0),                      // AT_NULL
+    ];
+    let mut words: Vec<u64> = vec![argv.len() as u64];
+    words.extend((0..argv.len()).map(address));
+    words.push(0);
+    words.extend((argv.len()..argv.len() + environment.len()).map(address));
+    words.push(0);
+    for (kind, value) in auxv {
+        words.extend([kind, value]);
+    }
+    let stack = (strings_start - words.len() as u64 * 8) & !0xF;
+    if top - stack > process::STACK_SIZE / 2 {
+        return Err("the program's arguments are too long");
+    }
+    let mut image = vec![0u8; (top - stack) as usize];
+    for (i, word) in words.iter().enumerate() {
+        image[i * 8..i * 8 + 8].copy_from_slice(&word.to_le_bytes());
+    }
+    let at = (strings_start - stack) as usize;
+    image[at..at + strings.len()].copy_from_slice(&strings);
+    Ok((image, stack))
+}
+
+/// The environment a program Genesis's terminal runs starts with.
+pub fn environment() -> Vec<String> {
+    [
+        "HOME=/data",
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/data/bin:/data",
+        "TERM=xterm-256color",
+        "USER=genesis",
+        "LANG=C.UTF-8",
+        "SHELL=/bin/sh",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
+/// Splits a command line's arguments at spaces, keeping what's in quotes
+/// ("like this" or 'this') together.
+pub fn split_arguments(line: &str) -> Vec<String> {
+    let mut arguments = Vec::new();
+    let mut current = String::new();
+    let mut quote = None;
+    let mut started = false;
+    for c in line.chars() {
+        match (quote, c) {
+            (None, '"' | '\'') => {
+                quote = Some(c);
+                started = true;
+            }
+            (Some(q), _) if c == q => quote = None,
+            (None, ' ' | '\t') => {
+                if started {
+                    arguments.push(core::mem::take(&mut current));
+                    started = false;
+                }
+            }
+            _ => {
+                current.push(c);
+                started = true;
+            }
+        }
+    }
+    if started {
+        arguments.push(current);
+    }
+    arguments
+}
