@@ -5,3 +5,4 @@ edition.workspace = true
 
 [dependencies]
 genesis = { path = "../../user" }
+genesis-image = { path = "../../image" }

@@ -74,6 +74,8 @@ impl Settings {
                 ("accent", "graphite") => self.accent = Accent::Graphite,
                 ("wallpaper", "contours" | "dawn" | "ember" | "midnight" | "daylight") => self.wallpaper = Scene::Contours,
                 ("wallpaper", "aurora") => self.wallpaper = Scene::Aurora,
+                ("wallpaper", "dunes") => self.wallpaper = Scene::Dunes,
+                ("wallpaper", "lagoon") => self.wallpaper = Scene::Lagoon,
                 ("wallpaper", "dots") => self.wallpaper = Scene::Dots,
                 ("wallpaper", "plain") => self.wallpaper = Scene::Plain,
                 ("pointer", "slow") => self.pointer = PointerSpeed::Slow,
@@ -108,6 +110,8 @@ impl Settings {
         };
         let wallpaper = match self.wallpaper {
             Scene::Aurora => "aurora",
+            Scene::Dunes => "dunes",
+            Scene::Lagoon => "lagoon",
             Scene::Contours => "contours",
             Scene::Dots => "dots",
             Scene::Plain => "plain",
