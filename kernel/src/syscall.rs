@@ -18,7 +18,7 @@ use crate::gdt::{KERNEL_CODE, KERNEL_DATA};
 use crate::gui::client::{self, Event};
 use crate::gui::settings;
 use crate::process::Process;
-use crate::{accounts, audio, clipboard, console, cpu, fs, interrupts, keyboard, memory, rtc, scheduler, smp};
+use crate::{accounts, audio, clipboard, console, cpu, files, fs, interrupts, keyboard, memory, rtc, scheduler, smp};
 
 // System call numbers; they must match user/src/lib.rs.
 const EXIT: u64 = 0;
@@ -71,6 +71,14 @@ const NET_STREAM_CLOSE: u64 = 46;
 const AUDIO_PENDING: u64 = 48;
 const AUDIO_FLUSH: u64 = 49;
 const NET_STREAM_WRITE: u64 = 50;
+const INPUT_PIPED: u64 = 51;
+const WINDOW_TAKE_FILES: u64 = 52;
+const WINDOW_DROPPED: u64 = 53;
+const FILE_SIZE: u64 = 54;
+const FILE_SEEK: u64 = 55;
+const MEMORY_MAP: u64 = 56;
+const MEMORY_UNMAP: u64 = 57;
+const MEMORY_RESIZE: u64 = 58;
 
 /// Returned for calls that fail; LAST_ERROR then says why.
 const ERROR: u64 = u64::MAX;
@@ -78,7 +86,8 @@ const ERROR: u64 = u64::MAX;
 const WAITING: u64 = u64::MAX - 1;
 /// The most NET_STREAM_READ hands over at once.
 const MAX_STREAM_READ: u64 = 1 << 20;
-const MAX_TRANSFER: u64 = 64 * 1024;
+/// The most READ and WRITE move at once.
+const MAX_TRANSFER: u64 = 1 << 20;
 
 type Result<T> = core::result::Result<T, &'static str>;
 
@@ -115,8 +124,11 @@ unsafe extern "C" {
 
 // Swap GS to this core's `Cpu` and switch to its kernel stack (offsets 16
 // and 8), save what `sysret` needs (the program's stack pointer, RIP in RCX
-// and flags in R11), move the arguments where `dispatch` expects them, and
-// run it with interrupts on. The thread may come back on another core.
+// and flags in R11) and the argument registers (a Linux program expects
+// them back as they were: only RAX, RCX and R11 change), move the arguments
+// where `dispatch` expects them (the sixth, R9, on the stack), and run it
+// with interrupts on. The thread may come back on another core. The
+// program gets back only its own values, and RAX, the result.
 global_asm!(
     ".global syscall_entry",
     "syscall_entry:",
@@ -126,7 +138,13 @@ global_asm!(
     "push qword ptr gs:[16]",
     "push rcx",
     "push r11",
+    "push rdi",
+    "push rsi",
+    "push rdx",
+    "push r10",
+    "push r8",
     "sub rsp, 8", // keep the stack 16-byte aligned for the call
+    "push r9",    // the sixth argument, on the stack
     "mov r9, r8",
     "mov r8, r10",
     "mov rcx, rdx",
@@ -136,15 +154,13 @@ global_asm!(
     "sti",
     "call {dispatch}",
     "cli",
+    "pop r9",
     "add rsp, 8",
-    // Leave no kernel values in the registers the program gets back (RAX
-    // is the result; the others it kept are as it left them).
-    "xor edi, edi",
-    "xor esi, esi",
-    "xor edx, edx",
-    "xor r8d, r8d",
-    "xor r9d, r9d",
-    "xor r10d, r10d",
+    "pop r8",
+    "pop r10",
+    "pop rdx",
+    "pop rsi",
+    "pop rdi",
     "pop r11",
     "pop rcx",
     "pop rsp",
@@ -153,7 +169,14 @@ global_asm!(
     dispatch = sym dispatch,
 );
 
-extern "sysv64" fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {
+extern "sysv64" fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> u64 {
+    if scheduler::is_linux() {
+        let result = crate::linux::call(number, [a1, a2, a3, a4, a5, a6]);
+        if scheduler::should_stop() {
+            scheduler::exit(-9);
+        }
+        return result;
+    }
     let result = call(number, a1, a2, a3, a4, a5);
     // A program that was ended stops here, on its way back.
     if scheduler::should_stop() {
@@ -230,7 +253,7 @@ fn process_call(process: &Arc<Process>, number: u64, [a1, a2, a3, a4, a5]: [u64;
     // Programs can't reach Genesis's own folder on a data drive (the
     // account and settings).
     let path = |address, len| -> Result<String> {
-        let path = fs::absolute(&process.cwd, user_str(address, len)?);
+        let path = fs::absolute(&process.cwd(), user_str(address, len)?);
         if fs::is_private(&path) {
             return Err("that folder belongs to Genesis");
         }
@@ -239,9 +262,18 @@ fn process_call(process: &Arc<Process>, number: u64, [a1, a2, a3, a4, a5]: [u64;
     match number {
         WRITE => {
             let data = user_bytes(a2, a3.min(MAX_TRANSFER))?;
-            Ok(process.files.lock().write(a1, data)? as u64)
+            // (The table is held only to find the file: writing to the
+            // disk mustn't hold up the program's other files.)
+            let file = process.files.lock().get(a1)?;
+            Ok(file.lock().write(data)? as u64)
         }
-        OPEN => Ok(process.files.lock().open(&path(a1, a2)?, a3)?),
+        OPEN => {
+            if !process.files.lock().has_room() {
+                return Err("too many open files");
+            }
+            let file = files::OpenFile::open(&path(a1, a2)?, a3)?;
+            process.files.lock().add(file)
+        }
         READ => {
             let buffer = user_bytes_mut(a2, a3.min(MAX_TRANSFER))?;
             // Waiting for a key mustn't hold the file table.
@@ -252,9 +284,22 @@ fn process_call(process: &Arc<Process>, number: u64, [a1, a2, a3, a4, a5]: [u64;
                 }
                 return Ok(0);
             }
-            Ok(process.files.lock().read(a1, buffer)? as u64)
+            let file = process.files.lock().get(a1)?;
+            Ok(file.lock().read(buffer)? as u64)
         }
-        CLOSE => process.files.lock().close(a1).map(|()| 0),
+        CLOSE => {
+            let file = process.files.lock().take(a1)?;
+            file.lock().close().map(|()| 0)
+        }
+        FILE_SIZE => {
+            let file = process.files.lock().get(a1)?;
+            file.lock().size()
+        }
+        FILE_SEEK => {
+            let file = process.files.lock().get(a1)?;
+            file.lock().seek(a2).map(|()| 0)
+        }
+        INPUT_PIPED => Ok(process.files.lock().input_is_piped() as u64),
         DELETE => fs::remove(&path(a1, a2)?).map(|()| 0),
         MAKE_DIR => fs::make_dir(&path(a1, a2)?).map(|()| 0),
         LIST => {
@@ -309,11 +354,35 @@ fn process_call(process: &Arc<Process>, number: u64, [a1, a2, a3, a4, a5]: [u64;
         THREAD_DETACH => scheduler::detach_worker(a1 as usize).map(|()| 0),
         // (bytes): where the new memory starts
         MEMORY_GROW => process.grow_heap(a1),
+        // (bytes): where the block starts
+        MEMORY_MAP => process.map(a1),
+        // (block, bytes)
+        MEMORY_UNMAP => process.unmap(a1, a2).map(|()| 0),
+        // (block, bytes, new bytes): where it is, if it could stay there
+        MEMORY_RESIZE => process.resize(a1, a2, a3),
         // (window, title, title length)
         WINDOW_SET_TITLE => {
             let title = format!("{}", LossyText(user_bytes(a2, a3.min(256))?));
             process.window(a1)?.set_title(&title);
             Ok(0)
+        }
+        // (window): the program opens files dropped on the window (it gets
+        // a Drop event for each)
+        WINDOW_TAKE_FILES => {
+            process.window(a1)?.take_files();
+            Ok(0)
+        }
+        // (window, buffer, capacity): how long the first dropped file's
+        // path is (0 if none); copied, and forgotten, only if it fits
+        WINDOW_DROPPED => {
+            let window = process.window(a1)?;
+            window.with_dropped(|path| match path {
+                None => (Ok(0), false),
+                Some(path) => {
+                    let fits = path.len() as u64 <= a3;
+                    (copy_out(path.as_bytes(), a2, a3, false), fits)
+                }
+            })
         }
         // (window, on)
         WINDOW_GUARD_CLOSE => {
@@ -531,7 +600,7 @@ impl fmt::Display for LossyText<'_> {
 /// Checks the program may access `address..address + len`: all of it in
 /// the program half, mapped, and reachable from user mode (and writable,
 /// if `write`).
-fn check_user_memory(address: u64, len: u64, write: bool) -> Result<()> {
+pub(crate) fn check_user_memory(address: u64, len: u64, write: bool) -> Result<()> {
     const BAD_ADDRESS: &str = "the program passed a bad memory address";
     let end = address.checked_add(len).ok_or(BAD_ADDRESS)?;
     if end > USER_END {
@@ -551,7 +620,7 @@ fn check_user_memory(address: u64, len: u64, write: bool) -> Result<()> {
 }
 
 /// The program's memory at `address..address + len`, to read.
-fn user_bytes(address: u64, len: u64) -> Result<&'static [u8]> {
+pub(crate) fn user_bytes(address: u64, len: u64) -> Result<&'static [u8]> {
     if len == 0 {
         return Ok(&[]);
     }
@@ -560,7 +629,7 @@ fn user_bytes(address: u64, len: u64) -> Result<&'static [u8]> {
 }
 
 /// The program's memory at `address..address + len`, to write into.
-fn user_bytes_mut(address: u64, len: u64) -> Result<&'static mut [u8]> {
+pub(crate) fn user_bytes_mut(address: u64, len: u64) -> Result<&'static mut [u8]> {
     if len == 0 {
         return Ok(&mut []);
     }

@@ -17,6 +17,9 @@ use spin::Mutex;
 
 use crate::block::{BlockDevice, SECTOR_SIZE};
 
+mod stream;
+pub use stream::{Reader, Writer};
+
 pub type Result<T> = core::result::Result<T, &'static str>;
 
 const ENTRY_SIZE: usize = 32;
@@ -44,10 +47,8 @@ fn now() -> (u16, u16) {
 
 const FREE: u32 = 0;
 const FIRST_CLUSTER: u32 = 2;
-/// The most a folder (2 MiB: 65,536 entries) or a file that's read whole
-/// (128 MiB) may hold.
+/// The most a folder may hold: 2 MiB, 65,536 entries.
 const MAX_FOLDER_BYTES: usize = 2 << 20;
-const MAX_FILE_BYTES: usize = 128 << 20;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -576,41 +577,6 @@ impl Volume {
         }
         let dir = self.find_dir(&mut state, parent)?;
         find_entry(&self.load_dir(&mut state, dir)?, name).ok_or("no such file or folder")
-    }
-
-    pub fn read(&self, path: &str) -> Result<Vec<u8>> {
-        self.read_prefix(path, usize::MAX)
-    }
-
-    /// The first `most` bytes of a file (all of it if it's shorter): only
-    /// the clusters those take are read.
-    pub fn read_prefix(&self, path: &str, most: usize) -> Result<Vec<u8>> {
-        let entry = self.stat(path)?;
-        if entry.is_dir {
-            return Err("that's a folder");
-        }
-        let wanted = (entry.size as usize).min(most);
-        if wanted > MAX_FILE_BYTES {
-            return Err("that file is too big to open (at most 128 MiB)");
-        }
-        let mut state = self.state.lock();
-        let chain = if wanted < entry.size as usize {
-            // Only the start: the clusters it takes, wherever the chain goes
-            // after them.
-            self.chain_start(&mut state, entry.first_cluster, wanted.div_ceil(self.cluster_bytes()))?
-        } else {
-            // Only as many clusters as the file's size needs.
-            let needed = (entry.size as usize).div_ceil(self.cluster_bytes()).max(1);
-            self.chain_up_to(&mut state, entry.first_cluster, needed)?
-        };
-        drop(state);
-        if chain.len() * self.cluster_bytes() < wanted {
-            return Err("the filesystem is damaged (a file is shorter than it says)");
-        }
-        let mut data = vec![0; chain.len() * self.cluster_bytes()];
-        self.read_clusters(&chain, &mut data)?;
-        data.truncate(wanted);
-        Ok(data)
     }
 
     /// Creates the file at `path` holding `contents`, replacing any file
