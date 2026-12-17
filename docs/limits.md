@@ -55,14 +55,14 @@ picture.
   (whose driver hasn't met a real chip yet: QEMU has no such card; `net`
   shows what it says), and phones' USB tethering (tested with QEMU's RNDIS
   device; not yet with a real phone).
-- **Wi-Fi is new**: on the Victus's AX211 the firmware starts, is set up,
-  scans, and joins a WPA2-Personal network, handshake and all (tried
-  there on 2 Dec), but no traffic came through after joining, so no
-  address yet. Received frames are now accepted as Linux's iwlwifi
-  decides, and routers that keep TKIP for group frames ("WPA/WPA2" mixed
-  mode) are handled; the hardware report says what arrives after joining.
-  Associations are the plain (non-HT) kind for now, so Wi-Fi is slower than
-  it could be; WPA3-only networks will need SAE.
+- **Wi-Fi is new**: on the Victus's AX211 it scans, joins a WPA2-Personal
+  network and carries traffic (tried there on 2 Dec, on 2.4 GHz). Routers
+  that keep TKIP for group frames ("WPA/WPA2" mixed mode) should work but
+  haven't been tried. With a router that does Wi-Fi 4 (HT) and WMM, Genesis
+  joins as HT at 20 MHz (two streams, up to 144 Mb/s), unpacking A-MSDUs;
+  not yet aggregation (A-MPDU block acks), 40 MHz, or Wi-Fi 5 and 6
+  rates. A router that refuses HT is joined the older way (up to 54 Mb/s).
+  WPA3-only networks will need SAE.
 - **TCP is a simple client**: what arrives after a lost packet is kept until
   the gap is filled, but what we send that's lost is resent from the first
   byte not acknowledged, its window stops at 64 KB (no window scaling or
@@ -88,9 +88,14 @@ picture.
 - Pages' scripts run on Genesis's own bytecode engine, which has no JIT and
   still misses some of the language (it passes 91% of test262), so sites
   built as big JavaScript apps (most big ones) are slow or don't work yet.
+  ES modules run (`<script type="module">`, `import`, `import()`: a React
+  site built with Vite does), each file fetched as it's imported, so a
+  site of many modules starts slowly; `crypto` has random values and
+  UUIDs but no `crypto.subtle`, and observers (`MutationObserver`,
+  `PerformanceObserver`) exist but never call back.
 - Requests' bodies can only be text, and `FormData` is sent as a plain
-  form (not multipart, so no file uploads). Downloads can be up to 64 MiB,
-  as Genesis's files can.
+  form (not multipart, so no file uploads). Downloads can be up to 4 GiB,
+  as FAT's files can.
 - Layout doesn't draw `rotate()`, box shadows, outlines or background
   images; gradients are drawn as a mix of their end colours, partial
   opacity blends only backgrounds and borders, transitions and animations
@@ -131,6 +136,32 @@ picture.
 
 - **Photos reads only EXIF's orientation**, to show a phone photo the
   right way up; the date, place and camera aren't shown yet.
+- **Hindi and Punjabi go only into apps' text boxes.** The desktop's own
+  drawing (window titles, the top bar, Files' names, the terminal, Start)
+  still has Latin letters only, so a Hindi page's title shows as "?" there.
+  InScript is the only layout (no phonetic typing, no AltGr characters
+  such as ॐ yet), the choice isn't remembered after a restart, and the
+  arrow keys step over a joined letter one character at a time.
+- **Music plays MP3, FLAC, WAV and Ogg Opus.** AAC (`.m4a`), Ogg Vorbis
+  and the lower-rate MP3s (MPEG-2 and 2.5: 24 kHz and under) aren't
+  decoded yet; Music says so when asked to play one. A song
+  is read whole into memory (so up to 64 MB), there's no shuffle, repeat
+  or playlist, and album covers aren't shown.
+- **The PDF viewer is a first version.** Type3 fonts aren't drawn from
+  the file yet (their text shows in Noto, by its characters), and fonts a
+  PDF names but doesn't embed (Times, say) show in Noto Sans. Encrypted
+  PDFs open only when they need no password to read (Genesis can't ask for
+  one yet). Tiling patterns, most shading kinds (only axial and radial),
+  soft masks in graphics states, blend modes, JPEG 2000, JBIG2 and fax
+  images (shown grey), and annotations and form fields aren't drawn. Text can't be selected or searched yet, and
+  links and bookmarks don't work.
+- **Drag and drop carries one thing at a time** (Files selects only one),
+  and only files: not text between apps. Browser doesn't open dropped
+  files yet; Notes, Code, Photos and Video do. A big copy happens while you
+  wait, with no progress shown.
+- **Zip archives only unpack**: Files can't make one yet, and encrypted
+  archives, ones over 4 GB (ZIP64) and compression other than DEFLATE
+  (bzip2, LZMA) aren't read.
 - **Paint's window stays one size**, since its picture lives in the
   window's pixels. Resizing would need a canvas of its own.
 - **An app can have at most 16 windows open at once.** A closed window's
@@ -142,28 +173,91 @@ picture.
 - **Notes is a first version.** Find ignores case for English letters
   only, and a very long note gets slow to edit, because it's laid out
   again after every change. (**Ctrl+F** finds, **Ctrl+H** replaces.)
+- **Code is a first version.** It opens one file per window, doesn't wrap
+  long lines, and has no completion, error checking or running of what
+  you write. Find ignores case for English letters only and doesn't take
+  patterns. Its font has Latin letters and common symbols: others (CJK,
+  emoji) show as "?". Files up to 32 MB open.
 - **Start shows as many programs as fit.** Past that it says how many more
   there are, and typing finds them; it will need to scroll.
-- **There are no pipes yet.** An app's output can't be sent into another
-  app or a file.
+- **Pipes are simple.** The commands in a pipe run one after another, not
+  at once, so each one's output is held (up to 16 MiB) until the next
+  starts. Only the filters (`grep`, `head`, `tail`, `sort`, `wc`) and
+  programs read a pipe. Errors still show on the screen instead of going
+  down the pipe, there's no `<` to read a file as input, and with no
+  quoting, `|` and `>` always mean a pipe or a file.
 - **Only one app at a time can wait for the keyboard.**
 - **Debug builds of apps are large (about 775 KiB)** because they carry debug
   info. Release builds are much smaller.
 
 ## Kernel
 
-- **A sleeping core can be slow to wake.** When a thread becomes ready, an
-  idle core only notices at its next timer tick, up to 1 ms later. A
-  wake-up interrupt would fix that.
+- **A sleeping core can be slow to wake.** When a thread becomes ready and
+  the first core is busy, it wakes a sleeping core at its next tick, up to
+  1 ms later.
+- **The first core always ticks** (1,000 times a second): it keeps the
+  time and wakes sleeping threads. The others stop their tick when idle
+  and sleep (in C6 where the processor has it), but with the first one
+  awake the package as a whole can't reach its deepest states.
 - **One lock for all scheduling.** That's fine for a handful of cores; many
   cores would want a run queue per core.
-- **Open files live in memory.** A file is read whole when opened and
-  written back when closed, which suits small files only (up to 64 MiB).
-- **Apps never give memory back while they run.** Their heap only grows;
-  it all returns when the app ends.
-- **The kernel heap grows but never shrinks.** The pages it maps for small
-  allocations stay with it; only big allocations (128 KiB and up) get pages
-  of their own, which go straight back when freed.
+- **Files are read and written a piece at a time, but simply.** A file
+  being written goes into new clusters that become its contents when it's
+  closed; if the computer stops first, the file is as it was, but the
+  clusters written are lost to every file until the disk is checked (on
+  Windows), as Genesis has no disk check of its own. A file open in a
+  program can't be deleted, replaced or moved by another until it's closed,
+  as on Windows. There's no cache of what was read: reading a file twice
+  reads the disk twice. Adding to the end of an encrypted file writes it
+  all again (a piece at a time), so no nonce is used twice. Files sealed
+  whole by part 68 and before are still opened whole, up to 128 MiB.
+- **Apps give back only their big blocks.** Blocks of 256 KiB and up go
+  back to the computer when freed; small ones are kept for the app's next
+  small blocks, so an app that once had many small ones keeps that memory
+  until it ends.
+- **The kernel heap gives back long free stretches only.** Every few
+  seconds, free stretches of 256 KiB and up give their pages back; the
+  heap's addresses stay its own, and memory broken up by small blocks
+  stays as it is.
+
+## Linux programs
+
+- **Processes, but no threads.** Linux programs start others (`fork`,
+  `vfork`, `execve`), wait for them, pipe between them and send them
+  signals; but a program can't start a thread of its own (`clone` sharing
+  its memory), so programs that need threads don't run yet.
+- **The network is IPv4, TCP and UDP.** IPv6 isn't there (programs fall
+  back to IPv4), nor sockets named by files (AF_UNIX: only a connected
+  pair, `socketpair`), raw sockets (so a Linux program's `ping` doesn't
+  work; Genesis's own `ping` does), or Linux's own (netlink: `ip` and
+  `ifconfig` don't work). A port opened in the firewall for a server stays
+  open until Genesis restarts.
+- **Signals come at system calls.** A program's handler for a signal runs
+  when it next makes a system call (most do, all the time); a signal that
+  ends it (Ctrl+C) ends a busy one at once. A program can't be stopped
+  and carried on later (Ctrl+Z, `kill -STOP`): those signals do nothing,
+  so a shell's `fg` and `bg` have nothing to move.
+- **One terminal, which knows what terminals have long known**: moving
+  the cursor, clearing, colours (the 16, the 256 and any), scrolling part
+  of the screen, a second screen for full-screen programs. Not the mouse,
+  pasting, or characters two columns wide; Page Up and Page Down scroll
+  Genesis's terminal rather than reaching the program.
+- **Files are Genesis's.** A file opened for reading and writing at once
+  is opened to write, a file is written from its start or its end (not in
+  the middle), and FAT has no owners or permissions: every file is the
+  user's, and `chmod` changes nothing. Symbolic links are kept as small
+  marked files (Linux programs follow them; to Genesis's own apps they're
+  files), and hard links (`ln` without `-s`) fail. A file deleted while
+  it's open goes once it's closed, its name staying until then. Times are
+  the PC's clock, taken as UTC.
+- **A file's memory is a copy.** A file mapped into memory (`mmap`, as
+  loaders do with libraries) is read in whole when it's mapped, not a page
+  at a time, and programs don't share it; changes to it stay in memory
+  (a shared, writable mapping is refused).
+- **Only some of /proc**: a folder for each process (`stat`, `status`,
+  `cmdline`, `comm`, `exe`), `self`, `stat`, `mounts`, `meminfo`,
+  `uptime`, `version`, `loadavg` and `cpuinfo`: enough for `ps`, `top`,
+  `df`, `free` and `uptime`.
 
 ## Security
 

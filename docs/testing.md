@@ -67,6 +67,54 @@ against test vectors at every boot.
 - `programs/simdtest` checks AVX2 on several threads, and that every YMM
   register survives the thread being switched away: see [Threads and
   SIMD](writing-apps.md#threads-and-simd).
+- `programs/bigtest`, in Genesis, checks files a piece at a time and memory
+  going back: `bigtest write /data/big.bin 100` writes 100 MiB of a known
+  pattern a mebibyte at a time and reads it back whole and at scattered
+  places (`verify` and `append` too); `bigtest busy FILE` checks a file
+  open in a program can't be deleted or replaced; `bigtest memory` checks
+  big blocks go back to the computer, come back zero-filled and grow where
+  they are; `bigtest race FILE` gives buffers back while another thread's
+  system call reads into them, 150 times; `bigtest sealed FILE BYTES`
+  checks an encrypted file is kept in 64 KiB pieces (turning encryption on
+  can't be undone, so try that on a copy of the test disk). Each ends with
+  `bigtest: PASS`.
+  (The shell's own `memtest` checks the kernel's heap.)
+- `programs/linuxtest` is a Linux program (no Genesis library, no Genesis
+  note, Linux's system calls made directly): `linuxtest a "b c"` checks
+  what Linux programs find on their stack at the start, that system calls
+  keep their registers, thread-local storage, memory (`MAP_FIXED`,
+  `mprotect`, holes, a 1 GiB reservation, pages given as they're touched,
+  `madvise`), files, folders, symbolic links, the Linux folder, time, the
+  terminal, futexes, and processes (`fork` with its memory its own, `wait4`,
+  a pipe between two, `execve` of itself, signal handlers and blocking, a
+  child ended by a signal, SIGCHLD, a wait cut short by a signal, process
+  groups, `vfork`, `poll`, a timer's SIGALRM), `statfs` and `flock`,
+  sockets (TCP between two
+  processes over the loopback, a refused connection, a connection made
+  without waiting, UDP both ways, `socketpair`, `/etc/resolv.conf`), and
+  ends with `linuxtest: PASS`. For a real one,
+  BusyBox's static x86-64 build (from busybox.net; kept outside the
+  repository, in `%LOCALAPPDATA%\genesis-os\linux`) can be served to
+  QEMU and fetched onto the test disk (`fetch http://10.0.2.2:8077/busybox
+  /data/busybox`).
+- Shared libraries: Alpine's mini root filesystem and Debian's `libc6`
+  and `hello` packages (also kept outside the repository) are served the
+  same way, the Debian ones repacked on the build machine as one tar of
+  glibc's libraries and `hello`, with the `/lib64` link. On the test disk,
+  BusyBox unpacks Alpine into `/data/linux` (`gunzip`, then `tar xf ...
+  -C /`), then Alpine's `apk info`, `/bin/ls`, `getconf` and
+  `/lib/ld-musl-x86_64.so.1 --list /sbin/apk` run; Alpine's `tar` unpacks
+  the glibc tar, and `/usr/bin/hello` and
+  `/lib64/ld-linux-x86-64.so.2 --list /usr/bin/hello` run.
+- Processes and the terminal: typed into Alpine's `sh` on the test disk
+  (`-Type` steps, Esc and Ctrl+C as `@key esc` and `@key ctrl-c`): pipes,
+  a loop, a `#!` script, `sleep 4 &` and `wait`, `tar czf` then `tar xzf`,
+  `yes | head -3` (SIGPIPE), `ps`, `sleep 30` stopped by Ctrl+C, and
+  screenshots of `vi` (typing a line, `:wq`), `less` and `top`.
+- The network, from Alpine's `sh`: `nslookup` (QEMU's name server), `wget`
+  of the static BusyBox from the build machine's server on 8077 (its hash
+  checked), and `apk update` then `apk add nano` from Alpine's servers
+  (the downloads OK'd beforehand), then `nano` (typing, Ctrl+O, Ctrl+X).
 
 ## Headless runs
 
@@ -97,6 +145,14 @@ name and password there.
 If the OS shuts down or restarts during a test, QEMU closes and the test
 ends there.
 
+## Trying a site's scripts on the build machine
+
+`cargo run -p genesis-web --release --example sitecheck -- <folder> <address>` runs
+a saved page (`index.html`, with its scripts and modules under the same
+paths as on the site) through Browser's script engine and DOM, and prints
+what the scripts logged and the body they left: quicker than QEMU for
+finding what a site needs, and a panic comes with a backtrace.
+
 ## Measuring the desktop's speed
 
 `.\tests\frames-bench.ps1` measures four everyday situations headless, and
@@ -123,6 +179,28 @@ wrote its table once per cluster, those were 8, 9 and 2 MB/s writing and
 42, 84 and 250 MB/s reading. QEMU doesn't hold a drive to its real speed,
 so these show the overhead left, not what a real stick does: run
 `diskbench` on the laptop for that.
+
+## Checking PDFs
+
+`cargo run -p genesis-pdf --release --example pdfcheck -- file.pdf <page> out.ppm [width]`
+draws a page as the PDF app does and says how long it took; with
+`--fonts` or `--xobjects` in place of the picture it lists the page's
+fonts (and what draws each) or images. `.\pdf\tools\compare.ps1 file.pdf
+<pages> <folder>` puts Genesis's pages beside Windows' own PDF engine's,
+and `python pdf/tools/make_font_tests.py` writes Type 1 and CFF font test
+files.
+
+Drawing a page, in QEMU (release build, the PDF app's window at its
+first size, timed in the app), before and after part 65 (glyphs drawn once per size and
+quarter-pixel position, clips over the whole page skipped, a table-driven
+inflate, images' repeated colours not worked out again, fonts kept from
+page to page):
+
+| Page | Before | After |
+|---|---|---|
+| A LaTeX paper (Type 1 fonts), pages 1 to 4 | 294, 373, 160, 202 ms | 77, 55, 63, 36 ms |
+| A spec that clips to its page 91 times | 611 ms | 29 ms |
+| Release notes with a CMYK picture | 708 ms | 127 ms |
 
 ## Test data and where it comes from
 
