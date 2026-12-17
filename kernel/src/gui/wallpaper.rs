@@ -1,7 +1,10 @@
 //! The desktop background. The default is Aurora: ribbons and glows of
 //! colour over a deep background (or a pale one in light mode), which
 //! frosted glass turns into gentle washes of colour. It's a picture on the
-//! boot drive (see `assets`), or, without one, glows worked out here. There's also a
+//! boot drive (see `assets`), or, without one, glows worked out here. Dunes
+//! (sculpted dunes at twilight, or at dawn in light mode) and Lagoon (clear
+//! shallow water over rippled sand, by moonlight or in midday sun) are
+//! pictures too, with Aurora's glows if they're missing. There's also a
 //! topographic map (contour lines over invented terrain, every fifth line
 //! a little stronger, as on a survey map), a fine dot grid, and plain.
 //!
@@ -37,6 +40,10 @@ use crate::scheduler;
 pub enum Scene {
     /// Glows of colour.
     Aurora,
+    /// Dunes at twilight (dawn, in light mode).
+    Dunes,
+    /// Shallow water over rippled sand.
+    Lagoon,
     /// Contour lines, like a survey map.
     Contours,
     /// A fine grid of dots.
@@ -94,7 +101,9 @@ impl Scenery {
         let picture = paint(&mut wallpaper, scene, &palette);
         glass.blur_from(&wallpaper, palette.chrome, palette.mica_amount);
         backdrop.blur_from(&wallpaper, palette.glass, 70);
-        let accent = (scene == Scene::Aurora && !picture).then_some(accent);
+        // (Only Aurora's glows, drawn where there's no picture, show the
+        // accent.)
+        let accent = (!picture && matches!(scene, Scene::Aurora | Scene::Dunes | Scene::Lagoon)).then_some(accent);
         Scenery { look: Look { scene, appearance, accent }, wallpaper, glass, backdrop }
     }
 }
@@ -160,8 +169,16 @@ fn paint(wallpaper: &mut Surface, scene: Scene, palette: &Palette) -> bool {
     let mut put = |x: usize, y: usize, color: Color| wallpaper.put_pixel(x as i32, y as i32, color);
     match scene {
         // A painting of it on the boot drive, if there is one, or our own.
-        Scene::Aurora => {
-            return match super::assets::load(if palette.dark { "wallpaper-dark.jpg" } else { "wallpaper-light.jpg" }) {
+        Scene::Aurora | Scene::Dunes | Scene::Lagoon => {
+            let name = match (scene, palette.dark) {
+                (Scene::Dunes, true) => "wallpaper-dunes-dark.jpg",
+                (Scene::Dunes, false) => "wallpaper-dunes-light.jpg",
+                (Scene::Lagoon, true) => "wallpaper-lagoon-dark.jpg",
+                (Scene::Lagoon, false) => "wallpaper-lagoon-light.jpg",
+                (_, true) => "wallpaper-dark.jpg",
+                (_, false) => "wallpaper-light.jpg",
+            };
+            return match super::assets::load(name) {
                 Some(picture) => {
                     super::assets::cover(wallpaper, &picture);
                     true

@@ -1,7 +1,8 @@
 //! Settings: how Genesis looks and behaves. Changes take effect at once,
 //! everywhere, and are saved for next time.
 //!
-//! - Appearance: dark or light, the accent colour, and the wallpaper.
+//! - Appearance: dark or light, the accent colour, and the wallpaper
+//!   (Aurora, Dunes and Lagoon are pictures, shown as such on their tiles).
 //! - Account: your name and password.
 //! - Sound: the volume, and the startup chime.
 //! - Pointer and clock: how fast the pointer moves, and 24- or 12-hour time.
@@ -14,6 +15,7 @@ extern crate alloc;
 
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 use genesis::gui::fonts;
 use genesis::ui::theme::Palette;
@@ -73,7 +75,23 @@ const ACCENT_CHOICES: [(&str, &str, Color); 4] = [
 ];
 
 /// The wallpapers: setting value and name.
-const WALLPAPER_CHOICES: [(&str, &str); 4] = [("aurora", "Aurora"), ("contours", "Contours"), ("dots", "Dots"), ("plain", "Plain")];
+const WALLPAPER_CHOICES: [(&str, &str); 6] = [("aurora", "Aurora"), ("dunes", "Dunes"), ("lagoon", "Lagoon"), ("contours", "Contours"), ("dots", "Dots"), ("plain", "Plain")];
+
+/// Where the wallpapers' pictures are.
+const ASSETS: &str = "/boot/genesis/assets";
+
+/// The picture a wallpaper shows (dark or light), if it's one.
+fn picture_file(choice: &str, dark: bool) -> Option<&'static str> {
+    Some(match (choice, dark) {
+        ("aurora", true) => "wallpaper-dark.jpg",
+        ("aurora", false) => "wallpaper-light.jpg",
+        ("dunes", true) => "wallpaper-dunes-dark.jpg",
+        ("dunes", false) => "wallpaper-dunes-light.jpg",
+        ("lagoon", true) => "wallpaper-lagoon-dark.jpg",
+        ("lagoon", false) => "wallpaper-lagoon-light.jpg",
+        _ => return None,
+    })
+}
 
 
 
@@ -98,6 +116,9 @@ struct Settings {
     encrypting: bool,
     /// Something changed after it was drawn: draw it again.
     stale: bool,
+    /// The wallpapers' pictures, shrunk for their tiles (read once): by
+    /// file and size; `None` if one couldn't be read.
+    thumbnails: Vec<(String, Option<Vec<u32>>)>,
 }
 
 fn main() {
@@ -123,6 +144,7 @@ fn main() {
         encrypt_message: None,
         encrypting: false,
         stale: false,
+        thumbnails: Vec::new(),
     };
     app.name.set_text(value(&genesis::account_info(), "name"));
     app.draw();
@@ -283,18 +305,44 @@ impl Settings {
         y += 30;
         let current = match self.value("wallpaper") {
             "contours" | "dawn" | "ember" | "midnight" | "daylight" => "contours",
+            "dunes" => "dunes",
+            "lagoon" => "lagoon",
             "dots" => "dots",
             "plain" => "plain",
             _ => "aurora",
         };
+        let dark = p.text.0 > 128;
+        // As many tiles to a row as fit.
+        let per_row = ((page.w + 12) / 136).max(1);
         for (i, (choice, name)) in WALLPAPER_CHOICES.into_iter().enumerate() {
-            let tile = Rect::new(page.x + i as i32 * 136, y, 124, 108);
+            let (column, row) = (i as i32 % per_row, i as i32 / per_row);
+            let tile = Rect::new(page.x + column * 136, y + row * 120, 124, 108);
             if self.ui.tile(WALLPAPERS + i as u32, tile, current == choice) {
                 self.set("wallpaper", choice);
             }
-            draw_wallpaper_preview(self.ui.window(), Rect::new(tile.x + 8, tile.y + 8, tile.w - 16, 64), choice, &p);
+            let area = Rect::new(tile.x + 8, tile.y + 8, tile.w - 16, 64);
+            match self.thumbnail(choice, dark, area.w as usize, area.h as usize) {
+                Some(pixels) => self.ui.window().draw_pixels(area.x, area.y, area.w as usize, area.h as usize, &pixels),
+                None => draw_wallpaper_preview(self.ui.window(), area, choice, &p),
+            }
             self.ui.label(tile.x + 12, tile.y + 80, name, p.text);
         }
+    }
+
+    /// A wallpaper's picture (dark or light), shrunk to `width` by
+    /// `height` for its tile: read and shrunk once. `None` for wallpapers
+    /// that aren't pictures, or whose picture isn't there.
+    fn thumbnail(&mut self, choice: &str, dark: bool, width: usize, height: usize) -> Option<Vec<u32>> {
+        let file = picture_file(choice, dark)?;
+        let key = format!("{file} {width}x{height}");
+        if !self.thumbnails.iter().any(|(k, _)| *k == key) {
+            let picture = genesis::read_file(&format!("{ASSETS}/{file}"))
+                .ok()
+                .and_then(|bytes| genesis_image::decode(&bytes).ok())
+                .map(|image| image.resized(width, height).over(0));
+            self.thumbnails.push((key.clone(), picture));
+        }
+        self.thumbnails.iter().find(|(k, _)| *k == key).and_then(|(_, picture)| picture.clone())
     }
 
     fn draw_account(&mut self, page: Rect, p: Palette) {
