@@ -17,12 +17,16 @@ use spin::Mutex;
 
 use crate::block::{BlockDevice, SECTOR_SIZE};
 
+mod stream;
+pub use stream::{Reader, Writer};
+
 pub type Result<T> = core::result::Result<T, &'static str>;
 
 const ENTRY_SIZE: usize = 32;
 const END_OF_DIRECTORY: u8 = 0x00;
 const DELETED: u8 = 0xE5;
 const LONG_NAME: u8 = 0x0F;
+const SYSTEM: u8 = 0x04;
 const VOLUME_LABEL: u8 = 0x08;
 const DIRECTORY: u8 = 0x10;
 const ARCHIVE: u8 = 0x20;
@@ -44,10 +48,8 @@ fn now() -> (u16, u16) {
 
 const FREE: u32 = 0;
 const FIRST_CLUSTER: u32 = 2;
-/// The most a folder (2 MiB: 65,536 entries) or a file that's read whole
-/// (128 MiB) may hold.
+/// The most a folder may hold: 2 MiB, 65,536 entries.
 const MAX_FOLDER_BYTES: usize = 2 << 20;
-const MAX_FILE_BYTES: usize = 128 << 20;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -63,6 +65,9 @@ pub struct Entry {
     pub size: u32,
     /// When it was last changed: FAT's date and time (0 if never said).
     pub modified: (u16, u16),
+    /// A file marked as the system's (FAT's "system" attribute): how a
+    /// symbolic link is kept (see `fs::make_link`).
+    pub system: bool,
     first_cluster: u32,
     /// Byte offsets in the parent directory of the entry's first slot (a
     /// long name part, if any) and of its short entry.
@@ -72,7 +77,7 @@ pub struct Entry {
 impl Entry {
     /// A folder that isn't stored in any filesystem, such as a mount point.
     pub fn folder(name: &str) -> Entry {
-        Entry { name: String::from(name), is_dir: true, size: 0, modified: (0, 0), first_cluster: 0, slots: 0..0 }
+        Entry { name: String::from(name), is_dir: true, size: 0, modified: (0, 0), system: false, first_cluster: 0, slots: 0..0 }
     }
 
     /// When it was last changed, such as "29 Nov 2026 11:19".
@@ -578,41 +583,6 @@ impl Volume {
         find_entry(&self.load_dir(&mut state, dir)?, name).ok_or("no such file or folder")
     }
 
-    pub fn read(&self, path: &str) -> Result<Vec<u8>> {
-        self.read_prefix(path, usize::MAX)
-    }
-
-    /// The first `most` bytes of a file (all of it if it's shorter): only
-    /// the clusters those take are read.
-    pub fn read_prefix(&self, path: &str, most: usize) -> Result<Vec<u8>> {
-        let entry = self.stat(path)?;
-        if entry.is_dir {
-            return Err("that's a folder");
-        }
-        let wanted = (entry.size as usize).min(most);
-        if wanted > MAX_FILE_BYTES {
-            return Err("that file is too big to open (at most 128 MiB)");
-        }
-        let mut state = self.state.lock();
-        let chain = if wanted < entry.size as usize {
-            // Only the start: the clusters it takes, wherever the chain goes
-            // after them.
-            self.chain_start(&mut state, entry.first_cluster, wanted.div_ceil(self.cluster_bytes()))?
-        } else {
-            // Only as many clusters as the file's size needs.
-            let needed = (entry.size as usize).div_ceil(self.cluster_bytes()).max(1);
-            self.chain_up_to(&mut state, entry.first_cluster, needed)?
-        };
-        drop(state);
-        if chain.len() * self.cluster_bytes() < wanted {
-            return Err("the filesystem is damaged (a file is shorter than it says)");
-        }
-        let mut data = vec![0; chain.len() * self.cluster_bytes()];
-        self.read_clusters(&chain, &mut data)?;
-        data.truncate(wanted);
-        Ok(data)
-    }
-
     /// Creates the file at `path` holding `contents`, replacing any file
     /// already there.
     pub fn write(&self, path: &str, contents: &[u8]) -> Result<()> {
@@ -652,6 +622,22 @@ impl Volume {
             }
             None => self.add_entry(&mut state, &mut data, name, ARCHIVE, first, size, now())?,
         }
+        self.device.flush()
+    }
+
+    /// Marks the file at `path` as the system's (see `Entry::system`).
+    pub fn mark_system(&self, path: &str) -> Result<()> {
+        let (parent, name) = split_parent(path);
+        let mut state = self.state.lock();
+        let dir = self.find_dir(&mut state, parent)?;
+        let mut data = self.load_dir(&mut state, dir)?;
+        let entry = find_entry(&data, name).ok_or("no such file or folder")?;
+        if entry.is_dir {
+            return Err("that's a folder");
+        }
+        let short = entry.slots.end - ENTRY_SIZE;
+        data.bytes[short + 11] |= SYSTEM;
+        self.save_dir(&data, short..entry.slots.end)?;
         self.device.flush()
     }
 
@@ -851,6 +837,7 @@ fn entries(data: &DirData) -> Vec<Entry> {
             is_dir: attributes & DIRECTORY != 0,
             size: u32_at(slot, 28),
             modified: (u16_at(slot, 24), u16_at(slot, 22)),
+            system: attributes & (SYSTEM | DIRECTORY) == SYSTEM,
             first_cluster: (u16_at(slot, 20) as u32) << 16 | u16_at(slot, 26) as u32,
             slots: start.unwrap_or(offset)..offset + ENTRY_SIZE,
         });

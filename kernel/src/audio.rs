@@ -56,6 +56,9 @@ static MIXER: Once<Mutex<Mixer>> = Once::new();
 static QUEUES: Mutex<Vec<Queue>> = Mutex::new(Vec::new());
 static DESCRIPTION: Once<String> = Once::new();
 static VOLUME: AtomicU8 = AtomicU8::new(70);
+/// Whether the mute key's light was last set to muted (1) or not (0); 2
+/// before it's been set.
+static LIGHT_SHOWS: AtomicU8 = AtomicU8::new(2);
 static SYSTEM_SOUNDS: AtomicBool = AtomicBool::new(true);
 
 /// Finds the sound card and starts playing (silence, to begin with).
@@ -98,6 +101,12 @@ pub fn description() -> Option<&'static str> {
 /// 0 to 100.
 pub fn set_volume(percent: u8) {
     VOLUME.store(percent.min(100), Relaxed);
+}
+
+/// Whether anything is being played (a program's sound waiting to be
+/// heard).
+pub fn playing() -> bool {
+    QUEUES.lock().iter().any(|q| !q.samples.is_empty() || !q.in_ring.is_empty())
 }
 
 /// Whether Genesis plays its own sounds (the startup chime).
@@ -171,7 +180,13 @@ pub fn startup() {
 fn run(_: usize) {
     loop {
         if let Some(mixer) = MIXER.get() {
-            fill(&mut mixer.lock());
+            let mut mixer = mixer.lock();
+            // Muted is the volume at 0: the mute key's light follows it.
+            let muted = VOLUME.load(Relaxed) == 0;
+            if LIGHT_SHOWS.swap(muted as u8, Relaxed) != muted as u8 {
+                mixer.hda.show_muted(muted);
+            }
+            fill(&mut mixer);
         }
         scheduler::sleep(4);
     }

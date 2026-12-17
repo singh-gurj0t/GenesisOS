@@ -115,6 +115,25 @@ pub fn lookup(frames: &impl FrameSource, root: u64, virt: u64) -> Option<(u64, u
     Some(((*entry & ADDRESS & !(size - 1)) + virt % size, *entry & !ADDRESS))
 }
 
+/// The first address from `virt` on whose page may be mapped: past every
+/// page table that isn't there (so a walk over a big, mostly empty range
+/// skips what's empty a table at a time).
+pub fn skip_unmapped(frames: &impl FrameSource, root: u64, virt: u64) -> u64 {
+    let mut table = table_at(frames, root);
+    for level in (1..=3).rev() {
+        let entry = table[index(virt, level)];
+        if entry & PRESENT == 0 {
+            let span = PAGE_SIZE << (9 * level);
+            return (virt / span + 1) * span;
+        }
+        if entry & HUGE != 0 {
+            return virt;
+        }
+        table = table_at(frames, entry & ADDRESS);
+    }
+    virt
+}
+
 /// Removes the 4 KiB page at `virt` and returns the frame it pointed to.
 pub fn unmap(frames: &impl FrameSource, root: u64, virt: u64) -> Option<u64> {
     let (entry, size) = walk(frames, root, virt)?;

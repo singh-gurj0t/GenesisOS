@@ -411,6 +411,57 @@ pub fn flush_everywhere(start: u64, pages: u64) {
     }
 }
 
+/// Makes the cores that may remember the program's pages (the program whose
+/// page tables are at `tables`) forget `pages` pages from `start`, which
+/// were just unmapped: only the cores that have its tables loaded. A core
+/// that loads them later reads the tables as they are now, and one that
+/// loaded others since forgot the program's pages then. Must be called with
+/// interrupts on and no locks held.
+pub fn flush_program(tables: u64, start: u64, pages: u64) {
+    let _only_one_at_a_time = loop {
+        match FLUSH_LOCK.try_lock() {
+            Some(guard) => break guard,
+            None => core::hint::spin_loop(),
+        }
+    };
+    // Staying on this core while looking at the others.
+    cpu::disable_interrupts();
+    let here = smp::current().index;
+    let mut asked = 0;
+    FLUSH_START.store(start, Relaxed);
+    FLUSH_PAGES.store(pages, Relaxed);
+    FLUSH_WAITING.store(0, SeqCst);
+    for cpu in smp::cpus().filter(|cpu| cpu.online.load(Relaxed) && cpu.address_space.load(SeqCst) == tables) {
+        if cpu.index == here {
+            flush_here(start, pages);
+        } else {
+            FLUSH_WAITING.fetch_add(1, SeqCst);
+            asked += 1;
+            apic::interrupt_core(cpu.apic_id.load(Relaxed), interrupts::FLUSH_VECTOR);
+        }
+    }
+    cpu::enable_interrupts();
+    if asked > 0 {
+        while FLUSH_WAITING.load(SeqCst) != 0 {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+/// How much RAM programs can't take: the kernel's own, for its heap and
+/// its work, so a program using all it can doesn't bring it down.
+fn reserved_frames() -> u64 {
+    let total = FRAMES.lock().total;
+    (total / 32).clamp((16 << 20) / PAGE_SIZE, (256 << 20) / PAGE_SIZE)
+}
+
+/// Whether programs may have `pages` more pages of RAM: what's left after
+/// them must be more than the kernel's reserve.
+pub fn room_for_program(pages: u64) -> bool {
+    let reserved = reserved_frames();
+    FRAMES.lock().free >= pages.saturating_add(reserved)
+}
+
 /// Called on each other core by `flush_everywhere`'s interrupt.
 pub fn flush_requested() {
     flush_here(FLUSH_START.load(Relaxed), FLUSH_PAGES.load(Relaxed));
