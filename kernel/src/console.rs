@@ -10,6 +10,7 @@
 use alloc::collections::VecDeque;
 use alloc::vec;
 use alloc::vec::Vec;
+use alloc::string::String;
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
@@ -524,7 +525,33 @@ pub fn emergency(args: fmt::Arguments) {
 }
 
 #[doc(hidden)]
+/// While the terminal runs a stage of a pipe: what its thread prints,
+/// caught instead of shown (anyone else's printing, and errors in red,
+/// still show).
+static CAUGHT: spin::Mutex<Option<(usize, String)>> = spin::Mutex::new(None);
+
+/// Starts catching what this thread prints.
+pub fn catch_start() {
+    *CAUGHT.lock() = Some((crate::scheduler::current(), String::new()));
+}
+
+/// Stops catching; returns what was caught.
+pub fn catch_end() -> String {
+    CAUGHT.lock().take().map(|(_, text)| text).unwrap_or_default()
+}
+
 pub fn _print(args: fmt::Arguments) {
+    // (try_lock: an interrupt printing while this core holds it mustn't
+    // wait for itself.)
+    if let Some(mut caught) = CAUGHT.try_lock()
+        && let Some((thread, text)) = caught.as_mut()
+        && *thread == crate::scheduler::current()
+    {
+        if text.len() < 16 << 20 {
+            let _ = text.write_fmt(args);
+        }
+        return;
+    }
     // The serial port is written under the console lock too, so text from
     // different cores comes out whole on both.
     with_console(|console| {

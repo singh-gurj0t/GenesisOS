@@ -1,13 +1,17 @@
 //! A process's open files, numbered by file descriptor. 0 is the keyboard,
 //! 1 and 2 are the screen, and files on disk get the numbers after that.
 //!
-//! A file is read into memory when it's opened and written back when it's
-//! closed (or its process ends). That's simple, and fine for the small files
-//! programs use today.
+//! Files on disk are read and written a piece at a time (see `fs`): what's
+//! read comes from the disk as it's asked for, and what's written goes to
+//! the disk a megabyte or so at a time, so neither waits in memory. A file
+//! being written becomes its new contents when it's closed (or its process
+//! ends); until then, it's as it was.
 
-use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+
+use spin::Mutex;
 
 use crate::fs;
 
@@ -15,70 +19,153 @@ pub type Result<T> = core::result::Result<T, &'static str>;
 
 // Open modes; they must match user/src/lib.rs.
 pub const READ: u64 = 0;
-/// Create the file, or empty it if it exists.
+/// Create the file, or replace what's in it.
 pub const WRITE: u64 = 1;
 /// Create the file if needed, and write at its end.
 pub const APPEND: u64 = 2;
 
 const MAX_OPEN: usize = 16;
-const MAX_FILE_SIZE: usize = 64 * 1024 * 1024;
+/// The most a program's output caught for a pipe may hold.
+const MAX_CAUGHT: usize = 16 * 1024 * 1024;
 
-enum OpenFile {
+pub enum OpenFile {
     Keyboard,
     Screen,
-    Disk(DiskFile),
+    Reading { file: fs::FileReader, position: u64 },
+    Writing(fs::FileWriter),
+    /// What the terminal piped in (`a | b`), read from the start.
+    Piped { data: Vec<u8>, position: usize },
+    /// Output caught for a pipe or a file (`a | b`, `a > file`).
+    Caught(Arc<Mutex<Vec<u8>>>),
+    /// Closed by another of the program's threads while this one used it.
+    Closed,
 }
 
-struct DiskFile {
-    path: String,
-    contents: Vec<u8>,
-    position: usize,
-    writable: bool,
-    changed: bool,
-}
+/// An open file, shared with whichever of its program's threads is using
+/// it: the table is held only long enough to find it.
+pub type Shared = Arc<Mutex<OpenFile>>;
 
-impl DiskFile {
-    fn save(&mut self) -> Result<()> {
-        if self.changed {
-            fs::write(&self.path, &self.contents)?;
-            self.changed = false;
+impl OpenFile {
+    /// Opens the file at the absolute `path`.
+    pub fn open(path: &str, mode: u64) -> Result<OpenFile> {
+        match mode {
+            READ => Ok(OpenFile::Reading { file: fs::open_read(path)?, position: 0 }),
+            WRITE | APPEND => Ok(OpenFile::Writing(fs::open_write(path, mode == APPEND)?)),
+            _ => Err("unknown open mode"),
         }
-        Ok(())
+    }
+
+    /// Reads into `buffer`; returns the number of bytes read, which is 0 at
+    /// the end of the file.
+    pub fn read(&mut self, buffer: &mut [u8]) -> Result<usize> {
+        match self {
+            OpenFile::Reading { file, position } => {
+                let count = file.read_at(*position, buffer)?;
+                *position += count as u64;
+                Ok(count)
+            }
+            OpenFile::Piped { data, position } => {
+                let available = &data[(*position).min(data.len())..];
+                let count = available.len().min(buffer.len());
+                buffer[..count].copy_from_slice(&available[..count]);
+                *position += count;
+                Ok(count)
+            }
+            OpenFile::Writing(_) => Err("the file was opened for writing only"),
+            OpenFile::Screen | OpenFile::Caught(_) => Err("the screen can't be read"),
+            OpenFile::Keyboard => Err("the keyboard is read with is_keyboard and read_key"),
+            OpenFile::Closed => Err("that file isn't open"),
+        }
+    }
+
+    pub fn write(&mut self, data: &[u8]) -> Result<usize> {
+        match self {
+            OpenFile::Screen => {
+                print!("{}", crate::syscall::LossyText(data));
+                Ok(data.len())
+            }
+            OpenFile::Writing(file) => {
+                file.write(data)?;
+                Ok(data.len())
+            }
+            OpenFile::Reading { .. } => Err("the file was opened for reading only"),
+            OpenFile::Caught(caught) => {
+                let mut caught = caught.lock();
+                if caught.len() + data.len() > MAX_CAUGHT {
+                    return Err("the output is too big for a pipe");
+                }
+                caught.extend_from_slice(data);
+                Ok(data.len())
+            }
+            OpenFile::Keyboard | OpenFile::Piped { .. } => Err("the keyboard can't be written to"),
+            OpenFile::Closed => Err("that file isn't open"),
+        }
+    }
+
+    /// The file's size: on the disk, or written so far.
+    pub fn size(&self) -> Result<u64> {
+        match self {
+            OpenFile::Reading { file, .. } => Ok(file.size()),
+            OpenFile::Writing(file) => Ok(file.size()),
+            OpenFile::Piped { data, .. } => Ok(data.len() as u64),
+            _ => Err("only files have a size"),
+        }
+    }
+
+    /// Moves where the next read starts (a file opened for reading).
+    pub fn seek(&mut self, to: u64) -> Result<()> {
+        match self {
+            OpenFile::Reading { position, .. } => {
+                *position = to;
+                Ok(())
+            }
+            OpenFile::Piped { data, position } => {
+                *position = (to as usize).min(data.len());
+                Ok(())
+            }
+            OpenFile::Writing(_) => Err("a file being written can only be added to"),
+            _ => Err("only files can be moved around in"),
+        }
+    }
+
+    /// Closes the file: one being written becomes its new contents.
+    pub fn close(&mut self) -> Result<()> {
+        match core::mem::replace(self, OpenFile::Closed) {
+            OpenFile::Writing(file) => file.finish(),
+            _ => Ok(()),
+        }
     }
 }
 
 pub struct FileTable {
-    files: Vec<Option<OpenFile>>,
+    files: Vec<Option<Shared>>,
+}
+
+fn shared(file: OpenFile) -> Option<Shared> {
+    Some(Arc::new(Mutex::new(file)))
 }
 
 impl FileTable {
     pub fn new() -> FileTable {
-        FileTable { files: vec![Some(OpenFile::Keyboard), Some(OpenFile::Screen), Some(OpenFile::Screen)] }
+        FileTable { files: vec![shared(OpenFile::Keyboard), shared(OpenFile::Screen), shared(OpenFile::Screen)] }
     }
 
-    /// Opens the file at the absolute `path` and returns its descriptor.
-    pub fn open(&mut self, path: &str, mode: u64) -> Result<u64> {
-        let (contents, position, writable) = match mode {
-            READ => (fs::read(path)?, 0, false),
-            WRITE => {
-                // Create it now, so problems show up when opening.
-                fs::write(path, &[])?;
-                (Vec::new(), 0, true)
-            }
-            APPEND => {
-                let contents = match fs::read(path) {
-                    Ok(contents) => contents,
-                    Err(_) => {
-                        fs::write(path, &[])?;
-                        Vec::new()
-                    }
-                };
-                let end = contents.len();
-                (contents, end, true)
-            }
-            _ => return Err("unknown open mode"),
-        };
-        let file = OpenFile::Disk(DiskFile { path: String::from(path), contents, position, writable, changed: false });
+    /// For a program in a pipe: its input `piped` in (else the keyboard),
+    /// and its output `caught` (else the screen). Errors (descriptor 2)
+    /// still go to the screen.
+    pub fn piped(piped: Option<Vec<u8>>, caught: Option<Arc<Mutex<Vec<u8>>>>) -> FileTable {
+        let input = piped.map_or(OpenFile::Keyboard, |data| OpenFile::Piped { data, position: 0 });
+        let output = caught.map_or(OpenFile::Screen, OpenFile::Caught);
+        FileTable { files: vec![shared(input), shared(output), shared(OpenFile::Screen)] }
+    }
+
+    /// Whether descriptor 0 is text piped in, not the keyboard.
+    pub fn input_is_piped(&mut self) -> bool {
+        self.get(0).is_ok_and(|file| matches!(*file.lock(), OpenFile::Piped { .. }))
+    }
+
+    /// Adds an opened file and returns its descriptor.
+    pub fn add(&mut self, file: OpenFile) -> Result<u64> {
         let descriptor = match self.files.iter().position(Option::is_none) {
             Some(free) => free,
             None if self.files.len() < MAX_OPEN => {
@@ -87,92 +174,37 @@ impl FileTable {
             }
             None => return Err("too many open files"),
         };
-        self.files[descriptor] = Some(file);
+        self.files[descriptor] = shared(file);
         Ok(descriptor as u64)
     }
 
-    fn get(&mut self, descriptor: u64) -> Result<&mut OpenFile> {
-        self.files.get_mut(descriptor as usize).and_then(Option::as_mut).ok_or("that file isn't open")
+    /// Whether another file can be opened.
+    pub fn has_room(&self) -> bool {
+        self.files.len() < MAX_OPEN || self.files.iter().any(Option::is_none)
+    }
+
+    pub fn get(&self, descriptor: u64) -> Result<Shared> {
+        self.files.get(descriptor as usize).and_then(Option::clone).ok_or("that file isn't open")
+    }
+
+    /// Takes a file out of the table, for closing.
+    pub fn take(&mut self, descriptor: u64) -> Result<Shared> {
+        self.files.get_mut(descriptor as usize).and_then(Option::take).ok_or("that file isn't open")
     }
 
     /// Whether `descriptor` is the keyboard, whose reads wait for a key.
-    pub fn is_keyboard(&mut self, descriptor: u64) -> bool {
-        matches!(self.get(descriptor), Ok(OpenFile::Keyboard))
-    }
-
-    /// Reads from a file on disk into `buffer`; returns the number of bytes
-    /// read, which is 0 at the end of the file.
-    pub fn read(&mut self, descriptor: u64, buffer: &mut [u8]) -> Result<usize> {
-        match self.get(descriptor)? {
-            OpenFile::Disk(file) => {
-                let available = &file.contents[file.position.min(file.contents.len())..];
-                let count = available.len().min(buffer.len());
-                buffer[..count].copy_from_slice(&available[..count]);
-                file.position += count;
-                Ok(count)
-            }
-            OpenFile::Screen => Err("the screen can't be read"),
-            OpenFile::Keyboard => Err("the keyboard is read with is_keyboard and read_key"),
-        }
-    }
-
-    pub fn write(&mut self, descriptor: u64, data: &[u8]) -> Result<usize> {
-        match self.get(descriptor)? {
-            OpenFile::Screen => {
-                print!("{}", crate::syscall::LossyText(data));
-                Ok(data.len())
-            }
-            OpenFile::Disk(file) if file.writable => {
-                let end = file.position + data.len();
-                if end > MAX_FILE_SIZE {
-                    return Err("files over 64 MiB aren't supported yet");
-                }
-                if file.contents.len() < end {
-                    // Grown a step at a time (at most 8 MiB more than
-                    // asked, not doubled), and refused rather than
-                    // panicking if memory runs out: a big download mustn't
-                    // bring the kernel down.
-                    if file.contents.capacity() < end {
-                        let step = end.max(file.contents.len() + file.contents.len().min(8 << 20)).min(MAX_FILE_SIZE);
-                        if file.contents.try_reserve_exact(step - file.contents.len()).is_err() {
-                            return Err("there isn't enough memory for a file that big");
-                        }
-                    }
-                    file.contents.resize(end, 0);
-                }
-                file.contents[file.position..end].copy_from_slice(data);
-                file.position = end;
-                file.changed = true;
-                Ok(data.len())
-            }
-            OpenFile::Disk(_) => Err("the file was opened for reading only"),
-            OpenFile::Keyboard => Err("the keyboard can't be written to"),
-        }
-    }
-
-    /// Closes a file, saving it to disk if it was changed.
-    pub fn close(&mut self, descriptor: u64) -> Result<()> {
-        self.get(descriptor)?;
-        match self.files[descriptor as usize].take() {
-            Some(OpenFile::Disk(mut file)) => file.save(),
-            _ => Ok(()),
-        }
+    pub fn is_keyboard(&self, descriptor: u64) -> bool {
+        self.get(descriptor).is_ok_and(|file| matches!(*file.lock(), OpenFile::Keyboard))
     }
 }
 
 impl Drop for FileTable {
     /// Saves whatever a process left open when it ended.
     fn drop(&mut self) {
-        for file in self.files.iter_mut().flatten() {
-            if let OpenFile::Disk(file) = file
-                && let Err(problem) = file.save()
-            {
-                console_warning(&file.path, problem);
+        for file in self.files.iter().flatten() {
+            if let Err(problem) = file.lock().close() {
+                crate::console::warn(format_args!("Couldn't save a file a program left open: {problem}"));
             }
         }
     }
-}
-
-fn console_warning(path: &str, problem: &str) {
-    crate::console::warn(format_args!("Couldn't save {path}: {problem}"));
 }

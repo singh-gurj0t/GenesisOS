@@ -29,7 +29,7 @@ underneath. We wrote all of it ourselves:
   Dynamic Island, a shelf, a launcher with search, Control Center, Task
   View, windows that snap, dark and light, and everything moving on
   springs. ([Using Genesis](docs/using-genesis.md))
-- **Apps**: Browser, Notes, Photos, Calculator, Video, Paint and Bounce,
+- **Apps**: Browser, Notes, Code, Photos, Music, PDF, Calculator, Video, Paint and Bounce,
   with Files, Task Manager, Settings and a terminal. ([The
   apps](docs/using-genesis.md#apps))
 - **A web browser** with tabs, bookmarks, cookies and a cache, that loads
@@ -37,14 +37,14 @@ underneath. We wrote all of it ourselves:
   (floats and positioning included) and runs their scripts on Genesis's
   own JavaScript engine. ([Browser](docs/browser.md))
 - **Networking**: its own TCP/IP and TLS 1.3 and 1.2, over a network
-  cable, a phone's USB tethering, or (new, still being tried) Wi-Fi on
-  Intel's AX211.
+  cable, a phone's USB tethering, or (new) Wi-Fi on Intel's AX211.
   ([Networking](docs/networking.md))
 - **Security**: programs kept apart, a lock screen, encrypted files, a
   firewall with no open ports, and Secure Boot with Genesis's own key.
   ([Security](docs/security.md))
-- **Video and sound**: VP9 and AV1 video with Opus sound, from decoders of
-  its own. ([Video in Genesis](docs/video.md))
+- **Video and sound**: VP9 and AV1 video with Opus sound, and MP3, FLAC,
+  WAV and Ogg Opus music, from decoders of its own. ([Video in
+  Genesis](docs/video.md), [Music](docs/using-genesis.md#music))
 - **Text** in any size, shaped for Devanagari, Gurmukhi and Arabic as well
   as Latin. ([Text and fonts](docs/text-and-fonts.md))
 - **Real hardware**: it has run on one real PC so far, an HP Victus 15,
