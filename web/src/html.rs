@@ -13,11 +13,13 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::css::{Align, Display, Style, Styles, Transform};
 use crate::dom::{self, DOCUMENT, Data, NodeId, Tree};
 
 /// What kind of block a piece of the page is.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub enum Kind {
+    #[default]
     Paragraph,
     /// h1 to h6.
     Heading(u8),
@@ -99,7 +101,7 @@ pub struct Picture {
 }
 
 /// A run of text in one style.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Run {
     pub text: String,
     pub bold: bool,
@@ -111,15 +113,25 @@ pub struct Run {
     pub image: bool,
     /// The element it's in, in the page's tree.
     pub node: Option<NodeId>,
+    /// Its colour (0xRRGGBB), if the page's style sheets give one.
+    pub color: Option<u32>,
+    pub underline: bool,
+    pub strike: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct Block {
     pub kind: Kind,
     pub runs: Vec<Run>,
     /// How deep in lists and in quotations it is.
     pub depth: u8,
     pub quote: u8,
+    /// As the page's style sheets have it: lines centred or to the right,
+    /// the background behind it, and its text's size (in CSS pixels, if
+    /// the page set it).
+    pub align: Align,
+    pub background: Option<u32>,
+    pub size: Option<f32>,
 }
 
 impl Block {
@@ -133,8 +145,9 @@ impl Block {
 pub struct Document {
     pub title: String,
     pub blocks: Vec<Block>,
-    /// Each link's address, as written.
+    /// Each link's address, as written, and its element.
     pub links: Vec<String>,
+    pub link_nodes: Vec<Option<NodeId>>,
     pub images: Vec<Picture>,
     /// Where `<base href>` says links are relative to.
     pub base: Option<String>,
@@ -144,6 +157,11 @@ pub struct Document {
     pub description: Option<String>,
     pub forms: Vec<Form>,
     pub fields: Vec<Field>,
+    /// The page has style sheets, so it's drawn in its own colours: its
+    /// background and text colour (white and black, if it doesn't say).
+    pub styled: bool,
+    pub background: Option<u32>,
+    pub color: Option<u32>,
 }
 
 /// Elements that never have an end tag.
@@ -187,8 +205,17 @@ enum Effect {
     Form(Option<usize>),
 }
 
-struct Builder {
+struct Builder<'a> {
     document: Document,
+    /// Reading the page as a reader view does: just its main content,
+    /// without what looks like a site's menus and panels, and small
+    /// pictures as their words. (Otherwise everything is kept, for the box
+    /// layout.)
+    reader: bool,
+    /// The elements' styles, if the page's style sheets were read.
+    styles: Option<&'a Styles>,
+    /// The elements drawn as blocks that are open, innermost last.
+    block_nodes: Vec<NodeId>,
     runs: Vec<Run>,
     kind: Kind,
     stack: Vec<(String, Effect)>,
@@ -220,10 +247,16 @@ struct Builder {
     nodes: Vec<NodeId>,
 }
 
-impl Builder {
+impl<'a> Builder<'a> {
     /// The element being read.
     fn node(&self) -> Option<NodeId> {
         self.nodes.last().copied()
+    }
+
+    /// Its style.
+    fn style(&self) -> Option<&'a Style> {
+        let styles = self.styles?;
+        styles.get(self.node()?)
     }
 
     fn depth(&self) -> u8 {
@@ -245,12 +278,21 @@ impl Builder {
                     last.text = last.text.trim_end().to_string();
                 }
             }
-            let block = Block { kind, runs, depth: self.depth(), quote: self.quote };
+            let block = Block { kind, runs, depth: self.depth(), quote: self.quote, ..Block::default() };
             self.push_block(block);
         }
     }
 
-    fn push_block(&mut self, block: Block) {
+    fn push_block(&mut self, mut block: Block) {
+        // What the style sheets say of the block it's in.
+        if let Some(styles) = self.styles {
+            let style = self.block_nodes.last().and_then(|&n| styles.get(n)).or_else(|| self.style());
+            if let Some(style) = style {
+                block.align = style.align;
+                block.size = style.sized.then_some(style.size);
+            }
+            block.background = self.block_nodes.iter().rev().filter_map(|&n| styles.get(n)).find_map(|s| s.background);
+        }
         let search = match block.kind {
             Kind::Field(field) => self.searches(self.document.fields[field].form),
             _ => false,
@@ -283,7 +325,7 @@ impl Builder {
     fn field_block(&mut self, index: usize) {
         let kind = if self.runs.iter().any(|r| !r.text.trim().is_empty()) { Kind::Paragraph } else { self.kind.clone() };
         self.flush();
-        let block = Block { kind: Kind::Field(index), runs: Vec::new(), depth: self.depth(), quote: self.quote };
+        let block = Block { kind: Kind::Field(index), runs: Vec::new(), depth: self.depth(), quote: self.quote, ..Block::default() };
         self.push_block(block);
         self.kind = kind;
     }
@@ -384,7 +426,8 @@ impl Builder {
         if self.hidden > 0 || text.is_empty() {
             return;
         }
-        let text = if self.pre > 0 {
+        let style = self.style();
+        let text = if self.pre > 0 || style.is_some_and(|s| s.pre) {
             text.replace("\r\n", "\n")
         } else {
             // Runs of spaces and line breaks show as one space.
@@ -407,28 +450,53 @@ impl Builder {
         if text.is_empty() {
             return;
         }
+        let text = match style.map(|s| s.transform) {
+            Some(Transform::Upper) => text.to_uppercase(),
+            Some(Transform::Lower) => text.to_lowercase(),
+            Some(Transform::Capitalize) => {
+                let mut out = String::with_capacity(text.len());
+                let mut start = self.runs.last().is_none_or(|r| r.text.ends_with(' '));
+                for c in text.chars() {
+                    if start && c.is_alphabetic() {
+                        out.extend(c.to_uppercase());
+                    } else {
+                        out.push(c);
+                    }
+                    start = c.is_whitespace();
+                }
+                out
+            }
+            _ => text,
+        };
         self.push_run(text, false);
     }
 
     fn push_run(&mut self, text: String, image: bool) {
-        let style = (self.bold > 0, self.italic > 0 || image, self.code > 0 || self.pre > 0, self.link);
         let node = self.node();
+        // From the style sheets, if they were read; or the elements'.
+        let (style, color, underline, strike) = match self.style() {
+            Some(s) => ((s.bold, s.italic || image, s.mono || self.pre > 0, self.link), s.color, s.underline, s.strike),
+            None => ((self.bold > 0, self.italic > 0 || image, self.code > 0 || self.pre > 0, self.link), None, false, false),
+        };
         if let Some(last) = self.runs.last_mut()
             && (last.bold, last.italic, last.code, last.link) == style
+            && (last.color, last.underline, last.strike) == (color, underline, strike)
             && last.image == image
             && last.node == node
         {
             last.text.push_str(&text);
             return;
         }
-        self.runs.push(Run { text, bold: style.0, italic: style.1, code: style.2, link: style.3, image, node });
+        self.runs.push(Run { text, bold: style.0, italic: style.1, code: style.2, link: style.3, image, node, color, underline, strike });
     }
 
     fn start(&mut self, name: &str, attributes: &[(String, String)]) {
         let attribute = |key: &str| attributes.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
+        let css = self.style();
+        let css_hidden = css.is_some_and(|s| s.hidden) && !matches!(name, "title" | "base" | "meta" | "html" | "body");
         if matches!(name, "input" | "button" | "textarea" | "select" | "option") {
             let style = attribute("style").unwrap_or("").to_ascii_lowercase().replace(' ', "");
-            let hidden_here = attribute("hidden").is_some() || style.contains("display:none");
+            let hidden_here = attribute("hidden").is_some() || style.contains("display:none") || css_hidden;
             if self.form.is_some() {
                 self.form_field(name, attributes, hidden_here);
             } else if self.hidden == 0 && !hidden_here {
@@ -455,19 +523,36 @@ impl Builder {
         let style = attribute("style").unwrap_or("").to_ascii_lowercase().replace(' ', "");
         let marked = format!("{} {}", attribute("class").unwrap_or(""), attribute("id").unwrap_or("")).to_ascii_lowercase();
         let hidden_here = attribute("hidden").is_some()
-            || attribute("aria-hidden") == Some("true")
+            || (self.reader && attribute("aria-hidden") == Some("true"))
             || style.contains("display:none")
             || style.contains("visibility:hidden")
-            || CHROME.iter().any(|word| marked.contains(word));
-        if HIDDEN.contains(&name) || (hidden_here && !VOID.contains(&name)) {
+            || css_hidden
+            || (self.reader && CHROME.iter().any(|word| marked.contains(word)));
+        if hidden_here && VOID.contains(&name) {
+            return;
+        }
+        if HIDDEN.contains(&name) || hidden_here {
             self.stack.push((name.to_string(), Effect::Hidden));
             self.hidden += 1;
             return;
         }
         let mut effect = Effect::Nothing;
-        if BLOCKS.contains(&name) {
+        // A block, or text that runs on in the line, as the style sheets
+        // say (a menu's items, say), or as the element is.
+        let block = match css {
+            Some(style) => style.display != Display::Inline,
+            None => BLOCKS.contains(&name),
+        };
+        if block {
             self.flush();
             effect = Effect::Block;
+            if !matches!(name, "html" | "body")
+                && let Some(node) = self.node()
+            {
+                self.block_nodes.push(node);
+            }
+        } else if BLOCKS.contains(&name) && !self.runs.last().is_none_or(|r| r.text.ends_with(' ')) {
+            self.push_run(String::from(" "), false);
         }
         match name {
             "base" => self.document.base = attribute("href").map(ToString::to_string),
@@ -488,7 +573,9 @@ impl Builder {
                     self.document.description = Some(content);
                 }
             }
-            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => self.kind = Kind::Heading(name.as_bytes()[1] - b'0'),
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" if block => self.kind = Kind::Heading(name.as_bytes()[1] - b'0'),
+            // A list item without its bullet, if the style sheets say.
+            "li" if !block || css.is_some_and(|s| s.display != Display::ListItem || s.no_marker) => {}
             "li" => {
                 let marker = match self.lists.last_mut() {
                     Some((true, number)) => {
@@ -534,8 +621,8 @@ impl Builder {
                     .map(str::trim)
                     .find(|s| !s.is_empty())
                     .or_else(|| attribute("srcset").and_then(|set| set.split(',').next()).and_then(|first| first.split_whitespace().next()));
-                // Icons stay as their words, if any.
-                let small = match (width, height) {
+                // Icons stay as their words, if any (in a reader view).
+                let small = self.reader && match (width, height) {
                     (Some(w), Some(h)) => w <= 40 && h <= 40,
                     (Some(side), None) | (None, Some(side)) => side <= 24,
                     (None, None) => false,
@@ -547,7 +634,7 @@ impl Builder {
                         self.flush();
                         let node = self.node();
                         self.document.images.push(Picture { source: source.to_string(), alt, width, height, link: self.link, node });
-                        let block = Block { kind: Kind::Image(self.document.images.len() - 1), runs: Vec::new(), depth: self.depth(), quote: self.quote };
+                        let block = Block { kind: Kind::Image(self.document.images.len() - 1), runs: Vec::new(), depth: self.depth(), quote: self.quote, ..Block::default() };
                         self.push_block(block);
                         self.kind = kind;
                     }
@@ -559,6 +646,8 @@ impl Builder {
                 effect = Effect::Link(self.link);
                 if let Some(href) = attribute("href") {
                     self.document.links.push(href.to_string());
+                    let node = self.node();
+                    self.document.link_nodes.push(node);
                     self.link = Some(self.document.links.len() - 1);
                 }
             }
@@ -645,7 +734,26 @@ pub fn parse(html: &str) -> Document {
 
 /// Reads a page from its tree (as scripts have left it).
 pub fn document_of(tree: &Tree) -> Document {
+    document_styled(tree, None)
+}
+
+/// Reads a page from its tree, with its elements' styles (from its style
+/// sheets) if they've been worked out: as a reader view shows it.
+pub fn document_styled(tree: &Tree, styles: Option<&Styles>) -> Document {
+    read(tree, styles, true)
+}
+
+/// Reads all of a page (not just its main content), for laying it out as
+/// boxes: its links, pictures and fields, by element.
+pub fn document_whole(tree: &Tree, styles: &Styles) -> Document {
+    read(tree, Some(styles), false)
+}
+
+fn read(tree: &Tree, styles: Option<&Styles>, reader: bool) -> Document {
     let mut builder = Builder {
+        reader,
+        styles,
+        block_nodes: Vec::new(),
         document: Document::default(),
         runs: Vec::new(),
         kind: Kind::Paragraph,
@@ -676,6 +784,14 @@ pub fn document_of(tree: &Tree) -> Document {
             Data::Text(text) => builder.text(text),
             Data::Element { name, .. } if !entering => {
                 builder.end(name);
+                if builder.block_nodes.last() == Some(&id) {
+                    builder.block_nodes.pop();
+                }
+                // An element that's a block of its own elsewhere, run on in
+                // the line here: a space after it.
+                if builder.hidden == 0 && BLOCKS.contains(&name.as_str()) && builder.style().is_some_and(|s| s.display == Display::Inline) {
+                    builder.push_run(String::from(" "), false);
+                }
                 builder.nodes.pop();
             }
             Data::Element { name, attributes } => {
@@ -712,11 +828,19 @@ pub fn document_of(tree: &Tree) -> Document {
         }
     }
     builder.flush();
+    // A page with style sheets is drawn in its own colours.
+    if let Some(styles) = styles {
+        let style = |name: &str| tree.first_named(name).and_then(|n| styles.get(n));
+        let (body, html) = (style("body"), style("html"));
+        builder.document.styled = styles.styled;
+        builder.document.background = body.and_then(|s| s.background).or_else(|| html.and_then(|s| s.background));
+        builder.document.color = body.and_then(|s| s.color).or_else(|| html.and_then(|s| s.color));
+    }
     // A page that says where its main content is shows just that, like a
     // reader view: not its menus, sidebars and footers.
     // (Search boxes stay, wherever they are.)
     let mut document = builder.document;
-    if builder.in_main.iter().any(|&main| main) {
+    if builder.reader && builder.in_main.iter().any(|&main| main) {
         let mut keep = builder.in_main.iter().zip(&builder.search);
         document.blocks.retain(|_| keep.next().is_some_and(|(&main, &search)| main || search));
     }
@@ -976,6 +1100,27 @@ spacing</pre>
         assert_eq!(buttons, [("Add one", Control::Button, NO_FORM), ("Reset", Control::Button, NO_FORM), ("Inside", Control::Button, 0)]);
         assert!(!doc.blocks.iter().any(|b| b.text().contains("one")));
         assert!(doc.fields.iter().all(|f| f.node.is_some()));
+    }
+
+    #[test]
+    fn draws_with_style_sheets() {
+        let tree = dom::parse(
+            "<style>body { background: #fafafa; color: #222 } .menu li { display: inline } .hide { display: none } \
+             .c { text-align: center; color: red; background: #eee } .big { font-size: 30px } em { font-style: normal }</style>\
+             <ul class=menu><li>Home</li><li>About</li></ul><p class=hide>gone</p><p class=c>Centred <em>plain</em></p>\
+             <div class=big>Big</div><img src=x.png style='display: none'>",
+        );
+        let env = crate::css::Env { width: 1000.0, height: 700.0, dark: false };
+        let styles = crate::css::compute(&tree, &[], &env);
+        let doc = document_styled(&tree, Some(&styles));
+        assert!(doc.styled);
+        assert_eq!((doc.background, doc.color), (Some(0xFAFAFA), Some(0x222222)));
+        let texts: Vec<String> = doc.blocks.iter().map(Block::text).collect();
+        assert_eq!(texts, ["Home About", "Centred plain", "Big"]);
+        assert_eq!((doc.blocks[1].align, doc.blocks[1].background), (Align::Center, Some(0xEEEEEE)));
+        assert!(doc.blocks[1].runs.iter().all(|r| r.color == Some(0xFF0000) && !r.italic));
+        assert_eq!(doc.blocks[2].size, Some(30.0));
+        assert!(doc.images.is_empty(), "a hidden picture isn't fetched");
     }
 
     #[test]
