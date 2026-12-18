@@ -77,6 +77,8 @@ fn matches(text: &str, query: &str) -> Vec<Range<usize>> {
 enum Then {
     New,
     Open,
+    /// Open the file dropped on the window (`Notes::dropped`).
+    OpenDropped,
     Quit,
 }
 
@@ -105,6 +107,8 @@ struct Notes {
     find: Option<Find>,
     title: String,
     quit: bool,
+    /// A file dropped on the window, to open once any changes are saved.
+    dropped: Option<String>,
 }
 
 fn main() {
@@ -118,6 +122,7 @@ fn main() {
     // Closing asks about unsaved changes first.
     window.guard_close(true);
     window.set_resizable(600, 360);
+    window.take_files();
     let mut notes = Notes {
         ui: Ui::new(window),
         editor: TextArea::new("Start typing…"),
@@ -129,6 +134,7 @@ fn main() {
         find: None,
         title: String::new(),
         quit: false,
+        dropped: None,
     };
     notes.saved_version = notes.editor.buffer.version();
     let path = genesis::args().trim();
@@ -138,8 +144,15 @@ fn main() {
     notes.ui.focus(EDITOR);
     notes.draw();
     while !notes.quit {
-        if notes.ui.next_event() == Event::Close {
-            notes.request(Then::Quit);
+        match notes.ui.next_event() {
+            Event::Close => notes.request(Then::Quit),
+            Event::Drop { .. } => {
+                if let Some(path) = notes.ui.window().dropped() {
+                    notes.dropped = Some(path);
+                    notes.request(Then::OpenDropped);
+                }
+            }
+            _ => {}
         }
         if !notes.quit {
             notes.draw();
@@ -401,6 +414,12 @@ impl Notes {
                 let list = ListState::new(Some(0));
                 self.asking = Asking::Open { files: list_files(), list };
                 self.ui.focus(FILES);
+            }
+            Then::OpenDropped => {
+                if let Some(path) = self.dropped.take() {
+                    self.open(&path);
+                }
+                self.ui.focus(EDITOR);
             }
             Then::Quit => self.quit = true,
         }
