@@ -17,12 +17,16 @@ use spin::Mutex;
 
 use crate::block::{BlockDevice, SECTOR_SIZE};
 
+mod stream;
+pub use stream::{Reader, Writer};
+
 pub type Result<T> = core::result::Result<T, &'static str>;
 
 const ENTRY_SIZE: usize = 32;
 const END_OF_DIRECTORY: u8 = 0x00;
 const DELETED: u8 = 0xE5;
 const LONG_NAME: u8 = 0x0F;
+const SYSTEM: u8 = 0x04;
 const VOLUME_LABEL: u8 = 0x08;
 const DIRECTORY: u8 = 0x10;
 const ARCHIVE: u8 = 0x20;
@@ -44,10 +48,8 @@ fn now() -> (u16, u16) {
 
 const FREE: u32 = 0;
 const FIRST_CLUSTER: u32 = 2;
-/// The most a folder (2 MiB: 65,536 entries) or a file that's read whole
-/// (128 MiB) may hold.
+/// The most a folder may hold: 2 MiB, 65,536 entries.
 const MAX_FOLDER_BYTES: usize = 2 << 20;
-const MAX_FILE_BYTES: usize = 128 << 20;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -63,6 +65,9 @@ pub struct Entry {
     pub size: u32,
     /// When it was last changed: FAT's date and time (0 if never said).
     pub modified: (u16, u16),
+    /// A file marked as the system's (FAT's "system" attribute): how a
+    /// symbolic link is kept (see `fs::make_link`).
+    pub system: bool,
     first_cluster: u32,
     /// Byte offsets in the parent directory of the entry's first slot (a
     /// long name part, if any) and of its short entry.
@@ -72,7 +77,7 @@ pub struct Entry {
 impl Entry {
     /// A folder that isn't stored in any filesystem, such as a mount point.
     pub fn folder(name: &str) -> Entry {
-        Entry { name: String::from(name), is_dir: true, size: 0, modified: (0, 0), first_cluster: 0, slots: 0..0 }
+        Entry { name: String::from(name), is_dir: true, size: 0, modified: (0, 0), system: false, first_cluster: 0, slots: 0..0 }
     }
 
     /// When it was last changed, such as "29 Nov 2026 11:19".
@@ -126,6 +131,9 @@ struct State {
     dirty: bool,
     /// Where to start looking for a free cluster.
     next_free: u32,
+    /// How many clusters are free: counted the first time it's asked
+    /// (`free_space`), kept up to date after.
+    free: Option<u32>,
 }
 
 fn u16_at(bytes: &[u8], offset: usize) -> u16 {
@@ -220,7 +228,7 @@ impl Volume {
             root_cluster: if kind == Kind::Fat32 { u32_at(&boot, 44) } else { 0 },
             data_start,
             clusters: clusters as u32,
-            state: Mutex::new(State { cached_sector: None, cache: [0; SECTOR_SIZE], dirty: false, next_free: FIRST_CLUSTER }),
+            state: Mutex::new(State { cached_sector: None, cache: [0; SECTOR_SIZE], dirty: false, next_free: FIRST_CLUSTER, free: None }),
             label: String::new(),
         };
         volume.label = volume.read_label(&boot);
@@ -385,6 +393,9 @@ impl Volume {
             }
             if self.next_cluster(state, candidate)? == FREE {
                 self.set_next_cluster(state, candidate, self.end_of_chain())?;
+                if let Some(free) = &mut state.free {
+                    *free = free.saturating_sub(1);
+                }
                 if let Some(&previous) = chain.last() {
                     self.set_next_cluster(state, previous, candidate)?;
                 }
@@ -401,11 +412,44 @@ impl Volume {
     fn free_clusters(&self, state: &mut State, clusters: &[u32]) -> Result<()> {
         for &cluster in clusters {
             self.set_next_cluster(state, cluster, FREE)?;
+            if let Some(free) = &mut state.free {
+                *free += 1;
+            }
         }
         if let Some(&first) = clusters.iter().min() {
             state.next_free = state.next_free.min(first);
         }
         self.flush_fat(state)
+    }
+
+    /// The volume's size and free space: bytes a cluster, clusters in all,
+    /// and free ones. The first time, the FAT is read through to count
+    /// them (64 KiB at a time); after, the count is kept as clusters are
+    /// taken and given back.
+    pub fn free_space(&self) -> Result<(u64, u64, u64)> {
+        let mut state = self.state.lock();
+        if state.free.is_none() {
+            self.flush_fat(&mut state)?;
+            let entry = if self.kind == Kind::Fat16 { 2 } else { 4 };
+            let end = (self.clusters as u64 + FIRST_CLUSTER as u64) * entry;
+            let mut chunk = alloc::vec![0u8; 64 * 1024];
+            let (mut free, mut at) = (0u32, 0u64);
+            while at < end {
+                let bytes = (end - at).min(chunk.len() as u64).next_multiple_of(SECTOR_SIZE as u64) as usize;
+                self.device.read(self.fat_start + at / SECTOR_SIZE as u64, &mut chunk[..bytes])?;
+                for (i, value) in chunk[..bytes].chunks_exact(entry as usize).enumerate() {
+                    let cluster = at / entry + i as u64;
+                    if cluster < FIRST_CLUSTER as u64 || cluster >= end / entry {
+                        continue;
+                    }
+                    let next = if entry == 2 { u16_at(value, 0) as u32 } else { u32_at(value, 0) & 0x0FFF_FFFF };
+                    free += (next == FREE) as u32;
+                }
+                at += bytes as u64;
+            }
+            state.free = Some(free);
+        }
+        Ok((self.cluster_bytes() as u64, self.clusters as u64, state.free.unwrap_or(0) as u64))
     }
 
     // Reading and writing clusters.
@@ -578,41 +622,6 @@ impl Volume {
         find_entry(&self.load_dir(&mut state, dir)?, name).ok_or("no such file or folder")
     }
 
-    pub fn read(&self, path: &str) -> Result<Vec<u8>> {
-        self.read_prefix(path, usize::MAX)
-    }
-
-    /// The first `most` bytes of a file (all of it if it's shorter): only
-    /// the clusters those take are read.
-    pub fn read_prefix(&self, path: &str, most: usize) -> Result<Vec<u8>> {
-        let entry = self.stat(path)?;
-        if entry.is_dir {
-            return Err("that's a folder");
-        }
-        let wanted = (entry.size as usize).min(most);
-        if wanted > MAX_FILE_BYTES {
-            return Err("that file is too big to open (at most 128 MiB)");
-        }
-        let mut state = self.state.lock();
-        let chain = if wanted < entry.size as usize {
-            // Only the start: the clusters it takes, wherever the chain goes
-            // after them.
-            self.chain_start(&mut state, entry.first_cluster, wanted.div_ceil(self.cluster_bytes()))?
-        } else {
-            // Only as many clusters as the file's size needs.
-            let needed = (entry.size as usize).div_ceil(self.cluster_bytes()).max(1);
-            self.chain_up_to(&mut state, entry.first_cluster, needed)?
-        };
-        drop(state);
-        if chain.len() * self.cluster_bytes() < wanted {
-            return Err("the filesystem is damaged (a file is shorter than it says)");
-        }
-        let mut data = vec![0; chain.len() * self.cluster_bytes()];
-        self.read_clusters(&chain, &mut data)?;
-        data.truncate(wanted);
-        Ok(data)
-    }
-
     /// Creates the file at `path` holding `contents`, replacing any file
     /// already there.
     pub fn write(&self, path: &str, contents: &[u8]) -> Result<()> {
@@ -652,6 +661,22 @@ impl Volume {
             }
             None => self.add_entry(&mut state, &mut data, name, ARCHIVE, first, size, now())?,
         }
+        self.device.flush()
+    }
+
+    /// Marks the file at `path` as the system's (see `Entry::system`).
+    pub fn mark_system(&self, path: &str) -> Result<()> {
+        let (parent, name) = split_parent(path);
+        let mut state = self.state.lock();
+        let dir = self.find_dir(&mut state, parent)?;
+        let mut data = self.load_dir(&mut state, dir)?;
+        let entry = find_entry(&data, name).ok_or("no such file or folder")?;
+        if entry.is_dir {
+            return Err("that's a folder");
+        }
+        let short = entry.slots.end - ENTRY_SIZE;
+        data.bytes[short + 11] |= SYSTEM;
+        self.save_dir(&data, short..entry.slots.end)?;
         self.device.flush()
     }
 
@@ -851,6 +876,7 @@ fn entries(data: &DirData) -> Vec<Entry> {
             is_dir: attributes & DIRECTORY != 0,
             size: u32_at(slot, 28),
             modified: (u16_at(slot, 24), u16_at(slot, 22)),
+            system: attributes & (SYSTEM | DIRECTORY) == SYSTEM,
             first_cluster: (u16_at(slot, 20) as u32) << 16 | u16_at(slot, 26) as u32,
             slots: start.unwrap_or(offset)..offset + ENTRY_SIZE,
         });

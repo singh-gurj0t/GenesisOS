@@ -1,0 +1,483 @@
+//! A Linux program's memory: the areas it has, each with what may be done
+//! with it (read, write, run), made and changed by `mmap`, `munmap`,
+//! `mprotect`, `mremap` and `brk`. Memory that isn't a file's is given a
+//! page at a time, when the program (or a system call for it) first
+//! touches it: Linux programs often ask for far more than they use. A
+//! file's part is read in when it's mapped, as a private copy (changes to
+//! it stay in memory). Shared memory (`memfd_create`) mapped MAP_SHARED is
+//! its very pages, which whoever else maps them sees change.
+//!
+//! The pages themselves are the process's (see `Process::linux_install`
+//! and the rest); this keeps the areas. Pages are only given back with the
+//! areas' lock let go, as cores are asked to forget them then.
+
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
+use core::ops::Range;
+
+use common::layout::PAGE_SIZE;
+use common::paging::{USER, WRITABLE};
+use spin::Mutex;
+
+use super::{EACCES, EBADF, EEXIST, EFAULT, EINVAL, ENODEV, ENOMEM, EPERM, Errno};
+use crate::files::{OpenFile, Shared};
+use crate::memory;
+use crate::process::{self, Process};
+
+pub const PROT_READ: u64 = 1;
+pub const PROT_WRITE: u64 = 2;
+pub const PROT_EXEC: u64 = 4;
+const PROT_GROWS: u64 = 0x0300_0000;
+
+const MAP_TYPE: u64 = 0x0F;
+const MAP_PRIVATE: u64 = 0x02;
+const MAP_FIXED: u64 = 0x10;
+const MAP_ANONYMOUS: u64 = 0x20;
+const MAP_32BIT: u64 = 0x40;
+const MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
+
+/// Where a Linux program may have memory: up to just below its stack
+/// (Genesis's own programs keep windows and threads' stacks up there;
+/// Linux programs have neither).
+const ROOM: Range<u64> = 0x1_0000..process::STACK_TOP - process::LINUX_STACK - PAGE_SIZE;
+/// Where its blocks go when it doesn't say.
+const BLOCKS: Range<u64> = process::MAP_AREA..process::MAP_AREA_END;
+/// Where they go for MAP_32BIT: the second gigabyte, as on Linux.
+const LOW_BLOCKS: Range<u64> = 0x4000_0000..0x8000_0000;
+/// Where its heap (`brk`) may be.
+const HEAP: Range<u64> = process::HEAP_AREA..process::HEAP_AREA + (1 << 30);
+/// Linux's own limit on how many areas a program may have.
+const MAX_AREAS: usize = 65_530;
+/// How much of a file is read at a time into the memory it's mapped to.
+const PIECE: usize = 256 * 1024;
+
+#[derive(Clone, Copy)]
+struct Area {
+    end: u64,
+    prot: u64,
+    /// Holds a file's part, so its pages can't go back and come back as
+    /// zeros (`madvise`).
+    from_file: bool,
+    /// Shared memory's pages (MAP_SHARED): those it doesn't have aren't
+    /// filled in (touching one is a fault, as past a file's end on Linux).
+    shared: bool,
+    /// Being changed: it can't be used, or changed again, meanwhile.
+    busy: bool,
+}
+
+/// A program's areas of memory (by where each starts), and its break.
+#[derive(Clone)]
+pub struct Areas {
+    map: BTreeMap<u64, Area>,
+    brk: u64,
+}
+
+impl Areas {
+    /// The areas a program starts with (its segments, its stack): where
+    /// each starts and ends, and what may be done with it.
+    pub fn new(initial: &[(u64, u64, u64)]) -> Areas {
+        let map = initial.iter().map(|&(start, end, prot)| (start, Area { end, prot, from_file: true, shared: false, busy: false })).collect();
+        Areas { map, brk: HEAP.start }
+    }
+
+    /// The area `address` is in.
+    fn at(&self, address: u64) -> Option<(u64, Area)> {
+        let (&start, &area) = self.map.range(..=address).next_back()?;
+        (address < area.end).then_some((start, area))
+    }
+
+    /// Whether no area is anywhere between `start` and `end`.
+    fn is_free(&self, start: u64, end: u64) -> bool {
+        self.map.range(..end).next_back().is_none_or(|(_, area)| area.end <= start)
+    }
+
+    /// Whether areas cover everything from `start` to `end`, none busy.
+    fn covers(&self, start: u64, end: u64) -> bool {
+        let mut at = start;
+        while at < end {
+            match self.at(at) {
+                Some((_, area)) if !area.busy => at = area.end,
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// Whether any area between `start` and `end` is busy.
+    fn busy(&self, start: u64, end: u64) -> bool {
+        self.at(start).is_some_and(|(_, area)| area.busy) || self.map.range(start..end).any(|(_, area)| area.busy)
+    }
+
+    /// Makes sure no area spans `at`: one that does becomes two.
+    fn split(&mut self, at: u64) {
+        if let Some((start, area)) = self.at(at)
+            && start < at
+        {
+            self.map.insert(start, Area { end: at, ..area });
+            self.map.insert(at, area);
+        }
+    }
+
+    /// Takes out whatever is between `start` and `end`, and puts a busy
+    /// area there instead, for the caller to change the pages of.
+    fn claim(&mut self, start: u64, end: u64) -> Result<(), Errno> {
+        if self.map.len() + 3 > MAX_AREAS || self.busy(start, end) {
+            return Err(ENOMEM);
+        }
+        self.split(start);
+        self.split(end);
+        let inside: Vec<u64> = self.map.range(start..end).map(|(&at, _)| at).collect();
+        for at in inside {
+            self.map.remove(&at);
+        }
+        self.map.insert(start, Area { end, prot: 0, from_file: false, shared: false, busy: true });
+        Ok(())
+    }
+
+    /// A free place within `room` for `size` bytes, with an unused page
+    /// either side of it (so running off a block's end faults).
+    fn gap(&self, size: u64, room: Range<u64>) -> Option<u64> {
+        let mut start = room.start;
+        for (&at, area) in self.map.range(..room.end) {
+            if area.end + PAGE_SIZE <= start {
+                continue;
+            }
+            if at >= start.checked_add(size)? + PAGE_SIZE {
+                break;
+            }
+            start = area.end + PAGE_SIZE;
+        }
+        (start.checked_add(size)? <= room.end).then_some(start)
+    }
+}
+
+/// What a page may be used for, in its flags: a page the program may do
+/// nothing with is kept out of its reach (not USER), its contents kept.
+fn flags_for(prot: u64) -> u64 {
+    let mut flags = if prot == 0 { 0 } else { USER };
+    if prot & PROT_WRITE != 0 {
+        flags |= WRITABLE;
+    }
+    if prot & PROT_EXEC == 0 {
+        flags |= memory::no_execute();
+    }
+    flags
+}
+
+/// What a program segment's flags (ELF's: 1 run, 2 write, 4 read) say may
+/// be done with its memory (it may always be read).
+pub fn prot_of_segment(flags: u32) -> u64 {
+    let mut prot = PROT_READ;
+    if flags & 2 != 0 {
+        prot |= PROT_WRITE;
+    }
+    if flags & 1 != 0 {
+        prot |= PROT_EXEC;
+    }
+    prot
+}
+
+fn whole_pages(len: u64) -> Result<u64, Errno> {
+    len.checked_next_multiple_of(PAGE_SIZE).ok_or(ENOMEM)
+}
+
+fn in_room(start: u64, end: u64) -> bool {
+    ROOM.start <= start && start < end && end <= ROOM.end
+}
+
+/// A block of memory: zero-filled, or holding a part of a file (`offset`
+/// on, in the file open as `descriptor`). Where the program asks
+/// (`MAP_FIXED`, replacing what's there), or anywhere (where it hints, if
+/// that's free).
+#[allow(clippy::too_many_arguments)]
+pub fn mmap(process: &Process, areas: &Mutex<Areas>, hint: u64, len: u64, prot: u64, flags: u64, descriptor: i64, offset: u64) -> Result<u64, Errno> {
+    if len == 0 || !offset.is_multiple_of(PAGE_SIZE) || prot & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0 || !(1..=3).contains(&(flags & MAP_TYPE)) {
+        return Err(EINVAL);
+    }
+    let size = whole_pages(len)?;
+    let mut shared = None;
+    let file = if flags & MAP_ANONYMOUS == 0 {
+        let file = super::file(process, u64::try_from(descriptor).map_err(|_| EBADF)?)?;
+        match &*file.lock() {
+            // Changes to a file's memory can't go back to the file (yet).
+            OpenFile::Reading { .. } if flags & MAP_TYPE != MAP_PRIVATE && prot & PROT_WRITE != 0 => return Err(EACCES),
+            OpenFile::Reading { .. } => {}
+            OpenFile::Memory { memory, .. } if flags & MAP_TYPE != MAP_PRIVATE => {
+                if prot & PROT_WRITE != 0 && !memory.writable() {
+                    return Err(EPERM);
+                }
+                shared = Some(memory.clone());
+            }
+            OpenFile::Memory { .. } => {}
+            OpenFile::Writing(_) => return Err(EACCES),
+            _ => return Err(ENODEV),
+        }
+        Some(file)
+    } else {
+        None
+    };
+
+    let start = {
+        let mut areas = areas.lock();
+        let start = if flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0 {
+            let end = hint.checked_add(size).ok_or(ENOMEM)?;
+            if !hint.is_multiple_of(PAGE_SIZE) {
+                return Err(EINVAL);
+            }
+            if !in_room(hint, end) {
+                return Err(ENOMEM);
+            }
+            if flags & MAP_FIXED == 0 && !areas.is_free(hint, end) {
+                return Err(EEXIST);
+            }
+            hint
+        } else {
+            let wanted = hint / PAGE_SIZE * PAGE_SIZE;
+            let free = |end: u64| in_room(wanted - PAGE_SIZE, end + PAGE_SIZE) && areas.is_free(wanted - PAGE_SIZE, end + PAGE_SIZE);
+            match wanted.checked_add(size) {
+                Some(end) if wanted > ROOM.start && free(end) => wanted,
+                _ => areas.gap(size, if flags & MAP_32BIT != 0 { LOW_BLOCKS } else { BLOCKS }).ok_or(ENOMEM)?,
+            }
+        };
+        areas.claim(start, start + size)?;
+        start
+    };
+    let pages = size / PAGE_SIZE;
+    // What was there goes (it's MAP_FIXED's to replace).
+    process.linux_drop(start, pages);
+    let filled = match (&shared, &file) {
+        // Its pages themselves, as many as it has there.
+        (Some(memory), _) => {
+            let frames = memory.share_frames(offset / PAGE_SIZE, pages);
+            process.linux_share(start, &frames, flags_for(prot)).map_err(|_| ENOMEM)
+        }
+        (None, Some(file)) => read_in(process, file, start, size, offset, flags_for(prot)),
+        (None, None) => Ok(()),
+    };
+    if let Err(code) = filled {
+        process.linux_drop(start, pages);
+        areas.lock().map.remove(&start);
+        return Err(code);
+    }
+    areas.lock().map.insert(start, Area { end: start + size, prot, from_file: file.is_some(), shared: shared.is_some(), busy: false });
+    Ok(start)
+}
+
+/// Reads the file's part (`offset` on) into the memory from `start` on, of
+/// `size` bytes: as much as the file has (the rest stays zero, a page at a
+/// time as it's touched).
+fn read_in(process: &Process, file: &Shared, start: u64, size: u64, offset: u64, flags: u64) -> Result<(), Errno> {
+    let mut file = file.lock();
+    if let OpenFile::Memory { memory, .. } = &*file {
+        // A private copy of shared memory.
+        let length = memory.size().saturating_sub(offset).min(size) as usize;
+        let mut copy = Vec::new();
+        copy.try_reserve_exact(length).map_err(|_| ENOMEM)?;
+        copy.resize(length, 0);
+        memory.read_at(offset, &mut copy);
+        return process.linux_install(start, &copy, flags).map_err(|_| ENOMEM);
+    }
+    let OpenFile::Reading { file: reader, .. } = &mut *file else {
+        return Err(EACCES);
+    };
+    let length = reader.size().saturating_sub(offset).min(size);
+    let mut piece = Vec::new();
+    piece.try_reserve_exact(PIECE).map_err(|_| ENOMEM)?;
+    piece.resize(PIECE.min(length as usize), 0);
+    let mut done = 0;
+    while done < length {
+        let want = (length - done).min(PIECE as u64) as usize;
+        let mut got = 0;
+        while got < want {
+            match reader.read_at(offset + done + got as u64, &mut piece[got..want]).map_err(super::errno)? {
+                0 => break,
+                count => got += count,
+            }
+        }
+        if got == 0 {
+            break;
+        }
+        process.linux_install(start + done, &piece[..got], flags).map_err(|_| ENOMEM)?;
+        done += got as u64;
+        if got < want {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Gives back the memory between `address` and `len` on (what of it the
+/// program has).
+pub fn munmap(process: &Process, areas: &Mutex<Areas>, address: u64, len: u64) -> Result<u64, Errno> {
+    let end = address.checked_add(whole_pages(len)?).ok_or(EINVAL)?;
+    if !address.is_multiple_of(PAGE_SIZE) || len == 0 || end > ROOM.end + process::LINUX_STACK + PAGE_SIZE {
+        return Err(EINVAL);
+    }
+    release(process, areas, address, end)?;
+    Ok(0)
+}
+
+/// Takes the areas between `start` and `end` out, and gives their pages back.
+fn release(process: &Process, areas: &Mutex<Areas>, start: u64, end: u64) -> Result<(), Errno> {
+    areas.lock().claim(start, end)?;
+    process.linux_drop(start, (end - start) / PAGE_SIZE);
+    areas.lock().map.remove(&start);
+    Ok(())
+}
+
+/// Changes what may be done with the memory between `address` and `len`
+/// on, all of which the program must have.
+pub fn mprotect(process: &Process, areas: &Mutex<Areas>, address: u64, len: u64, prot: u64) -> Result<u64, Errno> {
+    let prot = prot & !PROT_GROWS;
+    if !address.is_multiple_of(PAGE_SIZE) || prot & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0 {
+        return Err(EINVAL);
+    }
+    let end = address.checked_add(whole_pages(len)?).ok_or(ENOMEM)?;
+    if len == 0 {
+        return Ok(0);
+    }
+    {
+        let mut areas = areas.lock();
+        if !areas.covers(address, end) || areas.map.len() + 2 > MAX_AREAS {
+            return Err(ENOMEM);
+        }
+        areas.split(address);
+        areas.split(end);
+        for (_, area) in areas.map.range_mut(address..end) {
+            area.prot = prot;
+        }
+    }
+    process.linux_protect(address, (end - address) / PAGE_SIZE, flags_for(prot));
+    Ok(0)
+}
+
+/// Makes the block at `old` (`old_len` bytes, in one area) `new_len`
+/// bytes: where it is if there's room (or it's smaller), else (with
+/// MREMAP_MAYMOVE) somewhere else, its pages moved (not copied).
+pub fn mremap(process: &Process, areas: &Mutex<Areas>, old: u64, old_len: u64, new_len: u64, flags: u64) -> Result<u64, Errno> {
+    const MAYMOVE: u64 = 1;
+    if !old.is_multiple_of(PAGE_SIZE) || old_len == 0 || new_len == 0 || flags & !MAYMOVE != 0 {
+        return Err(EINVAL);
+    }
+    let (old_size, new_size) = (whole_pages(old_len)?, whole_pages(new_len)?);
+    let old_end = old.checked_add(old_size).ok_or(EFAULT)?;
+    let mut held = areas.lock();
+    let (_, area) = held.at(old).filter(|(_, area)| !area.busy && area.end >= old_end).ok_or(EFAULT)?;
+    if new_size <= old_size {
+        drop(held);
+        if new_size < old_size {
+            release(process, areas, old + new_size, old_end)?;
+        }
+        return Ok(old);
+    }
+    let grown_end = old.checked_add(new_size).ok_or(ENOMEM)?;
+    if area.end == old_end && in_room(old, grown_end) && held.is_free(old_end, grown_end) && held.map.len() < MAX_AREAS {
+        held.map.insert(old_end, Area { end: grown_end, ..area });
+        return Ok(old);
+    }
+    if flags & MAYMOVE == 0 {
+        return Err(ENOMEM);
+    }
+    let to = held.gap(new_size, BLOCKS).ok_or(ENOMEM)?;
+    held.claim(to, to + new_size)?;
+    if let Err(code) = held.claim(old, old_end) {
+        held.map.remove(&to);
+        return Err(code);
+    }
+    drop(held);
+    let moved = process.linux_move(old, to, old_size / PAGE_SIZE);
+    let mut held = areas.lock();
+    held.map.remove(&old);
+    held.map.remove(&to);
+    match moved {
+        Ok(()) => {
+            held.map.insert(to, Area { end: to + new_size, busy: false, ..area });
+            Ok(to)
+        }
+        Err(_) => {
+            held.map.insert(old, Area { end: old_end, busy: false, ..area });
+            Err(ENOMEM)
+        }
+    }
+}
+
+/// Moves the program's break (where its heap ends), its memory given as
+/// it's touched. Linux answers with the break, which stays where it was if
+/// it can't move.
+pub fn brk(process: &Process, areas: &Mutex<Areas>, wanted: u64) -> u64 {
+    let mut held = areas.lock();
+    let now = held.brk;
+    if !(HEAP.start..=HEAP.end).contains(&wanted) {
+        return now;
+    }
+    let (end, new_end) = (now.next_multiple_of(PAGE_SIZE), wanted.next_multiple_of(PAGE_SIZE));
+    if new_end > end {
+        if !held.is_free(end, new_end) || held.map.len() >= MAX_AREAS {
+            return now;
+        }
+        // The heap's area grows, if the last piece is its.
+        let start = match held.map.range(..end).next_back() {
+            Some((&at, area)) if area.end == end && at >= HEAP.start && !area.busy && !area.from_file => at,
+            _ => end,
+        };
+        held.map.insert(start, Area { end: new_end, prot: PROT_READ | PROT_WRITE, from_file: false, shared: false, busy: false });
+    } else if new_end < end {
+        drop(held);
+        if release(process, areas, new_end, end).is_err() {
+            return now;
+        }
+        held = areas.lock();
+    }
+    held.brk = wanted;
+    wanted
+}
+
+/// Advice about memory: what isn't a file's may go back (MADV_DONTNEED,
+/// MADV_FREE), coming back as zeros when it's next touched, as on Linux.
+/// Other advice is taken and changes nothing.
+pub fn madvise(process: &Process, areas: &Mutex<Areas>, address: u64, len: u64, advice: u64) -> Result<u64, Errno> {
+    const DONTNEED: u64 = 4;
+    const FREE: u64 = 8;
+    if !address.is_multiple_of(PAGE_SIZE) {
+        return Err(EINVAL);
+    }
+    let end = address.checked_add(whole_pages(len)?).ok_or(EINVAL)?;
+    if advice != DONTNEED && advice != FREE {
+        return Ok(0);
+    }
+    let going: Vec<(u64, u64)> = {
+        let held = areas.lock();
+        if !held.covers(address, end) {
+            return Err(ENOMEM);
+        }
+        let first = held.at(address).map_or(address, |(start, _)| start);
+        held.map
+            .range(first..end)
+            .filter(|(_, area)| !area.from_file && !area.shared)
+            .map(|(&start, area)| (start.max(address), area.end.min(end)))
+            .collect()
+    };
+    for (start, end) in going {
+        process.linux_drop(start, (end - start) / PAGE_SIZE);
+    }
+    Ok(0)
+}
+
+/// The program (if `fetch`, running there; `write`, writing) or a system
+/// call for it touched memory at `address` that has no page: if it's in an
+/// area that may be used so, a zero-filled page goes there. Returns
+/// whether there's a page there now.
+pub fn fill(process: &Process, areas: &Mutex<Areas>, address: u64, write: bool, fetch: bool) -> bool {
+    let page = address / PAGE_SIZE * PAGE_SIZE;
+    let held = areas.lock();
+    let Some((_, area)) = held.at(page) else { return false };
+    if area.busy || area.prot == 0 || (write && area.prot & PROT_WRITE == 0) || (fetch && area.prot & PROT_EXEC == 0) {
+        return false;
+    }
+    // Shared memory's page that isn't there: past what it holds.
+    if area.shared && process.linux_page(page).is_none() {
+        return false;
+    }
+    // (The lock stays held, so the area can't go meanwhile.)
+    process.linux_fill(page, flags_for(area.prot), write)
+}
