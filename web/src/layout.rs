@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 
 use genesis_fonts::{self as fonts, Face};
 
+use crate::css::Align;
 use crate::html::{Control, Document, Kind};
 
 /// Which face a piece is drawn in.
@@ -54,6 +55,11 @@ pub struct Piece {
     pub role: Role,
     /// The element it's from, in the page's tree.
     pub node: Option<usize>,
+    /// Its colour (0xRRGGBB), if the page's style sheets give one, and
+    /// lines through it.
+    pub color: Option<u32>,
+    pub underline: bool,
+    pub strike: bool,
 }
 
 /// Lines and boxes drawn besides the text.
@@ -65,6 +71,9 @@ pub enum Decoration {
     Bar { x: i32, y: i32, height: i32 },
     /// The background of a preformatted block.
     Panel { x: i32, y: i32, width: i32, height: i32 },
+    /// A block's background colour (0xRRGGBB), from the page's style
+    /// sheets, with its corners rounded by `radius`.
+    Fill { x: i32, y: i32, width: i32, height: i32, color: u32, radius: i32 },
 }
 
 /// How far a picture has got: fetched (and its size), still coming, or not
@@ -136,7 +145,7 @@ pub fn layout(document: &Document, width: i32, shown: &dyn Fn(usize) -> Shown) -
     for block in &document.blocks {
         let after_field = core::mem::replace(&mut previous_field, matches!(block.kind, Kind::Field(_)));
         let left = MARGIN + block.depth as i32 * INDENT + block.quote as i32 * INDENT;
-        let (font, before, after) = match block.kind {
+        let (kind_font, before, after) = match block.kind {
             Kind::Heading(1) => (Font::Title, 18, 10),
             Kind::Heading(2) => (Font::Subtitle, 16, 8),
             Kind::Heading(_) => (Font::Bold, 12, 6),
@@ -146,6 +155,17 @@ pub fn layout(document: &Document, width: i32, shown: &dyn Fn(usize) -> Shown) -
             Kind::Image(_) => (Font::Small, 8, 12),
             Kind::Field(_) => (Font::Body, 6, 8),
         };
+        // A size the page set picks the face.
+        let font = match block.size {
+            Some(px) if px >= 26.0 => Font::Title,
+            Some(px) if px >= 19.0 => Font::Subtitle,
+            Some(px) if px >= 17.5 => Font::Bold,
+            Some(px) if px <= 13.5 => Font::Small,
+            Some(_) => Font::Body,
+            None => kind_font,
+        };
+        let fill_from = y;
+        let fill_index = page.decorations.len();
         y += before;
         let line_height = font.face().line_height as i32 + 3;
         let top = y;
@@ -158,7 +178,7 @@ pub fn layout(document: &Document, width: i32, shown: &dyn Fn(usize) -> Shown) -
             Kind::Item(marker) => {
                 let marker_width = Font::Body.face().width(marker) as i32;
                 let node = block.runs.first().and_then(|r| r.node);
-                page.pieces.push(Piece { x: left - 8 - marker_width, y, width: marker_width, height: line_height, text: marker.clone(), font: Font::Body, role: Role::Faint, node });
+                page.pieces.push(Piece { x: left - 8 - marker_width, y, width: marker_width, height: line_height, text: marker.clone(), font: Font::Body, role: Role::Faint, node, color: None, underline: false, strike: false });
             }
             Kind::Image(index) => {
                 let picture = &document.images[*index];
@@ -196,7 +216,7 @@ pub fn layout(document: &Document, width: i32, shown: &dyn Fn(usize) -> Shown) -
                         if !text.is_empty() {
                             let width = Font::Small.face().width(&text) as i32;
                             let role = picture.link.map_or(Role::Faint, Role::Link);
-                            page.pieces.push(Piece { x: left, y, width, height: line_height, text, font: Font::Small, role, node: picture.node });
+                            page.pieces.push(Piece { x: left, y, width, height: line_height, text, font: Font::Small, role, node: picture.node, color: None, underline: false, strike: false });
                             y += line_height + after;
                         }
                     }
@@ -241,7 +261,7 @@ pub fn layout(document: &Document, width: i32, shown: &dyn Fn(usize) -> Shown) -
                     let tabbed = line.replace('\t', "    ");
                     let width = Font::Body.face().width(&tabbed) as i32;
                     let node = block.runs.first().and_then(|r| r.node);
-                    page.pieces.push(Piece { x: inner, y, width, height: line_height, text: tabbed, font: Font::Body, role: Role::Code, node });
+                    page.pieces.push(Piece { x: inner, y, width, height: line_height, text: tabbed, font: Font::Body, role: Role::Code, node, color: None, underline: false, strike: false });
                 }
                 y += line_height;
             }
@@ -253,6 +273,8 @@ pub fn layout(document: &Document, width: i32, shown: &dyn Fn(usize) -> Shown) -
 
         let mut x = left;
         let mut line_used = false;
+        // Where this line's pieces start (to centre it, or put it right).
+        let mut line_start = page.pieces.len();
         for run in &block.runs {
             let run_font = match (font, run.bold) {
                 (Font::Body, true) => Font::Bold,
@@ -270,6 +292,8 @@ pub fn layout(document: &Document, width: i32, shown: &dyn Fn(usize) -> Shown) -
             // Words, each with whether a space followed it.
             for (i, part) in run.text.split('\n').enumerate() {
                 if i > 0 {
+                    align(&mut page.pieces[line_start..], right, block.align);
+                    line_start = page.pieces.len();
                     y += line_height;
                     x = left;
                     line_used = false;
@@ -285,13 +309,24 @@ pub fn layout(document: &Document, width: i32, shown: &dyn Fn(usize) -> Shown) -
                     }
                     let word_width = face.width(word) as i32;
                     if x + word_width > right && line_used {
+                        align(&mut page.pieces[line_start..], right, block.align);
+                        line_start = page.pieces.len();
                         y += line_height;
                         x = left;
                     }
                     // Run on from the last piece if it's the same style on the
                     // same line.
                     match page.pieces.last_mut() {
-                        Some(last) if last.y == y && last.font == run_font && last.role == role && last.node == run.node && last.x + last.width + space >= x && x > last.x && line_used => {
+                        Some(last)
+                            if last.y == y
+                                && last.font == run_font
+                                && last.role == role
+                                && last.node == run.node
+                                && (last.color, last.underline, last.strike) == (run.color, run.underline, run.strike)
+                                && last.x + last.width + space >= x
+                                && x > last.x
+                                && line_used =>
+                        {
                             let gap = x - (last.x + last.width);
                             if gap > 0 {
                                 last.text.push(' ');
@@ -299,7 +334,19 @@ pub fn layout(document: &Document, width: i32, shown: &dyn Fn(usize) -> Shown) -
                             last.text.push_str(word);
                             last.width = x + word_width - last.x;
                         }
-                        _ => page.pieces.push(Piece { x, y, width: word_width, height: line_height, text: String::from(word), font: run_font, role, node: run.node }),
+                        _ => page.pieces.push(Piece {
+                            x,
+                            y,
+                            width: word_width,
+                            height: line_height,
+                            text: String::from(word),
+                            font: run_font,
+                            role,
+                            node: run.node,
+                            color: run.color,
+                            underline: run.underline,
+                            strike: run.strike,
+                        }),
                     }
                     x += word_width;
                     line_used = true;
@@ -310,14 +357,31 @@ pub fn layout(document: &Document, width: i32, shown: &dyn Fn(usize) -> Shown) -
 
             }
         }
+        align(&mut page.pieces[line_start..], right, block.align);
         y += line_height;
         if block.quote > 0 {
             page.decorations.push(Decoration::Bar { x: left - 14, y: top, height: y - top });
         }
         y += after;
+        if let Some(color) = block.background {
+            page.decorations.insert(fill_index, Decoration::Fill { x: left - 12, y: fill_from, width: right - left + 24, height: y - fill_from, color, radius: 0 });
+        }
     }
     page.height = y + 24;
     page
+}
+
+/// Moves a line's pieces to the middle, or the right.
+fn align(line: &mut [Piece], right: i32, align: Align) {
+    let Some(end) = line.iter().map(|p| p.x + p.width).max() else { return };
+    let shift = match align {
+        Align::Start => return,
+        Align::Center => (right - end) / 2,
+        Align::End => right - end,
+    };
+    for piece in line {
+        piece.x += shift.max(0);
+    }
 }
 
 /// The form field (box or button) at (x, y) on the page, if any.
