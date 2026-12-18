@@ -3,7 +3,8 @@
 //! - [`url`]: web addresses, and following a link from one page to another.
 //! - [`http`]: taking an HTTP response apart.
 //! - [`dom`]: a page as a tree of elements and text, read from its HTML,
-//!   which scripts change.
+//!   which scripts change; and [`css`]: its style sheets, and each
+//!   element's style.
 //! - [`html`]: reading a page's tree into a [`html::Document`]: blocks
 //!   (paragraphs, headings, list items...) of styled text and links.
 //!   Style sheets are skipped.
@@ -20,7 +21,9 @@
 
 extern crate alloc;
 
+pub mod boxes;
 pub mod cookies;
+pub mod css;
 pub mod dom;
 pub mod fetch;
 pub mod form;

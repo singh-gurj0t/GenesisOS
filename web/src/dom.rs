@@ -494,8 +494,15 @@ impl Tree {
         if !compound.classes.iter().all(|c| self.has_class(id, c)) {
             return false;
         }
-        for (key, test) in &compound.attributes {
+        for (key, test, insensitive) in &compound.attributes {
             let Some(value) = self.attribute(id, key) else { return false };
+            let lowered;
+            let value = if *insensitive {
+                lowered = value.to_ascii_lowercase();
+                lowered.as_str()
+            } else {
+                value
+            };
             let ok = match test {
                 Test::Present => true,
                 Test::Equals(v) => value == v,
@@ -510,24 +517,33 @@ impl Tree {
             }
         }
         compound.pseudo.iter().all(|pseudo| match pseudo {
-            Pseudo::FirstChild => self.sibling(id, -1, true).is_none(),
-            Pseudo::LastChild => self.sibling(id, 1, true).is_none(),
-            Pseudo::OnlyChild => self.sibling(id, -1, true).is_none() && self.sibling(id, 1, true).is_none(),
             Pseudo::Empty => self.children(id).iter().all(|&c| matches!(&self.nodes[c].data, Data::Text(t) if t.is_empty())),
             Pseudo::Checked => self.attribute(id, "checked").is_some() || (name == "option" && self.attribute(id, "selected").is_some()),
             Pseudo::Disabled => self.attribute(id, "disabled").is_some(),
             Pseudo::Root => self.parent(id) == Some(DOCUMENT),
-            Pseudo::NthChild(a, b) => {
-                let mut position = 1;
-                let mut current = self.sibling(id, -1, true);
-                while let Some(s) = current {
-                    position += 1;
-                    current = self.sibling(s, -1, true);
-                }
-                nth(*a, *b, position)
-            }
+            Pseudo::Nth { a, b, from_end, of_type } => nth(*a, *b, self.position(id, *from_end, *of_type)),
+            Pseudo::Link => matches!(name, "a" | "area") && self.attribute(id, "href").is_some(),
             Pseudo::Not(inner) => !self.matches(id, inner),
+            Pseudo::Is(inner, _) => self.matches(id, inner),
+            Pseudo::Never => false,
         })
+    }
+
+    /// Where an element is among its parent's element children (from 1),
+    /// counting from the end if `from_end`, and only those of its name if
+    /// `of_type`.
+    fn position(&self, id: NodeId, from_end: bool, of_type: bool) -> i32 {
+        let name = self.name(id);
+        let step = if from_end { 1 } else { -1 };
+        let mut position = 1;
+        let mut current = self.sibling(id, step, true);
+        while let Some(s) = current {
+            if !of_type || self.name(s) == name {
+                position += 1;
+            }
+            current = self.sibling(s, step, true);
+        }
+        position
     }
 }
 
@@ -880,7 +896,8 @@ pub struct Compound {
     name: Option<String>,
     id: Option<String>,
     classes: Vec<String>,
-    attributes: Vec<(String, Test)>,
+    /// Name, test, and whether to ignore case (`[type=a i]`).
+    attributes: Vec<(String, Test, bool)>,
     pseudo: Vec<Pseudo>,
 }
 
@@ -897,26 +914,122 @@ enum Test {
 
 #[derive(Clone, Debug, PartialEq)]
 enum Pseudo {
-    FirstChild,
-    LastChild,
-    OnlyChild,
     Empty,
     Checked,
     Disabled,
     Root,
-    NthChild(i32, i32),
+    /// `:nth-child(an+b)` and its kin (`:first-child` is the first, from
+    /// the end for `:last-child`, among those of its name for `-of-type`).
+    Nth { a: i32, b: i32, from_end: bool, of_type: bool },
+    /// `:only-child` and `:only-of-type` are first and last.
+    Link,
     Not(Selector),
+    /// `:is()`, and `:where()` (which adds nothing to specificity).
+    Is(Selector, bool),
+    /// What never matches here: states (`:hover`, `:focus`), and the
+    /// parts browsers draw themselves (`::before`, `::placeholder`).
+    Never,
+}
+
+/// Something one of an element's ancestors must have, for a selector to
+/// pick it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Need {
+    Id(String),
+    Class(String),
+    Name(String),
+}
+
+/// What an element must have for a selector to pick it, quickest to check
+/// first: an id, a class, a name, or nothing in particular.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Key {
+    Id(String),
+    Class(String),
+    Name(String),
+    Any,
 }
 
 impl Selector {
     /// Reads a selector; `None` if it isn't one this understands.
     pub fn parse(text: &str) -> Option<Selector> {
+        Selector::read(text, false)
+    }
+
+    /// Reads a style sheet's selector, as browsers do: states an element
+    /// isn't in here (`:hover`) and parts of it Genesis doesn't draw
+    /// (`::before`) are understood, and never match.
+    pub fn parse_css(text: &str) -> Option<Selector> {
+        Selector::read(text, true)
+    }
+
+    fn read(text: &str, lenient: bool) -> Option<Selector> {
         let chars: Vec<char> = text.chars().collect();
         let mut at = 0;
-        let selector = read_list(&chars, &mut at)?;
+        let selector = read_list(&chars, &mut at, lenient)?;
         skip_spaces(&chars, &mut at);
         (at == chars.len()).then_some(selector)
     }
+
+    /// Each of its comma-separated selectors on its own.
+    pub fn split(self) -> Vec<Selector> {
+        self.0.into_iter().map(|complex| Selector(vec![complex])).collect()
+    }
+
+    /// How specific it is: ids, then classes, attributes and
+    /// pseudo-classes, then names (the most specific of its selectors).
+    pub fn specificity(&self) -> (u32, u32, u32) {
+        self.0.iter().map(|complex| complex.iter().fold((0, 0, 0), |sum, (_, compound)| add(sum, compound_specificity(compound)))).max().unwrap_or_default()
+    }
+
+    /// What the ancestors of the element its (first) selector picks must
+    /// have between them: the ids, classes and names of the parts to the
+    /// left of a descendant or child combinator. (Browsers check these
+    /// first, cheaply, as most rules fail on them.)
+    pub fn ancestor_needs(&self) -> Vec<Need> {
+        let Some(complex) = self.0.first() else { return Vec::new() };
+        let mut needs = Vec::new();
+        for i in 0..complex.len().saturating_sub(1) {
+            if matches!(complex[i + 1].0, Combinator::Next | Combinator::Later) {
+                continue;
+            }
+            let compound = &complex[i].1;
+            needs.extend(compound.id.iter().map(|id| Need::Id(id.clone())));
+            needs.extend(compound.classes.iter().map(|class| Need::Class(class.clone())));
+            needs.extend(compound.name.iter().map(|name| Need::Name(name.clone())));
+        }
+        needs
+    }
+
+    /// What its (first) selector's element must have.
+    pub fn key(&self) -> Key {
+        let Some((_, last)) = self.0.first().and_then(|complex| complex.last()) else { return Key::Any };
+        if let Some(id) = &last.id {
+            Key::Id(id.clone())
+        } else if let Some(class) = last.classes.first() {
+            Key::Class(class.clone())
+        } else if let Some(name) = &last.name {
+            Key::Name(name.clone())
+        } else {
+            Key::Any
+        }
+    }
+}
+
+fn add(a: (u32, u32, u32), b: (u32, u32, u32)) -> (u32, u32, u32) {
+    (a.0 + b.0, a.1 + b.1, a.2 + b.2)
+}
+
+fn compound_specificity(compound: &Compound) -> (u32, u32, u32) {
+    let mut sum = (compound.id.is_some() as u32, (compound.classes.len() + compound.attributes.len()) as u32, compound.name.is_some() as u32);
+    for pseudo in &compound.pseudo {
+        sum = match pseudo {
+            Pseudo::Not(inner) | Pseudo::Is(inner, false) => add(sum, inner.specificity()),
+            Pseudo::Is(_, true) => sum,
+            _ => add(sum, (0, 1, 0)),
+        };
+    }
+    sum
 }
 
 fn skip_spaces(chars: &[char], at: &mut usize) -> bool {
@@ -927,14 +1040,38 @@ fn skip_spaces(chars: &[char], at: &mut usize) -> bool {
     *at > start
 }
 
-fn read_list(chars: &[char], at: &mut usize) -> Option<Selector> {
+/// Skips a bracketed part, from its `(` to past its `)`.
+fn skip_brackets(chars: &[char], at: &mut usize) -> Option<()> {
+    let mut depth = 0;
+    let mut quote = None;
+    while let Some(&c) = chars.get(*at) {
+        *at += 1;
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), '\\') => *at += 1,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '(') => depth += 1,
+            (None, ')') => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn read_list(chars: &[char], at: &mut usize, lenient: bool) -> Option<Selector> {
     let mut list = Vec::new();
     loop {
         skip_spaces(chars, at);
         let mut complex = Vec::new();
         let mut combinator = Combinator::Descendant;
         loop {
-            complex.push((combinator, read_compound(chars, at)?));
+            complex.push((combinator, read_compound(chars, at, lenient)?));
             let spaced = skip_spaces(chars, at);
             combinator = match chars.get(*at) {
                 Some('>') => Combinator::Child,
@@ -974,7 +1111,7 @@ fn identifier(chars: &[char], at: &mut usize) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
-fn read_compound(chars: &[char], at: &mut usize) -> Option<Compound> {
+fn read_compound(chars: &[char], at: &mut usize, lenient: bool) -> Option<Compound> {
     let mut compound = Compound::default();
     let start = *at;
     match chars.get(*at) {
@@ -1006,6 +1143,7 @@ fn read_compound(chars: &[char], at: &mut usize) -> Option<Compound> {
                     }
                     _ => return None,
                 };
+                let mut insensitive = false;
                 let test = if operator.is_empty() {
                     Test::Present
                 } else {
@@ -1025,6 +1163,15 @@ fn read_compound(chars: &[char], at: &mut usize) -> Option<Compound> {
                         _ => identifier(chars, at)?,
                     };
                     skip_spaces(chars, at);
+                    // A flag: `i` ignores case, `s` keeps it.
+                    if let Some(&flag @ ('i' | 'I' | 's' | 'S')) = chars.get(*at)
+                        && chars.get(*at + 1).is_some_and(|c| *c == ']' || c.is_whitespace())
+                    {
+                        insensitive = flag.eq_ignore_ascii_case(&'i');
+                        *at += 1;
+                        skip_spaces(chars, at);
+                    }
+                    let value = if insensitive { value.to_ascii_lowercase() } else { value };
                     match operator.as_str() {
                         "=" => Test::Equals(value),
                         "~=" => Test::Word(value),
@@ -1038,39 +1185,68 @@ fn read_compound(chars: &[char], at: &mut usize) -> Option<Compound> {
                     return None;
                 }
                 *at += 1;
-                compound.attributes.push((key, test));
+                compound.attributes.push((key, test, insensitive));
             }
             Some(':') => {
                 *at += 1;
+                let element = chars.get(*at) == Some(&':');
+                if element {
+                    *at += 1;
+                }
                 let name = identifier(chars, at)?.to_ascii_lowercase();
-                let pseudo = match name.as_str() {
-                    "first-child" => Pseudo::FirstChild,
-                    "last-child" => Pseudo::LastChild,
-                    "only-child" => Pseudo::OnlyChild,
-                    "empty" => Pseudo::Empty,
-                    "checked" => Pseudo::Checked,
-                    "disabled" => Pseudo::Disabled,
-                    "root" => Pseudo::Root,
-                    "not" | "nth-child" => {
-                        if chars.get(*at) != Some(&'(') {
+                let bracketed = chars.get(*at) == Some(&'(');
+                let nth = |a: i32, b: i32, from_end: bool, of_type: bool| Pseudo::Nth { a, b, from_end, of_type };
+                let pseudo = match (name.as_str(), bracketed) {
+                    // A part of the element drawn by the browser.
+                    _ if element || matches!(name.as_str(), "before" | "after" | "first-line" | "first-letter") => {
+                        if !lenient {
                             return None;
                         }
+                        if bracketed {
+                            skip_brackets(chars, at)?;
+                        }
+                        Pseudo::Never
+                    }
+                    ("first-child", false) => nth(0, 1, false, false),
+                    ("last-child", false) => nth(0, 1, true, false),
+                    ("first-of-type", false) => nth(0, 1, false, true),
+                    ("last-of-type", false) => nth(0, 1, true, true),
+                    ("only-child", false) => Pseudo::Is(Selector(vec![vec![(Combinator::Descendant, only(false))]]), true),
+                    ("only-of-type", false) => Pseudo::Is(Selector(vec![vec![(Combinator::Descendant, only(true))]]), true),
+                    ("empty", false) => Pseudo::Empty,
+                    ("checked", false) => Pseudo::Checked,
+                    ("disabled", false) => Pseudo::Disabled,
+                    ("root", false) => Pseudo::Root,
+                    ("link" | "any-link", false) => Pseudo::Link,
+                    ("not" | "is" | "where" | "matches" | "any" | "-webkit-any" | "-moz-any", true) => {
                         *at += 1;
-                        let pseudo = if name == "not" {
-                            Pseudo::Not(read_list(chars, at)?)
-                        } else {
-                            let close = chars[*at..].iter().position(|&c| c == ')')? + *at;
-                            let text: String = chars[*at..close].iter().collect();
-                            *at = close;
-                            let (a, b) = nth_formula(&text)?;
-                            Pseudo::NthChild(a, b)
-                        };
+                        let inner = read_list(chars, at, lenient)?;
                         skip_spaces(chars, at);
                         if chars.get(*at) != Some(&')') {
                             return None;
                         }
                         *at += 1;
-                        pseudo
+                        match name.as_str() {
+                            "not" => Pseudo::Not(inner),
+                            "where" => Pseudo::Is(inner, true),
+                            _ => Pseudo::Is(inner, false),
+                        }
+                    }
+                    ("nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type", true) => {
+                        let open = *at;
+                        skip_brackets(chars, at)?;
+                        let text: String = chars[open + 1..*at - 1].iter().collect();
+                        match nth_formula(&text) {
+                            Some((a, b)) => nth(a, b, name.contains("last"), name.ends_with("of-type")),
+                            None if lenient => Pseudo::Never,
+                            None => return None,
+                        }
+                    }
+                    _ if lenient => {
+                        if bracketed {
+                            skip_brackets(chars, at)?;
+                        }
+                        Pseudo::Never
                     }
                     _ => return None,
                 };
@@ -1080,6 +1256,15 @@ fn read_compound(chars: &[char], at: &mut usize) -> Option<Compound> {
         }
     }
     (*at > start).then_some(compound)
+}
+
+/// A compound for an element with no other (of its name, if `of_type`)
+/// beside it: first and last.
+fn only(of_type: bool) -> Compound {
+    Compound {
+        pseudo: vec![Pseudo::Nth { a: 0, b: 1, from_end: false, of_type }, Pseudo::Nth { a: 0, b: 1, from_end: true, of_type }],
+        ..Compound::default()
+    }
 }
 
 /// `odd`, `even`, `3`, `2n+1`, `-n+3`: as (a, b) in an+b.

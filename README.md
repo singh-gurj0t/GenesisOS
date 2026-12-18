@@ -198,8 +198,11 @@ Genesis mark is a disc cut by a horizon: something rising.
   once and everywhere, apps included:
   - Appearance: **Dark** or **Light**; the accent colour (**Orange**,
     **Blue**, **Green**, or **Graphite** for none at all); and the
-    wallpaper (**Aurora**, a topographic map of **Contours**, a fine grid
-    of **Dots**, or **Plain**).
+    wallpaper (**Aurora**; **Dunes**, sculpted sand dunes at twilight, or
+    at dawn in light mode; **Lagoon**, clear shallow water over rippled
+    sand, by moonlight or in midday sun; a topographic map of
+    **Contours**; a fine grid of **Dots**; or **Plain**). The picture
+    wallpapers show on their tiles as themselves.
   - Account: your name and password, and **Encrypt my files** (below).
   - Sound: the volume and the startup chime.
   - Pointer and clock: how fast the pointer moves, and 24- or 12-hour time.
@@ -245,8 +248,26 @@ Genesis mark is a disc cut by a horizon: something rising.
     A page that marks its main content (Wikipedia's articles, say) shows
     just that, without the site's menus. Pictures (PNG, JPEG and GIF)
     come in after the page, one at a time, while you read; the status bar
-    counts them. There's no CSS, so sites made of text and pictures, like
-    Wikipedia, Hacker News, `lite.cnn.com` and `text.npr.org`, read best.
+    counts them. **Style sheets count**: a page with them is drawn in its
+    own colours on its own background, as in Chrome (others keep Genesis's
+    look). Browser reads the page's `<style>`s and the sheets it links to
+    (and `@import`s), with `@media` (the window's width, dark or light),
+    CSS variables (`var()`), and the cascade's rules (specificity,
+    `!important`, the `style` attribute, inheritance). What they decide:
+    what's hidden (`display: none`, `visibility`, text only for screen
+    readers), what's a block and what runs on in a line (a menu's items),
+    bold, italic, sizes, colours, backgrounds, centred or right-aligned
+    text, underlines, capitals and list bullets. And **pages are laid out
+    as boxes**, as in Chrome: margins, padding, borders and rounded
+    backgrounds; widths, maximum widths and columns centred by auto
+    margins; flexbox rows and columns (growing, shrinking, wrapping, gaps,
+    `justify-content`, `align-items`); grids; tables, with columns as wide
+    as their contents need; inline boxes (tags, buttons); and pictures and
+    fields at their CSS sizes. Old pages' attributes count too (`bgcolor`,
+    `width`, `align`, `<center>`, `cellpadding`, `<font>`), so Hacker News
+    looks like itself. The **Reader** button beside the address (or
+    Alt+R) shows a page as a reader view instead: just its main text, in
+    one column; pages without style sheets always show that way.
     **Pages' scripts run**, on Genesis's own JavaScript engine: the page is
     read into a tree (a DOM) that scripts change through `document`
     (`getElementById`, `querySelector`, `createElement`, `textContent`,
@@ -538,7 +559,7 @@ tools fail on very long paths.
 | `firmware/` | Intel's Wi-Fi firmware for the AX211, from linux-firmware (`firmware/README.md` says where from, its hashes and its licence). The build copies it to `genesis\firmware` |
 | `hid/` | The touchpad driver's hardware-free half: HID report descriptors, touch gestures, and finding touchpads in the ACPI tables. Tested on the build machine with `cargo test -p genesis-hid` |
 | `image/` | Reading pictures, all our own: PNG (with DEFLATE), JPEG (baseline and progressive), GIF and BMP. Tested on the build machine with `cargo test -p genesis-image` against Pillow's decoding of the same files (`image/testdata/make.py` makes them) |
-| `web/` | The Browser's hardware-free half: addresses, HTTP responses, cookies (keeping them, and which to send where), reading HTML into a tree (a DOM, built the way browsers build it, with CSS selectors) and the tree into a document (forms included), running the page's scripts (`document`, elements, events, `window`, timers) and their requests (`fetch`, `XMLHttpRequest`, under CORS), laying it out in lines, what a form sends and where, a JSON reader (without recursion, so deep nesting can't overflow a stack), and reading YouTube's pages from their data. Tested on the build machine with `cargo test -p genesis-web` |
+| `web/` | The Browser's hardware-free half: addresses, HTTP responses, cookies (keeping them, and which to send where), reading HTML into a tree (a DOM, built the way browsers build it, with CSS selectors), style sheets and each element's style (the cascade, `@media`, `var()`), laying the page out as boxes (`boxes`: block and inline layout, flexbox, grid, tables), the tree into a reader view's document (forms included), running the page's scripts (`document`, elements, events, `window`, timers) and their requests (`fetch`, `XMLHttpRequest`, under CORS), laying it out in lines, what a form sends and where, a JSON reader (without recursion, so deep nesting can't overflow a stack), and reading YouTube's pages from their data. Tested on the build machine with `cargo test -p genesis-web` |
 | `tls/` | TLS 1.3 and 1.2 and their cryptography, all our own: SHA-2, HMAC, HKDF and the TLS 1.2 PRF, AES-GCM, ChaCha20-Poly1305, key exchange on X25519, P-256 and P-384, RSA and ECDSA (P-256, P-384) signature checks, X.509 certificates and chains, and the trusted roots (`tls/roots`, exported by `tools/export-roots.ps1`). Tested on the build machine with `cargo test -p genesis-tls` against published test vectors, signatures made by Windows, and values from OpenSSL (`tls/src/testdata/tls12.py`); `cargo run -p genesis-tls --example get -- xkcd.com` tries the client against a real server |
 | `user/` | `genesis`, the library every app uses: system calls, `println!`, files, memory, the clipboard, windows, the app toolkit, entry point |
 | `js/` | Genesis's JavaScript engine: reading scripts (tokens, then a syntax tree), running them (scopes, closures, classes, exceptions), and the built-in objects. A tree-walking interpreter: each call is a step down the program's stack, so calls may nest 150 deep and a script may run 50 million statements. Tested on the build machine with `cargo test -p genesis-js` |
@@ -844,12 +865,16 @@ Known limits to fix next:
 - **Rename stays in the same folder.** Moving a file to another folder is
   a copy and a delete for now.
 - **Browser runs small scripts, not big sites' apps.** Pages' scripts
-  run, but there's no CSS and no layout for them to measure (sizes and
-  positions read as 0), no modules, no WebSockets, and the engine is a
+  run, but scripts can't measure the layout (sizes and positions read as
+  0), there are no modules or WebSockets, and the engine is a
   simple interpreter: sites built as big JavaScript apps (most big ones)
   still don't work. Scripts read responses as text or JSON only, and
   `FormData` is sent as a plain form (not multipart, so no file uploads).
-  Requests are made while the script waits. `localStorage` lasts while
+  Requests are made while the script waits. The box layout has no floats
+  (they're blocks), positioned boxes stay where they'd be in the flow, and
+  text comes in Genesis's few sizes; SVG pictures aren't drawn. A site whose script hides its
+  plain controls to build its own (Wikipedia's search box, say) loses them
+  when that script needs more than Genesis has. `localStorage` lasts while
   the page is open, `alert` shows in the status bar, and `confirm`
   answers no.
   (YouTube is read from its data instead, but its videos don't play:
