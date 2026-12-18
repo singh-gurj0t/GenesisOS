@@ -43,6 +43,8 @@ use genesis::ui::{Rect, Style, TextField, Ui};
 use genesis::{Event, Window};
 use genesis_image::Image;
 use genesis_web::cookies::{self, Context, Jar};
+use genesis_web::boxes;
+use genesis_web::css::{self, Env, Sheet, Styles};
 use genesis_web::fetch::{self as script_fetch, Fetcher, Reply};
 use genesis_web::dom;
 use genesis_web::form;
@@ -77,6 +79,7 @@ const FIND_FIELD: u32 = 8;
 const FIND_PREVIOUS: u32 = 9;
 const FIND_NEXT: u32 = 10;
 const FIND_CLOSE: u32 = 11;
+const READER: u32 = 12;
 const FIELD: u32 = 1000;
 
 /// Browser's own pages (the history, the bookmarks) are at addresses like
@@ -89,6 +92,11 @@ const MAX_DOWNLOAD: usize = 8 << 20;
 /// The most bookmarks and recent pages the new tab page lists.
 const NEW_TAB_BOOKMARKS: usize = 12;
 const NEW_TAB_RECENT: usize = 8;
+
+/// The most style sheets fetched for one page (with those they bring in),
+/// and the biggest.
+const MAX_SHEETS: usize = 12;
+const MAX_SHEET_SIZE: usize = 2 << 20;
 
 /// The most pictures fetched for one page, and the widest kept (bigger
 /// ones are shrunk as they arrive).
@@ -175,6 +183,16 @@ struct Tab {
     next_timer: Option<f64>,
     /// The cookies, which the page's scripts share.
     jar: Option<Rc<RefCell<Jar>>>,
+    /// The page's style sheets that were fetched (by their `<link>`), and
+    /// what its media queries see: the page's size, and dark or light.
+    sheets: Vec<(dom::NodeId, Sheet)>,
+    env: Env,
+    /// A page with style sheets is laid out as boxes, from its tree (kept
+    /// here, unless its scripts have it) and styles; or, if the reader
+    /// asked, shown as a reader view.
+    tree: Option<dom::Tree>,
+    styles: Option<Styles>,
+    reader: bool,
 }
 
 /// Finding words on the page (Ctrl+F).
@@ -288,9 +306,9 @@ fn main() {
 
 /// A document saying something went wrong.
 fn message(title: &str, lines: &[String]) -> Document {
-    let run = |text: &str| Run { text: text.to_string(), bold: false, italic: false, code: false, link: None, image: false, node: None };
-    let mut blocks = vec![Block { kind: Kind::Heading(2), runs: vec![run(title)], depth: 0, quote: 0 }];
-    blocks.extend(lines.iter().map(|line| Block { kind: Kind::Paragraph, runs: vec![run(line)], depth: 0, quote: 0 }));
+    let run = |text: &str| Run { text: text.to_string(), ..Run::default() };
+    let mut blocks = vec![Block { kind: Kind::Heading(2), runs: vec![run(title)], ..Block::default() }];
+    blocks.extend(lines.iter().map(|line| Block { kind: Kind::Paragraph, runs: vec![run(line)], ..Block::default() }));
     Document { title: title.to_string(), blocks, ..Document::default() }
 }
 
@@ -370,17 +388,66 @@ fn script_requests(jar: Rc<RefCell<Jar>>, page: Url) -> Fetcher {
 /// A script's text, from its address (fetched without cookies, as
 /// pictures are).
 fn fetch_script(address: &str) -> Option<String> {
+    fetch_text(address, script::MAX_SCRIPT_SIZE)
+}
+
+/// Text from an address (fetched without cookies, as pictures are), if it
+/// comes and is no longer than `limit`.
+fn fetch_text(address: &str, limit: usize) -> Option<String> {
     let mut target = Url::parse(address)?;
     for _ in 0..4 {
         let raw = genesis::net::fetch(&target.to_string()).ok()?;
         let response = Response::parse(&raw)?;
         match response.redirect().and_then(|location| target.join(location)) {
             Some(next) => target = next,
-            None if response.status == 200 && response.body.len() <= script::MAX_SCRIPT_SIZE => return Some(response.text()),
+            None if response.status == 200 && response.body.len() <= limit => return Some(response.text()),
             None => return None,
         }
     }
     None
+}
+
+/// The style sheets a page links to (and those they `@import`), fetched
+/// and read, by their `<link>` element.
+fn fetch_style_sheets(tree: &dom::Tree, page: &Url, env: &Env) -> Vec<(dom::NodeId, Sheet)> {
+    let mut sheets = Vec::new();
+    let mut fetched = 0;
+    for (node, href) in css::links(tree, env) {
+        let Some(address) = page.join(&href) else { continue };
+        if fetched >= MAX_SHEETS {
+            break;
+        }
+        fetched += 1;
+        let Some(text) = fetch_text(&address.to_string(), MAX_SHEET_SIZE) else { continue };
+        let sheet = css::parse(&text);
+        // What it brings in comes before its own rules.
+        for (import, media) in &sheet.imports {
+            if fetched < MAX_SHEETS
+                && css::media_matches(media, env)
+                && let Some(target) = address.join(import)
+            {
+                fetched += 1;
+                if let Some(text) = fetch_text(&target.to_string(), MAX_SHEET_SIZE) {
+                    sheets.push((node, css::parse(&text)));
+                }
+            }
+        }
+        sheets.push((node, sheet));
+    }
+    sheets
+}
+
+/// A page's tree as a document to show, in the styles its style sheets
+/// give it: all of it, with the styles for laying it out as boxes, if it
+/// has style sheets (and a reader view isn't wanted); or as a reader view
+/// shows it.
+fn render(tree: &dom::Tree, sheets: &[(dom::NodeId, Sheet)], env: &Env, reader: bool) -> (Document, Option<Styles>) {
+    let styles = css::compute(tree, sheets, env);
+    if styles.styled && !reader {
+        (html::document_whole(tree, &styles), Some(styles))
+    } else {
+        (html::document_styled(tree, Some(&styles)), None)
+    }
 }
 
 /// Undoes %-escapes (as in a javascript: link), leaving + as it is.
@@ -582,6 +649,11 @@ impl Tab {
             opened: 0,
             next_timer: None,
             jar: None,
+            sheets: Vec::new(),
+            env: Env { width: 1088.0, height: 640.0, dark: true },
+            tree: None,
+            styles: None,
+            reader: false,
         }
     }
 
@@ -653,6 +725,8 @@ impl Tab {
         let cross_site = from.is_some_and(|from| from.scheme != INTERNAL && cookies::site(from.host()) != cookies::site(url.host()));
         for _ in 0..8 {
             let mut page_scripts = None;
+            let mut page_sheets = Vec::new();
+            let (mut page_tree, mut page_styles) = (None, None);
             url = url::unwrap_redirect(url);
             let address = url.to_string();
             // (Only the first request sends the form; a redirect after it
@@ -690,6 +764,7 @@ impl Tab {
                     Some(document) => document,
                     None => {
                         let tree = dom::parse(&text);
+                        page_sheets = fetch_style_sheets(&tree, &url, &self.env);
                         if Scripts::wanted(&tree) && response.status < 400 {
                             let mut scripts = start_scripts(tree, &url, &saved.jar);
                             // A page whose script sends the reader on.
@@ -697,18 +772,22 @@ impl Tab {
                                 url = next;
                                 continue;
                             }
-                            let document = html::document_of(&scripts.page.borrow().tree);
+                            let (document, styles) = render(&scripts.page.borrow().tree, &page_sheets, &self.env, self.reader);
+                            page_styles = styles;
                             page_scripts = Some(scripts);
                             document
                         } else {
-                            html::document_of(&tree)
+                            let (document, styles) = render(&tree, &page_sheets, &self.env, self.reader);
+                            page_styles = styles;
+                            page_tree = Some(tree);
+                            document
                         }
                     }
                 };
                 if document.blocks.is_empty() && document.refresh.is_none() { made_by_scripts(&url, document) } else { document }
             } else if kind.starts_with("text/") || kind.contains("json") || kind.contains("javascript") {
-                let run = Run { text: response.text(), bold: false, italic: false, code: true, link: None, image: false, node: None };
-                Document { blocks: vec![Block { kind: Kind::Preformatted, runs: vec![run], depth: 0, quote: 0 }], ..Document::default() }
+                let run = Run { text: response.text(), code: true, ..Run::default() };
+                Document { blocks: vec![Block { kind: Kind::Preformatted, runs: vec![run], ..Block::default() }], ..Document::default() }
             } else if kind.starts_with("image/") && response.status < 400 {
                 // A picture on its own: shown as a page of just it.
                 let name = file_name(&url, None);
@@ -753,6 +832,9 @@ impl Tab {
             let size = size_text(raw.len());
             let note = if response.status >= 400 { format!("The server said {} · {size}", response.status) } else { format!("Done · {size}") };
             self.show(Some(url), document, note);
+            self.sheets = page_sheets;
+            self.tree = page_tree;
+            self.styles = page_styles;
             if let Some(scripts) = page_scripts {
                 self.attach_scripts(scripts, saved.jar.clone());
             }
@@ -764,6 +846,9 @@ impl Tab {
 
     fn show(&mut self, url: Option<Url>, document: Document, status: String) {
         self.scripts = None;
+        self.sheets = Vec::new();
+        self.tree = None;
+        self.styles = None;
         self.next_timer = None;
         self.url = url;
         self.document = document;
@@ -858,7 +943,11 @@ impl Tab {
         }
         let alerts = scripts.take_alerts();
         let navigation = scripts.take_navigation();
-        let document = scripts.take_changed().then(|| html::document_of(&scripts.page.borrow().tree));
+        let rendered = scripts.take_changed().then(|| render(&scripts.page.borrow().tree, &self.sheets, &self.env, self.reader));
+        let document = rendered.map(|(document, styles)| {
+            self.styles = styles;
+            document
+        });
         let mut shows = false;
         if let Some(last) = alerts.last() {
             self.status = format!("The page says: {last}");
@@ -873,6 +962,25 @@ impl Tab {
             shows = true;
         }
         shows
+    }
+
+    /// Switches between the page's own layout and a reader view.
+    fn toggle_reader(&mut self) {
+        self.reader = !self.reader;
+        let rendered = match (&self.scripts, &self.tree) {
+            (Some(scripts), _) => Some(render(&scripts.page.borrow().tree, &self.sheets, &self.env, self.reader)),
+            (None, Some(tree)) => Some(render(tree, &self.sheets, &self.env, self.reader)),
+            (None, None) => None,
+        };
+        match rendered {
+            Some((document, styles)) => {
+                self.styles = styles;
+                self.replace_document(document);
+                self.scroll = 0;
+                self.status = String::from(if self.reader { "Reader view: just the page's text (Alt+R for its own layout)" } else { "The page's own layout (Alt+R for a reader view)" });
+            }
+            None => self.status = String::from("This page has nothing else to show"),
+        }
     }
 
     /// Shows the page again as its scripts left it. Pictures already
@@ -1368,6 +1476,13 @@ impl Browser {
         if self.ui.shortcut(b'h') {
             self.open_tab(Some(internal("history", "")));
         }
+        if let Some(key) = self.ui.key()
+            && key.alt
+            && (key.code == b'r' || key.code == b'R')
+            && self.ui.take_key(key.code)
+        {
+            self.tab().toggle_reader();
+        }
         if self.ui.shortcut(b'j') {
             let tab = &self.tabs[self.current];
             let lines = tab.scripts.as_ref().map(|scripts| scripts.page.borrow().console.clone());
@@ -1451,8 +1566,19 @@ impl Browser {
                 Some(Slot::Waiting) => Shown::Waiting,
                 _ => Shown::Failed,
             };
-            tab.page = layout::layout(&tab.document, width - SCROLLBAR, &shown);
+            // As boxes, in the page's own layout; or as a reader view.
+            let boxed = tab.styles.as_ref().and_then(|styles| {
+                let laid = |tree: &dom::Tree| boxes::layout(tree, styles, &tab.document, width - SCROLLBAR, &shown);
+                match (&tab.scripts, &tab.tree) {
+                    (Some(scripts), _) => Some(laid(&scripts.page.borrow().tree)),
+                    (None, Some(tree)) => Some(laid(tree)),
+                    (None, None) => None,
+                }
+            });
+            tab.page = boxed.unwrap_or_else(|| layout::layout(&tab.document, width - SCROLLBAR, &shown));
             tab.laid_out = width;
+            let dark = p.text.0 as u32 + p.text.1 as u32 + p.text.2 as u32 > 384;
+            tab.env = Env { width: (width - SCROLLBAR) as f32, height: page.h as f32, dark };
             if let Some(scripts) = &tab.scripts {
                 scripts.page.borrow_mut().size = (width - SCROLLBAR, page.h);
             }
@@ -1463,6 +1589,17 @@ impl Browser {
         }
         let tab = &mut self.tabs[current];
         let max_scroll = tab.max_scroll(page.h);
+        // A page with style sheets is drawn in its own colours (white and
+        // black unless it says), as other browsers draw it; others in
+        // Genesis's.
+        let styled = tab.document.styled;
+        let rgb = |value: u32| Color((value >> 16) as u8, (value >> 8) as u8, value as u8);
+        let page_background = if styled { rgb(tab.document.background.unwrap_or(0xFFFFFF)) } else { p.card };
+        let page_text = if styled { rgb(tab.document.color.unwrap_or(0x000000)) } else { p.text };
+        let faint = if styled { page_text.mix(page_background, 110) } else { p.text_secondary };
+        let link_color = if styled { Color(0, 0, 238) } else { p.accent };
+        let panel = if styled { page_background.mix(page_text, 16) } else { p.field };
+        let line = if styled { page_background.mix(page_text, 60) } else { p.stroke };
         // The pictures in view, at the sizes they're shown (over the page's
         // colour, for any see-through parts).
         let top = page.y - tab.scroll;
@@ -1474,19 +1611,31 @@ impl Browser {
             if let Some(Slot::Loaded(image)) = tab.pictures.get(placed.index) {
                 let fresh = tab.scaled[placed.index].as_ref().is_some_and(|(w, h, _)| (*w, *h) == (placed.width, placed.height));
                 if !fresh {
-                    let pixels = image.resized(placed.width as usize, placed.height as usize).over(p.card.pixel());
+                    let pixels = image.resized(placed.width as usize, placed.height as usize).over(page_background.pixel());
                     tab.scaled[placed.index] = Some((placed.width, placed.height, pixels));
                 }
             }
         }
         self.ui.clear(p.card);
         let window = self.ui.window();
+        if styled {
+            window.fill_rect(page.x, page.y, page.w, page.h, page_background);
+        }
         window.set_clip(page.x, page.y, page.w, page.h);
         for decoration in &tab.page.decorations {
             match *decoration {
-                Decoration::Rule { x, y, width } => window.fill_rect(x, top + y, width, 1, p.stroke),
-                Decoration::Bar { x, y, height } => window.fill_rect(x, top + y, 3, height, p.stroke_strong),
-                Decoration::Panel { x, y, width, height } => window.fill_round_rect(x, top + y, width, height, 6, p.field),
+                Decoration::Rule { x, y, width } => window.fill_rect(x, top + y, width, 1, line),
+                Decoration::Bar { x, y, height } => window.fill_rect(x, top + y, 3, height, if styled { line } else { p.stroke_strong }),
+                Decoration::Panel { x, y, width, height } => window.fill_round_rect(x, top + y, width, height, 6, panel),
+                Decoration::Fill { x, y, width, height, color, radius } => {
+                    if styled {
+                        if radius > 0 {
+                            window.fill_round_rect(x, top + y, width, height, radius, rgb(color));
+                        } else {
+                            window.fill_rect(x, top + y, width, height, rgb(color));
+                        }
+                    }
+                }
             }
         }
         for placed in &tab.page.images {
@@ -1522,21 +1671,30 @@ impl Browser {
                 continue;
             }
             let face = piece.font.face();
+            // The page's own colour for it, on a page drawn in its colours.
+            let own = piece.color.filter(|_| styled).map(rgb);
             let color = match piece.role {
-                Role::Text => p.text,
-                Role::Faint => p.text_secondary,
+                Role::Text => own.unwrap_or(page_text),
+                Role::Faint => own.unwrap_or(faint),
                 Role::Code => {
-                    window.fill_rect(piece.x - 2, y, piece.width + 4, piece.height - 2, p.field);
-                    p.text
+                    window.fill_rect(piece.x - 2, y, piece.width + 4, piece.height - 2, panel);
+                    own.unwrap_or(page_text)
                 }
                 Role::Link(link) => {
+                    let color = own.unwrap_or(link_color);
                     if tab.hovered == Some(link) {
-                        window.fill_rect(piece.x, y + face.ascent as i32 + 3, piece.width, 1, p.accent);
+                        window.fill_rect(piece.x, y + face.ascent as i32 + 3, piece.width, 1, color);
                     }
-                    p.accent
+                    color
                 }
             };
             window.draw_text_in(piece.x, y, &piece.text, face, color);
+            if styled && piece.underline {
+                window.fill_rect(piece.x, y + face.ascent as i32 + 3, piece.width, 1, color);
+            }
+            if styled && piece.strike {
+                window.fill_rect(piece.x, y + face.ascent as i32 * 2 / 3, piece.width, 1, color);
+            }
         }
 
         // The page's forms: its boxes and buttons work wherever they're
@@ -1643,7 +1801,7 @@ impl Browser {
             let url = self.tab().url.clone();
             self.tab().pending = Some(Request { url, form: None, from: None });
         }
-        let address = Rect::new(182, y, (width - 182 - 12 - 60 - 8 - 44).max(80), 36);
+        let address = Rect::new(182, y, (width - 182 - 12 - 60 - 8 - 44 - 86).max(80), 36);
         let field = self.ui.text_field(ADDRESS, address, &mut self.address);
         if field.changed {
             self.typing = true;
@@ -1659,6 +1817,12 @@ impl Browser {
         let bookmarked = self.tabs[current].url.as_ref().is_some_and(|url| self.saved.is_bookmarked(&url.to_string()));
         let color = if bookmarked { p.accent } else { p.text_secondary };
         draw_star(self.ui.window(), star.x + star.w / 2, star.y + star.h / 2 + 1, 9.0, bookmarked, color);
+        // Reader view, or the page's own layout.
+        let reading = self.tabs[current].reader;
+        if self.ui.button(READER, Rect::new(star.right() + 4, y, 78, 36), if reading { "Layout" } else { "Reader" }, Style::Quiet) {
+            self.tab().toggle_reader();
+            self.redraw = true;
+        }
         let go = self.ui.button(GO, Rect::new(width - 12 - 60, y, 60, 36), "Go", Style::Primary);
         let suggesting = self.typing && self.ui.focused() == Some(ADDRESS) && !self.suggestions.is_empty();
         if suggesting {

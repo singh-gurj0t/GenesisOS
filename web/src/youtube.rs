@@ -267,7 +267,7 @@ fn duration(seconds: u64) -> String {
 
 /// A plain run of text.
 fn plain(text: &str) -> Run {
-    Run { text: text.to_string(), bold: false, italic: false, code: false, link: None, image: false, node: None }
+    Run { text: text.to_string(), ..Run::default() }
 }
 
 /// The document being made.
@@ -278,7 +278,7 @@ struct Page {
 
 impl Page {
     fn block(&mut self, kind: Kind, runs: Vec<Run>) {
-        self.document.blocks.push(Block { kind, runs, depth: 0, quote: 0 });
+        self.document.blocks.push(Block { kind, runs, ..Block::default() });
     }
 
     fn link(&mut self, text: &str, href: &str, bold: bool) -> Run {
