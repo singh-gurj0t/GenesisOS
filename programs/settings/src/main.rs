@@ -339,7 +339,7 @@ impl Settings {
         if !self.thumbnails.iter().any(|(k, _)| *k == key) {
             let picture = genesis::read_file(&format!("{ASSETS}/{file}"))
                 .ok()
-                .and_then(|bytes| genesis_image::decode(&bytes).ok())
+                .and_then(|bytes| genesis_image::decode_with(&bytes, &genesis::thread::parallel).ok())
                 .map(|image| image.resized(width, height).over(0));
             self.thumbnails.push((key.clone(), picture));
         }
