@@ -9,7 +9,7 @@ when they're there and draws its own when they aren't.
 | `wallpaper-dark.jpg`, `wallpaper-light.jpg` | The Aurora wallpaper in dark and light mode, 1920x1080 (stretched to cover other screens) |
 | `wallpaper-dunes-dark.jpg`, `wallpaper-dunes-light.jpg` | Dunes: sculpted sand dunes at twilight, and at dawn for light mode |
 | `wallpaper-lagoon-dark.jpg`, `wallpaper-lagoon-light.jpg` | Lagoon: clear shallow water over rippled sand, by moonlight, and in midday sun for light mode |
-| `icons/<app>.png` | App icons, 256x256, with see-through rounded corners: `files`, `terminal`, `browser`, `notes`, `photos`, `calculator`, `monitor`, `paint`, `bounce`, `settings`, `about`, and `start` for the Start button in the dock |
+| `icons/<app>.png` | App icons, 256x256, with see-through rounded corners: `files`, `terminal`, `browser`, `notes`, `photos`, `calculator`, `monitor`, `paint`, `bounce`, `settings` and `about` |
 
 They were made with ChatGPT's image generation, from prompts describing
 original designs (Aurora and the icons on 29 November 2026, Dunes and

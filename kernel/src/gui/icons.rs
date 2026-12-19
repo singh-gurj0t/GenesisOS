@@ -12,10 +12,8 @@ use super::surface::{BLACK, BODY_STRONG, Color, SUBTITLE, Surface, TITLE, WHITE,
 /// Colourful pictures for apps and files.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Icon {
-    /// Genesis itself, for the Genesis button and About.
+    /// Genesis itself, for the mark on the shelf and About.
     Logo,
-    /// The Start button in the dock: the mark on a tile of its own.
-    Start,
     Terminal,
     Monitor,
     Files,
@@ -221,7 +219,6 @@ fn painting_name(icon: Icon) -> Option<&'static str> {
         Icon::Bounce => "bounce",
         Icon::Settings => "settings",
         Icon::About => "about",
-        Icon::Start => "start",
         _ => return None,
     })
 }
@@ -244,11 +241,6 @@ fn painting(name: &'static str) -> Option<Arc<Image>> {
     });
     PAINTINGS.lock().push((name, found.clone()));
     found
-}
-
-/// Whether `icon` has a picture on the boot drive.
-pub fn painted(icon: Icon) -> bool {
-    painting_name(icon).and_then(painting).is_some()
 }
 
 /// Draws an icon: its picture from the boot drive shrunk smoothly to
@@ -280,7 +272,7 @@ fn render(icon: Icon, size: i32) -> Picture {
 fn paint(surface: &mut Surface, icon: Icon, x: i32, y: i32, size: i32) {
     let g = Grid { x, y, size };
     match icon {
-        Icon::Logo | Icon::Start => {
+        Icon::Logo => {
             // The Genesis mark: a disc of the accent colour, its lower part
             // cut off by a horizon. Something rising.
             let colors = super::theme::palette();
