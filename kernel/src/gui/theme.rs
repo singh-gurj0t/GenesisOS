@@ -1,7 +1,7 @@
-//! The desktop's look, "Glass": cool neutral greys (or near-whites in
-//! light mode), frosted translucent panels that show the wallpaper through
-//! them, soft deep shadows, and a single accent colour for what has your
-//! attention.
+//! The desktop's look, "Glass": neutral greys (or near-whites in light
+//! mode), frosted translucent panels that show the wallpaper through them,
+//! quietly (its colours aren't pushed up), soft deep shadows, and a single
+//! flat accent colour for what has your attention. No glows, no gradients.
 //!
 //! The colours come from the user's settings, so they're looked up as the
 //! desktop draws: `palette()` gives the current set.
@@ -92,8 +92,8 @@ impl Palette {
                 selected: Color(60, 60, 68),
                 chrome: Color(38, 38, 44),
                 mica_amount: 196,
-                glass: Color(30, 30, 38),
-                glass_amount: 150,
+                glass: Color(30, 30, 33),
+                glass_amount: 156,
                 rim: WHITE,
                 rim_amount: 40,
                 sidebar: Color(33, 33, 39),

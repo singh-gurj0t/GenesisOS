@@ -1,25 +1,28 @@
-//! The Dynamic Island: a black pill in the middle of the menu bar, showing
-//! the time, that grows on a spring into whatever it has to say:
-//! - pointed at (or the menu bar's clock or status icons clicked), a glance
-//!   at the time, the date, the network, the volume and the open windows;
+//! The Dynamic Island: a black pill at the top in the middle, between the
+//! capsules, showing the time, that grows on a spring into whatever it has
+//! to say:
+//! - pointed at (or clicked), a glance at the time, the date, the network,
+//!   the volume and the open windows;
 //! - while something happens, a notice: an app opening (with a spinner
 //!   until its window appears), the network connecting, a drive plugged
 //!   in, the volume changing;
 //! - while the computer restarts or shuts down, what it's waiting for, with
-//!   buttons to cancel or go ahead anyway.
+//!   buttons to cancel or go ahead anyway;
+//! - and the launcher (see `start`), which it grows into and draws itself.
 
 use alloc::format;
 use alloc::string::String;
 
-use super::{BAR_HEIGHT, Desktop, Power, Rect, grow, inside, union, volume_symbol};
+use super::{CAPSULE_HEIGHT, CAPSULE_TOP, Desktop, Power, Rect, grow, inside, union, volume_symbol};
 use crate::gui::anim::{self, Spring};
 use crate::gui::icons::{self, Icon, Symbol};
 use crate::gui::surface::{BLACK, CAPTION, Color, Surface, TITLE, UI, WHITE, corners, shape};
 use crate::{interrupts, net};
 
-/// Its size at rest, and how far down from the top of the screen it is.
-const IDLE: (i32, i32) = (118, 24);
-const TOP: i32 = 3;
+/// Its size at rest, and how far down from the top of the screen it is:
+/// level with the capsules either side.
+const IDLE: (i32, i32) = (120, CAPSULE_HEIGHT);
+const TOP: i32 = CAPSULE_TOP;
 const GLANCE: (i32, i32) = (420, 136);
 const NOTICE_HEIGHT: i32 = 38;
 const POWER_HEIGHT: i32 = 48;
@@ -186,6 +189,11 @@ impl Desktop {
                 (layout.now.0 + layout.now.2 + 9, POWER_HEIGHT)
             }
         }
+    }
+
+    /// Where the island is at rest.
+    pub(super) fn island_idle_rect(&self) -> Rect {
+        ((self.width - IDLE.0) / 2, TOP, IDLE.0, IDLE.1)
     }
 
     /// Where the island is now.
@@ -365,12 +373,16 @@ impl Desktop {
     }
 
     pub(super) fn draw_island(&mut self) {
+        // Grown into the launcher, which draws it.
+        if self.start.visible() {
+            return;
+        }
         let rect @ (x, y, w, h) = self.island_rect();
         let radius = (h / 2).min(30);
         let mode = self.island.shown;
         let (target_w, target_h) = self.island_size(mode);
         // The more it has grown, the more it floats.
-        let lift = ((h - BAR_HEIGHT).clamp(0, 60) * 2) as u32;
+        let lift = ((h - IDLE.1).clamp(0, 60) * 2) as u32;
         let frame = &mut self.frame;
         if lift > 0 {
             frame.drop_shadow((x, y + 10, w, h), radius, 30, (lift.min(120)) as u8, (x, y, w, h - radius));

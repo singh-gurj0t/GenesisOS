@@ -13,7 +13,7 @@ underneath. We wrote all of it ourselves:
 "Genesis" is a codename. To rename the OS, change `OS_NAME` in
 `kernel/src/main.rs`.
 
-![The Genesis desktop, "Glass": the menu bar with the Dynamic Island, frosted title bars, the dock, and the Aurora wallpaper](docs/desktop.png)
+![The Genesis desktop, "Glass": glass capsules either side of the Dynamic Island, frosted title bars, and the shelf with the Genesis mark in its middle](docs/desktop.png)
 
 ## Why we can win
 
@@ -70,6 +70,21 @@ If PowerShell says running scripts is disabled, run
 `powershell -ExecutionPolicy Bypass -File .\run.ps1` instead (that allows
 this one script, this once).
 
+### Starting
+
+While Genesis starts, the screen is black and the Genesis mark rises: a
+thin line of light, a white disc coming up over it, then its dim
+reflection below. Then come its name and a thin bar that fills as each part
+of the system comes up, with what came up last written small beneath it.
+The rise is six pictures cut from a storyboard ChatGPT drew
+(`docs/concepts/boot-storyboard.png`; `tools/boot-frames.py` cuts and lines
+them up), each fading smoothly into the next. The full boot log is in
+the terminal once the desktop is up (and in the hardware report). If
+Genesis crashes while starting, the end of the log and the error take over
+the screen instead.
+
+![Starting: the Genesis mark risen, its name and the bar](docs/boot.png)
+
 ### Signing in
 
 The first time Genesis starts, it asks for your name and a password (the
@@ -91,25 +106,29 @@ there's no lock screen either.
 ### The desktop
 
 Genesis then shows a desktop with a terminal and Task Manager. Its
-look is called **Glass**, part Mac and part Windows: frosted, translucent
-panels that show the wallpaper blurred behind them, soft deep shadows,
-cool greys (or near-whites in light mode), and one accent colour, blue by
-default, for what has your attention. The wallpaper, **Aurora**, is
-ribbons of light over a deep background (pastel ones in light mode), and the
-app icons are glossy painted tiles: pictures in `assets\` (see
-[assets/README.md](assets/README.md)), which Genesis replaces with its own
-drawings if they're missing. Everything that moves does
-it on springs, the way things move on a phone: windows grow in and shrink
-away, slide when they snap, and fly into the dock when minimized.
+look is called **Glass**, and it's Genesis's own: quiet frosted panels
+that show the wallpaper blurred behind them (without pushing its colours
+up), soft deep shadows, neutral greys (or near-whites in light mode), and
+one flat accent colour, blue by default, for what has your attention. No
+glows and no gradients. Everything that grows out of the Dynamic Island is
+black, like the island. The wallpaper, **Dunes**, is sculpted sand at
+twilight (at dawn in light mode), and the app icons are painted tiles:
+pictures in `assets\` (see [assets/README.md](assets/README.md)), which
+Genesis replaces with its own drawings if they're missing. Everything that
+moves does it on springs, the way things move on a phone: windows grow in
+and shrink away, slide when they snap, and fly into the shelf when
+minimized.
 Switching between dark and light is instant and fades smoothly: the other
 look's wallpaper and glass are drawn ahead of time, on another core. The
 Genesis mark is a disc cut by a horizon: something rising.
 
 - **The mouse.** Click inside QEMU and it takes over your mouse; press
   **Ctrl+Alt+G** to get it back.
-- **The menu bar** runs along the top: the Genesis mark (which opens
-  Start), the name of the app in front, and on the right the network, the
-  volume and the date.
+- **Along the top** there's no bar: two capsules of frosted glass float
+  either side of the Dynamic Island, with the wallpaper between them. The
+  left one has the Genesis mark (which opens the launcher) and the name of
+  the app in front (click it for its window's menu: minimize, maximize,
+  snap, close); the right one has the network, the volume and the date.
 - **Control Center** (click the network or volume icon, or press
   **Win+A**): tiles for the network, dark mode, Focus (Do Not Disturb: news
   waits in the notification center instead of the island) and the firewall,
@@ -120,40 +139,44 @@ Genesis mark is a disc cut by a horizon: something rising.
 - **Search** (**Ctrl+Space** or **Win+S**): a box in the middle of the
   screen that finds apps, settings and the files on your data drive as you
   type; the arrow keys choose and **Enter** opens.
-- **Task View** (**Win+Tab**, or the button beside Start in the dock):
+- **Task View** (**Genesis key+Tab**, or right-click the mark on the shelf):
   every window glides into a grid over the blurred wallpaper. Click one to
   bring it forward, or press **Esc** to put everything back.
 - **Desktop icons** down the right edge: the drives, and whatever is in a
   `Desktop` folder on your data drive. Double-click to open.
 - **Right-click** almost anything: the desktop (a new folder, Terminal,
-  the wallpaper, hiding the icons), an app in the dock (its windows, a new
-  window, minimize, close), a window's title bar (minimize, maximize, snap,
+  the wallpaper, hiding the icons), an app on the shelf (its windows, a new
+  window, minimize, close), the mark on the shelf (Task View, Files,
+  Terminal, Settings), a window's title bar (minimize, maximize, snap,
   close) or a desktop icon.
-- **The Dynamic Island** is the black pill in the middle of the menu bar,
+- **The Dynamic Island** is the black pill at the top in the middle,
   showing the time. It grows smoothly into whatever it has to say:
-  - point at it (or click the menu bar's date or icons) for a glance at
-    the time, the date, the network, the volume and the open apps. Drag
-    the volume slider (or click along it) to set the volume, and click the
-    speaker to mute; the mouse wheel over the island or the menu bar's
-    speaker turns it up and down too;
+  - point at it (or click it) for a glance at the time, the date, the
+    network, the volume and the open apps. Drag the volume slider (or
+    click along it) to set the volume, and click the speaker to mute; the
+    mouse wheel over the island or the speaker at the top right turns it
+    up and down too;
   - while an app opens, it says so, with a spinner until the window
     appears; it also says when the network connects or its cable comes
     out, when a drive is plugged in or taken out, and when the volume
     changes;
-  - while Genesis restarts or shuts down, it says what it's waiting for.
-- **The dock** floats along the bottom: Start, then the pinned apps, then
-  any other open windows. Icons swell as the pointer passes over them, and
-  pointing at one shows its name. A dot under an app means it's open, and a
-  longer pill in the accent colour marks the app in front. Click an app
-  to start it (its icon hops), to bring its window forward, to minimize it
-  if it's in front, or to bring it back from the dock.
-- **Start.** Click the mark in the dock or the menu bar, or press the
-  **Windows key**, and Start rises from the dock: a search box, the pinned
-  apps, and every other program. Click an app, or just start typing: it
-  shows what matches, **Enter** opens the chosen one (the arrow keys
-  choose), and **Esc** closes it.
+  - and it grows into the launcher (below).
+- **The shelf** floats along the bottom: a capsule of glass with the
+  Genesis mark raised in its middle. Apps that are resting sit to the left
+  of the mark, and the ones running to its right: open an app and its icon
+  slides across; close it and it slides back. A short bar under a running
+  app shows it's open, a longer one in the accent colour marks the app in
+  front. Pointing at an icon lifts it a little and shows its name. Click an
+  app to start it (its icon hops), to bring its window forward, to
+  minimize it if it's in front, or to bring it back.
+- **The launcher.** Click the mark on the shelf or at the top left, or
+  press the **Genesis key** (the Windows key), and the island grows down
+  into the launcher, black like it, with the time still at the top: a
+  search box, the apps, and every other program. Click an app, or just
+  start typing: it shows what matches, **Enter** opens the chosen one (the
+  arrow keys choose), and **Esc** shrinks it back into the island.
 - **Restart and Shut down** are the round buttons at the bottom right of
-  Start. Click one twice (the first click asks to be sure). Every window is
+  the launcher. Click one twice (the first click asks to be sure). Every window is
   asked to close first, so an app with unsaved work, such as Notes, can ask
   whether to save it. Meanwhile the island says how many apps it's waiting
   for, with **Cancel** and **Shut down now**. The disks are flushed before
@@ -167,14 +190,16 @@ Genesis mark is a disc cut by a horizon: something rising.
   - **Snapping.** Drag a window against the left or right edge of the
     screen to fill that half, into a corner for a quarter, or against the
     top to maximize it; a tinted pane shows where it will go. **Snap
-    layouts:** rest the pointer on a window's green button and pick a half,
+    layouts:** rest the pointer on a window's maximize button and pick a half,
     a quarter, a third or the whole screen. Drag it away again and it gets its old
     size back. **Windows key + Left/Right** does the same from the
     keyboard, **Windows key + Up** maximizes, and **Windows key + Down**
     restores (or minimizes).
-  - The traffic lights at the top left close (red), minimize (amber) and
-    maximize (green); point at them to see which is which. Double-clicking
-    a title bar maximizes or restores the window. **Alt+F4** closes the
+  - A window's buttons are in a small capsule at the right of its title
+    bar, drawn as thin lines: minimize (a dash), maximize (a square; two
+    when it fills the screen, to put it back) and close (a cross, which
+    turns red under the pointer). The title and the app's icon are at the
+    left. Double-clicking a title bar maximizes or restores the window. **Alt+F4** closes the
     window in front.
   - If an app stops responding, click its close button again after a few
     seconds and Genesis ends it.
@@ -384,7 +409,8 @@ Genesis mark is a disc cut by a horizon: something rising.
   open and close, shadows) uses the processor's SSE instructions, four
   pixels at a time, from hand-written assembly in `gfx/` that gives exactly
   the same pixels as the plain version. `gfxbench` in the terminal times
-  each job both ways. On an i7-12650H, frosting the Start menu takes
+  each job both ways. On an i7-12650H, frosting a panel the size of the
+  launcher takes
   0.8 ms instead of 2.3 ms, and dimming the whole screen 0.95 ms instead
   of 4.6 ms: SSE is 2.5 to 5 times faster, well inside the 6.9 ms a frame
   lasts at 144 Hz.
@@ -402,7 +428,7 @@ Genesis mark is a disc cut by a horizon: something rising.
     folder; **Ctrl+N** new folder, **F2** rename, **Ctrl+C** copy,
     **Ctrl+V** paste, **Delete** delete, **Esc** cancels.
 
-![Start, risen from the dock: search, the pinned apps and every other program](docs/start-menu.png)
+![The launcher, grown out of the island: search, the apps and every other program](docs/start-menu.png)
 
 ![Control Center: network, dark mode, Focus, the firewall, brightness and volume](docs/control-center.png)
 
@@ -414,7 +440,7 @@ Genesis mark is a disc cut by a horizon: something rising.
 
 ![Settings](docs/settings.png)
 
-![Light mode, with Start open over Settings](docs/light-mode.png)
+![Light mode](docs/light-mode.png)
 
 ![Shutting down: Notes asks to save, and the island waits for it](docs/shutting-down.png)
 
@@ -593,7 +619,8 @@ Inside `kernel/src/`:
 | `gui/cursor.rs` | The mouse pointer, drawn once with smooth edges and a soft shadow |
 | `gui/wallpaper.rs` | The wallpapers (Aurora's glows of colour, a contour map of invented terrain, dots, plain), and the blurred title-bar glass and lock-screen backdrop made from them; drawn ahead of time on a thread of their own, so switching dark and light is instant |
 | `gui/desktop.rs` | Window manager and compositor: windows and their animations, the pointer; redraws only what changed (and any glass it touches) |
-| `gui/desktop/bar.rs`, `island.rs`, `dock.rs`, `start.rs` | The menu bar, the Dynamic Island, the dock and Start |
+| `gui/desktop/bar.rs`, `island.rs`, `dock.rs`, `start.rs` | The capsules along the top, the Dynamic Island, the shelf and the launcher |
+| `gui/splash.rs` | The boot animation: the mark rising (six pictures from `kernel/splash`, built into the kernel, fading into each other) and a bar filling as Genesis starts, drawn by a thread of its own |
 | `gui/apps.rs` | Terminal, Files (with file operations), text viewer, About |
 | `gui/taskman.rs` | Task Manager: processes (with End task), performance graphs, every thread, and the hardware; from counters the kernel keeps (ticks per thread and core, pages per program, bytes through disks and the network card) |
 | `gui/client.rs` | Windows for apps: pixels shared with the app (resized with the window), and the events sent to it |
