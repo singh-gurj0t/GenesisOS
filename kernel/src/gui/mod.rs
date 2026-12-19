@@ -1,6 +1,7 @@
-//! The graphical desktop: windows you move with the mouse, a menu bar with
-//! the Dynamic Island, a dock with Start, Task Manager, a terminal window running the
-//! shell, and windows for programs.
+//! The graphical desktop: windows you move with the mouse, glass capsules
+//! along the top either side of the Dynamic Island, the shelf, the launcher
+//! the island grows into, Task Manager, a terminal window running the shell,
+//! and windows for programs. Also the boot animation (`splash`).
 
 mod anim;
 mod apps;
@@ -11,6 +12,7 @@ mod desktop;
 mod icons;
 mod lock;
 pub mod settings;
+pub mod splash;
 pub mod surface;
 mod taskman;
 mod theme;

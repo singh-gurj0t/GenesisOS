@@ -159,6 +159,8 @@ extern "sysv64" fn _start(boot_info: &'static BootInfo) -> ! {
         process::programs().len()
     ));
     cpu::enable_interrupts();
+    // The timer works now: the boot animation can move.
+    gui::splash::start();
 
     let started = smp::start_other_cpus();
     ok(format_args!("{} CPU cores running", 1 + started));
@@ -209,9 +211,9 @@ extern "sysv64" fn _start(boot_info: &'static BootInfo) -> ! {
     ok(format_args!("Starting the desktop"));
     report::start();
 
-    // Leave the boot log on screen for a moment, then start the desktop.
-    // The shell carries on in its terminal window.
-    scheduler::sleep(1000);
+    // Let the boot animation finish, then start the desktop. The shell
+    // carries on in its terminal window, which has the boot log.
+    gui::splash::finish();
     gui::start();
     shell::run()
 }

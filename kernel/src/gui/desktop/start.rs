@@ -1,22 +1,24 @@
-//! Start: a pane of frosted glass that rises from the dock (from the
-//! Genesis mark, or the Windows key). Typing searches it at once; below the
-//! search box are the pinned apps and every other program, and at the
-//! bottom the account and the Restart and Shut down buttons (each asks to
-//! be clicked again, to be sure).
+//! The launcher: the island grows into it (from the Genesis mark on the
+//! shelf or at the top left, or the Genesis key), and shrinks back into the
+//! island when it closes. Like the island it's black, in light mode too,
+//! with the time at the top where the island had it. Typing searches it at
+//! once; below the search box are the apps and every other program, and at
+//! the bottom the account and the Restart and Shut down buttons (each asks
+//! to be clicked again, to be sure).
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use super::{DOCK_HEIGHT, DOCK_MARGIN, Desktop, Launch, Launcher, Power, Rect, grow, inside, launcher, pinned};
-use crate::gui::anim::{self, Spring};
+use super::{DOCK_HEIGHT, DOCK_MARGIN, Desktop, Launch, Launcher, Power, Rect, grow, inside, launcher, lerp_rect, pinned, union};
+use crate::gui::anim::{self, Spring, lerp};
 use crate::gui::icons::{self, Icon, Symbol};
 use crate::gui::surface::{BLACK, BODY_STRONG, CAPTION, UI, WHITE, corners, shape};
-use crate::gui::theme::palette;
+use crate::gui::theme::{Appearance, Palette};
 use crate::keyboard;
 
-const WIDTH: i32 = 660;
-const HEIGHT: i32 = 640;
-const RADIUS: i32 = 18;
+const WIDTH: i32 = 720;
+const HEIGHT: i32 = 620;
+const RADIUS: i32 = 24;
 const PAD: i32 = 28;
 const COLUMNS: usize = 6;
 const CELL_HEIGHT: i32 = 92;
@@ -24,12 +26,13 @@ const ICON: i32 = 46;
 const SEARCH_HEIGHT: i32 = 38;
 const FOOTER: i32 = 66;
 const MAX_QUERY: usize = 24;
-/// How far it slides up as it opens.
-const RISE: i32 = 56;
+/// How much of the blurred wallpaper the black glass lets through, out of
+/// 255, when fully open.
+const SEE_THROUGH: i32 = 40;
 
 pub struct Start {
     pub open: bool,
-    /// How open it is, from 0 to 1000.
+    /// How open it is, from 0 (the island) to 1000.
     progress: Spring,
     query: String,
     /// The app chosen with the mouse or the arrow keys.
@@ -44,19 +47,19 @@ impl Start {
         Start { open: false, progress: Spring::new(0, anim::SNAPPY), query: String::new(), selected: None, armed: None }
     }
 
-    /// Open, or still sliding away.
+    /// Open, or still shrinking back into the island.
     pub fn visible(&self) -> bool {
         self.open || self.progress.get() > 0
     }
 }
 
-/// An app in Start, where it's drawn.
+/// An app in the launcher, where it's drawn.
 struct Tile {
     rect: Rect,
     launcher: Launcher,
 }
 
-/// Where everything in Start goes.
+/// Where everything in the launcher goes.
 struct Layout {
     search: Rect,
     /// Section headings: their text and where.
@@ -75,26 +78,29 @@ fn program_icon(name: &str) -> Icon {
 }
 
 impl Desktop {
-    /// Where Start is when open, just above the dock.
+    /// Where the launcher is when open: hanging from the island, above the
+    /// shelf.
     pub(super) fn start_panel(&self) -> Rect {
+        let island = self.island_idle_rect();
         let width = WIDTH.min(self.width - 32);
-        let dock_top = self.height - DOCK_MARGIN - DOCK_HEIGHT;
-        let height = HEIGHT.min(dock_top - 14 - super::BAR_HEIGHT - 16);
-        ((self.width - width) / 2, dock_top - 14 - height, width, height)
+        let shelf_top = self.height - DOCK_MARGIN - DOCK_HEIGHT;
+        let height = HEIGHT.min(shelf_top - 24 - island.1);
+        ((self.width - width) / 2, island.1, width, height)
     }
 
-    /// Where Start is drawn now: lower down and fainter while it opens or
-    /// closes.
+    /// How open it is, 0 to 1000.
+    fn start_progress(&self) -> i32 {
+        self.start.progress.get().clamp(0, 1000)
+    }
+
+    /// Where it's drawn now: grown that far from the island.
     pub(super) fn start_panel_drawn(&self) -> Rect {
-        let (x, y, w, h) = self.start_panel();
-        let progress = self.start.progress.get().clamp(0, 1000);
-        (x, y + (1000 - progress) * RISE / 1000, w, h)
+        lerp_rect(self.island_idle_rect(), self.start_panel(), self.start_progress())
     }
 
-    /// Everything drawing Start touches, wherever it is as it slides.
-    fn start_reach(&self) -> Rect {
-        let (x, y, w, h) = self.start_panel();
-        grow((x, y, w, h + RISE), 46)
+    /// Everything drawing it touches, from the island to fully open.
+    pub(super) fn start_reach(&self) -> Rect {
+        union(grow(self.start_panel(), 46), grow(self.island_idle_rect(), 30))
     }
 
     pub(super) fn open_start(&mut self, open: bool) {
@@ -115,10 +121,10 @@ impl Desktop {
         self.start.progress.step().then(|| self.start_reach())
     }
 
-    /// Lays out Start where it's drawn now.
+    /// Lays out the launcher as it is when open.
     fn start_layout(&self) -> Layout {
-        let (x, y, w, h) = self.start_panel_drawn();
-        let search = (x + PAD, y + 26, w - 2 * PAD, SEARCH_HEIGHT);
+        let (x, y, w, h) = self.start_panel();
+        let search = (x + PAD, y + self.island_idle_rect().3 + 14, w - 2 * PAD, SEARCH_HEIGHT);
         let footer = (x, y + h - FOOTER, w, FOOTER);
         let grid_left = x + PAD - 10;
         let cell_width = (w - 2 * PAD + 20) / COLUMNS as i32;
@@ -126,7 +132,7 @@ impl Desktop {
         let mut tiles = Vec::new();
         let mut headings = Vec::new();
         let mut more = 0;
-        let mut top = search.1 + SEARCH_HEIGHT + 24;
+        let mut top = search.1 + SEARCH_HEIGHT + 22;
         // Puts a section's apps in rows under its heading, as many as fit.
         let mut section = |title: &'static str, apps: Vec<Launcher>, top: &mut i32| {
             if apps.is_empty() {
@@ -153,8 +159,8 @@ impl Desktop {
         let programs: Vec<Launcher> =
             self.console_programs.iter().map(|name| launcher(name, program_icon(name), Launch::Console(name.clone()))).collect();
         if self.start.query.is_empty() {
-            section("Pinned", pinned().into_iter().collect(), &mut top);
-            section("All programs", programs, &mut top);
+            section("Apps", pinned().into_iter().collect(), &mut top);
+            section("Programs", programs, &mut top);
         } else {
             let query = self.start.query.to_ascii_lowercase();
             let matches = pinned().into_iter().chain(programs).filter(|l| l.name.to_ascii_lowercase().contains(&query)).collect();
@@ -189,8 +195,8 @@ impl Desktop {
         }
     }
 
-    /// The pointer moved onto something else in Start: an app it's on
-    /// becomes the one chosen.
+    /// The pointer moved onto something else in the launcher: an app it's
+    /// on becomes the one chosen.
     pub(super) fn start_hovered(&mut self, hover: u64) {
         if self.start.open && (10..900).contains(&hover) {
             self.start.selected = Some(hover as usize - 10);
@@ -253,40 +259,57 @@ impl Desktop {
     }
 
     pub(super) fn draw_start(&mut self) {
-        let p = palette();
-        let panel @ (x, y, w, h) = self.start_panel_drawn();
+        // Black like the island, whatever the appearance.
+        let p = Palette::new(Appearance::Dark, self.settings.accent);
+        let progress = self.start_progress();
+        let island = self.island_idle_rect();
+        let drawn @ (x, y, w, h) = self.start_panel_drawn();
+        let radius = lerp(island.3 / 2, RADIUS, progress).min(h / 2);
         let layout = self.start_layout();
-        let alpha = (self.start.progress.get().clamp(0, 1000) * 255 / 1000) as u8;
         let (cursor, selected, hover) = (self.cursor, self.start.selected, self.hover);
         let initial: String = self.user.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_else(|| String::from("G"));
         let name = if self.user.is_empty() { String::from(crate::OS_NAME) } else { self.user.clone() };
         let query = self.start.query.clone();
         let armed = self.start.armed;
+        let panel = self.start_panel();
+        let clock = self.clock.clone();
         let frame = &mut self.frame;
-        // While it fades in or out, it's drawn over a copy of what was
-        // there, then mixed back toward the copy.
-        let around = grow(panel, 46);
-        let saved = (alpha < 255).then(|| frame.copy_part(around));
 
-        frame.drop_shadow((x, y + 16, w, h), RADIUS, 40, if p.dark { 140 } else { 80 }, (x, y, w, h - RADIUS));
-        frame.frost(panel, RADIUS, p.glass, p.glass_amount);
-        if p.dark {
-            frame.round_outline(x - 1, y - 1, w + 2, h + 2, RADIUS + 1, BLACK, 110);
-        } else {
-            frame.round_outline(x - 1, y - 1, w + 2, h + 2, RADIUS + 1, BLACK, 24);
+        // The black glass, floating more the more it has grown.
+        let lift = (progress * 150 / 1000) as u8;
+        if lift > 0 {
+            frame.drop_shadow((x, y + 16, w, h), radius, 40, lift, (x, y, w, h - radius));
         }
-        frame.round_outline(x, y, w, h, RADIUS, p.rim, p.rim_amount);
+        let black = (255 - SEE_THROUGH * progress / 1000) as u8;
+        frame.frost(drawn, radius, BLACK, black);
+        frame.round_outline(x, y, w, h, radius, WHITE, 26);
+        // The time stays where the island showed it.
+        let clock_x = island.0 + (island.2 - UI.width(&clock) as i32) / 2;
+        frame.draw_text(clock_x, UI.centered_top(island.1, island.3), &clock, UI, WHITE, None);
+
+        // What's inside appears as it opens: drawn over a copy of the empty
+        // glass, then mixed back toward the copy, inside the glass only.
+        let alpha = ((progress - 350) * 255 / 650).clamp(0, 255) as u8;
+        if alpha == 0 {
+            return;
+        }
+        let saved = (alpha < 255).then(|| frame.copy_part(panel));
+        let clip @ (cl, ct, cw, ch) = frame.clip_area();
+        let inner = grow(drawn, -1);
+        let (left, top) = (inner.0.max(cl), inner.1.max(ct));
+        let (right, bottom) = ((inner.0 + inner.2).min(cl + cw), (inner.1 + inner.3).min(ct + ch));
+        frame.set_clip(left, top, right - left, bottom - top);
 
         // The search box.
         let (sx, sy, sw, sh) = layout.search;
-        let field = if p.dark { BLACK } else { WHITE };
-        frame.round_rect(sx, sy, sw, sh, sh / 2, field, if p.dark { 70 } else { 150 }, corners::ALL);
-        let outline = if query.is_empty() { (p.stroke_strong, 160) } else { (p.accent, 255) };
-        frame.round_outline(sx, sy, sw, sh, sh / 2, outline.0, outline.1);
+        frame.round_rect(sx, sy, sw, sh, sh / 2, WHITE, 18, corners::ALL);
+        if !query.is_empty() {
+            frame.round_outline(sx, sy, sw, sh, sh / 2, p.accent, 255);
+        }
         icons::symbol(frame, Symbol::Search, sx + 15, sy + (sh - 16) / 2, 16, p.text_secondary);
         let text_y = UI.centered_top(sy, sh);
         if query.is_empty() {
-            frame.draw_text(sx + 42, text_y, "Type to search apps", UI, p.text_tertiary, None);
+            frame.draw_text(sx + 42, text_y, "Search apps and programs", UI, p.text_tertiary, None);
         } else {
             let end = frame.draw_text(sx + 42, text_y, &query, UI, p.text, None);
             frame.fill_rect(end + 1, sy + 10, 2, sh - 20, p.accent);
@@ -297,16 +320,16 @@ impl Desktop {
         }
         if layout.tiles.is_empty() {
             let text = "No apps match";
-            frame.draw_text(x + (w - UI.width(text) as i32) / 2, sy + sh + 80, text, UI, p.text_secondary, None);
+            frame.draw_text(panel.0 + (panel.2 - UI.width(text) as i32) / 2, sy + sh + 80, text, UI, p.text_secondary, None);
         }
         for (index, tile) in layout.tiles.iter().enumerate() {
             let (tx, ty, tw, _) = tile.rect;
             let cell = grow(tile.rect, -4);
             let hovered = hover == 10 + index as u64;
             if hovered || selected == Some(index) {
-                frame.round_rect(cell.0, cell.1, cell.2, cell.3, 12, p.hover, if p.dark { 30 } else { 20 }, corners::ALL);
+                frame.round_rect(cell.0, cell.1, cell.2, cell.3, 14, p.hover, 26, corners::ALL);
                 if !hovered {
-                    frame.round_outline(cell.0, cell.1, cell.2, cell.3, 12, p.accent, 160);
+                    frame.round_outline(cell.0, cell.1, cell.2, cell.3, 14, p.accent, 160);
                 }
             }
             icons::draw(frame, tile.launcher.icon, tx + (tw - ICON) / 2, ty + 12, ICON);
@@ -315,16 +338,18 @@ impl Desktop {
         }
         if layout.more > 0 {
             let note = alloc::format!("and {} more: type to search", layout.more);
-            frame.draw_text(x + PAD, layout.footer.1 - 26, &note, CAPTION, p.text_tertiary, None);
+            frame.draw_text(panel.0 + PAD, layout.footer.1 - 26, &note, CAPTION, p.text_tertiary, None);
         }
 
-        // The footer: a darker band with the account and the power buttons.
+        // The footer: a band a shade lighter, with the account and the
+        // power buttons.
         let (fx, fy, fw, fh) = layout.footer;
-        frame.round_rect(fx, fy, fw, fh, RADIUS, BLACK, if p.dark { 50 } else { 14 }, corners::BOTTOM);
-        frame.blend_rect(fx, fy, fw, 1, if p.dark { BLACK } else { p.stroke_strong }, 90);
+        frame.round_rect(fx, fy, fw, fh, RADIUS, WHITE, 8, corners::BOTTOM);
+        frame.blend_rect(fx, fy, fw, 1, WHITE, 22);
         let (ax, ay) = (fx + PAD + 17, fy + fh / 2);
         frame.fill_circle(ax * shape::PX, ay * shape::PX, 17 * shape::PX, p.accent);
-        frame.draw_text(ax - BODY_STRONG.width(&initial) as i32 / 2, BODY_STRONG.centered_top(ay - 17, 34), &initial, BODY_STRONG, WHITE, None);
+        let initial_color = if p.accent.1 > 190 { BLACK } else { WHITE };
+        frame.draw_text(ax - BODY_STRONG.width(&initial) as i32 / 2, BODY_STRONG.centered_top(ay - 17, 34), &initial, BODY_STRONG, initial_color, None);
         frame.draw_text(ax + 28, UI.centered_top(fy, fh), &name, UI, p.text, None);
         for (button, power) in layout.power {
             let (bx, by, bw, bh) = button;
@@ -346,8 +371,9 @@ impl Desktop {
             }
         }
 
+        frame.set_clip(clip.0, clip.1, clip.2, clip.3);
         if let Some(saved) = saved {
-            frame.fade_toward(&saved, (around.0, around.1), 255 - alpha);
+            frame.fade_toward(&saved, (panel.0, panel.1), 255 - alpha);
         }
     }
 }

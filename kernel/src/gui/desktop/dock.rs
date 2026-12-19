@@ -1,31 +1,35 @@
-//! The dock: a pane of frosted glass floating at the bottom of the screen.
-//! Start comes first, then the pinned apps, then any other open windows.
-//! Icons swell smoothly as the pointer passes over them, and hop when an
-//! app starts; a pill under each shows the app is open, a longer one in the
-//! accent colour for the app in front. Pointing at one shows its name.
+//! The shelf: a capsule of frosted glass floating at the bottom of the
+//! screen, with the Genesis mark raised in its middle, which opens the
+//! launcher. Apps that are resting sit to the left of the mark, and the ones
+//! running to its right: opening an app slides its icon across, and closing
+//! it slides it back. A bar under each running app shows it's open, a
+//! longer one in the accent colour for the app in front. Pointing at an icon
+//! lifts it a little and shows its name.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use super::{DOCK_GAP, DOCK_HEIGHT, DOCK_ICON, DOCK_MARGIN, DOCK_PAD, DOCK_SWELL, Desktop, Launch, Rect, grow, inside, pinned, union};
+use super::{DOCK_GAP, DOCK_HEIGHT, DOCK_ICON, DOCK_MARGIN, DOCK_PAD, Desktop, Launch, Rect, grow, inside, pinned, union};
 use crate::gui::anim::{self, Spring};
 use crate::gui::apps::Kind;
 use crate::gui::icons::{self, Icon};
-use crate::gui::surface::{BLACK, Color, UI, corners};
+use crate::gui::surface::{BLACK, Color, UI, WHITE, corners};
 use crate::gui::theme::palette;
 
-/// The extra room on each side of the dividers (after Start, and before
-/// windows that aren't pinned).
-const DIVIDER: i32 = 10;
-const RADIUS: i32 = 20;
-/// How far from an icon's centre the pointer makes it swell.
-const REACH: i32 = 150;
+/// The Genesis mark: a disc this wide, raised this far above the shelf's
+/// middle, with this much room either side of it.
+const MARK: i32 = 58;
+const MARK_RAISE: i32 = 9;
+const MARK_ROOM: i32 = 14;
+/// The mark's picture on the disc.
+const MARK_LOGO: i32 = 30;
+/// How far an icon lifts under the pointer.
+const LIFT: i32 = 5;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Key {
+    /// The Genesis mark: the launcher.
     Start,
-    /// Task View: every window side by side.
-    TaskView,
     /// A pinned app, by its place in `pinned()`.
     Pinned(usize),
     /// A window of an app that isn't pinned, by its id.
@@ -44,9 +48,11 @@ enum State {
 /// How one icon is moving.
 struct Motion {
     key: Key,
-    /// Its size in pixels.
+    /// Where its place on the shelf starts, in pixels across the screen.
+    x: Spring,
+    /// Its size in pixels (icons of new windows grow in).
     size: Spring,
-    /// How far it has hopped up (negative), in pixels.
+    /// How far it has lifted or hopped up (negative), in pixels.
     hop: Spring,
 }
 
@@ -66,7 +72,7 @@ impl Dock {
     }
 }
 
-/// An icon in the dock, where it's drawn.
+/// Something on the shelf, and where it's drawn.
 struct Slot {
     key: Key,
     rect: Rect,
@@ -75,14 +81,20 @@ struct Slot {
     state: State,
 }
 
-/// The pinned apps in the dock: all but About, which is in Start.
-fn in_dock(index: usize, launch: &Launch) -> bool {
-    let _ = index;
+/// The pinned apps on the shelf: all but About, which is in the launcher.
+fn on_shelf(launch: &Launch) -> bool {
     *launch != Launch::App(Kind::About)
 }
 
+/// How much room something takes across the shelf.
+fn room(key: Key) -> i32 {
+    if key == Key::Start { MARK + 2 * MARK_ROOM } else { DOCK_ICON }
+}
+
 impl Desktop {
-    /// What's in the dock, left to right.
+    /// What's on the shelf, left to right: the resting apps, the mark, then
+    /// the running apps (pinned ones first, in their order, then other
+    /// windows, oldest first).
     fn dock_items(&self) -> Vec<(Key, Icon, String, State)> {
         let focused = self.focused();
         let state_of = |windows: &[usize]| match () {
@@ -91,67 +103,87 @@ impl Desktop {
             _ if !windows.is_empty() => State::Minimized,
             _ => State::Closed,
         };
-        let mut items = alloc::vec![
-            (Key::Start, Icon::Logo, String::from("Start"), State::Closed),
-            (Key::TaskView, Icon::Logo, String::from("Task View"), State::Closed),
-        ];
-        let pinned = pinned();
+        let (mut resting, mut running) = (Vec::new(), Vec::new());
         let mut pinned_icons = Vec::new();
-        for (index, launcher) in pinned.iter().enumerate().filter(|(i, l)| in_dock(*i, &l.launch)) {
+        for (index, launcher) in pinned().iter().enumerate().filter(|(_, l)| on_shelf(&l.launch)) {
             let windows: Vec<usize> = (0..self.windows.len()).filter(|&w| self.windows[w].icon == launcher.icon).collect();
-            items.push((Key::Pinned(index), launcher.icon, launcher.name.clone(), state_of(&windows)));
+            let state = state_of(&windows);
+            let item = (Key::Pinned(index), launcher.icon, launcher.name.clone(), state);
+            if state == State::Closed { resting.push(item) } else { running.push(item) }
             pinned_icons.push(launcher.icon);
         }
         let mut others: Vec<usize> = (0..self.windows.len()).filter(|&w| !pinned_icons.contains(&self.windows[w].icon)).collect();
         others.sort_by_key(|&w| self.windows[w].id);
         for w in others {
             let window = &self.windows[w];
-            items.push((Key::Window(window.id), window.icon, window.title.clone(), state_of(&[w])));
+            running.push((Key::Window(window.id), window.icon, window.title.clone(), state_of(&[w])));
         }
-        items
+        resting.push((Key::Start, Icon::Logo, String::from("Apps"), State::Closed));
+        resting.append(&mut running);
+        resting
     }
 
-    /// Lays out the dock with each icon at `size(key)`: the glass pane, and
-    /// where each icon is.
-    fn dock_layout_with(&self, size: impl Fn(Key) -> i32) -> (Rect, Vec<Slot>) {
-        let items = self.dock_items();
-        let sizes: Vec<i32> = items.iter().map(|item| size(item.0)).collect();
-        let dividers = 1 + items.iter().any(|item| matches!(item.0, Key::Window(_))) as i32;
-        let gaps = DOCK_GAP * (items.len() as i32 - 1).max(0) + dividers * 2 * DIVIDER;
-        let width = sizes.iter().sum::<i32>() + gaps + 2 * DOCK_PAD;
+    /// Where everything on the shelf goes once it has stopped moving: the
+    /// glass, centred, and where each thing's place starts.
+    fn dock_rest(&self, items: &[(Key, Icon, String, State)]) -> (Rect, Vec<i32>) {
+        let keys: Vec<Key> = items.iter().map(|item| item.0).collect();
+        // A gap between icons, but not beside the mark, which has room of
+        // its own.
+        let gap = |i: usize| if i > 0 && keys[i] != Key::Start && keys[i - 1] != Key::Start { DOCK_GAP } else { 0 };
+        let inner: i32 = (0..keys.len()).map(|i| gap(i) + room(keys[i])).sum();
+        let width = inner + 2 * DOCK_PAD;
         let plate = ((self.width - width) / 2, self.height - DOCK_MARGIN - DOCK_HEIGHT, width, DOCK_HEIGHT);
-        let bottom = plate.1 + DOCK_PAD + DOCK_ICON;
         let mut x = plate.0 + DOCK_PAD;
-        let mut slots = Vec::with_capacity(items.len());
-        for (i, ((key, icon, label, state), size)) in items.into_iter().zip(sizes).enumerate() {
-            if i > 0 && (i == 2 || matches!(key, Key::Window(_)) && !matches!(slots.last(), Some(Slot { key: Key::Window(_), .. }))) {
-                x += 2 * DIVIDER;
-            }
-            let hop = self.dock.motion(key).map_or(0, |m| m.hop.get());
-            slots.push(Slot { key, rect: (x, bottom - size + hop, size, size), icon, label, state });
-            x += size + DOCK_GAP;
+        let mut places = Vec::with_capacity(keys.len());
+        for i in 0..keys.len() {
+            x += gap(i);
+            places.push(x);
+            x += room(keys[i]);
         }
+        (plate, places)
+    }
+
+    /// The shelf as it is now, things part way to where they're going: the
+    /// glass (which spans them), and where each is.
+    fn dock_layout(&self) -> (Rect, Vec<Slot>) {
+        let items = self.dock_items();
+        let (rest, places) = self.dock_rest(&items);
+        let y = rest.1;
+        let bottom = y + DOCK_PAD + DOCK_ICON;
+        let (mut left, mut right) = (i32::MAX, i32::MIN);
+        let mut slots = Vec::with_capacity(items.len());
+        for ((key, icon, label, state), place) in items.into_iter().zip(places) {
+            let motion = self.dock.motion(key);
+            let x = motion.map_or(place, |m| m.x.get());
+            let hop = motion.map_or(0, |m| m.hop.get());
+            left = left.min(x);
+            right = right.max(x + room(key));
+            let rect = if key == Key::Start {
+                (x + MARK_ROOM, y + DOCK_HEIGHT / 2 - MARK_RAISE - MARK / 2 + hop, MARK, MARK)
+            } else {
+                let size = motion.map_or(DOCK_ICON, |m| m.size.get().clamp(0, DOCK_ICON));
+                (x + (DOCK_ICON - size) / 2, bottom - size + hop, size, size)
+            };
+            slots.push(Slot { key, rect, icon, label, state });
+        }
+        let plate = (left - DOCK_PAD, y, right - left + 2 * DOCK_PAD, DOCK_HEIGHT);
         (plate, slots)
     }
 
-    fn dock_layout(&self) -> (Rect, Vec<Slot>) {
-        self.dock_layout_with(|key| self.dock.motion(key).map_or(DOCK_ICON, |m| m.size.get().max(0)))
-    }
-
-    /// The glass pane, where it is now.
+    /// The glass, where it is now.
     pub(super) fn dock_plate(&self) -> Rect {
         self.dock_layout().0
     }
 
-    /// Everything drawing the dock touches: the pane and its shadow, icons
-    /// swollen or hopping above it, and names shown over them.
+    /// Everything drawing the shelf touches: the glass and its shadow, the
+    /// raised mark, icons lifted above it, and names shown over them.
     pub(super) fn dock_reach(&self) -> Rect {
         let (x, y, w, h) = self.dock_plate();
-        let above = DOCK_SWELL + 30 + 44;
+        let above = LIFT + 30 + 44;
         (x - 40, y - above, w + 80, h + above + 40)
     }
 
-    /// Where window `index`'s icon is in the dock, for it to fly into.
+    /// Where window `index`'s icon is on the shelf, for it to fly into.
     pub(super) fn dock_icon_for(&self, index: usize) -> Option<Rect> {
         let window = &self.windows[index];
         let pinned = pinned();
@@ -162,7 +194,7 @@ impl Desktop {
         })
     }
 
-    /// Makes the icon for `launch`, if it's in the dock, hop.
+    /// Makes the icon for `launch`, if it's on the shelf, hop.
     pub(super) fn dock_hop(&mut self, launch: &Launch) {
         let Some(index) = pinned().iter().position(|l| l.launch == *launch) else { return };
         if let Some(motion) = self.dock.motions.iter_mut().find(|m| m.key == Key::Pinned(index)) {
@@ -170,69 +202,64 @@ impl Desktop {
         }
     }
 
-    /// Keeps up with the windows and the pointer, and moves the icons on a
+    /// Keeps up with the windows and the pointer, and moves things on a
     /// step. Returns what to draw again.
     pub(super) fn animate_dock(&mut self) -> Option<Rect> {
         let before = self.dock_reach();
         let items = self.dock_items();
-        // Icons for new windows grow in from nothing.
-        let mut old = core::mem::take(&mut self.dock.motions);
+        let (_, places) = self.dock_rest(&items);
         let states: Vec<State> = items.iter().map(|item| item.3).collect();
+        let mut old = core::mem::take(&mut self.dock.motions);
         let changed = old.len() != items.len() || old.iter().zip(&items).any(|(m, item)| m.key != item.0) || states != self.dock.states;
         self.dock.states = states;
-        for (key, ..) in &items {
-            let motion = match old.iter().position(|m| m.key == *key) {
+        let quiet = self.dragging.is_some() || self.start.open || self.lock.is_some() || self.popup_open() || self.overview_open();
+        let hovered = self.hover.checked_sub(2001).filter(|&i| i < 1000).map(|i| i as usize);
+        for (i, ((key, ..), place)) in items.iter().zip(places).enumerate() {
+            let mut motion = match old.iter().position(|m| m.key == *key) {
                 Some(found) => old.swap_remove(found),
                 None => {
-                    let start = if matches!(key, Key::Window(_)) { 0 } else { DOCK_ICON };
-                    Motion { key: *key, size: Spring::new(start, anim::SNAPPY), hop: Spring::new(0, anim::BOUNCY) }
+                    // Icons of new windows grow in where they go.
+                    let size = if matches!(key, Key::Window(_)) { 0 } else { DOCK_ICON };
+                    Motion { key: *key, x: Spring::new(place, anim::SNAPPY), size: Spring::new(size, anim::SNAPPY), hop: Spring::new(0, anim::BOUNCY) }
                 }
             };
+            motion.x.set(place);
+            motion.size.set(DOCK_ICON);
+            let lifted = !quiet && hovered == Some(i) && *key != Key::Start;
+            motion.hop.set(if lifted { -LIFT } else { 0 });
             self.dock.motions.push(motion);
-        }
-        // Icons near the pointer swell, measured from where they'd be at
-        // rest so they don't run away from it.
-        let (cx, cy) = self.cursor;
-        let (rest, rest_slots) = self.dock_layout_with(|_| DOCK_ICON);
-        let near = !self.start.open
-            && self.lock.is_none()
-            && self.dragging.is_none()
-            && cy >= rest.1 - DOCK_SWELL
-            && (rest.0 - 40..rest.0 + rest.2 + 40).contains(&cx);
-        for (motion, slot) in self.dock.motions.iter_mut().zip(&rest_slots) {
-            let distance = (cx - (slot.rect.0 + slot.rect.2 / 2)).abs();
-            let swell = if near && distance < REACH { DOCK_SWELL * (1024 + super::cos(180 * distance / REACH)) / 2048 } else { 0 };
-            // Even sizes only, so there are fewer sizes of each icon to draw.
-            motion.size.set((DOCK_ICON + swell) & !1);
         }
         let mut moved = false;
         for motion in &mut self.dock.motions {
+            moved |= motion.x.step();
             moved |= motion.size.step();
             moved |= motion.hop.step();
         }
         (moved || changed).then(|| union(before, self.dock_reach()))
     }
 
-    /// What's in the dock under (x, y), if anything.
+    /// What's on the shelf under (x, y), if anything.
     pub(super) fn dock_slot_at(&self, x: i32, y: i32) -> Option<Key> {
         let index = self.dock_hover_key(x, y)?.checked_sub(2001)?;
         self.dock_layout().1.get(index as usize).map(|slot| slot.key)
     }
 
-    /// The menu for an icon in the dock: the app's windows, then what can
-    /// be done with it.
+    /// The menu for something on the shelf: the app's windows, then what
+    /// can be done with it.
     pub(super) fn dock_menu(&self, key: Key) -> Vec<super::MenuItem> {
         use super::popup::{Action, Item};
         let item = |label: String, action: Option<Action>| Item { label, action, divider: false };
         let mut items = Vec::new();
         let (name, launch, windows): (String, Option<Launch>, Vec<usize>) = match key {
             Key::Start => {
+                let mut task_view = item(String::from("Task View"), Some(Action::TaskView));
+                task_view.divider = true;
+                items.push(task_view);
                 items.push(item(String::from("Files"), Some(Action::Launch(Launch::App(Kind::Files)))));
                 items.push(item(String::from("Terminal"), Some(Action::Launch(Launch::App(Kind::Terminal)))));
                 items.push(item(String::from("Settings"), Some(Action::Launch(Launch::Window("settings")))));
                 return items;
             }
-            Key::TaskView => return items,
             Key::Pinned(index) => {
                 let launcher = &pinned()[index];
                 let windows = self.windows.iter().filter(|w| w.icon == launcher.icon).map(|w| w.id).collect();
@@ -268,7 +295,8 @@ impl Desktop {
         }
         items
     }
-    /// The dock's icons are 2001 on. Anywhere on the dock counts as the
+
+    /// The shelf's icons are 2001 on. Anywhere on the glass counts as the
     /// nearest icon, so its name doesn't blink off in the gaps between
     /// them.
     pub(super) fn dock_hover_key(&self, x: i32, y: i32) -> Option<u64> {
@@ -284,13 +312,12 @@ impl Desktop {
         Some(2001 + nearest as u64)
     }
 
-    /// A click on the dock. Returns whether it was on it.
+    /// A click on the shelf. Returns whether it was on it.
     pub(super) fn dock_click(&mut self, x: i32, y: i32) -> bool {
         let Some(key) = self.dock_hover_key(x, y) else { return false };
         let Some(slot) = key.checked_sub(2001).and_then(|i| self.dock_layout().1.into_iter().nth(i as usize)) else { return true };
         match slot.key {
             Key::Start => self.open_start(!self.start.open),
-            Key::TaskView => self.toggle_overview(),
             Key::Pinned(index) => {
                 let launcher = &pinned()[index];
                 let windows: Vec<usize> = (0..self.windows.len()).filter(|&w| self.windows[w].icon == launcher.icon).collect();
@@ -315,55 +342,56 @@ impl Desktop {
     pub(super) fn draw_dock(&mut self) {
         let p = palette();
         let (plate @ (x, y, w, h), slots) = self.dock_layout();
+        let radius = h / 2;
         let hovered = self.hover.checked_sub(2001).map(|i| i as usize);
         let (start_open, quiet) = (self.start.open, self.dragging.is_some() || self.start.open || self.popup_open() || self.overview_open());
         let frame = &mut self.frame;
-        frame.drop_shadow((x, y + 10, w, h), RADIUS, 30, if p.dark { 130 } else { 70 }, (x, y, w, h - RADIUS));
-        frame.frost(plate, RADIUS, p.glass, p.glass_amount);
-        if p.dark {
-            frame.round_outline(x - 1, y - 1, w + 2, h + 2, RADIUS + 1, BLACK, 110);
-        } else {
-            frame.round_outline(x - 1, y - 1, w + 2, h + 2, RADIUS + 1, BLACK, 26);
-        }
-        frame.round_outline(x, y, w, h, RADIUS, p.rim, p.rim_amount);
+        frame.drop_shadow((x, y + 10, w, h), radius, 30, if p.dark { 130 } else { 64 }, (x, y, w, h - radius));
+        frame.frost(plate, radius, p.glass, p.glass_amount);
+        frame.round_outline(x - 1, y - 1, w + 2, h + 2, radius + 1, BLACK, if p.dark { 110 } else { 26 });
+        frame.round_outline(x, y, w, h, radius, p.rim, p.rim_amount);
 
-        let divider = |frame: &mut crate::gui::surface::Surface, at: i32| {
-            frame.blend_rect(at, y + 14, 1, h - 28, p.text, 60);
-        };
+        // The apps first, so one sliding across passes behind the mark.
+        let mut mark = None;
         for (i, slot) in slots.iter().enumerate() {
-            let (sx, sy, size, _) = slot.rect;
-            if i == 2 || (matches!(slot.key, Key::Window(_)) && !matches!(slots[i - 1].key, Key::Window(_))) {
-                divider(frame, sx - DIVIDER - DOCK_GAP / 2);
+            let (sx, _, size, _) = slot.rect;
+            if slot.key == Key::Start {
+                mark = Some((i, slot.rect));
+                continue;
             }
-            if slot.key == Key::Start && start_open {
-                frame.round_rect(sx - 3, sy - 3, size + 6, size + 6, 12, p.hover, if p.dark { 40 } else { 26 }, corners::ALL);
+            if size > 0 {
+                icons::draw(frame, slot.icon, slot.rect.0, slot.rect.1, size);
             }
-            if slot.key == Key::TaskView {
-                // Four panes in a glass tile.
-                let overview = self.overview.as_ref().is_some();
-                frame.round_rect(sx + size / 12, sy + size / 12, size * 10 / 12, size * 10 / 12, size / 4, p.hover, if overview { 60 } else if p.dark { 22 } else { 30 }, corners::ALL);
-                icons::symbol(frame, crate::gui::icons::Symbol::Grid, sx + size * 3 / 10, sy + size * 3 / 10, size * 2 / 5, p.text);
-            } else if slot.key == Key::Start && icons::painted(Icon::Start) {
-                icons::draw(frame, Icon::Start, sx, sy, size);
-            } else if slot.key == Key::Start {
-                // The mark sits in a glass tile of its own.
-                frame.round_rect(sx + size / 12, sy + size / 12, size * 10 / 12, size * 10 / 12, size / 4, p.hover, if p.dark { 22 } else { 30 }, corners::ALL);
-                icons::draw(frame, slot.icon, sx + size / 5, sy + size / 5, size * 3 / 5);
-            } else {
-                icons::draw(frame, slot.icon, sx, sy, size);
-            }
-            // Open apps: a dot, or a longer pill for the one in front.
-            let dot_y = y + h - 6;
-            let (dot_w, color) = match slot.state {
+            // Running apps: a bar under each, longer and in the accent
+            // colour for the one in front.
+            let (bar_w, color) = match slot.state {
                 State::Closed => continue,
-                State::Front => (16, p.accent),
-                State::Open => (6, p.text_secondary),
-                State::Minimized => (6, p.text_tertiary),
+                State::Front => (18, p.accent),
+                State::Open => (8, p.text_secondary),
+                State::Minimized => (8, p.text_tertiary),
             };
-            frame.fill_round_rect(sx + (size - dot_w) / 2, dot_y, dot_w, 4, 2, color);
+            frame.fill_round_rect(sx + (size - bar_w) / 2, y + h - 7, bar_w, 3, 1, color);
         }
 
-        // The name of the app pointed at, above it.
+        // The mark, on a disc of glass of its own, raised: a ring of the
+        // accent colour round it while the launcher is open.
+        if let Some((i, rect @ (mx, my, size, _))) = mark {
+            let r = size / 2;
+            let lit = hovered == Some(i) || start_open;
+            frame.drop_shadow((mx, my + 6, size, size), r, 16, if p.dark { 130 } else { 56 }, (mx, my, size, size - r));
+            frame.frost(rect, r, p.glass, p.glass_amount);
+            let (sheen, amount) = if p.dark { (WHITE, if lit { 34 } else { 16 }) } else { (WHITE, if lit { 200 } else { 140 }) };
+            frame.round_rect(mx, my, size, size, r, sheen, amount, corners::ALL);
+            frame.round_outline(mx - 1, my - 1, size + 2, size + 2, r + 1, BLACK, if p.dark { 120 } else { 30 });
+            frame.round_outline(mx, my, size, size, r, p.rim, p.rim_amount);
+            if start_open {
+                frame.round_outline(mx - 3, my - 3, size + 6, size + 6, r + 3, p.accent, 255);
+                frame.round_outline(mx - 2, my - 2, size + 4, size + 4, r + 2, p.accent, 255);
+            }
+            icons::draw(frame, Icon::Logo, mx + (size - MARK_LOGO) / 2, my + (size - MARK_LOGO) / 2, MARK_LOGO);
+        }
+
+        // The name of what's pointed at, above it.
         if let Some(slot) = hovered.and_then(|i| slots.get(i)).filter(|_| !quiet) {
             let (sx, sy, size, _) = slot.rect;
             let label = UI.ellipsize(&slot.label, 240);
@@ -371,8 +399,8 @@ impl Desktop {
             let tip = (sx + (size - tw) / 2, sy - th - 10, tw, th);
             let (bubble, text) = if p.dark { (Color(38, 38, 44), p.text) } else { (Color(250, 250, 252), p.text) };
             frame.drop_shadow((tip.0, tip.1 + 3, tip.2, tip.3), 8, 10, if p.dark { 110 } else { 50 }, grow(tip, 0));
-            frame.round_rect(tip.0, tip.1, tip.2, tip.3, 8, bubble, 240, corners::ALL);
-            frame.round_outline(tip.0, tip.1, tip.2, tip.3, 8, if p.dark { BLACK } else { p.stroke_strong }, 120);
+            frame.round_rect(tip.0, tip.1, tip.2, tip.3, th / 2, bubble, 240, corners::ALL);
+            frame.round_outline(tip.0, tip.1, tip.2, tip.3, th / 2, if p.dark { BLACK } else { p.stroke_strong }, 120);
             frame.draw_text(tip.0 + 11, UI.centered_top(tip.1, th), &label, UI, text, None);
         }
     }
