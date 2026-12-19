@@ -51,7 +51,7 @@ impl Settings {
     pub const DEFAULT: Settings = Settings {
         appearance: Appearance::Dark,
         accent: Accent::Blue,
-        wallpaper: Scene::Aurora,
+        wallpaper: Scene::Dunes,
         pointer: PointerSpeed::Normal,
         clock_24: true,
         volume: 70,

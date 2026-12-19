@@ -1,6 +1,8 @@
-//! The text console, where `print!` goes. At boot it draws straight onto
-//! the screen; once the desktop starts, it draws into the terminal window's
-//! picture instead, and the desktop copies that to the screen.
+//! The text console, where `print!` goes. At boot it keeps the log out of
+//! sight, behind the boot animation (see `gui::splash`); once the desktop
+//! starts, it draws into the terminal window's picture, and the desktop
+//! copies that to the screen. If Genesis crashes, the end of the log and
+//! what went wrong are drawn straight onto the screen.
 //!
 //! Besides drawing, the console remembers the last lines it printed, so the
 //! terminal can scroll back and redraw itself at any size.
@@ -94,6 +96,8 @@ pub struct Console {
     /// Whether to keep history. Off for crash reports, which mustn't
     /// allocate: the heap may be what crashed.
     record: bool,
+    /// Writing without drawing: at boot, behind the boot animation.
+    hidden: bool,
 }
 
 impl Console {
@@ -110,6 +114,7 @@ impl Console {
             history,
             scrolled: 0,
             record: true,
+            hidden: false,
         };
         console.fit();
         console
@@ -157,6 +162,10 @@ impl Console {
     }
 
     fn draw_char(&mut self, c: char, color: Color) {
+        if self.hidden {
+            self.x += CHAR_WIDTH;
+            return;
+        }
         let mut buffer = [0; 4];
         let text = c.encode_utf8(&mut buffer);
         self.x = self.surface.draw_text(self.x as i32, self.y as i32, text, FONT, color, Some(BACKGROUND)) as usize;
@@ -167,7 +176,9 @@ impl Console {
         self.x = self.margin;
         self.y += LINE_HEIGHT;
         if self.y + LINE_HEIGHT > self.bottom {
-            self.surface.scroll_up(self.top, self.bottom, LINE_HEIGHT, BACKGROUND);
+            if !self.hidden {
+                self.surface.scroll_up(self.top, self.bottom, LINE_HEIGHT, BACKGROUND);
+            }
             self.y -= LINE_HEIGHT;
         }
     }
@@ -175,6 +186,9 @@ impl Console {
     /// Redraws the text area from the history, `scrolled` rows back from
     /// the end, and puts the cursor after the newest text.
     fn render(&mut self) {
+        if self.hidden {
+            return;
+        }
         let columns = ((self.surface.width - 2 * self.margin) / CHAR_WIDTH).max(1);
         let visible = self.visible_rows();
         // Cut the newest lines into screen rows, newest row first, until
@@ -215,7 +229,7 @@ impl Console {
 
     /// Erases the character before the cursor, within the current line.
     fn backspace(&mut self) {
-        if self.x >= self.margin + CHAR_WIDTH {
+        if self.x >= self.margin + CHAR_WIDTH && !self.hidden {
             self.x -= CHAR_WIDTH;
             self.surface.fill_rect(self.x as i32, self.y as i32, CHAR_WIDTH as i32, LINE_HEIGHT as i32, BACKGROUND);
             if let Some(line) = self.history.back_mut() {
@@ -233,6 +247,9 @@ impl Console {
     }
 
     fn draw_cursor(&mut self, visible: bool) {
+        if self.hidden {
+            return;
+        }
         let color = if visible { TEXT } else { BACKGROUND };
         self.surface.fill_rect(self.x as i32, (self.y + FONT.height()) as i32, CHAR_WIDTH as i32, 2, color);
     }
@@ -279,8 +296,9 @@ pub fn system_log() -> alloc::string::String {
 /// copy it to the screen.
 static CHANGED: AtomicBool = AtomicBool::new(false);
 
-/// Clears the screen, draws the title bar and makes `print!` draw on screen.
-pub fn init(screen: &boot_info::Framebuffer, title: &str, version: &str) {
+/// Blacks out the screen for the boot animation and sets up the console
+/// behind it. (`title` and `version` head the screen if Genesis crashes.)
+pub fn init(screen: &boot_info::Framebuffer, title: &'static str, version: &'static str) {
     surface::set_pixel_order(screen.pixel_order);
     // The bootloader maps the screen into the direct map.
     *SCREEN.lock() = Some(Screen {
@@ -289,17 +307,57 @@ pub fn init(screen: &boot_info::Framebuffer, title: &str, version: &str) {
         height: screen.height,
         stride: screen.stride,
     });
+    *NAME.lock() = (title, version);
     let mut surface = screen_surface();
-    surface.fill(BACKGROUND);
+    surface.fill(crate::gui::splash::BACKGROUND);
+    let mut console = Console::new(surface, true, SCREEN_MARGIN, HEADER_HEIGHT + SCREEN_MARGIN, VecDeque::new());
+    // History needs the heap, which doesn't exist yet.
+    console.record = false;
+    console.hidden = true;
+    *CONSOLE.lock() = Some(console);
+}
+
+/// The system's name and version, for the top of a crash screen.
+static NAME: Mutex<(&str, &str)> = Mutex::new(("", ""));
+
+/// Draws the heading of a crash screen, an accent band with the system's
+/// name, on `surface`.
+fn draw_heading(surface: &mut Surface) {
+    let (title, version) = match NAME.try_lock() {
+        Some(name) => *name,
+        None => ("", ""),
+    };
     surface.fill_rect(0, 0, surface.width as i32, HEADER_HEIGHT as i32, ACCENT);
     let title_y = ((HEADER_HEIGHT - surface::CONSOLE_HEADING.height()) / 2) as i32;
     let title_end = surface.draw_text(SCREEN_MARGIN as i32, title_y, title, surface::CONSOLE_HEADING, Color(26, 25, 23), Some(ACCENT));
     let version_y = ((HEADER_HEIGHT - FONT.height()) / 2 + 2) as i32;
     surface.draw_text(title_end + 16, version_y, version, FONT, ACCENT_TEXT, Some(ACCENT));
-    let mut console = Console::new(surface, true, SCREEN_MARGIN, HEADER_HEIGHT + SCREEN_MARGIN, VecDeque::new());
-    // History needs the heap, which doesn't exist yet.
-    console.record = false;
-    *CONSOLE.lock() = Some(console);
+}
+
+/// Writes the last `lines` lines of the system log on `console`, which
+/// mustn't record them (this is for crashes: it doesn't allocate).
+fn write_log_tail(console: &mut Console, lines: usize) {
+    if SYSTEM_LOG.is_locked() {
+        // Whoever held it will never run again.
+        unsafe { SYSTEM_LOG.force_unlock() };
+    }
+    let log = SYSTEM_LOG.lock();
+    let bytes = &log.bytes[..log.length];
+    let (mut start, mut seen) = (bytes.len(), 0);
+    while start > 0 {
+        if bytes[start - 1] == b'\n' {
+            seen += 1;
+            if seen > lines {
+                break;
+            }
+        }
+        start -= 1;
+    }
+    let text = match core::str::from_utf8(&bytes[start..]) {
+        Ok(text) => text,
+        Err(error) => core::str::from_utf8(&bytes[start..start + error.valid_up_to()]).unwrap_or(""),
+    };
+    let _ = console.write_str(text);
 }
 
 /// Starts keeping history. Call once the heap works.
@@ -394,6 +452,7 @@ fn tagged_line(color: Color, tag: &str, message: fmt::Arguments) {
         let _ = writeln!(console, "{message}");
         crate::serial::write_fmt(format_args!("{tag}{message}\n"));
         let _ = writeln!(SYSTEM_LOG.lock(), "{tag}{message}");
+        crate::gui::splash::step(message);
     });
 }
 
@@ -424,10 +483,16 @@ pub fn emergency(args: fmt::Arguments) {
         unsafe { CONSOLE.force_unlock() };
     }
     let mut console = CONSOLE.lock();
-    if console.as_ref().is_some_and(|c| !c.on_screen) && SCREEN.lock().is_some() {
+    if console.as_ref().is_some_and(|c| !c.on_screen || c.hidden) && SCREEN.lock().is_some() {
+        // The boot animation or the desktop gives way to the log: its end,
+        // for what led up to this, then the error.
+        crate::gui::splash::stop();
         let mut surface = screen_surface();
         surface.fill(BACKGROUND);
-        let on_screen = Console::new(surface, true, SCREEN_MARGIN, SCREEN_MARGIN, VecDeque::new());
+        draw_heading(&mut surface);
+        let mut on_screen = Console::new(surface, true, SCREEN_MARGIN, HEADER_HEIGHT + SCREEN_MARGIN, VecDeque::new());
+        on_screen.record = false;
+        write_log_tail(&mut on_screen, 24);
         // Freeing the old console would need the heap, which may be broken.
         core::mem::forget(console.replace(on_screen));
     }

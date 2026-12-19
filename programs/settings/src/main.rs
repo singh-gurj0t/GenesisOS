@@ -306,10 +306,11 @@ impl Settings {
         let current = match self.value("wallpaper") {
             "contours" | "dawn" | "ember" | "midnight" | "daylight" => "contours",
             "dunes" => "dunes",
+            "aurora" => "aurora",
             "lagoon" => "lagoon",
             "dots" => "dots",
             "plain" => "plain",
-            _ => "aurora",
+            _ => "dunes",
         };
         let dark = p.text.0 > 128;
         // As many tiles to a row as fit.

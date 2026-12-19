@@ -2,23 +2,24 @@
 //! mouse and keyboard, and draws each frame off-screen before copying it to
 //! the screen in one go, so nothing flickers.
 //!
-//! The look is "Glass" (see `theme`), part Mac and part Windows:
-//! - A frosted menu bar along the top (`bar`): the Genesis mark, which
-//!   opens Start, the name of the app in front, and the network, volume,
-//!   date and time on the right.
-//! - The Dynamic Island (`island`), a black pill in the middle of the menu
-//!   bar that grows smoothly into a small panel: when you point at it, while
-//!   something is happening (an app opening, a drive plugged in, the network
-//!   connecting), and while the computer shuts down.
-//! - A frosted dock along the bottom (`dock`): Start, then the pinned apps
-//!   and any other open windows. Icons swell under the pointer, and a pill
-//!   under each shows which apps are open, a longer one for the app in front.
-//! - The Start menu (`start`), rising from the dock: search, the pinned
+//! The look is "Glass" (see `theme`): quiet frosted glass, neutral greys,
+//! one accent colour, and everything that grows out of the island black.
+//! - Two capsules of frosted glass along the top (`bar`), with the
+//!   wallpaper between them: the Genesis mark and the app in front on the
+//!   left, the network, volume and date on the right.
+//! - The Dynamic Island (`island`), a black pill between them showing the
+//!   time, that grows smoothly into a small panel: when you point at it,
+//!   while something is happening (an app opening, a drive plugged in, the
+//!   network connecting), and while the computer shuts down.
+//! - The launcher (`start`), which the island grows into: search, the
 //!   apps, the other programs, and Restart and Shut down.
-//! - Windows with traffic-light buttons at the left of their title bar,
-//!   which is frosted glass over the wallpaper in the window in front, and
-//!   soft deep shadows. They snap to half the screen or all of it, dragged
-//!   to an edge or with the Windows key and the arrows.
+//! - The shelf along the bottom (`dock`): a capsule of glass with the
+//!   Genesis mark raised in its middle, the resting apps to its left and the
+//!   running ones to its right.
+//! - Windows with their buttons in a small capsule at the right of their
+//!   title bar, which is frosted glass over the wallpaper in the window in
+//!   front, and soft deep shadows. They snap to half the screen or all of
+//!   it, dragged to an edge or with the Genesis key and the arrows.
 //!
 //! Everything that moves does it on springs (see `anim`): windows grow in
 //! and shrink away, slide between places, and minimize into the dock. Only
@@ -43,7 +44,7 @@ use super::client;
 use super::cursor;
 use super::icons::{Icon, Symbol};
 use super::lock::Lock;
-use super::surface::{BLACK, SUBTITLE, Surface, UI, WHITE, corners, shape};
+use super::surface::{BLACK, BODY_STRONG, SUBTITLE, Surface, UI, WHITE, corners, shape};
 use super::settings::{self, Settings};
 use super::theme::{self, Accent, Appearance, palette};
 use super::wallpaper::{self, Look, Scene, Scenery};
@@ -55,27 +56,29 @@ use popup::{Action as MenuAction, Item as MenuItem, Kind2 as PopupKind};
 use shelf::Shelf;
 use start::Start;
 
-/// The menu bar along the top; windows stay below it.
-const BAR_HEIGHT: i32 = 30;
+/// The band along the top that the capsules and the island float in;
+/// windows stay below it.
+const BAR_HEIGHT: i32 = 44;
 const WORK_TOP: i32 = BAR_HEIGHT;
-/// The dock: the size of its icons (they swell to `DOCK_ICON +
-/// DOCK_SWELL` under the pointer), the space round them, and how far it
+/// How far down the capsules (and the island) float, and how tall they are.
+const CAPSULE_TOP: i32 = 7;
+const CAPSULE_HEIGHT: i32 = 30;
+/// The shelf: the size of its icons, the space round them, and how far it
 /// floats above the bottom of the screen.
 const DOCK_ICON: i32 = 48;
-const DOCK_SWELL: i32 = 26;
-const DOCK_PAD: i32 = 9;
-const DOCK_GAP: i32 = 6;
-const DOCK_MARGIN: i32 = 8;
-const DOCK_HEIGHT: i32 = DOCK_ICON + 2 * DOCK_PAD + 4;
+const DOCK_PAD: i32 = 11;
+const DOCK_GAP: i32 = 8;
+const DOCK_MARGIN: i32 = 10;
+const DOCK_HEIGHT: i32 = DOCK_ICON + 2 * DOCK_PAD;
 
 const TITLE_HEIGHT: i32 = 38;
 const TITLE_ICON: i32 = 16;
 const WINDOW_RADIUS: i32 = 12;
-/// The traffic lights: their size, the distance between their centres,
-/// and the first one's centre from the window's left edge.
-const LIGHT: i32 = 12;
-const LIGHT_STEP: i32 = 20;
-const LIGHT_LEFT: i32 = 20;
+/// A window's buttons, in a capsule at the right of its title bar: the
+/// size of each, and the capsule's distance from the window's right edge.
+const CONTROL_W: i32 = 32;
+const CONTROL_H: i32 = 24;
+const CONTROL_RIGHT: i32 = 8;
 const GRIP: i32 = 16;
 const MIN_SIZE: (usize, usize) = (240, 120);
 /// Two clicks on a title bar this close together (in timer ticks) maximize.
@@ -150,15 +153,15 @@ fn weekday(year: i32, month: i32, day: i32) -> usize {
     (year + year / 4 - year / 100 + year / 400 + OFFSETS[(month - 1).clamp(0, 11) as usize] + day).rem_euclid(7) as usize
 }
 
-/// The traffic lights, left to right.
+/// A window's buttons, left to right.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TitleButton {
-    Close,
     Minimize,
     Maximize,
+    Close,
 }
 
-const TITLE_BUTTONS: [TitleButton; 3] = [TitleButton::Close, TitleButton::Minimize, TitleButton::Maximize];
+const TITLE_BUTTONS: [TitleButton; 3] = [TitleButton::Minimize, TitleButton::Maximize, TitleButton::Close];
 
 /// What a held-down mouse button is doing.
 #[derive(Clone, Copy)]
@@ -280,17 +283,16 @@ impl Window {
         if self.tiled() { 0 } else { WINDOW_RADIUS }
     }
 
-    /// Where a traffic light is, with room round it for clicking.
+    /// Where one of the window's buttons is.
     fn title_button(&self, button: TitleButton) -> Rect {
         let index = TITLE_BUTTONS.iter().position(|&b| b == button).unwrap_or(0) as i32;
-        let (cx, cy) = (self.x + LIGHT_LEFT + index * LIGHT_STEP, self.y + TITLE_HEIGHT / 2);
-        (cx - LIGHT_STEP / 2, cy - LIGHT_STEP / 2, LIGHT_STEP, LIGHT_STEP)
+        let (x, y, _, h) = self.controls();
+        (x + index * CONTROL_W, y, CONTROL_W, h)
     }
 
-    /// All three traffic lights: pointing at them shows what they do.
-    fn lights(&self) -> Rect {
-        let (x, y, _, h) = self.title_button(TitleButton::Close);
-        (x, y, 3 * LIGHT_STEP, h)
+    /// The capsule holding the window's buttons.
+    fn controls(&self) -> Rect {
+        controls_at((self.x, self.y), self.width())
     }
 
     /// The button under (x, y). A window that can't change size has a
@@ -620,9 +622,10 @@ impl Desktop {
     /// The parts of the screen that are frosted glass: what's behind them
     /// shows through, blurred, so when anything behind changes, all of the
     /// glass must be drawn again.
-    fn glass_areas(&self) -> [Rect; 4] {
+    fn glass_areas(&self) -> [Rect; 5] {
         let start = if self.start.visible() { self.start_panel_drawn() } else { (0, 0, 0, 0) };
-        [self.bar_rect(), self.dock_plate(), start, self.popup_drawn().unwrap_or((0, 0, 0, 0))]
+        let [left, right] = self.bar_capsules();
+        [left, right, self.dock_plate(), start, self.popup_drawn().unwrap_or((0, 0, 0, 0))]
     }
 
     /// Grows `area` to take in all of any glass it touches.
@@ -1742,6 +1745,24 @@ impl Desktop {
         }
     }
 
+    /// What can be done with window `id`: from its title bar, or the app's
+    /// name at the top left.
+    fn window_menu(&self, id: usize) -> Vec<MenuItem> {
+        let item = |label: &str, action: Option<MenuAction>| MenuItem { label: String::from(label), action, divider: false };
+        let Some(window) = self.windows.iter().find(|w| w.id == id) else { return Vec::new() };
+        let mut items = alloc::vec![item("Minimize", Some(MenuAction::Minimize(id)))];
+        if window.resizable {
+            items.push(item(if window.maximized() { "Restore" } else { "Maximize" }, Some(MenuAction::ToggleMaximize(id))));
+            items.push(item("Snap to the left half", Some(MenuAction::Snap(id, Snap::Left))));
+            items.push(item("Snap to the right half", Some(MenuAction::Snap(id, Snap::Right))));
+        }
+        if let Some(last) = items.last_mut() {
+            last.divider = true;
+        }
+        items.push(item("Close", Some(MenuAction::Close(id))));
+        items
+    }
+
     /// The right mouse button: a menu of what can be done with whatever is
     /// under the pointer.
     fn right_click(&mut self, x: i32, y: i32) {
@@ -1761,17 +1782,7 @@ impl Desktop {
             if y >= window.y + TITLE_HEIGHT {
                 return; // apps don't have menus of their own yet
             }
-            let id = window.id;
-            items.push(item("Minimize", Some(MenuAction::Minimize(id))));
-            if window.resizable {
-                items.push(item(if window.maximized() { "Restore" } else { "Maximize" }, Some(MenuAction::ToggleMaximize(id))));
-                items.push(item("Snap to the left half", Some(MenuAction::Snap(id, Snap::Left))));
-                items.push(item("Snap to the right half", Some(MenuAction::Snap(id, Snap::Right))));
-            }
-            if let Some(last) = items.last_mut() {
-                last.divider = true;
-            }
-            items.push(item("Close", Some(MenuAction::Close(id))));
+            items = self.window_menu(window.id);
         } else if let Some(index) = self.shelf_at(x, y) {
             let icon = self.shelf.items[index].clone();
             self.shelf.selected = Some(index);
@@ -1845,9 +1856,12 @@ impl Desktop {
             self.frame.round_rect(window.x, window.y, w, h, WINDOW_RADIUS, palette().accent, 24, corners::ALL);
             self.frame.round_outline(window.x, window.y, w, h, WINDOW_RADIUS, palette().accent, 255);
         }
+        // (Only what the area reaches: glass costs a blur each time.)
         self.draw_bar();
-        self.draw_dock();
-        if self.start.visible() {
+        if overlap(self.dock_reach(), area) {
+            self.draw_dock();
+        }
+        if self.start.visible() && overlap(self.start_reach(), area) {
             self.draw_start();
         }
         if self.popup.is_some() {
@@ -1939,8 +1953,12 @@ impl Desktop {
         }
         if let Some(window) = self.windows.iter().rev().find(|w| w.contains(x, y)) {
             let id = window.id as u64 * 8 + 10_000;
+            // Each of its buttons lights up by itself: 5 to 7.
+            if let Some(button) = window.title_button_at(x, y) {
+                return id + 5 + TITLE_BUTTONS.iter().position(|&b| b == button).unwrap_or(0) as u64;
+            }
             return match () {
-                _ if inside(window.lights(), x, y) => id + 5,
+                _ if inside(window.controls(), x, y) => id + 1,
                 _ if window.resizable && inside(window.grip(), x, y) => id + 4,
                 _ => id,
             };
@@ -2009,7 +2027,7 @@ fn render_window(glass: &Surface, window: &Window, focused: bool) -> Surface {
 
 /// The window itself, with its top-left corner at `at` on `target`: the
 /// title bar (frosted glass in the window in front, which lines up with the
-/// wallpaper wherever the window is) with its traffic lights and title, and
+/// wallpaper wherever the window is) with its icon, title and buttons, and
 /// the app's picture.
 #[allow(clippy::too_many_arguments)]
 fn draw_window_body(target: &mut Surface, glass: &Surface, window: &Window, (x, y): (i32, i32), radius: i32, focused: bool, cursor: (i32, i32)) {
@@ -2025,49 +2043,69 @@ fn draw_window_body(target: &mut Surface, glass: &Surface, window: &Window, (x, 
     }
     target.blend_rect(x, y + TITLE_HEIGHT - 1, w, 1, if p.dark { BLACK } else { p.stroke_strong }, if p.dark { 110 } else { 120 });
 
-    // The traffic lights: red, amber and green in the window in front,
-    // grey behind, showing what they do when pointed at.
-    let lights_hovered = inside(window.lights(), cursor.0, cursor.1);
+    // The buttons, in a capsule at the right: thin line drawings of what
+    // they do (a dash, a square, a cross), the one pointed at lit, and the
+    // close button red under the pointer.
+    let capsule @ (bx, by, _, bh) = controls_at((x, y), w);
+    if focused {
+        target.round_rect(capsule.0, capsule.1, capsule.2, capsule.3, bh / 2, p.hover, if p.dark { 16 } else { 12 }, corners::ALL);
+    }
+    let pointed = window.title_button_at(cursor.0, cursor.1);
+    let px = shape::PX;
     for (index, button) in TITLE_BUTTONS.into_iter().enumerate() {
-        let (cx, cy) = (x + LIGHT_LEFT + index as i32 * LIGHT_STEP, y + TITLE_HEIGHT / 2);
         let enabled = button != TitleButton::Maximize || window.resizable;
-        let color = match button {
-            _ if !focused && !lights_hovered || !enabled => {
-                if p.dark { super::surface::Color(78, 78, 86) } else { super::surface::Color(208, 208, 214) }
-            }
-            TitleButton::Close => p.close_red,
-            TitleButton::Minimize => super::surface::Color(254, 188, 46),
-            TitleButton::Maximize => super::surface::Color(40, 200, 64),
+        let cell = (bx + index as i32 * CONTROL_W, by, CONTROL_W, bh);
+        let hovered = pointed == Some(button);
+        if hovered && button == TitleButton::Close {
+            target.round_rect(cell.0 + 2, cell.1 + 2, cell.2 - 4, cell.3 - 4, (bh - 4) / 2, p.close_red, 235, corners::ALL);
+        } else if hovered {
+            target.round_rect(cell.0 + 2, cell.1 + 2, cell.2 - 4, cell.3 - 4, (bh - 4) / 2, p.hover, if p.dark { 40 } else { 26 }, corners::ALL);
+        }
+        let ink = match () {
+            _ if !enabled => p.stroke_strong,
+            _ if hovered && button == TitleButton::Close => WHITE,
+            _ if hovered => p.text,
+            _ if focused => p.text_secondary,
+            _ => p.text_tertiary,
         };
-        let px = shape::PX;
-        target.fill_circle(cx * px, cy * px, LIGHT * px / 2, color);
-        target.faint_circle(cx * px, cy * px, LIGHT * px / 2 - px / 2, px, BLACK, 36);
-        if lights_hovered && enabled {
-            let ink = super::surface::Color(80, 30, 20).mix(color, 60);
-            let point = |ox: i32, oy: i32| (cx * px + ox * px / 4, cy * px + oy * px / 4);
-            match button {
-                TitleButton::Close => {
-                    target.line(point(-11, -11), point(11, 11), px * 3 / 2, ink);
-                    target.line(point(-11, 11), point(11, -11), px * 3 / 2, ink);
-                }
-                TitleButton::Minimize => target.line(point(-13, 0), point(13, 0), px * 3 / 2, ink),
-                TitleButton::Maximize => {
-                    target.line(point(-13, 0), point(13, 0), px * 3 / 2, ink);
-                    target.line(point(0, -13), point(0, 13), px * 3 / 2, ink);
+        // In quarter pixels from the cell's centre.
+        let (cx, cy) = ((cell.0 + cell.2 / 2) * px, (cell.1 + cell.3 / 2) * px);
+        let point = |ox: i32, oy: i32| (cx + ox * px / 4, cy + oy * px / 4);
+        let stroke = px * 5 / 4;
+        match button {
+            TitleButton::Minimize => target.line(point(-18, 0), point(18, 0), stroke, ink),
+            TitleButton::Close => {
+                target.line(point(-15, -15), point(15, 15), stroke, ink);
+                target.line(point(-15, 15), point(15, -15), stroke, ink);
+            }
+            TitleButton::Maximize => {
+                // A square; two overlapping ones on a window that fills the
+                // screen, to say it goes back.
+                let square = |target: &mut Surface, (ox, oy): (i32, i32), half: i32| {
+                    let corners = [(ox - half, oy - half), (ox + half, oy - half), (ox + half, oy + half), (ox - half, oy + half)];
+                    for i in 0..4 {
+                        let (a, b) = (corners[i], corners[(i + 1) % 4]);
+                        target.line(point(a.0, a.1), point(b.0, b.1), stroke, ink);
+                    }
+                };
+                if window.maximized() {
+                    square(target, (-3, 4), 12);
+                    target.line(point(-6, -14), point(17, -14), stroke, ink);
+                    target.line(point(17, -14), point(17, 9), stroke, ink);
+                } else {
+                    square(target, (0, 0), 16);
                 }
             }
         }
     }
 
-    // The title, with the app's icon, in the middle.
-    let lights_end = x + LIGHT_LEFT + 2 * LIGHT_STEP + LIGHT;
-    let room = (w - 2 * (lights_end - x) - TITLE_ICON - 16).max(0) as usize;
-    let title = UI.ellipsize(&window.title, room);
-    let span = TITLE_ICON + 8 + UI.width(&title) as i32;
-    let left = (x + (w - span) / 2).max(lights_end + 8);
+    // The app's icon and the title, at the left.
+    let left = x + 14;
+    let room = (bx - 12 - (left + TITLE_ICON + 9)).max(0) as usize;
+    let title = BODY_STRONG.ellipsize(&window.title, room);
     super::icons::draw(target, window.icon, left, y + (TITLE_HEIGHT - TITLE_ICON) / 2, TITLE_ICON);
     let text_color = if focused { p.text } else { p.text_tertiary };
-    target.draw_text(left + TITLE_ICON + 8, UI.centered_top(y, TITLE_HEIGHT), &title, UI, text_color, None);
+    target.draw_text(left + TITLE_ICON + 9, BODY_STRONG.centered_top(y, TITLE_HEIGHT), &title, BODY_STRONG, text_color, None);
 
     let (cw, ch) = (window.content.width as i32, window.content.height as i32);
     target.blit_round(&window.content, (0, 0), (x + 1, y + TITLE_HEIGHT, cw, ch), (radius - 1).max(0), corners::BOTTOM);
@@ -2083,6 +2121,13 @@ fn draw_window_body(target: &mut Surface, glass: &Surface, window: &Window, (x, 
     } else {
         target.round_outline(x, y, w, h, radius, BLACK, if focused { 44 } else { 30 });
     }
+}
+
+/// The capsule holding the buttons of a window `width` wide whose top-left
+/// corner is at `at`.
+fn controls_at((x, y): (i32, i32), width: i32) -> Rect {
+    let w = 3 * CONTROL_W;
+    (x + width - CONTROL_RIGHT - w, y + (TITLE_HEIGHT - CONTROL_H) / 2, w, CONTROL_H)
 }
 
 /// The symbol for the volume: muted, or with one to three waves.

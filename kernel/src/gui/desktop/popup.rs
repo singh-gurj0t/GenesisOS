@@ -75,6 +75,8 @@ pub(super) enum Action {
     Snap(usize, Snap),
     NewFolder,
     ToggleIcons,
+    /// Every window side by side.
+    TaskView,
 }
 
 pub(super) struct Item {
@@ -215,10 +217,10 @@ impl Desktop {
                     .iter()
                     .find(|w| w.id == *window)
                     .map_or((0, 0), |w| {
-                        let (bx, by, _, bh) = w.title_button(super::TitleButton::Maximize);
-                        (bx, by + bh)
+                        let (bx, by, bw, bh) = w.title_button(super::TitleButton::Maximize);
+                        (bx + bw / 2, by + bh)
                     });
-                ((lx - 24).clamp(4, self.width - width - 4), ly + 6, width, PAD + LAYOUT_H + PAD)
+                ((lx - width / 2).clamp(4, self.width - width - 4), ly + 6, width, PAD + LAYOUT_H + PAD)
             }
         }
     }
@@ -489,6 +491,7 @@ impl Desktop {
                 self.shelf.shown = !self.shelf.shown;
                 self.damage_all();
             }
+            Action::TaskView => self.toggle_overview(),
         }
         true
     }

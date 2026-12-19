@@ -680,7 +680,9 @@ impl Surface {
     /// in `tint` by `amount`, and puts it back with its corners rounded by
     /// `r`. Whatever is drawn there next sits on the glass.
     pub fn frost(&mut self, (x, y, w, h): (i32, i32, i32, i32), r: i32, tint: Color, amount: u8) {
-        if w <= 0 || h <= 0 {
+        // Nothing to do if none of it is inside the clip: blurring is the
+        // costly part, so it's not done for glass that isn't being drawn.
+        if w <= 0 || h <= 0 || self.clip(x, y, w, h).1.is_empty() || self.clip(x, y, w, h).0.is_empty() {
             return;
         }
         // Read a little beyond the glass, so its edges blur what's next to
@@ -696,7 +698,7 @@ impl Surface {
         let tint = tint.pixel();
         // The colour is finished on the small picture, a sixteenth of the
         // pixels; stretching it back up then only mixes.
-        small.finish(|pixel| mix_pixels(saturate(pixel, 330), tint, amount as u32 + 1));
+        small.finish(|pixel| mix_pixels(saturate(pixel, 282), tint, amount as u32 + 1));
         self.spread(&small, (x, y, w, h), r);
     }
 
@@ -707,7 +709,7 @@ impl Surface {
         let mut small = Small::shrink(source, (0, 0, source.width as i32, source.height as i32), 8);
         small.blur(3, 3);
         let tint = tint.pixel();
-        small.finish(|pixel| mix_pixels(saturate(pixel, 300), tint, amount as u32 + 1));
+        small.finish(|pixel| mix_pixels(saturate(pixel, 270), tint, amount as u32 + 1));
         let all = (0, 0, self.width as i32, self.height as i32);
         self.spread(&small, all, 0);
     }

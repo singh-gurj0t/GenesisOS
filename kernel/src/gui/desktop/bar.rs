@@ -1,64 +1,120 @@
-//! The menu bar: a strip of frosted glass along the top of the screen, with
-//! the Genesis mark (which opens Start) and the name of the app in front
-//! on the left, and the network, the volume and the date on the right. The
-//! time is in the island, in the middle.
+//! Along the top there's no bar: two capsules of frosted glass float either
+//! side of the island, with the wallpaper between them. The one on the left
+//! has the Genesis mark (which opens the launcher) and the name of the app
+//! in front (which opens a menu for its window); the one on the right has
+//! the network, the volume and the date. The time is in the island.
 
 use alloc::string::String;
 
-use super::{BAR_HEIGHT, Desktop, Rect, inside, volume_symbol};
+use super::{BAR_HEIGHT, CAPSULE_HEIGHT, CAPSULE_TOP, Desktop, Rect, inside, volume_symbol};
 use crate::gui::icons::{self, Icon, Symbol};
-use crate::gui::surface::{BLACK, BODY_STRONG, UI, corners};
-use crate::gui::theme::palette;
+use crate::gui::surface::{BLACK, BODY_STRONG, Surface, UI, corners};
+use crate::gui::theme::{Palette, palette};
 use crate::net;
 
-const LOGO: Rect = (8, 3, 30, 24);
+/// How far the capsules are from the sides of the screen.
+const EDGE: i32 = 10;
+const MARK: i32 = 18;
 const STATUS_ICON: i32 = 16;
+const NAME_WIDTH: usize = 300;
 
-/// Where the things on the right are.
+/// Where the parts of the capsule on the left are.
+struct Title {
+    capsule: Rect,
+    mark: Rect,
+    name: Rect,
+}
+
+/// Where the parts of the capsule on the right are.
 struct Status {
+    capsule: Rect,
     network: Rect,
     volume: Rect,
     date: Rect,
 }
 
+/// A pane of frosted glass with round ends, floating: a soft shadow, the
+/// blurred wallpaper, a dark edge and a thin bright rim.
+pub(super) fn glass_capsule(frame: &mut Surface, rect @ (x, y, w, h): Rect, radius: i32, p: &Palette) {
+    frame.drop_shadow((x, y + 4, w, h), radius, 14, if p.dark { 100 } else { 44 }, (x, y, w, h - radius));
+    frame.frost(rect, radius, p.glass, p.glass_amount);
+    frame.round_outline(x - 1, y - 1, w + 2, h + 2, radius + 1, BLACK, if p.dark { 110 } else { 24 });
+    frame.round_outline(x, y, w, h, radius, p.rim, p.rim_amount);
+}
+
 impl Desktop {
+    /// The band along the top that the capsules and the island float in.
+    /// Windows stay below it.
     pub(super) fn bar_rect(&self) -> Rect {
         (0, 0, self.width, BAR_HEIGHT)
     }
 
-    fn bar_status(&self) -> Status {
-        let date_w = UI.width(&self.date) as i32 + 16;
-        let date = (self.width - 10 - date_w, 3, date_w, BAR_HEIGHT - 6);
-        let volume = (date.0 - 4 - 30, 3, 30, BAR_HEIGHT - 6);
-        let network = (volume.0 - 2 - 30, 3, 30, BAR_HEIGHT - 6);
-        Status { network, volume, date }
+    fn bar_name(&self) -> String {
+        match self.focused() {
+            Some(index) => BODY_STRONG.ellipsize(&self.windows[index].title, NAME_WIDTH),
+            None => String::from(crate::OS_NAME),
+        }
     }
 
-    /// Where the speaker is on the menu bar.
+    fn bar_title(&self) -> Title {
+        let name_w = BODY_STRONG.width(&self.bar_name()) as i32 + 20;
+        let (y, h) = (CAPSULE_TOP, CAPSULE_HEIGHT);
+        let mark = (EDGE + 3, y + 3, MARK + 16, h - 6);
+        let name = (mark.0 + mark.2 + 1, y + 3, name_w, h - 6);
+        let capsule = (EDGE, y, name.0 + name.2 + 3 - EDGE, h);
+        Title { capsule, mark, name }
+    }
+
+    fn bar_status(&self) -> Status {
+        let (y, h) = (CAPSULE_TOP + 3, CAPSULE_HEIGHT - 6);
+        let date_w = UI.width(&self.date) as i32 + 20;
+        let width = 3 + 30 + 2 + 30 + 9 + date_w + 3;
+        let left = self.width - EDGE - width;
+        let network = (left + 3, y, 30, h);
+        let volume = (network.0 + 32, y, 30, h);
+        let date = (volume.0 + 30 + 9, y, date_w, h);
+        Status { capsule: (left, CAPSULE_TOP, width, CAPSULE_HEIGHT), network, volume, date }
+    }
+
+    /// The two capsules, which are glass.
+    pub(super) fn bar_capsules(&self) -> [Rect; 2] {
+        [self.bar_title().capsule, self.bar_status().capsule]
+    }
+
+    /// Where the speaker is.
     pub(super) fn bar_volume_rect(&self) -> Rect {
         self.bar_status().volume
     }
 
-    /// The mark is 951, the status icons and date 952 to 954.
+    /// The mark is 951, the status icons and date 952 to 954, the app's
+    /// name 955.
     pub(super) fn bar_hover_key(&self, x: i32, y: i32) -> u64 {
-        let status = self.bar_status();
+        let (title, status) = (self.bar_title(), self.bar_status());
         match () {
-            _ if inside(LOGO, x, y) => 951,
+            _ if inside(title.mark, x, y) => 951,
             _ if inside(status.network, x, y) => 952,
             _ if inside(status.volume, x, y) => 953,
             _ if inside(status.date, x, y) => 954,
+            _ if inside(title.name, x, y) && self.focused().is_some() => 955,
             _ => 950,
         }
     }
 
-    /// A click on the menu bar. Returns whether it was on it.
+    /// A click along the top. Returns whether it was there.
     pub(super) fn bar_click(&mut self, x: i32, y: i32) -> bool {
         if !inside(self.bar_rect(), x, y) {
             return false;
         }
-        let status = self.bar_status();
-        if inside(LOGO, x, y) {
+        let (title, status) = (self.bar_title(), self.bar_status());
+        if inside(title.mark, x, y) {
             self.open_start(!self.start.open);
+        } else if inside(title.name, x, y)
+            && let Some(index) = self.focused()
+        {
+            let id = self.windows[index].id;
+            let items = self.window_menu(id);
+            let at = (title.name.0, CAPSULE_TOP + CAPSULE_HEIGHT + 6);
+            self.open_popup(super::popup::Kind2::Menu(super::popup::Menu { at, items }));
         } else if inside(status.network, x, y) || inside(status.volume, x, y) {
             self.open_popup(super::popup::Kind2::Control);
         } else if inside(status.date, x, y) {
@@ -69,36 +125,43 @@ impl Desktop {
 
     pub(super) fn draw_bar(&mut self) {
         let p = palette();
-        let (width, hover, start_open) = (self.width, self.hover, self.start.open);
-        let status = self.bar_status();
-        let title = match self.focused() {
-            Some(index) => UI.ellipsize(&self.windows[index].title, 360),
-            None => String::from(crate::OS_NAME),
-        };
+        let (title, status) = (self.bar_title(), self.bar_status());
+        let clip = self.frame.clip_area();
+        let (hover, start_open) = (self.hover, self.start.open);
+        let name = self.bar_name();
         let connected = net::with(|net| net.ip() != [0; 4]).unwrap_or(false);
-        let (bar, volume) = (self.bar_rect(), volume_symbol(self.settings.volume));
+        let volume = volume_symbol(self.settings.volume);
         let frame = &mut self.frame;
-        frame.frost(bar, 0, p.glass, p.glass_amount);
-        frame.blend_rect(0, BAR_HEIGHT - 1, width, 1, if p.dark { BLACK } else { p.stroke_strong }, if p.dark { 120 } else { 110 });
-
-        let highlight = |frame: &mut crate::gui::surface::Surface, (x, y, w, h): Rect| {
-            frame.round_rect(x, y, w, h, 6, p.hover, if p.dark { 34 } else { 22 }, corners::ALL);
+        let highlight = |frame: &mut Surface, (x, y, w, h): Rect| {
+            frame.round_rect(x, y, w, h, h / 2, p.hover, if p.dark { 34 } else { 22 }, corners::ALL);
         };
-        if hover == 951 || start_open {
-            highlight(frame, LOGO);
-        }
-        icons::draw(frame, Icon::Logo, LOGO.0 + 6, LOGO.1 + 3, 18);
-        frame.draw_text(LOGO.0 + LOGO.2 + 10, BODY_STRONG.centered_top(0, BAR_HEIGHT), &title, BODY_STRONG, p.text, None);
 
-        for (key, rect) in [(952, status.network), (953, status.volume), (954, status.date)] {
-            if hover == key {
-                highlight(frame, rect);
+        if super::overlap(super::grow(title.capsule, 20), clip) {
+            glass_capsule(frame, title.capsule, CAPSULE_HEIGHT / 2, &p);
+            if hover == 951 || start_open {
+                highlight(frame, title.mark);
             }
+            if hover == 955 {
+                highlight(frame, title.name);
+            }
+            icons::draw(frame, Icon::Logo, title.mark.0 + 8, CAPSULE_TOP + (CAPSULE_HEIGHT - MARK) / 2, MARK);
+            frame.draw_text(title.name.0 + 10, BODY_STRONG.centered_top(CAPSULE_TOP, CAPSULE_HEIGHT), &name, BODY_STRONG, p.text, None);
         }
-        let icon_y = (BAR_HEIGHT - STATUS_ICON) / 2;
-        let network_color = if connected { p.text } else { p.text_tertiary };
-        icons::symbol(frame, Symbol::Network, status.network.0 + 7, icon_y, STATUS_ICON, network_color);
-        icons::symbol(frame, volume, status.volume.0 + 7, icon_y, STATUS_ICON, p.text);
-        frame.draw_text(status.date.0 + 8, UI.centered_top(0, BAR_HEIGHT), &self.date, UI, p.text, None);
+
+        if super::overlap(super::grow(status.capsule, 20), clip) {
+            glass_capsule(frame, status.capsule, CAPSULE_HEIGHT / 2, &p);
+            for (key, rect) in [(952, status.network), (953, status.volume), (954, status.date)] {
+                if hover == key {
+                    highlight(frame, rect);
+                }
+            }
+            let icon_y = CAPSULE_TOP + (CAPSULE_HEIGHT - STATUS_ICON) / 2;
+            let network_color = if connected { p.text } else { p.text_tertiary };
+            icons::symbol(frame, Symbol::Network, status.network.0 + 7, icon_y, STATUS_ICON, network_color);
+            icons::symbol(frame, volume, status.volume.0 + 7, icon_y, STATUS_ICON, p.text);
+            // A hairline between the icons and the date.
+            frame.blend_rect(status.date.0 - 5, CAPSULE_TOP + 8, 1, CAPSULE_HEIGHT - 16, p.text, 60);
+            frame.draw_text(status.date.0 + 10, UI.centered_top(CAPSULE_TOP, CAPSULE_HEIGHT), &self.date, UI, p.text, None);
+        }
     }
 }
