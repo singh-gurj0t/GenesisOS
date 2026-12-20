@@ -11,6 +11,7 @@ mod cursor;
 mod desktop;
 mod icons;
 mod lock;
+pub mod profile;
 pub mod settings;
 pub mod splash;
 pub mod surface;

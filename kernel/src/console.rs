@@ -307,6 +307,7 @@ pub fn init(screen: &boot_info::Framebuffer, title: &'static str, version: &'sta
         height: screen.height,
         stride: screen.stride,
     });
+    STARTED.store(crate::cpu::cycles(), Relaxed);
     *NAME.lock() = (title, version);
     let mut surface = screen_surface();
     surface.fill(crate::gui::splash::BACKGROUND);
@@ -450,10 +451,29 @@ fn tagged_line(color: Color, tag: &str, message: fmt::Arguments) {
         let _ = console.write_str(tag);
         console.color = TEXT;
         let _ = writeln!(console, "{message}");
-        crate::serial::write_fmt(format_args!("{tag}{message}\n"));
-        let _ = writeln!(SYSTEM_LOG.lock(), "{tag}{message}");
+        // The serial port and the hardware report also say when, to show
+        // which parts of starting up take their time.
+        let ms = since_start_ms();
+        let (seconds, thousandths) = (ms / 1000, ms % 1000);
+        crate::serial::write_fmt(format_args!("{tag}{seconds:>3}.{thousandths:03} {message}\n"));
+        let _ = writeln!(SYSTEM_LOG.lock(), "{tag}{seconds:>3}.{thousandths:03} {message}");
         crate::gui::splash::step(message);
     });
+}
+
+/// When the kernel started, by the processor's cycle counter.
+static STARTED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Milliseconds since the kernel started: by the cycle counter where the
+/// processor says how fast it counts (Intel's from 2015 on), else by the
+/// timer once it's running (0 before).
+fn since_start_ms() -> u64 {
+    let (max_leaf, ..) = crate::cpu::cpuid(0);
+    let mhz = if max_leaf >= 0x16 { (crate::cpu::cpuid(0x16).0 & 0xFFFF) as u64 } else { 0 };
+    if mhz > 0 {
+        return crate::cpu::cycles().saturating_sub(STARTED.load(Relaxed)) / mhz / 1000;
+    }
+    crate::interrupts::ticks() * 1000 / crate::interrupts::TIMER_HZ
 }
 
 /// Prints a notice from the system in `color`, keeping it for the hardware

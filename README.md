@@ -410,10 +410,34 @@ Genesis mark is a disc cut by a horizon: something rising.
   pixels at a time, from hand-written assembly in `gfx/` that gives exactly
   the same pixels as the plain version. `gfxbench` in the terminal times
   each job both ways. On an i7-12650H, frosting a panel the size of the
-  launcher takes
-  0.8 ms instead of 2.3 ms, and dimming the whole screen 0.95 ms instead
-  of 4.6 ms: SSE is 2.5 to 5 times faster, well inside the 6.9 ms a frame
-  lasts at 144 Hz.
+  launcher takes 0.8 ms instead of 2.3 ms, and dimming the whole screen
+  0.95 ms instead of 4.6 ms: SSE is 2.5 to 5 times faster, well inside
+  the 6.9 ms a frame lasts at 144 Hz.
+  - Only what changed is drawn again, as a few separate rectangles (a
+    clock ticking at the top and a cursor blinking in a window don't make
+    everything between them be drawn); and what the pointer isn't over
+    goes straight to the screen.
+  - The shelf keeps its glass from frame to frame while only the
+    wallpaper is behind it, so icons lifting under the pointer don't make
+    it blur the wallpaper again. Glass that a frame doesn't reach isn't
+    blurred at all.
+  - Windows wholly hidden behind another aren't drawn, nor the wallpaper
+    behind a window that covers what changed: typing in an app that fills
+    the screen draws only that app.
+  - The apps' icons are read and shrunk on another core while the lock
+    screen is up, so the desktop never stops to do it the first time.
+  - The PCI bus is scanned once, at startup (tens of thousands of slow
+    port reads), so Task Manager opens at once instead of freezing the
+    desktop for a tenth of a second.
+  - `frames` in the terminal shows how long the desktop took to draw
+    since you last asked, part by part (wallpaper, windows, shadows, the
+    shelf, the island...), with the longest frame, and how long each app
+    took to open; and `.\tests\frames-bench.ps1` measures four everyday
+    situations headless. In QEMU on that i7, a frame takes about 0.5 ms
+    while the pointer moves along the shelf or drags a window, and the
+    first frame after signing in about 4 ms (it was 150 ms while it read
+    the icons). In Browser, **Ctrl+Shift+P** says how long its own
+    drawing took (in the status bar and the terminal).
 - **Scrolling.** The mouse wheel scrolls whatever is under it. Page Up and
   Page Down scroll too, including back through the terminal's last 1,000
   lines, boot log included.
@@ -515,6 +539,9 @@ commands:
 - `report` saves the hardware report (also saved by itself at every start)
   to `/data/genesis/hardware-report.txt`: the boot log, every device, the
   disks, the network and the touchpad search, for reading on another PC.
+  Each line of the boot log there (and on the serial port) says when it
+  happened, in seconds since the kernel started, to show what makes
+  starting slow.
 - `cp /boot/genesis/programs/counter.elf counter.elf`, then
   `run counter.elf`, installs an app on the data disk and runs it from
   there.

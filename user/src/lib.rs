@@ -178,7 +178,6 @@ pub fn sleep(milliseconds: u64) {
     unsafe { syscall(call::SLEEP, milliseconds, 0, 0, 0) };
 }
 
-/// Milliseconds since the computer started.
 /// Seconds since 1970 by the PC's clock. It keeps local time on a PC that
 /// also runs Windows, so it's off from UTC by the time zone: good for
 /// telling how long ago something was, not for the time in another place.
@@ -186,8 +185,18 @@ pub fn clock() -> u64 {
     unsafe { syscall(call::CLOCK, 0, 0, 0, 0) }
 }
 
+/// Milliseconds since the computer started.
 pub fn uptime_ms() -> u64 {
     unsafe { syscall(call::UPTIME_MS, 0, 0, 0, 0) }
+}
+
+/// The processor's cycle counter, for timing things finely: it counts
+/// steadily (at the processor's base speed on modern PCs), so cycles over
+/// milliseconds from `uptime_ms` across a while gives its speed.
+pub fn cycles() -> u64 {
+    let (low, high): (u32, u32);
+    unsafe { asm!("rdtsc", out("eax") low, out("edx") high, options(nomem, nostack)) };
+    (high as u64) << 32 | low as u64
 }
 
 /// Lets other programs run.

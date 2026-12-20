@@ -289,8 +289,16 @@ impl Device {
     }
 }
 
-/// Finds every device on every bus.
+/// Every device on every bus. The buses are scanned once, the first time
+/// (that's tens of thousands of slow port reads); devices don't come and
+/// go after that.
 pub fn devices() -> Vec<Device> {
+    static FOUND: spin::Once<Vec<Device>> = spin::Once::new();
+    FOUND.call_once(scan).clone()
+}
+
+/// Finds every device on every bus.
+fn scan() -> Vec<Device> {
     let mut found = Vec::new();
     for bus in 0..=255 {
         for slot in 0..32 {

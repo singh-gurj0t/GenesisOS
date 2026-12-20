@@ -235,6 +235,53 @@ struct Browser {
     /// What genesis://console shows: the page it's for, and what its
     /// scripts logged (`None` if it has none).
     console: (String, Option<Vec<String>>),
+    /// How long drawing took (Ctrl+Shift+P prints it).
+    timing: Timing,
+}
+
+/// How long the window took to draw since last asked: every frame, the
+/// part of it spent laying the page out, and the part handing the picture
+/// to the desktop; all in cycles of the processor's counter, whose speed
+/// is worked out against the clock since the browser started.
+struct Timing {
+    since: (u64, u64),
+    frames: u64,
+    total: u64,
+    longest: u64,
+    layouts: u64,
+    layout: u64,
+    present: u64,
+}
+
+impl Timing {
+    fn new() -> Timing {
+        Timing { since: (genesis::cycles(), genesis::uptime_ms()), frames: 0, total: 0, longest: 0, layouts: 0, layout: 0, present: 0 }
+    }
+
+    /// What it says, and starts again.
+    fn report(&mut self) -> String {
+        let (cycles, ms) = (genesis::cycles() - self.since.0, (genesis::uptime_ms() - self.since.1).max(1));
+        // Cycles in a microsecond.
+        let per_micro = (cycles / ms / 1000).max(1);
+        let ms = |cycles: u64| {
+            let micros = cycles / per_micro;
+            format!("{}.{:02} ms", micros / 1000, micros % 1000 / 10)
+        };
+        let frames = self.frames.max(1);
+        let text = format!(
+            "{} frames, {} on average, longest {}; {} spent handing them to the desktop; {} layouts, {} on average",
+            self.frames,
+            ms(self.total / frames),
+            ms(self.longest),
+            ms(self.present / frames),
+            self.layouts,
+            ms(self.layout / self.layouts.max(1)),
+        );
+        let since = self.since;
+        *self = Timing::new();
+        self.since = since;
+        text
+    }
 }
 
 fn main() {
@@ -264,6 +311,7 @@ fn main() {
         overlays: Vec::new(),
         redraw: false,
         console: (String::new(), None),
+        timing: Timing::new(),
     };
     let typed = genesis::args().trim();
     browser.open_tab(if typed.is_empty() { None } else { Some(url::from_typed(typed)) });
@@ -1483,6 +1531,13 @@ impl Browser {
         {
             self.tab().toggle_reader();
         }
+        // Ctrl+Shift+P: how long drawing has taken, in the status bar and
+        // the terminal.
+        if self.ui.key().is_some_and(|key| key.shift) && self.ui.shortcut(b'p') {
+            let report = self.timing.report();
+            genesis::println!("Browser drawing: {report}");
+            self.tab().status = report;
+        }
         if self.ui.shortcut(b'j') {
             let tab = &self.tabs[self.current];
             let lines = tab.scripts.as_ref().map(|scripts| scripts.page.borrow().console.clone());
@@ -1537,12 +1592,17 @@ impl Browser {
     /// Draws the window; again at once if that changed something (a new
     /// word to find, say), so it shows.
     fn draw(&mut self) {
+        let start = genesis::cycles();
         self.paint();
         if self.redraw {
             self.redraw = false;
             self.ui.forget_event();
             self.paint();
         }
+        let took = genesis::cycles() - start;
+        self.timing.frames += 1;
+        self.timing.total += took;
+        self.timing.longest = self.timing.longest.max(took);
     }
 
     fn paint(&mut self) {
@@ -1560,6 +1620,7 @@ impl Browser {
         // The page, laid out for the window's width.
         let tab = &mut self.tabs[current];
         if tab.laid_out != width {
+            let started = genesis::cycles();
             let pictures = &tab.pictures;
             let shown = |i: usize| match pictures.get(i) {
                 Some(Slot::Loaded(image)) => Shown::Loaded(image.width, image.height),
@@ -1583,6 +1644,8 @@ impl Browser {
                 scripts.page.borrow_mut().size = (width - SCROLLBAR, page.h);
             }
             tab.scroll = tab.scroll.clamp(0, tab.max_scroll(page.h));
+            self.timing.layouts += 1;
+            self.timing.layout += genesis::cycles() - started;
         }
         if self.find.open {
             self.update_matches();
@@ -1871,7 +1934,9 @@ impl Browser {
             self.ui.window().set_title(&title);
             self.title = title;
         }
+        let started = genesis::cycles();
         self.ui.present();
+        self.timing.present += genesis::cycles() - started;
     }
 
     /// The find bar, at the top right of the page.
