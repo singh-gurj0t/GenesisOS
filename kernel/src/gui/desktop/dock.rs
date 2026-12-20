@@ -9,12 +9,12 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use super::{DOCK_GAP, DOCK_HEIGHT, DOCK_ICON, DOCK_MARGIN, DOCK_PAD, Desktop, Launch, Rect, grow, inside, pinned, union};
+use super::{DOCK_GAP, DOCK_HEIGHT, DOCK_ICON, DOCK_MARGIN, DOCK_PAD, Desktop, Launch, Rect, grow, inside, overlap, pinned, union};
 use crate::gui::anim::{self, Spring};
 use crate::gui::apps::Kind;
 use crate::gui::icons::{self, Icon};
-use crate::gui::surface::{BLACK, Color, UI, WHITE, corners};
-use crate::gui::theme::palette;
+use crate::gui::surface::{BLACK, Color, Surface, UI, WHITE, corners};
+use crate::gui::theme::{Palette, palette};
 
 /// The Genesis mark: a disc this wide, raised this far above the shelf's
 /// middle, with this much room either side of it.
@@ -60,11 +60,28 @@ pub struct Dock {
     motions: Vec<Motion>,
     /// Which apps were open, and which in front, when it was last drawn.
     states: Vec<State>,
+    /// The glass under the icons as last drawn, to use again (see
+    /// `Backing`).
+    backing: Option<Backing>,
+}
+
+/// The shelf's glass (its shadow, the frosted pane, its edges, and the
+/// mark's disc) as drawn last time, over `area`. Blurring is the costly
+/// part of drawing the shelf, and the glass looks the same from frame to
+/// frame while the icons lift and fall: so while only the wallpaper is
+/// behind it, the pane and the mark haven't moved, and the wallpaper and
+/// colours haven't changed, this is copied back instead.
+struct Backing {
+    plate: Rect,
+    mark: Rect,
+    scenery: u64,
+    area: Rect,
+    picture: Surface,
 }
 
 impl Dock {
     pub fn new() -> Dock {
-        Dock { motions: Vec::new(), states: Vec::new() }
+        Dock { motions: Vec::new(), states: Vec::new(), backing: None }
     }
 
     fn motion(&self, key: Key) -> Option<&Motion> {
@@ -79,6 +96,23 @@ struct Slot {
     icon: Icon,
     label: String,
     state: State,
+}
+
+/// The shelf's glass: the pane, with its soft shadow and edges, and the
+/// mark's disc raised on it.
+fn draw_glass(frame: &mut Surface, plate @ (x, y, w, h): Rect, mark @ (mx, my, size, _): Rect, p: &Palette) {
+    let radius = h / 2;
+    frame.drop_shadow((x, y + 10, w, h), radius, 30, if p.dark { 130 } else { 64 }, (x, y, w, h - radius));
+    frame.frost(plate, radius, p.glass, p.glass_amount);
+    frame.round_outline(x - 1, y - 1, w + 2, h + 2, radius + 1, BLACK, if p.dark { 110 } else { 26 });
+    frame.round_outline(x, y, w, h, radius, p.rim, p.rim_amount);
+    if size > 0 {
+        let r = size / 2;
+        frame.drop_shadow((mx, my + 6, size, size), r, 16, if p.dark { 130 } else { 56 }, (mx, my, size, size - r));
+        frame.frost(mark, r, p.glass, p.glass_amount);
+        frame.round_outline(mx - 1, my - 1, size + 2, size + 2, r + 1, BLACK, if p.dark { 120 } else { 30 });
+        frame.round_outline(mx, my, size, size, r, p.rim, p.rim_amount);
+    }
 }
 
 /// The pinned apps on the shelf: all but About, which is in the launcher.
@@ -339,24 +373,54 @@ impl Desktop {
         true
     }
 
+    /// Whether nothing but the wallpaper is under `area`: no window (or
+    /// its shadow), nothing moving or fading, no desktop icons.
+    fn dock_clear_behind(&self, area: Rect) -> bool {
+        self.fade.is_none()
+            && self.overview.is_none()
+            && self.ghosts.is_empty()
+            && self.snap_preview.is_none()
+            && !matches!(self.dragging, Some(super::Drag::Resize { .. }))
+            && !overlap(self.shelf_reach(), area)
+            && !self.windows.iter().any(|w| !w.minimized && overlap(w.reach(), area))
+    }
+
     pub(super) fn draw_dock(&mut self) {
         let p = palette();
-        let (plate @ (x, y, w, h), slots) = self.dock_layout();
-        let radius = h / 2;
+        let (plate @ (_, y, _, h), slots) = self.dock_layout();
         let hovered = self.hover.checked_sub(2001).map(|i| i as usize);
         let (start_open, quiet) = (self.start.open, self.dragging.is_some() || self.start.open || self.popup_open() || self.overview_open());
-        let frame = &mut self.frame;
-        frame.drop_shadow((x, y + 10, w, h), radius, 30, if p.dark { 130 } else { 64 }, (x, y, w, h - radius));
-        frame.frost(plate, radius, p.glass, p.glass_amount);
-        frame.round_outline(x - 1, y - 1, w + 2, h + 2, radius + 1, BLACK, if p.dark { 110 } else { 26 });
-        frame.round_outline(x, y, w, h, radius, p.rim, p.rim_amount);
+        let mark = slots.iter().position(|s| s.key == Key::Start).map(|i| (i, slots[i].rect));
+        let mark_rect = mark.map_or((0, 0, 0, 0), |(_, rect)| rect);
 
-        // The apps first, so one sliding across passes behind the mark.
-        let mut mark = None;
-        for (i, slot) in slots.iter().enumerate() {
+        // The glass: copied from last time if it can be, else drawn (and
+        // kept, if all of it was drawn and only the wallpaper is behind).
+        let area = {
+            let (ax, ay, aw, ah) = grow(plate, 40);
+            let (left, top) = (ax.max(0), ay.max(0));
+            (left, top, (ax + aw).min(self.width) - left, (ay + ah).min(self.height) - top)
+        };
+        let clear = self.dock_clear_behind(area);
+        let scenery = self.scenery_changes;
+        let same = |b: &Backing| b.plate == plate && b.mark == mark_rect && b.scenery == scenery;
+        if clear && let Some(backing) = self.dock.backing.as_ref().filter(|b| same(b)) {
+            self.frame.blit(&backing.picture, backing.area.0, backing.area.1);
+        } else {
+            draw_glass(&mut self.frame, plate, mark_rect, &p);
+            let (cl, ct, cw, ch) = self.frame.clip_area();
+            let whole = cl <= area.0 && ct <= area.1 && cl + cw >= area.0 + area.2 && ct + ch >= area.1 + area.3;
+            if clear && whole {
+                let picture = self.frame.copy_part(area);
+                self.dock.backing = Some(Backing { plate, mark: mark_rect, scenery, area, picture });
+            }
+        }
+        let frame = &mut self.frame;
+
+        // The apps, over the glass (one sliding across passes under the
+        // mark's picture).
+        for slot in slots.iter() {
             let (sx, _, size, _) = slot.rect;
             if slot.key == Key::Start {
-                mark = Some((i, slot.rect));
                 continue;
             }
             if size > 0 {
@@ -373,17 +437,14 @@ impl Desktop {
             frame.fill_round_rect(sx + (size - bar_w) / 2, y + h - 7, bar_w, 3, 1, color);
         }
 
-        // The mark, on a disc of glass of its own, raised: a ring of the
+        // The mark, on its disc of glass (drawn with the shelf's), a shade
+        // lighter, and lighter still under the pointer: a ring of the
         // accent colour round it while the launcher is open.
-        if let Some((i, rect @ (mx, my, size, _))) = mark {
+        if let Some((i, (mx, my, size, _))) = mark {
             let r = size / 2;
             let lit = hovered == Some(i) || start_open;
-            frame.drop_shadow((mx, my + 6, size, size), r, 16, if p.dark { 130 } else { 56 }, (mx, my, size, size - r));
-            frame.frost(rect, r, p.glass, p.glass_amount);
             let (sheen, amount) = if p.dark { (WHITE, if lit { 34 } else { 16 }) } else { (WHITE, if lit { 200 } else { 140 }) };
-            frame.round_rect(mx, my, size, size, r, sheen, amount, corners::ALL);
-            frame.round_outline(mx - 1, my - 1, size + 2, size + 2, r + 1, BLACK, if p.dark { 120 } else { 30 });
-            frame.round_outline(mx, my, size, size, r, p.rim, p.rim_amount);
+            frame.round_rect(mx + 1, my + 1, size - 2, size - 2, r - 1, sheen, amount, corners::ALL);
             if start_open {
                 frame.round_outline(mx - 3, my - 3, size + 6, size + 6, r + 3, p.accent, 255);
                 frame.round_outline(mx - 2, my - 2, size + 4, size + 4, r + 2, p.accent, 255);
