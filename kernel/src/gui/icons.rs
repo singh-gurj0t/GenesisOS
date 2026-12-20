@@ -190,6 +190,43 @@ pub fn forget() {
     CACHE.lock().clear();
 }
 
+/// The apps' icons, and the sizes the desktop shows them at (title bars,
+/// the island's notices, the launcher, the shelf).
+const APPS: [Icon; 11] = [
+    Icon::Files,
+    Icon::Terminal,
+    Icon::Browser,
+    Icon::Notes,
+    Icon::Photos,
+    Icon::Calculator,
+    Icon::Monitor,
+    Icon::Paint,
+    Icon::Bounce,
+    Icon::Settings,
+    Icon::About,
+];
+const SIZES: [i32; 4] = [16, 20, 46, 48];
+
+/// Reads the apps' pictures and shrinks them to the sizes the desktop
+/// shows, in a thread of its own (while the lock screen is up), so the
+/// desktop never stops to do it the first time it shows one.
+pub fn prepare() {
+    fn work(_: usize) {
+        for icon in APPS {
+            for size in SIZES {
+                let known = CACHE.lock().iter().any(|(i, s, _)| *i == icon && *s == size);
+                if !known {
+                    let picture = render(icon, size);
+                    CACHE.lock().push((icon, size, picture));
+                }
+            }
+        }
+    }
+    if let Some(id) = crate::scheduler::spawn("icons", work, 0) {
+        crate::scheduler::detach(id);
+    }
+}
+
 /// Draws `icon` in a `size` by `size` square at (x, y).
 pub fn draw(surface: &mut Surface, icon: Icon, x: i32, y: i32, size: i32) {
     let cached = CACHE.lock().iter().find(|(i, s, _)| *i == icon && *s == size).map(|(_, _, p)| p.clone());

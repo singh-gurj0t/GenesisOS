@@ -34,6 +34,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("mem", "Show memory usage"),
     ("memtest", "Test the memory manager and heap"),
     ("gfxbench", "Time the desktop's drawing, with SSE and without"),
+    ("frames", "Show how long the desktop took to draw, part by part, since last asked"),
     ("programs", "List the programs on the boot drive"),
     ("run", "Run a program, e.g. 'run hello'; add '&' to run it in the background"),
     ("ls", "List a folder, e.g. 'ls /boot'"),
@@ -145,6 +146,11 @@ fn execute(line: &str, cwd: &mut String) {
         "mem" => mem(),
         "memtest" => memtest(),
         "gfxbench" => gfxbench(),
+        "frames" => {
+            for line in crate::gui::profile::report() {
+                println!("{line}");
+            }
+        }
         "programs" => programs(),
         "run" => run_program(cwd, rest),
         "ls" | "dir" => ls(&path(rest)),
@@ -279,7 +285,7 @@ fn gfxbench() {
     picture(&mut other);
     let window = other.copy_part((0, 0, 980, 560));
     let popup = other.copy_part((0, 0, 360, 520));
-    let glass = Color(30, 30, 38);
+    let glass = Color(30, 30, 33);
 
     // Timed with the processor's cycle counter, which keeps time better
     // than the timer in a virtual machine.
@@ -296,8 +302,8 @@ fn gfxbench() {
         (cycles() - start) / runs / mhz
     };
     let jobs: [(&str, &mut dyn FnMut(&mut Surface)); 7] = [
-        ("Frost the Start menu (640x720)", &mut |s| s.frost((640, 180, 640, 720), 12, glass, 150)),
-        ("Frost the menu bar (1920x34)", &mut |s| s.frost((0, 0, 1920, 34), 0, glass, 150)),
+        ("Frost the launcher (720x620)", &mut |s| s.frost((600, 7, 720, 620), 24, glass, 150)),
+        ("Frost the shelf (900x70)", &mut |s| s.frost((510, 1000, 900, 70), 35, glass, 150)),
         ("Fade a popup in (360x520)", &mut |s| s.fade_toward(&popup, (780, 300), 128)),
         ("Dim the screen (Task View)", &mut |s| s.blend_rect(0, 0, 1920, 1080, Color(0, 0, 0), 40)),
         ("Stretch a window (980x560 up 20%)", &mut |s| s.blit_scaled(&window, (370, 200, 1176, 672), 12, 200)),
@@ -319,47 +325,7 @@ fn gfxbench() {
     println!("(Timed by a {mhz} MHz cycle counter.) A frame lasts 16.7 ms at 60 Hz, 6.9 ms at 144 Hz.");
 }
 
-/// The processor's cycle counter (its time-stamp counter).
-fn cycles() -> u64 {
-    let (low, high): (u32, u32);
-    unsafe { asm!("rdtsc", out("eax") low, out("edx") high, options(nomem, nostack)) };
-    (high as u64) << 32 | low as u64
-}
-
-/// How fast `cycles` counts, in MHz: the processor's base speed if it says
-/// (Intel's from 2015 on do, and count at that speed), else measured for
-/// a twentieth of a second against the ACPI power-management timer (which
-/// keeps real time even in a virtual machine), or failing that the timer.
-fn cycle_counter_mhz() -> u64 {
-    let cpuid = |leaf: u32| -> u32 {
-        let eax: u32;
-        // (rbx is saved around it: the compiler may be using it.)
-        unsafe { asm!("push rbx", "cpuid", "pop rbx", inout("eax") leaf => eax, inout("ecx") 0u32 => _, out("edx") _) };
-        eax
-    };
-    if cpuid(0) >= 0x16 {
-        let mhz = cpuid(0x16) & 0xFFFF;
-        if mhz > 0 {
-            return mhz as u64;
-        }
-    }
-    if let Some((port, mask)) = crate::acpi::pm_timer() {
-        const PM_HZ: u64 = 3_579_545;
-        let read = || unsafe { crate::cpu::inl(port) } & mask;
-        let (from, start) = (read(), cycles());
-        for _ in 0..100_000_000 {
-            let elapsed = (read().wrapping_sub(from) & mask) as u64;
-            if elapsed >= PM_HZ / 20 {
-                return ((cycles() - start) * PM_HZ / elapsed / 1_000_000).max(1);
-            }
-        }
-    }
-    let (ticks, start) = (interrupts::ticks(), cycles());
-    while interrupts::ticks() - ticks < 100 {
-        core::hint::spin_loop();
-    }
-    ((cycles() - start) / ((interrupts::ticks() - ticks) * 1000)).max(1)
-}
+use crate::cpu::{cycle_counter_mhz, cycles};
 
 fn mem() {
     let ram = memory::stats();

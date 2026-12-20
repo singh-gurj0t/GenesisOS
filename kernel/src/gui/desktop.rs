@@ -44,6 +44,7 @@ use super::client;
 use super::cursor;
 use super::icons::{Icon, Symbol};
 use super::lock::Lock;
+use super::profile::{self, Part};
 use super::surface::{BLACK, BODY_STRONG, SUBTITLE, Surface, UI, WHITE, corners, shape};
 use super::settings::{self, Settings};
 use super::theme::{self, Accent, Appearance, palette};
@@ -243,6 +244,23 @@ fn union((ax, ay, aw, ah): Rect, (bx, by, bw, bh): Rect) -> Rect {
     (left, top, right - left, bottom - top)
 }
 
+/// Whether one of `windows` hides all of `part` of the screen.
+fn hidden_by(windows: &[Window], part: Rect) -> bool {
+    windows.iter().any(|w| w.solid().is_some_and(|solid| contains(solid, part)))
+}
+
+/// Whether `outer` takes in all of `inner`.
+fn contains((ox, oy, ow, oh): Rect, (ix, iy, iw, ih): Rect) -> bool {
+    iw > 0 && ih > 0 && ox <= ix && oy <= iy && ix + iw <= ox + ow && iy + ih <= oy + oh
+}
+
+/// Where two rectangles overlap (nothing if they don't).
+fn intersect((ax, ay, aw, ah): Rect, (bx, by, bw, bh): Rect) -> Rect {
+    let (left, top) = (ax.max(bx), ay.max(by));
+    let (right, bottom) = ((ax + aw).min(bx + bw), (ay + ah).min(by + bh));
+    (left, top, (right - left).max(0), (bottom - top).max(0))
+}
+
 fn grow((x, y, w, h): Rect, by: i32) -> Rect {
     (x - by, y - by, w + 2 * by, h + 2 * by)
 }
@@ -346,6 +364,18 @@ impl Window {
         self.content = Surface::new(width, height);
         self.app.resized(width, height);
         self.app.paint(&mut self.content);
+    }
+
+    /// The part of the screen the window certainly covers, hiding what's
+    /// behind: inside its rounded corners. None while it fades or moves
+    /// (it's partly see-through then) or is minimized.
+    fn solid(&self) -> Option<Rect> {
+        if self.minimized || self.animating() {
+            return None;
+        }
+        let r = self.radius();
+        let (x, y, w, h) = self.rect();
+        Some((x + r, y + r, w - 2 * r, h - 2 * r))
     }
 
     /// Still growing in or moving.
@@ -462,8 +492,10 @@ pub struct Desktop {
     dock: Dock,
     /// Programs on the boot drive that print rather than open a window.
     console_programs: Vec<String>,
-    /// The part of the screen that has changed and must be drawn again.
-    damage: Option<Rect>,
+    /// The parts of the screen that have changed and must be drawn again:
+    /// a few separate rectangles, so a clock and a cursor far apart don't
+    /// make everything between them be drawn too.
+    damage: Vec<Rect>,
     /// Only the pointer moved since the screen was last updated.
     cursor_moved: bool,
     /// Where the pointer is drawn on the screen.
@@ -508,6 +540,12 @@ pub struct Desktop {
     do_not_disturb: bool,
     /// The window whose green button the pointer rests on, and since when.
     layout_hover: Option<(usize, u64)>,
+    /// Programs asked to open, until their window appears: their icon,
+    /// name, and when (in cycles), to say how long they took (`frames`).
+    opening: Vec<(Icon, String, u64)>,
+    /// Counts changes of wallpaper or colours, so pictures made from them
+    /// (the shelf's glass) know when they're out of date.
+    scenery_changes: u64,
 }
 
 impl Desktop {
@@ -563,7 +601,7 @@ impl Desktop {
             island: Island::new(),
             dock: Dock::new(),
             console_programs,
-            damage: Some((0, 0, width, height)),
+            damage: alloc::vec![(0, 0, width, height)],
             cursor_moved: false,
             drawn_cursor: (width / 2, height / 2),
             hover: 0,
@@ -587,8 +625,11 @@ impl Desktop {
             past: Vec::new(),
             do_not_disturb: false,
             layout_hover: None,
+            scenery_changes: 0,
+            opening: Vec::new(),
         };
         desktop.rescan_shelf();
+        super::icons::prepare();
         desktop.open(Kind::Monitor);
         desktop.open(Kind::Terminal);
         if desktop.lock.is_none() {
@@ -605,8 +646,34 @@ impl Desktop {
     /// Marks part of the screen to be drawn again.
     fn damage(&mut self, rect: Rect) {
         if rect.2 > 0 && rect.3 > 0 {
-            self.damage = Some(self.damage.map_or(rect, |damage| union(damage, rect)));
+            add_damage(&mut self.damage, rect);
         }
+    }
+
+    /// What to draw this frame: the changed areas, each grown to take in
+    /// all of any glass it touches and kept on the screen, those that then
+    /// touch put together. (Until that settles: putting two together can
+    /// reach more glass.)
+    fn take_damage(&mut self) -> Vec<Rect> {
+        let (w, h) = (self.width, self.height);
+        let mut areas = core::mem::take(&mut self.damage);
+        for _ in 0..4 {
+            let mut next: Vec<Rect> = Vec::new();
+            for &area in &areas {
+                let area = self.with_glass(area);
+                let (x0, y0) = (area.0.max(0), area.1.max(0));
+                let area = (x0, y0, (area.0 + area.2).min(w) - x0, (area.1 + area.3).min(h) - y0);
+                if area.2 > 0 && area.3 > 0 {
+                    add_damage(&mut next, area);
+                }
+            }
+            let settled = next.len() == areas.len() && next.iter().all(|a| areas.contains(a));
+            areas = next;
+            if settled {
+                break;
+            }
+        }
+        areas
     }
 
     fn damage_all(&mut self) {
@@ -656,8 +723,11 @@ impl Desktop {
             self.unminimize(index);
             return;
         }
+        let asked = crate::cpu::cycles();
         let new_window = apps::create(kind);
+        let name = new_window.title.clone();
         self.add(new_window);
+        profile::opened(&name, crate::cpu::cycles().wrapping_sub(asked));
     }
 
     fn add(&mut self, new_window: NewWindow) {
@@ -684,6 +754,10 @@ impl Desktop {
         let resizable = app.resizable();
         // The island stops saying the app is opening.
         self.island.window_opened(icon);
+        if let Some(at) = self.opening.iter().position(|(i, ..)| *i == icon) {
+            let (_, name, asked) = self.opening.swap_remove(at);
+            profile::opened(&name, crate::cpu::cycles().wrapping_sub(asked));
+        }
         self.windows.push(Window {
             id,
             title,
@@ -718,10 +792,13 @@ impl Desktop {
             Launch::Window(name) => {
                 // Programs take a moment to open their window: the island
                 // says it's coming.
+                let asked = crate::cpu::cycles();
                 if start_program(name) {
                     let label = pinned().into_iter().find(|l| l.launch == *launch).map_or(String::from(*name), |l| l.name);
                     let icon = Icon::for_program(name);
                     self.notify(Notice::opening(icon, format!("Opening {label}")), 8000);
+                    self.opening.retain(|(i, ..)| *i != icon);
+                    self.opening.push((icon, label, asked));
                 }
             }
             Launch::Console(name) => {
@@ -1139,6 +1216,7 @@ impl Desktop {
     fn apply_settings(&mut self) {
         let settings = settings::current();
         theme::set(settings.appearance, settings.accent);
+        self.scenery_changes += 1;
         crate::audio::set_volume(settings.volume);
         crate::audio::set_system_sounds(settings.sounds);
         net::with(|net| net.firewall.answer_pings = settings.answer_pings);
@@ -1228,6 +1306,7 @@ impl Desktop {
             backdrop: core::mem::replace(&mut self.backdrop, backdrop),
         };
         self.waiting = None;
+        self.scenery_changes += 1;
         let other = wallpaper::opposite(look.appearance);
         if old.look.fits(look.scene, other, accent) {
             self.spare = Some(old);
@@ -1820,21 +1899,32 @@ impl Desktop {
             self.frame.reset_clip();
             return;
         }
-        self.frame.blit_part(&self.wallpaper, area, x, y);
+        // Whatever a window in front hides completely here isn't drawn: the
+        // windows behind it, and the wallpaper and desktop icons if it
+        // covers all of the area (an app filling the screen, say).
+        let overview = self.overview_visible();
+        let wallpaper_hidden = !overview && hidden_by(&self.windows, area);
+        if !wallpaper_hidden {
+            let _time = profile::span(Part::Wallpaper);
+            self.frame.blit_part(&self.wallpaper, area, x, y);
+        }
         let focused = self.focused();
-        if self.overview_visible() {
+        if overview {
+            let _time = profile::span(Part::Moving);
             self.draw_overview();
         } else {
-            if overlap(self.shelf_reach(), area) {
+            if !wallpaper_hidden && overlap(self.shelf_reach(), area) {
+                let _time = profile::span(Part::Icons);
                 self.draw_shelf();
             }
             for (index, window) in self.windows.iter().enumerate().filter(|(_, w)| !w.minimized) {
-                if overlap(window.reach(), area) {
+                if overlap(window.reach(), area) && !hidden_by(&self.windows[index + 1..], intersect(window.reach(), area)) {
                     draw_window(&mut self.frame, &self.glass, window, Some(index) == focused, self.cursor);
                 }
             }
         }
         for ghost in self.ghosts.iter().filter(|_| self.overview.is_none()) {
+            let _time = profile::span(Part::Moving);
             if overlap(ghost.reach(), area) {
                 let (rect, alpha) = ghost.drawn();
                 let radius = ghost.radius * rect.2 / ghost.from.2.max(1);
@@ -1857,17 +1947,26 @@ impl Desktop {
             self.frame.round_outline(window.x, window.y, w, h, WINDOW_RADIUS, palette().accent, 255);
         }
         // (Only what the area reaches: glass costs a blur each time.)
-        self.draw_bar();
+        {
+            let _time = profile::span(Part::Top);
+            self.draw_bar();
+        }
         if overlap(self.dock_reach(), area) {
+            let _time = profile::span(Part::Shelf);
             self.draw_dock();
         }
         if self.start.visible() && overlap(self.start_reach(), area) {
+            let _time = profile::span(Part::Launcher);
             self.draw_start();
         }
         if self.popup.is_some() {
+            let _time = profile::span(Part::Popup);
             self.draw_popup();
         }
-        self.draw_island();
+        {
+            let _time = profile::span(Part::Island);
+            self.draw_island();
+        }
         // Switching looks: the last one fading away over the new.
         if let Some(fade) = &self.fade {
             self.frame.mix_part(&fade.from, area, fade.amount());
@@ -1899,6 +1998,15 @@ impl Desktop {
     /// slow on real PCs), and never shows the area without its pointer.
     fn present(&mut self, area: Rect) {
         let (x, y, w, h) = area;
+        let size = 2 * CURSOR_REACH + 20;
+        let pointer = (self.cursor.0 - CURSOR_REACH, self.cursor.1 - CURSOR_REACH, size, size);
+        if !overlap(pointer, area) {
+            // The pointer isn't here: straight to the screen, one copy
+            // instead of two. (Where it was drawn before is put right by
+            // `show_cursor`, which always follows.)
+            self.screen.blit_part(&self.frame, area, x, y);
+            return;
+        }
         self.scratch.blit_part(&self.frame, area, x, y);
         self.scratch.set_clip(x, y, w, h);
         let (cx, cy) = self.cursor;
@@ -2002,6 +2110,7 @@ fn draw_window(frame: &mut Surface, glass: &Surface, window: &Window, focused: b
     if window.animating()
         && let Some(picture) = &window.snapshot
     {
+        let _time = profile::span(Part::Moving);
         let (rect, alpha) = window.drawn();
         let radius = window.radius() * rect.2 / window.width().max(1);
         if !window.tiled() || window.morph.is_some() {
@@ -2012,8 +2121,10 @@ fn draw_window(frame: &mut Surface, glass: &Surface, window: &Window, focused: b
     }
     let radius = window.radius();
     if !window.tiled() {
+        let _time = profile::span(Part::Shadows);
         draw_window_shadow(frame, window.rect(), radius, focused, 255);
     }
+    let _time = profile::span(Part::Windows);
     draw_window_body(frame, glass, window, (window.x, window.y), radius, focused, cursor);
 }
 
@@ -2123,6 +2234,36 @@ fn draw_window_body(target: &mut Surface, glass: &Surface, window: &Window, (x, 
     }
 }
 
+/// The most separate areas drawn in one frame; past that they're drawn as
+/// one.
+const MAX_DAMAGE: usize = 6;
+
+/// Adds `rect` to the changed `areas`: put together with any area it
+/// touches, or that the two would hardly outgrow (one area a little bigger
+/// costs less to draw than two), and all put together if there get to be
+/// too many.
+fn add_damage(areas: &mut Vec<Rect>, mut rect: Rect) {
+    let size = |r: Rect| r.2 as i64 * r.3 as i64;
+    let mut i = 0;
+    while i < areas.len() {
+        let together = union(areas[i], rect);
+        if overlap(grow(areas[i], 8), rect) || size(together) <= (size(areas[i]) + size(rect)) * 5 / 4 {
+            rect = together;
+            areas.swap_remove(i);
+            // Grown, it may touch ones already passed.
+            i = 0;
+        } else {
+            i += 1;
+        }
+    }
+    areas.push(rect);
+    if areas.len() > MAX_DAMAGE {
+        let all = areas.iter().fold((0, 0, 0, 0), |all, &area| union(all, area));
+        areas.clear();
+        areas.push(all);
+    }
+}
+
 /// The capsule holding the buttons of a window `width` wide whose top-left
 /// corner is at `at`.
 fn controls_at((x, y): (i32, i32), width: i32) -> Rect {
@@ -2197,18 +2338,21 @@ pub fn run(desktop: usize) {
         desktop.refresh();
         desktop.route_keyboard();
         desktop.animate();
-        if let Some(area) = desktop.damage.take() {
+        if !desktop.damage.is_empty() {
             // Only what changed is drawn, and only that is copied out (with
             // the pointer, if it's there). Glass shows what's behind it, so
             // any glass touched is drawn whole.
-            let (w, h) = (desktop.width, desktop.height);
-            let area = desktop.with_glass(area);
-            let (x0, y0) = (area.0.max(0), area.1.max(0));
-            let area = (x0, y0, (area.0 + area.2).min(w) - x0, (area.1 + area.3).min(h) - y0);
-            if area.2 > 0 && area.3 > 0 {
+            let areas = desktop.take_damage();
+            if !areas.is_empty() {
                 desktop.cursor_moved = false;
-                desktop.compose(area);
-                desktop.present(area);
+                let mut pixels = 0;
+                for area in areas {
+                    desktop.compose(area);
+                    let _time = profile::span(Part::Present);
+                    desktop.present(area);
+                    pixels += (area.2 * area.3) as u64;
+                }
+                profile::end_frame(pixels);
             }
             desktop.show_cursor();
         } else if desktop.cursor_moved {
