@@ -130,7 +130,7 @@ pub fn report() -> alloc::vec::Vec<alloc::string::String> {
         return lines;
     }
     lines.push(format!(
-        "{frames} frames, {} on average, longest {}, {slow} over 16.7 ms; each redrew {}% of the screen on average",
+        "{frames} frames, {} on average, longest {}, {slow} over 16.7 ms; each redrew {}% of the screen on average (timed by a {mhz} MHz cycle counter)",
         ms(micros(all) / frames),
         ms(micros(worst)),
         pixels * 100 / frames / screen_pixels(),

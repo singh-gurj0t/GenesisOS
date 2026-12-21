@@ -261,12 +261,19 @@ impl Surface {
     }
 
     /// The part of the `w` by `h` rectangle at (x, y) inside the surface
-    /// and its clip, as row and column ranges.
+    /// and its clip, as row and column ranges. When none of it is inside,
+    /// both are empty (and start at 0): a rectangle wholly beside the clip
+    /// would otherwise get its rows, and empty columns at the clip's edge,
+    /// far from the rectangle, which callers working out where in their
+    /// source those columns fall would read past its end.
     fn clip(&self, x: i32, y: i32, w: i32, h: i32) -> (core::ops::Range<usize>, core::ops::Range<usize>) {
         let (clip_left, clip_top, clip_right, clip_bottom) = self.clip;
         let (left, right) = (x.clamp(clip_left, clip_right) as usize, x.saturating_add(w).clamp(clip_left, clip_right) as usize);
         let (top, bottom) = (y.clamp(clip_top, clip_bottom) as usize, y.saturating_add(h).clamp(clip_top, clip_bottom) as usize);
-        (top..bottom.max(top), left..right.max(left))
+        if right <= left || bottom <= top {
+            return (0..0, 0..0);
+        }
+        (top..bottom, left..right)
     }
 
     pub fn put_pixel(&mut self, x: i32, y: i32, color: Color) {
@@ -839,6 +846,9 @@ impl Surface {
     /// before draws it see-through.
     pub fn fade_toward(&mut self, saved: &Surface, (x, y): (i32, i32), amount: u8) {
         let (rows, columns) = self.clip(x, y, saved.width as i32, saved.height as i32);
+        if columns.is_empty() {
+            return; // nothing of it is inside the clip
+        }
         let amount = amount as u32 + 1;
         for py in rows {
             let from = saved.row((py as i32 - y) as usize);

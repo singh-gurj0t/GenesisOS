@@ -81,13 +81,21 @@ impl Look {
     }
 }
 
-/// The wallpaper, the glass for title bars, and the backdrop for the lock
-/// screen, for one look.
+/// The wallpaper, and the glass for title bars, for one look.
 pub struct Scenery {
     pub look: Look,
     pub wallpaper: Surface,
     pub glass: Surface,
-    pub backdrop: Surface,
+}
+
+/// The backdrop for the lock screen, Task View and shutting down: the
+/// wallpaper blurred, in the colours in effect. Made when one of those
+/// needs it (it takes a millisecond or two) rather than kept, as it's
+/// a whole screen's worth of memory.
+pub fn backdrop(wallpaper: &Surface) -> Surface {
+    let mut backdrop = Surface::new(wallpaper.width, wallpaper.height);
+    backdrop.blur_from(wallpaper, super::theme::palette().glass, 70);
+    backdrop
 }
 
 impl Scenery {
@@ -96,14 +104,12 @@ impl Scenery {
         let palette = Palette::new(appearance, accent);
         let mut wallpaper = Surface::new(width, height);
         let mut glass = Surface::new(width, height);
-        let mut backdrop = Surface::new(width, height);
         let picture = paint(&mut wallpaper, scene, &palette);
         glass.blur_from(&wallpaper, palette.chrome, palette.mica_amount);
-        backdrop.blur_from(&wallpaper, palette.glass, 70);
         // (Only Aurora's glows, drawn where there's no picture, show the
         // accent.)
         let accent = (!picture && matches!(scene, Scene::Aurora | Scene::Dunes | Scene::Lagoon)).then_some(accent);
-        Scenery { look: Look { scene, appearance, accent }, wallpaper, glass, backdrop }
+        Scenery { look: Look { scene, appearance, accent }, wallpaper, glass }
     }
 }
 

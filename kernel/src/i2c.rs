@@ -161,6 +161,10 @@ pub fn find(devices: &[pci::Device], note: &mut dyn FnMut(String)) -> Vec<Contro
 }
 
 
+/// Places Genesis gave a controller's registers where they didn't show up
+/// (so they aren't tried again on the next look).
+static FAILED_PLACES: spin::Mutex<Vec<u64>> = spin::Mutex::new(Vec::new());
+
 impl Controller {
     fn open(device: &pci::Device, name: String, note: &mut dyn FnMut(String)) -> Result<Controller, String> {
         let known = KNOWN.contains(&device.device);
@@ -171,20 +175,62 @@ impl Controller {
             device.enable_memory_and_dma();
             note(format!("Serial controller {name}: before switching on, {before}; after, {}", raw(device)));
         }
-        let mut bar = device.bar(0).filter(|&bar| bar != 0);
-        // The firmware left it without an address for its registers (or it
-        // lost it waking up): give it one, as Windows and Linux do.
-        if bar.is_none() && known {
-            match device.assign_bar(0, &pci::devices()) {
-                Ok(address) => {
-                    note(format!("Serial controller {name}: had no address for its registers; gave it {address:#x}"));
-                    device.enable_memory_and_dma();
-                    bar = device.bar(0).filter(|&bar| bar == address);
+        // Where its registers are: where the firmware put them; or, if it
+        // left them without an address (or that was one Genesis gave them
+        // that didn't work), places to try giving them, as Windows and
+        // Linux do.
+        let given = device.bar(0).filter(|&bar| bar != 0 && !FAILED_PLACES.lock().contains(&bar));
+        let places: Vec<(u64, bool)> = match given {
+            Some(bar) => alloc::vec![(bar, false)],
+            None if known => match device.bar_places(0, &pci::devices()) {
+                Ok(places) => places.into_iter().filter(|p| !FAILED_PLACES.lock().contains(p)).take(4).map(|p| (p, true)).collect(),
+                Err(why) => {
+                    note(format!("Serial controller {name}: had no address for its registers, and couldn't be given one: {why}"));
+                    Vec::new()
                 }
-                Err(why) => note(format!("Serial controller {name}: had no address for its registers, and couldn't be given one: {why}")),
-            }
+            },
+            None => Vec::new(),
+        };
+        if places.is_empty() {
+            return Err(String::from("it has no registers (no address for them, even from the firmware)"));
         }
-        let bar = bar.ok_or("it has no registers (no address for them, even from the firmware)")?;
+        if places.iter().any(|&(_, ours)| ours) {
+            let list: Vec<String> = places.iter().map(|(place, _)| format!("{place:#x}")).collect();
+            note(format!("Serial controller {name}: places to try for its registers, clear of every other device's: {}", list.join(", ")));
+        }
+        let mut why = String::new();
+        for (bar, ours) in places {
+            if ours {
+                // Nothing else may answer there: checked with the
+                // controller's own registers switched off.
+                device.disable_memory();
+                if pci::answers_at(bar) {
+                    note(format!("Serial controller {name}: something else answers at {bar:#x}; not putting its registers there"));
+                    FAILED_PLACES.lock().push(bar);
+                    continue;
+                }
+                device.set_bar(0, bar);
+                device.enable_memory_and_dma();
+                note(format!("Serial controller {name}: had no address for its registers; gave it {bar:#x}"));
+            }
+            match Controller::bring_up(device, &name, bar, known, note) {
+                Ok(controller) => return Ok(controller),
+                Err(problem) => why = problem,
+            }
+            if !ours {
+                break;
+            }
+            // Not there: forget the place, and try the next.
+            FAILED_PLACES.lock().push(bar);
+            device.disable_memory();
+            device.set_bar(0, 0);
+        }
+        Err(why)
+    }
+
+    /// Wakes the controller at `bar` and checks it's there.
+    fn bring_up(device: &pci::Device, name: &str, bar: u64, known: bool, note: &mut dyn FnMut(String)) -> Result<Controller, String> {
+        let name = String::from(name);
         let registers = memory::map_device_memory(bar, 0x1000).ok_or("its registers couldn't be mapped")?;
         if known {
             // What Intel's registers say before anything is changed (for
@@ -251,7 +297,11 @@ impl Controller {
                 note(format!("Serial controller {name}: its settings (0x80 on): {}", dump(0x80..0xB0, &|at| device.read(at as u8))));
                 note(format!("Serial controller {name}: Intel's registers (0x200 on): {}", dump(0x200..0x300, &|at| read32(registers + at as u64))));
             }
-            return Err(if known { format!("it didn't come out of reset ({kind:#x})") } else { String::from("it isn't an I2C controller Genesis knows") });
+            return Err(match kind {
+                _ if !known => String::from("it isn't an I2C controller Genesis knows"),
+                u32::MAX => format!("nothing answered at {bar:#x}"),
+                _ => format!("it didn't come out of reset ({kind:#x})"),
+            });
         }
         let parameters = read32(registers + COMP_PARAM_1);
         let mut controller = Controller {

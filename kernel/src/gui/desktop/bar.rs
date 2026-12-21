@@ -76,6 +76,12 @@ impl Desktop {
         Status { capsule: (left, CAPSULE_TOP, width, CAPSULE_HEIGHT), network, volume, date }
     }
 
+    /// Everything drawing along the top touches: the band, and the
+    /// capsules' shadows, which reach 18 px below them (past the band).
+    pub(super) fn bar_reach(&self) -> Rect {
+        (0, 0, self.width, CAPSULE_TOP + CAPSULE_HEIGHT + 20)
+    }
+
     /// The two capsules, which are glass.
     pub(super) fn bar_capsules(&self) -> [Rect; 2] {
         [self.bar_title().capsule, self.bar_status().capsule]

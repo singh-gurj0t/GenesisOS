@@ -160,7 +160,10 @@ struct Tab {
     page: Page,
     /// The width `page` was laid out for.
     laid_out: i32,
+    /// How far down the page is shown, and how far it's going: scrolling
+    /// glides there (see `glide`) rather than jumping.
     scroll: i32,
+    aim: i32,
     back: Vec<Option<Url>>,
     forward: Vec<Option<Url>>,
     /// What to load once the window shows it's loading.
@@ -316,21 +319,34 @@ fn main() {
     let typed = genesis::args().trim();
     browser.open_tab(if typed.is_empty() { None } else { Some(url::from_typed(typed)) });
     browser.draw();
+    // An event taken in while gathering pointer movements, still to handle.
+    let mut waiting: Option<Event> = None;
+    let mut last_glide = genesis::uptime_ms();
     loop {
         if let Some(request) = browser.tab().pending.take() {
             browser.load(request);
             browser.draw();
             continue;
         }
-        // While pictures are still to come, or the page's scripts are
-        // waiting for a timer, do that whenever nothing else is happening.
-        let busy = !browser.tab().queue.is_empty() || browser.tab().next_timer.is_some();
-        let event = if !busy {
-            browser.ui.next_event()
-        } else {
-            match browser.ui.poll_event() {
+        // While the page glides, pictures are still to come, or the page's
+        // scripts are waiting for a timer, do that whenever nothing else is
+        // happening.
+        let gliding = browser.tab().scroll != browser.tab().aim;
+        let busy = gliding || !browser.tab().queue.is_empty() || browser.tab().next_timer.is_some();
+        let event = match waiting.take() {
+            Some(event) => event,
+            None if !busy => browser.ui.next_event(),
+            None => match browser.ui.poll_event() {
                 Some(event) => event,
                 None => {
+                    let now = genesis::uptime_ms();
+                    if gliding {
+                        browser.tab().glide(now.saturating_sub(last_glide).clamp(1, 50));
+                        last_glide = now;
+                        browser.draw();
+                        genesis::sleep(6);
+                        continue;
+                    }
                     let tab = browser.tab();
                     if tab.run_timers() {
                         browser.draw();
@@ -342,10 +358,37 @@ fn main() {
                     }
                     continue;
                 }
-            }
+            },
         };
         if event == Event::Close {
             break;
+        }
+        // Pointer movements and scrolling come many at a time (a touchpad
+        // sends about a hundred a second): all those waiting are taken in
+        // before drawing once, or drawing each would fall behind and the
+        // page lag the pointer. Anything else (a click, a key) still gets a
+        // drawing of its own, as the toolbar acts on it while drawing.
+        if matches!(event, Event::MouseMove { .. } | Event::Scroll(_)) {
+            let before = browser.pointer_state();
+            browser.handle(event);
+            while let Some(next) = browser.ui.poll_event() {
+                if matches!(next, Event::MouseMove { .. } | Event::Scroll(_)) {
+                    browser.handle(next);
+                } else {
+                    waiting = Some(next);
+                    break;
+                }
+            }
+            // Over the page, moving matters only onto or off a link (or the
+            // page); scrolling is drawn as the page glides.
+            let after = browser.pointer_state();
+            if after != before || !after.1 {
+                browser.draw();
+            }
+            if !gliding {
+                last_glide = genesis::uptime_ms();
+            }
+            continue;
         }
         browser.handle(event);
         browser.draw();
@@ -683,6 +726,7 @@ impl Tab {
             page: Page::default(),
             laid_out: 0,
             scroll: 0,
+            aim: 0,
             back: Vec::new(),
             forward: Vec::new(),
             pending: Some(Request { url: target, form: None, from }),
@@ -719,6 +763,20 @@ impl Tab {
             ("", None) => String::from("New tab"),
             (title, _) => title.to_string(),
         }
+    }
+
+    /// Moves the page on toward where it's scrolling to, `ms` milliseconds
+    /// on: quickly at first, then easing in (most of the way in about a
+    /// sixth of a second), as on a Mac.
+    fn glide(&mut self, ms: u64) {
+        const EASE_MS: i64 = 55;
+        let gap = (self.aim - self.scroll) as i64;
+        if gap.abs() <= 1 {
+            self.scroll = self.aim;
+            return;
+        }
+        let step = gap * (ms as i64).min(EASE_MS) / EASE_MS;
+        self.scroll += if step == 0 { gap.signum() as i32 } else { step as i32 };
     }
 
     fn max_scroll(&self, view: i32) -> i32 {
@@ -901,7 +959,7 @@ impl Tab {
         self.url = url;
         self.document = document;
         self.laid_out = 0;
-        self.scroll = 0;
+        (self.scroll, self.aim) = (0, 0);
         self.hovered = None;
         self.status = status;
         let count = self.document.images.len();
@@ -1024,7 +1082,7 @@ impl Tab {
             Some((document, styles)) => {
                 self.styles = styles;
                 self.replace_document(document);
-                self.scroll = 0;
+                (self.scroll, self.aim) = (0, 0);
                 self.status = String::from(if self.reader { "Reader view: just the page's text (Alt+R for its own layout)" } else { "The page's own layout (Alt+R for a reader view)" });
             }
             None => self.status = String::from("This page has nothing else to show"),
@@ -1147,10 +1205,21 @@ impl Browser {
         Rect::new(0, TOP, self.ui.width(), self.ui.height() - TOP - STATUS_BAR)
     }
 
+    /// Scrolls by `pixels`, gliding there.
     fn scroll_by(&mut self, pixels: i32) {
         let view = self.page_rect().h;
         let tab = self.tab();
-        tab.scroll = (tab.scroll + pixels).clamp(0, tab.max_scroll(view));
+        tab.aim = (tab.aim + pixels).clamp(0, tab.max_scroll(view));
+    }
+
+    /// What the pointer is over that drawing shows: the link under it, and
+    /// whether it's on the page at all (off it, the toolbar's buttons light
+    /// up under it).
+    fn pointer_state(&self) -> (Option<usize>, bool) {
+        let page = self.page_rect();
+        let (x, y) = self.mouse;
+        let on_page = page.contains((x, y)) && x < page.right() - SCROLLBAR && !self.overlays.iter().any(|o| o.contains((x, y)));
+        (self.tabs[self.current].hovered, on_page)
     }
 
     /// Opens a tab, shown at once, for `target` (a new tab's page if none).
@@ -1386,8 +1455,8 @@ impl Browser {
         let Some(&(piece, ..)) = self.find.matches.get(self.find.current) else { return };
         let tab = &mut self.tabs[self.current];
         let y = tab.page.pieces[piece].y;
-        if y < tab.scroll + 70 || y > tab.scroll + view - 50 {
-            tab.scroll = (y - view / 3).clamp(0, tab.max_scroll(view));
+        if y < tab.aim + 70 || y > tab.aim + view - 50 {
+            tab.aim = (y - view / 3).clamp(0, tab.max_scroll(view));
         }
     }
 
@@ -1483,6 +1552,7 @@ impl Browser {
                 let fraction = (y - page.y) as f32 / page.h.max(1) as f32;
                 let tab = self.tab();
                 tab.scroll = ((tab.page.height as f32 * fraction) as i32 - page.h / 2).clamp(0, tab.max_scroll(page.h));
+                tab.aim = tab.scroll;
             }
             Event::Resize { .. } => self.tab().laid_out = 0,
             _ => {}
@@ -1644,6 +1714,7 @@ impl Browser {
                 scripts.page.borrow_mut().size = (width - SCROLLBAR, page.h);
             }
             tab.scroll = tab.scroll.clamp(0, tab.max_scroll(page.h));
+            tab.aim = tab.aim.clamp(0, tab.max_scroll(page.h));
             self.timing.layouts += 1;
             self.timing.layout += genesis::cycles() - started;
         }
