@@ -211,8 +211,19 @@ impl Frames {
 const TAP_TIME: u64 = 200;
 /// ...and no finger moves further than this, in micrometres.
 const TAP_DISTANCE: i32 = 2_500;
-/// Two fingers moving this far scroll one step (three rows on the desktop).
-const SCROLL_STEP: i32 = 4_000;
+/// Two fingers moving this far scroll one row.
+const SCROLL_STEP: i32 = 1_300;
+/// After a flick, scrolling carries on, slowing: by about 63% every this
+/// many milliseconds...
+const COAST_MS: i64 = 325;
+/// ...until it's slower than this, in micrometres a second; and a flick
+/// slower than that doesn't carry on at all.
+const COAST_SLOWEST: i64 = 20_000;
+/// Scrolling speed is averaged over about this many milliseconds...
+const VELOCITY_MS: i64 = 30;
+/// ...and only carries on if the fingers were still moving this recently
+/// when they lifted.
+const COAST_IF_MOVED_MS: u64 = 50;
 
 /// From fingers landing to the last one lifting.
 struct Touch {
@@ -239,12 +250,20 @@ pub struct Gestures {
     /// Movement and scrolling not yet big enough for a whole pixel or step.
     remainder: (i64, i64),
     scroll: i32,
+    /// How fast two fingers are scrolling, in micrometres a second
+    /// (smoothed), and when the last frame came.
+    velocity: i64,
+    last_frame: u64,
+    last_moved: u64,
+    /// Scrolling carrying on after the fingers lifted: its speed, and
+    /// when it last moved.
+    coasting: Option<(i64, u64)>,
 }
 
 impl Gestures {
     /// For a pad `width` by `height` micrometres.
     pub fn new(width: i32, height: i32) -> Gestures {
-        Gestures { width, height, last: Vec::new(), touch: None, held: 0, remainder: (0, 0), scroll: 0 }
+        Gestures { width, height, last: Vec::new(), touch: None, held: 0, remainder: (0, 0), scroll: 0, velocity: 0, last_frame: 0, last_moved: 0, coasting: None }
     }
 
     /// What the pointer should do after `frame`, which came at `now`
@@ -252,6 +271,12 @@ impl Gestures {
     pub fn frame(&mut self, frame: &Frame, now: u64) -> Vec<Event> {
         let touching: Vec<(u32, i32, i32)> = frame.contacts.iter().filter(|c| c.touching && c.confident).map(|c| (c.id, c.x, c.y)).collect();
         let mut events = Vec::new();
+        // A finger landing stops scrolling that's carrying on.
+        if !touching.is_empty() {
+            self.coasting = None;
+        }
+        let elapsed = now.saturating_sub(self.last_frame).max(1) as i64;
+        self.last_frame = now;
 
         // Pressing the pad clicks: on the right with two fingers on it or
         // in the bottom right corner. It stays that button until let go.
@@ -291,7 +316,13 @@ impl Gestures {
                 }
             } else if touching.len() == 2 {
                 // Two fingers scroll, the content following them.
-                self.scroll += (deltas[0].1 + deltas[1].1) / 2;
+                let moved = (deltas[0].1 + deltas[1].1) / 2;
+                let instant = moved as i64 * 1000 / elapsed;
+                self.velocity += (instant - self.velocity) * elapsed.min(VELOCITY_MS) / VELOCITY_MS;
+                if moved != 0 {
+                    self.last_moved = now;
+                }
+                self.scroll += moved;
                 let steps = self.scroll / SCROLL_STEP;
                 self.scroll -= steps * SCROLL_STEP;
                 if steps != 0 {
@@ -306,11 +337,16 @@ impl Gestures {
         }
 
         // Lifting the last finger ends the touch: if it was short and
-        // nothing moved, it was a tap.
+        // nothing moved, it was a tap; if it was a flick of two fingers,
+        // the scrolling carries on, slowing (see `tick`).
         if touching.is_empty()
             && let Some(touch) = self.touch.take()
         {
             self.remainder = (0, 0);
+            if touch.scrolled && self.velocity.abs() > COAST_SLOWEST && now.saturating_sub(self.last_moved) < COAST_IF_MOVED_MS {
+                self.coasting = Some((self.velocity, now));
+            }
+            self.velocity = 0;
             if !touch.pressed && !touch.scrolled && now.saturating_sub(touch.start) <= TAP_TIME && touch.moved <= TAP_DISTANCE {
                 let button = match touch.most {
                     1 => LEFT,
@@ -324,6 +360,26 @@ impl Gestures {
         self.last = touching;
         self.held = held;
         events
+    }
+
+    /// Scrolling that carries on after a flick, `now` milliseconds: call it
+    /// every few milliseconds while there are no frames (no finger on the
+    /// pad).
+    pub fn tick(&mut self, now: u64) -> Vec<Event> {
+        let Some((speed, last)) = self.coasting else { return Vec::new() };
+        let elapsed = now.saturating_sub(last).min(50) as i64;
+        if elapsed == 0 {
+            return Vec::new();
+        }
+        self.scroll += (speed * elapsed / 1000) as i32;
+        let steps = self.scroll / SCROLL_STEP;
+        self.scroll -= steps * SCROLL_STEP;
+        let slower = speed - speed * elapsed / COAST_MS;
+        self.coasting = (slower.abs() > COAST_SLOWEST).then_some((slower, now));
+        if self.coasting.is_none() {
+            self.scroll = 0;
+        }
+        if steps == 0 { Vec::new() } else { alloc::vec![Event { dx: 0, dy: 0, wheel: -steps, buttons: self.held }] }
     }
 
     /// Pixels for a finger movement in micrometres. Moving faster goes
@@ -504,11 +560,48 @@ mod tests {
     fn two_fingers_scroll() {
         let mut gestures = Gestures::new(100_000, 60_000);
         gestures.frame(&frame(&[(1, 40_000, 30_000), (2, 60_000, 30_000)], false), 0);
-        // Fingers 9 mm up: the content follows them, so it scrolls down two steps.
+        // Fingers 9 mm up: the content follows them, so it scrolls down six
+        // rows (one for every 1.3 mm).
         let events = gestures.frame(&frame(&[(1, 40_000, 21_000), (2, 60_000, 21_000)], false), 8);
-        assert_eq!(events, [Event { wheel: 2, ..Event::default() }]);
-        // And that's not a tap when they lift.
-        assert_eq!(gestures.frame(&frame(&[], false), 50), []);
+        assert_eq!(events, [Event { wheel: 6, ..Event::default() }]);
+        // And that's not a tap when they lift (and they'd stopped: it doesn't
+        // carry on).
+        gestures.frame(&frame(&[(1, 40_000, 21_000), (2, 60_000, 21_000)], false), 40);
+        gestures.frame(&frame(&[(1, 40_000, 21_000), (2, 60_000, 21_000)], false), 48);
+        assert_eq!(gestures.frame(&frame(&[], false), 56), []);
+        assert_eq!(gestures.tick(80), []);
+    }
+
+    #[test]
+    fn a_flick_carries_on() {
+        let mut gestures = Gestures::new(100_000, 60_000);
+        gestures.frame(&frame(&[(1, 40_000, 40_000), (2, 60_000, 40_000)], false), 0);
+        // Fingers moving up fast: 3 mm every 8 ms.
+        let mut y = 40_000;
+        for i in 1..=4 {
+            y -= 3_000;
+            gestures.frame(&frame(&[(1, 40_000, y), (2, 60_000, y)], false), i * 8);
+        }
+        assert!(gestures.frame(&frame(&[], false), 40).is_empty());
+        // It carries on, a row at a time, slowing until it stops.
+        let mut rows = Vec::new();
+        for now in (48..2000).step_by(8) {
+            let moved: i32 = gestures.tick(now).iter().map(|e| e.wheel).sum();
+            rows.push(moved);
+        }
+        let total: i32 = rows.iter().sum();
+        assert!(total > 20, "coasted {total} rows");
+        assert!(rows.iter().all(|&r| r >= 0), "always the same way");
+        let (early, late): (i32, i32) = (rows[..10].iter().sum(), rows[30..40].iter().sum());
+        assert!(early > late, "slowing: {early} then {late}");
+        assert_eq!(*rows.last().unwrap(), 0, "stopped");
+        // A finger landing stops it at once.
+        let mut gestures2 = Gestures::new(100_000, 60_000);
+        gestures2.frame(&frame(&[(1, 40_000, 40_000), (2, 60_000, 40_000)], false), 0);
+        gestures2.frame(&frame(&[(1, 40_000, 37_000), (2, 60_000, 37_000)], false), 8);
+        gestures2.frame(&frame(&[], false), 16);
+        gestures2.frame(&frame(&[(3, 50_000, 30_000)], false), 24);
+        assert_eq!(gestures2.tick(32), []);
     }
 
     #[test]

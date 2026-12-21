@@ -165,52 +165,97 @@ impl Device {
         (mask != 0).then(|| (!mask).wrapping_add(1))
     }
 
-    /// Gives 64-bit memory BAR `index`, which has no address, one, as other
-    /// systems do when the firmware leaves a device without: just below the
-    /// block of chipset registers the firmware put at the top of the high
-    /// address space (it fills it from the top down), clear of every other
-    /// device's registers and every bridge's windows. `all` is every device.
-    /// Returns the address.
-    pub fn assign_bar(&self, index: u8, all: &[Device]) -> Result<u64, &'static str> {
+    /// Where 64-bit memory BAR `index`, which the firmware left without an
+    /// address, could go, best first, as other systems give a device one:
+    /// above 4 GiB, among the other devices' register blocks (so inside
+    /// the range the chipset passes on to devices), and clear of all of
+    /// them. `all` is every device.
+    ///
+    /// Only where other blocks start can be read without disturbing the
+    /// devices (finding a block's size means switching it off a moment:
+    /// not for the screen's), so how far each reaches is bounded instead:
+    /// a block is as big as its alignment at most, and stops before the
+    /// next one starts. (Missing that once put a touchpad's controller
+    /// inside the graphics chip's registers.) The first places are gaps
+    /// between blocks, the highest first; then below everything else.
+    /// Each place still wants checking that nothing answers there
+    /// (`answers_at`), for devices hidden from the bus.
+    pub fn bar_places(&self, index: u8, all: &[Device]) -> Result<Vec<u64>, &'static str> {
         const FOUR_GIB: u64 = 1 << 32;
         let low = self.read(BAR0 + 4 * index);
         if low & 1 != 0 || low & BAR_64_BIT == 0 {
             return Err("its registers can't go above 4 GiB");
         }
         let size = self.bar_size(index).filter(|size| size.is_power_of_two() && (0x1000..=1 << 24).contains(size)).ok_or("its register block has an odd size")?;
-        let same = |d: &&Device| (d.bus, d.slot, d.function) == (self.bus, self.slot, self.function);
-        // The chipset's register blocks above 4 GiB, on the first bus: the
-        // top-most, and those within 64 MiB below it. Those of the chipset's
-        // own half (the PCH: Intel puts it at slot 0x12 and up, the
-        // processor's devices below) go first, as that's where the PCH
-        // answers.
-        let high_bars = |pch_only: bool| -> Vec<u64> {
-            all.iter()
-                .filter(|d| d.bus == 0 && !same(d) && d.header_type() == 0 && d.class != 0x03 && (!pch_only || d.slot >= 0x12))
-                .flat_map(Device::memory_bars)
-                .filter(|&address| address >= FOUR_GIB)
-                .collect()
-        };
-        let pch = high_bars(self.vendor == 0x8086 && self.slot >= 0x12);
-        let high = if pch.is_empty() { high_bars(false) } else { pch };
-        let top = high.iter().copied().max().ok_or("the firmware gave no other chipset device a high address to go beside")?;
-        let lowest = high.iter().copied().filter(|&address| address + (64 << 20) > top).min().unwrap_or(top);
-        let address = (lowest - size) & !(size - 1);
-        let end = address + size - 1;
-        if address < FOUR_GIB {
-            return Err("there was no room below the chipset's other registers");
+        let same = |d: &Device| (d.bus, d.slot, d.function) == (self.bus, self.slot, self.function);
+        // Where every other block starts, and every bridge's windows.
+        let mut starts: Vec<u64> = all.iter().filter(|d| !same(d)).flat_map(Device::memory_bars).collect();
+        let windows: Vec<(u64, u64)> = all.iter().filter(|d| d.class == 0x06 && d.subclass == 0x04).flat_map(|d| d.windows()).collect();
+        starts.extend(windows.iter().map(|&(base, _)| base));
+        starts.sort_unstable();
+        starts.dedup();
+        // What's taken, above 4 GiB: each block as far as it can reach, and
+        // the windows.
+        let mut taken: Vec<(u64, u64)> = starts
+            .iter()
+            .map(|&start| {
+                let aligned = 1u64.checked_shl(start.trailing_zeros()).unwrap_or(u64::MAX);
+                let next = starts.iter().copied().find(|&s| s > start).unwrap_or(u64::MAX);
+                (start, start.saturating_add(aligned).min(next))
+            })
+            .chain(windows.iter().map(|&(base, limit)| (base, limit.saturating_add(1))))
+            .filter(|&(_, end)| end > FOUR_GIB)
+            .collect();
+        taken.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::new();
+        for (start, end) in taken {
+            match merged.last_mut() {
+                Some(last) if start <= last.1 => last.1 = last.1.max(end),
+                _ => merged.push((start, end)),
+            }
         }
-        let clashes = all.iter().filter(|d| !same(d)).any(|d| {
-            d.memory_bars().iter().any(|&bar| (address..=end).contains(&bar))
-                || (d.class == 0x06 && d.subclass == 0x04 && d.windows().iter().any(|&(base, limit)| address <= limit && end >= base))
-        });
-        if clashes {
-            return Err("another device's registers or a bridge's window were in the way");
+        // (Above RAM too: below the lowest block could otherwise be RAM.)
+        let floor = FOUR_GIB.max(crate::memory::top_of_ram());
+        let fits = |address: u64| address >= floor;
+        let mut places = Vec::new();
+        // The gaps between them, the highest first (firmware puts the
+        // chipset's own devices at the top, leaving such gaps: on the
+        // Victus, Windows puts the touchpad's controller in the one beside
+        // the Management Engine's registers)...
+        for pair in merged.windows(2).rev() {
+            let (gap_start, gap_end) = (pair[0].1, pair[1].0);
+            let address = gap_end.saturating_sub(size) & !(size - 1);
+            if address >= gap_start && fits(address) {
+                places.push(address);
+            }
         }
+        // ...then below the lowest block, where none can reach.
+        if let Some(&(lowest, _)) = merged.first() {
+            let address = lowest.saturating_sub(size) & !(size - 1);
+            if fits(address) {
+                places.push(address);
+            }
+        }
+        if places.is_empty() {
+            return Err("there was no room clear of the other devices' registers");
+        }
+        Ok(places)
+    }
+
+    /// Puts memory BAR `index` (64-bit) at `address`.
+    pub fn set_bar(&self, index: u8, address: u64) {
         let offset = BAR0 + 4 * index;
+        let low = self.read(offset);
         self.write(offset, (address as u32 & !0xF) | (low & 0xF));
-        self.write(offset + 4, (address >> 32) as u32);
-        Ok(address)
+        if low & BAR_64_BIT != 0 {
+            self.write(offset + 4, (address >> 32) as u32);
+        }
+    }
+
+    /// Stops the device answering at its register addresses.
+    pub fn disable_memory(&self) {
+        let command = self.read(COMMAND) & 0xFFFF;
+        self.write(COMMAND, command & !COMMAND_MEMORY);
     }
 
     /// Lets the device answer at its register addresses and read and write
@@ -287,6 +332,16 @@ impl Device {
             _ => "Other device",
         }
     }
+}
+
+/// Whether anything answers at `address` (somewhere in its first page):
+/// where nothing does, reads come back all ones. For checking a place for
+/// a device's registers is free before putting them there.
+pub fn answers_at(address: u64) -> bool {
+    let Some(page) = crate::memory::map_device_memory(address, 0x1000) else { return true };
+    [0x0, 0x4, 0xFC, 0x200, 0x204, 0x2FC, 0xFFC]
+        .iter()
+        .any(|&offset| unsafe { ((page + offset) as *const u32).read_volatile() } != u32::MAX)
 }
 
 /// Every device on every bus. The buses are scanned once, the first time

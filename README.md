@@ -130,8 +130,13 @@ Genesis mark is a disc cut by a horizon: something rising.
   the app in front (click it for its window's menu: minimize, maximize,
   snap, close); the right one has the network, the volume and the date.
 - **Control Center** (click the network or volume icon, or press
-  **Win+A**): tiles for the network, dark mode, Focus (Do Not Disturb: news
-  waits in the notification center instead of the island) and the firewall,
+  **Win+A**): tiles for the wired network, Wi-Fi (which shows the card, if
+  there is one, but can't be switched on: there's no driver yet. On a PC
+  with an AX211, clicking it tests starting the card, the next step towards
+  one, and the island says how far it got, which the hardware report keeps;
+  elsewhere it says what works instead), dark mode, Focus (Do Not
+  Disturb: news waits in the notification center instead of the island)
+  and the firewall,
   sliders for the screen's brightness (on laptops with Intel graphics) and
   the volume, and Settings and Lock.
 - **The notification center** (click the date, or press **Win+N**): this
@@ -166,7 +171,8 @@ Genesis mark is a disc cut by a horizon: something rising.
   of the mark, and the ones running to its right: open an app and its icon
   slides across; close it and it slides back. A short bar under a running
   app shows it's open, a longer one in the accent colour marks the app in
-  front. Pointing at an icon lifts it a little and shows its name. Click an
+  front. Icons swell smoothly as the pointer passes over them, and pointing
+  at one shows its name. Click an
   app to start it (its icon hops), to bring its window forward, to
   minimize it if it's in front, or to bring it back.
 - **The launcher.** Click the mark on the shelf or at the top left, or
@@ -438,9 +444,13 @@ Genesis mark is a disc cut by a horizon: something rising.
     first frame after signing in about 4 ms (it was 150 ms while it read
     the icons). In Browser, **Ctrl+Shift+P** says how long its own
     drawing took (in the status bar and the terminal).
-- **Scrolling.** The mouse wheel scrolls whatever is under it. Page Up and
-  Page Down scroll too, including back through the terminal's last 1,000
-  lines, boot log included.
+- **Scrolling.** The mouse wheel scrolls whatever is under it, three rows a
+  notch; two fingers on a touchpad scroll a row at a time, and a flick
+  carries on, slowing, until a finger lands. Browser glides to where the
+  wheel sends it rather than jumping, and draws once for a burst of
+  pointer movement rather than once per movement. Page Up and Page Down
+  scroll too, including back through the terminal's last 1,000 lines, boot
+  log included.
 - **Files.**
   - Click to select, double-click to open: a folder opens, a text file
     opens in Notes, a picture in Photos, and a program (`.elf`) runs.
@@ -532,9 +542,10 @@ commands:
 - `net`, `ping`, `dns` and `fetch` use the network (see above). `wifi`
   says which Wi-Fi card the PC has, which firmware file it would run,
   whether that's on the boot drive, and what it and its radio settings
-  hold (no driver yet). On an AX211, `wifi start` goes one step further:
-  it starts the card with its firmware and radio settings, writes down
-  each step (in the hardware report too), and stops the card again.
+  hold (no driver yet). On an AX211, `wifi start` (or a click on Control
+  Center's Wi-Fi tile) goes one step further: it starts the card with its
+  firmware and radio settings, writes down each step (in the hardware
+  report too), and stops the card again.
   `fetch https://example.com/cat.jpg cat.jpg` saves what it downloads.
 - `report` saves the hardware report (also saved by itself at every start)
   to `/data/genesis/hardware-report.txt`: the boot log, every device, the
@@ -581,8 +592,8 @@ partition) it only reads. USB drives show up when they're plugged in, and go
 when they're taken out.
 
 It has run on one real PC so far, an HP Victus 15: Secure Boot, the screen,
-keyboard, USB, NVMe, Ethernet and sound all came up; the touchpad doesn't
-work yet (see the docs). To try the same situations in QEMU first:
+keyboard, USB, NVMe, Ethernet, sound and the touchpad all came up (Wi-Fi
+has no driver yet). To try the same situations in QEMU first:
 
 ```powershell
 .\run.ps1 -Laptop      # boots from a USB stick, with an NVMe SSD, a USB keyboard and mouse, and no SATA disks
@@ -644,7 +655,7 @@ Inside `kernel/src/`:
 | `gui/assets.rs` | Reading the pictures in `genesis\assets` on the boot drive, and stretching a wallpaper to the screen |
 | `gui/anim.rs` | Springs: how everything on the desktop moves, in fixed point, stepped by the timer |
 | `gui/cursor.rs` | The mouse pointer, drawn once with smooth edges and a soft shadow |
-| `gui/wallpaper.rs` | The wallpapers (Aurora's glows of colour, a contour map of invented terrain, dots, plain), and the blurred title-bar glass and lock-screen backdrop made from them; drawn ahead of time on a thread of their own, so switching dark and light is instant |
+| `gui/wallpaper.rs` | The wallpapers (Aurora's glows of colour, a contour map of invented terrain, dots, plain), and the blurred title-bar glass made from them, drawn ahead of time on a thread of their own, so switching dark and light is instant. The blurred backdrop for the lock screen and Task View is made when they open and let go after, as it's a whole screen's worth of memory |
 | `gui/desktop.rs` | Window manager and compositor: windows and their animations, the pointer; redraws only what changed (and any glass it touches) |
 | `gui/desktop/bar.rs`, `island.rs`, `dock.rs`, `start.rs` | The capsules along the top, the Dynamic Island, the shelf and the launcher |
 | `gui/splash.rs` | The boot animation: the mark rising (six pictures from `kernel/splash`, built into the kernel, fading into each other) and a bar filling as Genesis starts, drawn by a thread of its own |
@@ -672,7 +683,7 @@ Inside `kernel/src/`:
 | `gui/lock.rs` | The lock screen, and making the account the first time |
 | `files.rs` | Each app's open files: keyboard, screen and files on disk |
 | `memory.rs` | Physical memory manager, kernel page tables, kernel stacks |
-| `heap.rs` | Kernel heap, so kernel code can use `Box`, `Vec` and `String` |
+| `heap.rs` | Kernel heap, so kernel code can use `Box`, `Vec` and `String`. Big allocations (128 KiB and up: whole-screen pictures, photos, window snapshots) get pages of their own, which go straight back when freed, so the heap doesn't stay grown |
 | `scheduler.rs` | Threads and preemptive multitasking |
 | `process.rs` | Apps: address spaces, the program loader, entering user mode |
 | `syscall.rs` | System calls, the only way apps can reach the kernel |
@@ -863,14 +874,14 @@ status bar, a list of files and a dialog.
 
 Known limits to fix next:
 
-- **The touchpad driver hasn't met a real touchpad yet.** QEMU has no I2C
-  touchpad, so only its hardware-free half (report descriptors, gestures,
-  the ACPI search, which finds the Victus's ELAN pad in its real tables) is
-  tested. It polls the pad every few milliseconds, as Genesis has no driver
-  for the pad's interrupt pin (a GPIO), and it knows Intel's I2C
-  controllers only. It looks three times, a few seconds apart, and starts a
-  bus that doesn't respond again at the slower standard speed. `touchpad`
-  shows what it did.
+- **The touchpad driver has met one touchpad**, the Victus's ELAN pad,
+  which works (pointing, tap to click, two-finger scrolling). QEMU has no
+  I2C touchpad, so elsewhere only its hardware-free half is tested. It
+  polls the pad every few milliseconds, as Genesis has no driver for the
+  pad's interrupt pin (a GPIO), and it knows Intel's I2C controllers only.
+  When the firmware leaves the I2C controller where it can't be reached
+  (on the Victus, inside the graphics' memory), Genesis moves it to free
+  address space and checks it answers there. `touchpad` shows what it did.
 - **USB hubs are only tested in QEMU**, whose hub is a full speed one.
   High speed (USB 2) and SuperSpeed (USB 3) hubs follow the specification
   but haven't met real hardware yet.

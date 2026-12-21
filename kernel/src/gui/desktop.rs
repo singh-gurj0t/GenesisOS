@@ -64,9 +64,12 @@ const WORK_TOP: i32 = BAR_HEIGHT;
 /// How far down the capsules (and the island) float, and how tall they are.
 const CAPSULE_TOP: i32 = 7;
 const CAPSULE_HEIGHT: i32 = 30;
-/// The shelf: the size of its icons, the space round them, and how far it
+/// The shelf: the size of its icons (they swell to `DOCK_ICON +
+/// DOCK_SWELL` under the pointer), the space round them, and how far it
 /// floats above the bottom of the screen.
 const DOCK_ICON: i32 = 48;
+/// How much an icon swells under the pointer.
+const DOCK_SWELL: i32 = 26;
 const DOCK_PAD: i32 = 11;
 const DOCK_GAP: i32 = 8;
 const DOCK_MARGIN: i32 = 10;
@@ -84,8 +87,6 @@ const GRIP: i32 = 16;
 const MIN_SIZE: (usize, usize) = (240, 120);
 /// Two clicks on a title bar this close together (in timer ticks) maximize.
 const DOUBLE_CLICK: u64 = 400 * interrupts::TIMER_HZ / 1000;
-/// Rows the mouse wheel scrolls per click.
-const WHEEL_ROWS: i32 = 3;
 /// Up to about 200 frames a second while something moves; the desktop
 /// only redraws when something changed, so this costs nothing when nothing
 /// does.
@@ -459,15 +460,17 @@ pub struct Desktop {
     screen: Surface,
     /// The frame being drawn.
     frame: Surface,
-    /// Where a part of the frame gets the pointer drawn on it before going
-    /// to the screen (see `present`).
-    scratch: Surface,
+    /// Where the frame under the pointer gets the pointer drawn on it
+    /// before going to the screen (see `present`): just big enough for it.
+    pointer_patch: Surface,
     wallpaper: Surface,
     /// The wallpaper blurred and covered by the title bar colour, for the
     /// title bar of the window in front.
     glass: Surface,
-    /// The wallpaper blurred, for the lock screen.
-    backdrop: Surface,
+    /// The wallpaper blurred, while the lock screen, Task View or shutting
+    /// down shows it (made then, and let go after: see
+    /// `wallpaper::backdrop`).
+    backdrop: Option<Surface>,
     /// What those show; the other appearance's, drawn ahead of time; the
     /// look being drawn (in the background) to show next; and the fade
     /// from the last look to this one.
@@ -564,7 +567,7 @@ impl Desktop {
         crate::audio::set_volume(settings.volume);
         crate::audio::set_system_sounds(settings.sounds);
         net::with(|net| net.firewall.answer_pings = settings.answer_pings);
-        let Scenery { look, wallpaper, glass, backdrop } = Scenery::render(settings.wallpaper, settings.appearance, settings.accent, screen.width, screen.height);
+        let Scenery { look, wallpaper, glass } = Scenery::render(settings.wallpaper, settings.appearance, settings.accent, screen.width, screen.height);
         // The other appearance, ready for a switch.
         wallpaper::prepare(settings.wallpaper, wallpaper::opposite(settings.appearance), settings.accent, screen.width, screen.height);
 
@@ -579,11 +582,11 @@ impl Desktop {
         let lock = Lock::at_start();
         let mut desktop = Desktop {
             frame: Surface::new(screen.width, screen.height),
-            scratch: Surface::new(screen.width, screen.height),
+            pointer_patch: Surface::new((2 * CURSOR_REACH + 20) as usize, (2 * CURSOR_REACH + 20) as usize),
             screen,
             wallpaper,
             glass,
-            backdrop,
+            backdrop: None,
             look,
             spare: None,
             waiting: None,
@@ -781,7 +784,7 @@ impl Desktop {
             self.damage_window(previous);
         }
         self.damage_window(self.windows.len() - 1);
-        self.damage(self.bar_rect());
+        self.damage(self.bar_reach());
     }
 
     /// Starts an app.
@@ -825,7 +828,7 @@ impl Desktop {
         let window = self.windows.remove(index);
         self.windows.push(window);
         self.damage_window(self.windows.len() - 1);
-        self.damage(self.bar_rect());
+        self.damage(self.bar_reach());
     }
 
     /// Brings back window `index` if it's minimized (out of the dock), and
@@ -875,7 +878,7 @@ impl Desktop {
             if let Some(next) = self.focused() {
                 self.damage_window(next);
             }
-            self.damage(self.bar_rect());
+            self.damage(self.bar_reach());
         }
     }
 
@@ -889,7 +892,7 @@ impl Desktop {
         if let Some(next) = self.focused() {
             self.damage_window(next);
         }
-        self.damage(self.bar_rect());
+        self.damage(self.bar_reach());
     }
 
     /// Sends typing to the terminal when it's in front, otherwise to us.
@@ -1085,8 +1088,9 @@ impl Desktop {
     /// The last thing on screen before the power goes.
     fn power_now(&mut self, power: Power) -> ! {
         let (cx, cy) = (self.width / 2, self.height / 2);
+        let backdrop = self.backdrop.take().unwrap_or_else(|| wallpaper::backdrop(&self.wallpaper));
         let frame = &mut self.frame;
-        frame.blit(&self.backdrop, 0, 0);
+        frame.blit(&backdrop, 0, 0);
         super::icons::draw(frame, Icon::Logo, cx - 36, cy - 84, 72);
         let text = power.progress();
         frame.draw_text(cx - SUBTITLE.width(text) as i32 / 2, cy + 8, text, SUBTITLE, palette().text, None);
@@ -1101,6 +1105,9 @@ impl Desktop {
     /// The lock screen has gone: says hello.
     fn unlocked(&mut self) {
         self.lock = None;
+        if self.overview.is_none() {
+            self.backdrop = None;
+        }
         if self.user.is_empty() {
             self.user = accounts::load().map_or(String::new(), |account| account.name);
         }
@@ -1229,7 +1236,7 @@ impl Desktop {
         if settings.volume != self.settings.volume {
             let notice = Notice::new(island::Badge::Symbol(volume_symbol(settings.volume)), String::from("Volume"), format!("{}%", settings.volume));
             self.notify(notice.with_meter(settings.volume), 1600);
-            self.damage(self.bar_rect());
+            self.damage(self.bar_reach());
         }
         // Only a change in how things look means drawing everything again
         // (not, say, the volume); programs hear about every change.
@@ -1298,13 +1305,14 @@ impl Desktop {
         let mut from = Surface::new(self.width as usize, self.height as usize);
         from.blit(&self.frame, 0, 0);
         self.fade = Some(Fade { from, started: interrupts::ticks() });
-        let Scenery { look, wallpaper, glass, backdrop } = scenery;
+        let Scenery { look, wallpaper, glass } = scenery;
         let old = Scenery {
             look: core::mem::replace(&mut self.look, look),
             wallpaper: core::mem::replace(&mut self.wallpaper, wallpaper),
             glass: core::mem::replace(&mut self.glass, glass),
-            backdrop: core::mem::replace(&mut self.backdrop, backdrop),
         };
+        // Made again from the new wallpaper when next needed.
+        self.backdrop = None;
         self.waiting = None;
         self.scenery_changes += 1;
         let other = wallpaper::opposite(look.appearance);
@@ -1346,15 +1354,7 @@ impl Desktop {
             if (x, y) != self.cursor {
                 self.cursor = (x, y);
                 self.cursor_moved = true;
-                let hover = self.hover_key(x, y);
-                if hover != self.hover {
-                    // The old highlight goes, and the new one appears.
-                    self.damage(self.hover_area);
-                    self.hover = hover;
-                    self.hover_area = self.hover_area(hover);
-                    self.damage(self.hover_area);
-                    self.start_hovered(hover);
-                }
+                self.update_hover();
                 self.drag_to(x, y);
                 self.hover(x, y);
             }
@@ -1364,7 +1364,8 @@ impl Desktop {
                 && !self.start.open
                 && let Some(index) = self.windows.iter().rposition(|w| w.contains(x, y))
             {
-                let action = self.windows[index].app.scroll(event.wheel * WHEEL_ROWS);
+                // (Already in rows: see `mouse::NOTCH_ROWS`.)
+                let action = self.windows[index].app.scroll(event.wheel);
                 self.apply(index, action);
             }
             let was_down = self.buttons & mouse::LEFT_BUTTON != 0;
@@ -1380,6 +1381,19 @@ impl Desktop {
             if !down && was_down {
                 self.release();
             }
+        }
+    }
+
+    /// Finds what's under the pointer now; if that changed, its old
+    /// highlight goes and the new one appears.
+    fn update_hover(&mut self) {
+        let hover = self.hover_key(self.cursor.0, self.cursor.1);
+        if hover != self.hover {
+            self.damage(self.hover_area);
+            self.hover = hover;
+            self.hover_area = self.hover_area(hover);
+            self.damage(self.hover_area);
+            self.start_hovered(hover);
         }
     }
 
@@ -1606,7 +1620,7 @@ impl Desktop {
                 }
                 self.damage_window(index);
                 self.windows.remove(index);
-                self.damage(self.bar_rect());
+                self.damage(self.bar_reach());
                 if let Some(front) = self.focused() {
                     self.damage_window(front);
                 }
@@ -1643,7 +1657,7 @@ impl Desktop {
                 window.title = title;
                 let title_bar = window.title_bar();
                 self.damage(title_bar);
-                self.damage(self.bar_rect());
+                self.damage(self.bar_reach());
             }
             let window = &mut self.windows[index];
             if window.app.refresh(second) {
@@ -1679,7 +1693,7 @@ impl Desktop {
             if self.lock.is_some() {
                 self.damage_all();
             } else {
-                self.damage(self.bar_rect());
+                self.damage(self.bar_reach());
                 self.damage(self.island_reach());
             }
         }
@@ -1688,6 +1702,11 @@ impl Desktop {
     /// Tells the island when the network connects or goes, and when a
     /// drive is plugged in or taken out.
     fn watch_devices(&mut self) {
+        // A Wi-Fi card test from Control Center finished: how far it got.
+        if let Some(step) = crate::wifi::take_finished() {
+            let detail = UI.ellipsize(&step, 420);
+            self.notify(Notice::new(island::Badge::Symbol(Symbol::Wifi), String::from("Wi-Fi card test done"), detail), 9000);
+        }
         let network = net::with(|net| (net.link_up(), net.ip()));
         if let (Some(before), Some(now)) = (self.network, network)
             && before != now
@@ -1705,7 +1724,7 @@ impl Desktop {
             if let Some(notice) = notice {
                 self.notify(notice, 3000);
             }
-            self.damage(self.bar_rect());
+            self.damage(self.bar_reach());
         }
         if network.is_some() {
             self.network = network;
@@ -1772,6 +1791,9 @@ impl Desktop {
         }
         if let Some(area) = self.animate_dock() {
             self.damage(area);
+            // Icons swelling and sliding under a still pointer change which
+            // one it's on.
+            self.update_hover();
         }
         if let Some(area) = self.animate_start() {
             self.damage(area);
@@ -1895,7 +1917,11 @@ impl Desktop {
         let (x, y, w, h) = area;
         self.frame.set_clip(x, y, w, h);
         if let Some(lock) = &self.lock {
-            lock.draw(&mut self.frame, &self.backdrop, &self.clock, &self.long_date, self.cursor);
+            if self.backdrop.is_none() {
+                self.backdrop = Some(wallpaper::backdrop(&self.wallpaper));
+            }
+            let backdrop = self.backdrop.as_ref().expect("made just now");
+            lock.draw(&mut self.frame, backdrop, &self.clock, &self.long_date, self.cursor);
             self.frame.reset_clip();
             return;
         }
@@ -1959,11 +1985,11 @@ impl Desktop {
             let _time = profile::span(Part::Launcher);
             self.draw_start();
         }
-        if self.popup.is_some() {
+        if self.popup.is_some() && overlap(self.popup_reach(), area) {
             let _time = profile::span(Part::Popup);
             self.draw_popup();
         }
-        {
+        if overlap(self.island_reach(), area) {
             let _time = profile::span(Part::Island);
             self.draw_island();
         }
@@ -1982,7 +2008,7 @@ impl Desktop {
             4000..5000 => self.popup_reach(),
             1..900 => self.start_panel_drawn(),
             900..950 => self.island_reach(),
-            950..2000 => self.bar_rect(),
+            950..2000 => self.bar_reach(),
             2000..10_000 => self.dock_reach(),
             10_000.. => {
                 let id = ((hover - 10_000) / 8) as usize;
@@ -1993,7 +2019,8 @@ impl Desktop {
     }
 
     /// Copies the `area` of the frame to the screen, with the pointer on
-    /// top. They're put together in the scratch surface first, so the
+    /// top. The part under the pointer is put together in a little picture
+    /// first, so the
     /// screen is written once, never read (reading screen memory is very
     /// slow on real PCs), and never shows the area without its pointer.
     fn present(&mut self, area: Rect) {
@@ -2007,16 +2034,27 @@ impl Desktop {
             self.screen.blit_part(&self.frame, area, x, y);
             return;
         }
-        self.scratch.blit_part(&self.frame, area, x, y);
-        self.scratch.set_clip(x, y, w, h);
+        // Around the pointer's square, straight from the frame (up to four
+        // strips, none written twice)...
+        let under @ (ux, uy, uw, uh) = intersect(pointer, area);
+        for part in [(x, y, w, uy - y), (x, uy + uh, w, y + h - (uy + uh)), (x, uy, ux - x, uh), (ux + uw, uy, x + w - (ux + uw), uh)] {
+            if part.2 > 0 && part.3 > 0 {
+                self.screen.blit_part(&self.frame, part, part.0, part.1);
+            }
+        }
+        // ...and the square itself, with the pointer drawn on, from a
+        // little picture of its own (the screen is only written, never read:
+        // reading screen memory is very slow on real PCs).
         let (cx, cy) = self.cursor;
         let over_grip = self.dragging.is_none()
             && !self.start.open
             && self.focused().is_some_and(|i| self.windows[i].resizable && inside(self.windows[i].grip(), cx, cy));
         let resizing = matches!(self.dragging, Some(Drag::Resize { .. })) || over_grip;
-        draw_cursor(&mut self.scratch, cx, cy, resizing);
-        self.scratch.reset_clip();
-        self.screen.blit_part(&self.scratch, area, x, y);
+        self.pointer_patch.blit_part(&self.frame, under, 0, 0);
+        self.pointer_patch.set_clip(0, 0, uw, uh);
+        draw_cursor(&mut self.pointer_patch, cx - ux, cy - uy, resizing);
+        self.pointer_patch.reset_clip();
+        self.screen.blit_part(&self.pointer_patch, (0, 0, uw, uh), ux, uy);
     }
 
     /// Moves the pointer on the screen: the frame never has it, so this

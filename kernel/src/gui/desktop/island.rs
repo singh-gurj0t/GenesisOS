@@ -17,7 +17,7 @@ use super::{CAPSULE_HEIGHT, CAPSULE_TOP, Desktop, Power, Rect, grow, inside, uni
 use crate::gui::anim::{self, Spring};
 use crate::gui::icons::{self, Icon, Symbol};
 use crate::gui::surface::{BLACK, CAPTION, Color, Surface, TITLE, UI, WHITE, corners, shape};
-use crate::{interrupts, net};
+use crate::{interrupts, mouse, net};
 
 /// Its size at rest, and how far down from the top of the screen it is:
 /// level with the capsules either side.
@@ -202,10 +202,14 @@ impl Desktop {
         ((self.width - w) / 2, TOP, w, h)
     }
 
-    /// Everything drawing the island touches, now and where it's heading.
+    /// Everything drawing the island touches, now and where it's heading:
+    /// with its shadow once it has grown, 30 px round it and 40 below (see
+    /// `draw_island`), which must be drawn again as it shrinks, or what it
+    /// leaves behind stays on the wallpaper.
     pub(super) fn island_reach(&self) -> Rect {
         let (tw, th) = (self.island.width.target(), self.island.height.target());
-        grow(union(self.island_rect(), ((self.width - tw) / 2, TOP, tw, th)), 26)
+        let (x, y, w, h) = union(self.island_rect(), ((self.width - tw) / 2, TOP, tw, th));
+        (x - 30, y - 30, w + 60, h + 70)
     }
 
     /// Follows the pointer and the news, and moves the island on a step.
@@ -325,7 +329,7 @@ impl Desktop {
             self.notify(notice.with_meter(volume), 1600);
         }
         self.damage(self.island_reach());
-        self.damage(self.bar_rect());
+        self.damage(self.bar_reach());
     }
 
     /// The mouse wheel over the island or the menu bar's speaker turns the
@@ -334,7 +338,8 @@ impl Desktop {
         if !inside(self.island_rect(), x, y) && !inside(self.bar_volume_rect(), x, y) {
             return false;
         }
-        let volume = (self.settings.volume as i32 - wheel * 5).clamp(0, 100) as u8;
+        // 5% a notch of a mouse's wheel (which scrolls three rows).
+        let volume = (self.settings.volume as i32 - wheel * 5 / mouse::NOTCH_ROWS).clamp(0, 100) as u8;
         // The glance shows the slider moving; otherwise, say so.
         let notify = self.island.shown != Mode::Glance;
         self.set_volume(volume, notify);
