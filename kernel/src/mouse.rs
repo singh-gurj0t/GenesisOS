@@ -112,14 +112,18 @@ pub fn handle_byte(byte: u8) {
     let signed = |value: u8, negative: bool| value as i32 - if negative { 256 } else { 0 };
     let dx = signed(PACKET[1].load(Relaxed), flags & X_NEGATIVE != 0);
     let dy = signed(PACKET[2].load(Relaxed), flags & Y_NEGATIVE != 0);
-    // The wheel is a 4-bit signed number in the fourth byte.
+    // The wheel is a 4-bit signed number in the fourth byte: notches.
     let wheel = if has_wheel() { ((PACKET[3].load(Relaxed) << 4) as i8 >> 4) as i32 } else { 0 };
-    push(Event { dx, dy: -dy, wheel, buttons: flags & 0b111 });
+    push(Event { dx, dy: -dy, wheel: wheel * NOTCH_ROWS, buttons: flags & 0b111 });
 }
 
 /// Held while queuing an event: the PS/2 interrupt handler and the USB
 /// mouse driver both add to the queue.
 static PUSHING: spin::Mutex<()> = spin::Mutex::new(());
+
+/// Rows a mouse wheel's notch scrolls. Scrolling is counted in rows, so a
+/// touchpad can scroll a row at a time while a wheel moves three.
+pub const NOTCH_ROWS: i32 = 3;
 
 /// A movement from another mouse (USB). `dy` is positive downward; `wheel`
 /// positive scrolls down.
@@ -137,7 +141,7 @@ fn push(event: Event) {
     let packed = (event.dx as i16 as u16 as u64)
         | (event.dy as i16 as u16 as u64) << 16
         | (event.buttons as u64) << 32
-        | (event.wheel as i8 as u8 as u64) << 40;
+        | (event.wheel.clamp(-127, 127) as i8 as u8 as u64) << 40;
     QUEUE[head].store(packed, Relaxed);
     QUEUE_HEAD.store(next, Release);
 }

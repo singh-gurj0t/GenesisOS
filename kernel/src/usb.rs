@@ -1534,7 +1534,7 @@ impl Controller {
                 Kind::Keyboard => keyboard_report(device, report),
                 Kind::Mouse => {
                     let (dx, dy) = (report[1] as i8 as i32, report[2] as i8 as i32);
-                    mouse::inject(dx, dy, -(report[3] as i8 as i32), report[0] & 0b111);
+                    mouse::inject(dx, dy, -(report[3] as i8 as i32) * mouse::NOTCH_ROWS, report[0] & 0b111);
                 }
             }
         }

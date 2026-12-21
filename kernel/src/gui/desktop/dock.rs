@@ -3,13 +3,14 @@
 //! launcher. Apps that are resting sit to the left of the mark, and the ones
 //! running to its right: opening an app slides its icon across, and closing
 //! it slides it back. A bar under each running app shows it's open, a
-//! longer one in the accent colour for the app in front. Pointing at an icon
-//! lifts it a little and shows its name.
+//! longer one in the accent colour for the app in front. Icons swell
+//! smoothly as the pointer passes over them, and pointing at one shows its
+//! name.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use super::{DOCK_GAP, DOCK_HEIGHT, DOCK_ICON, DOCK_MARGIN, DOCK_PAD, Desktop, Launch, Rect, grow, inside, overlap, pinned, union};
+use super::{DOCK_GAP, DOCK_HEIGHT, DOCK_ICON, DOCK_MARGIN, DOCK_PAD, DOCK_SWELL, Desktop, Launch, Rect, grow, inside, overlap, pinned, union};
 use crate::gui::anim::{self, Spring};
 use crate::gui::apps::Kind;
 use crate::gui::icons::{self, Icon};
@@ -23,8 +24,8 @@ const MARK_RAISE: i32 = 9;
 const MARK_ROOM: i32 = 14;
 /// The mark's picture on the disc.
 const MARK_LOGO: i32 = 30;
-/// How far an icon lifts under the pointer.
-const LIFT: i32 = 5;
+/// How far from an icon's centre the pointer makes it swell.
+const REACH: i32 = 150;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Key {
@@ -52,7 +53,7 @@ struct Motion {
     x: Spring,
     /// Its size in pixels (icons of new windows grow in).
     size: Spring,
-    /// How far it has lifted or hopped up (negative), in pixels.
+    /// How far it has hopped up (negative) as its app starts, in pixels.
     hop: Spring,
 }
 
@@ -68,7 +69,7 @@ pub struct Dock {
 /// The shelf's glass (its shadow, the frosted pane, its edges, and the
 /// mark's disc) as drawn last time, over `area`. Blurring is the costly
 /// part of drawing the shelf, and the glass looks the same from frame to
-/// frame while the icons lift and fall: so while only the wallpaper is
+/// frame while the pointer rests on it: so while only the wallpaper is
 /// behind it, the pane and the mark haven't moved, and the wallpaper and
 /// colours haven't changed, this is copied back instead.
 struct Backing {
@@ -157,14 +158,16 @@ impl Desktop {
         resting
     }
 
-    /// Where everything on the shelf goes once it has stopped moving: the
-    /// glass, centred, and where each thing's place starts.
-    fn dock_rest(&self, items: &[(Key, Icon, String, State)]) -> (Rect, Vec<i32>) {
+    /// Where everything on the shelf goes once it has stopped moving, each
+    /// icon `size(i)` big: the glass, centred, and where each thing's place
+    /// starts.
+    fn dock_rest(&self, items: &[(Key, Icon, String, State)], size: &dyn Fn(usize) -> i32) -> (Rect, Vec<i32>) {
         let keys: Vec<Key> = items.iter().map(|item| item.0).collect();
         // A gap between icons, but not beside the mark, which has room of
         // its own.
         let gap = |i: usize| if i > 0 && keys[i] != Key::Start && keys[i - 1] != Key::Start { DOCK_GAP } else { 0 };
-        let inner: i32 = (0..keys.len()).map(|i| gap(i) + room(keys[i])).sum();
+        let room = |i: usize| if keys[i] == Key::Start { room(Key::Start) } else { size(i) };
+        let inner: i32 = (0..keys.len()).map(|i| gap(i) + room(i)).sum();
         let width = inner + 2 * DOCK_PAD;
         let plate = ((self.width - width) / 2, self.height - DOCK_MARGIN - DOCK_HEIGHT, width, DOCK_HEIGHT);
         let mut x = plate.0 + DOCK_PAD;
@@ -172,7 +175,7 @@ impl Desktop {
         for i in 0..keys.len() {
             x += gap(i);
             places.push(x);
-            x += room(keys[i]);
+            x += room(i);
         }
         (plate, places)
     }
@@ -181,7 +184,7 @@ impl Desktop {
     /// glass (which spans them), and where each is.
     fn dock_layout(&self) -> (Rect, Vec<Slot>) {
         let items = self.dock_items();
-        let (rest, places) = self.dock_rest(&items);
+        let (rest, places) = self.dock_rest(&items, &|_| DOCK_ICON);
         let y = rest.1;
         let bottom = y + DOCK_PAD + DOCK_ICON;
         let (mut left, mut right) = (i32::MAX, i32::MIN);
@@ -190,13 +193,15 @@ impl Desktop {
             let motion = self.dock.motion(key);
             let x = motion.map_or(place, |m| m.x.get());
             let hop = motion.map_or(0, |m| m.hop.get());
+            // Icons swell upward from the shelf's floor, and take up as
+            // much room across as they're big.
+            let size = motion.map_or(DOCK_ICON, |m| m.size.get().clamp(0, DOCK_ICON + DOCK_SWELL));
             left = left.min(x);
-            right = right.max(x + room(key));
+            right = right.max(x + if key == Key::Start { room(key) } else { size });
             let rect = if key == Key::Start {
                 (x + MARK_ROOM, y + DOCK_HEIGHT / 2 - MARK_RAISE - MARK / 2 + hop, MARK, MARK)
             } else {
-                let size = motion.map_or(DOCK_ICON, |m| m.size.get().clamp(0, DOCK_ICON));
-                (x + (DOCK_ICON - size) / 2, bottom - size + hop, size, size)
+                (x, bottom - size + hop, size, size)
             };
             slots.push(Slot { key, rect, icon, label, state });
         }
@@ -210,10 +215,10 @@ impl Desktop {
     }
 
     /// Everything drawing the shelf touches: the glass and its shadow, the
-    /// raised mark, icons lifted above it, and names shown over them.
+    /// raised mark, icons swollen above it, and names shown over them.
     pub(super) fn dock_reach(&self) -> Rect {
         let (x, y, w, h) = self.dock_plate();
-        let above = LIFT + 30 + 44;
+        let above = DOCK_SWELL + 30 + 44;
         (x - 40, y - above, w + 80, h + above + 40)
     }
 
@@ -241,13 +246,27 @@ impl Desktop {
     pub(super) fn animate_dock(&mut self) -> Option<Rect> {
         let before = self.dock_reach();
         let items = self.dock_items();
-        let (_, places) = self.dock_rest(&items);
         let states: Vec<State> = items.iter().map(|item| item.3).collect();
         let mut old = core::mem::take(&mut self.dock.motions);
         let changed = old.len() != items.len() || old.iter().zip(&items).any(|(m, item)| m.key != item.0) || states != self.dock.states;
         self.dock.states = states;
+        // Icons near the pointer swell, measured from where they'd be at
+        // rest so they don't run away from it; the shelf widens to fit.
+        let (rest, rest_places) = self.dock_rest(&items, &|_| DOCK_ICON);
+        let (cx, cy) = self.cursor;
         let quiet = self.dragging.is_some() || self.start.open || self.lock.is_some() || self.popup_open() || self.overview_open();
-        let hovered = self.hover.checked_sub(2001).filter(|&i| i < 1000).map(|i| i as usize);
+        let near = !quiet && cy >= rest.1 - DOCK_SWELL && (rest.0 - 40..rest.0 + rest.2 + 40).contains(&cx);
+        let sizes: Vec<i32> = items
+            .iter()
+            .zip(&rest_places)
+            .map(|((key, ..), &place)| {
+                let distance = (cx - (place + DOCK_ICON / 2)).abs();
+                let swell = if near && *key != Key::Start && distance < REACH { DOCK_SWELL * (1024 + super::cos(180 * distance / REACH)) / 2048 } else { 0 };
+                // Even sizes only, so there are fewer sizes of each icon to draw.
+                (DOCK_ICON + swell) & !1
+            })
+            .collect();
+        let (_, places) = self.dock_rest(&items, &|i| sizes[i]);
         for (i, ((key, ..), place)) in items.iter().zip(places).enumerate() {
             let mut motion = match old.iter().position(|m| m.key == *key) {
                 Some(found) => old.swap_remove(found),
@@ -258,9 +277,8 @@ impl Desktop {
                 }
             };
             motion.x.set(place);
-            motion.size.set(DOCK_ICON);
-            let lifted = !quiet && hovered == Some(i) && *key != Key::Start;
-            motion.hop.set(if lifted { -LIFT } else { 0 });
+            motion.size.set(sizes[i]);
+            motion.hop.set(0);
             self.dock.motions.push(motion);
         }
         let mut moved = false;

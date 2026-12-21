@@ -112,6 +112,38 @@ pub fn start() -> Vec<String> {
     log
 }
 
+/// How the last test started from Control Center went, until the
+/// desktop takes it (to say so in the island): its last step.
+static FINISHED: Mutex<Option<String>> = Mutex::new(None);
+
+/// Runs `start` (the card test `wifi start` runs) in a thread of its own,
+/// for Control Center's Wi-Fi tile: one click, and the results are saved in
+/// the hardware report. Returns whether it started: not with no card, or
+/// one already starting.
+pub fn start_in_background() -> bool {
+    if CARD.lock().is_none() || STARTING.load(SeqCst) {
+        return false;
+    }
+    fn work(_: usize) {
+        let log = start();
+        // The furthest numbered step it got to says how it went.
+        let step = log.iter().rev().find(|line| line.chars().next().is_some_and(|c| c.is_ascii_digit()));
+        *FINISHED.lock() = Some(step.or(log.first()).cloned().unwrap_or_default());
+    }
+    match crate::scheduler::spawn("wifi test", work, 0) {
+        Some(id) => {
+            crate::scheduler::detach(id);
+            true
+        }
+        None => false,
+    }
+}
+
+/// How the last test from Control Center went, once it has.
+pub fn take_finished() -> Option<String> {
+    FINISHED.lock().take()
+}
+
 /// For `memtest`: lays the AX211's firmware out in memory as `wifi start`
 /// would (touching no card) and checks it, if the firmware is on the boot
 /// drive.
@@ -163,6 +195,14 @@ pub fn init(devices: &[pci::Device]) -> Option<String> {
     }
     *REPORT.lock() = report;
     summary
+}
+
+/// The Wi-Fi card found, by name, for Control Center (none if there's
+/// none).
+pub fn card_name() -> Option<&'static str> {
+    let card = CARD.lock();
+    let (device, _) = card.as_ref()?;
+    chip::name(device.device)
 }
 
 /// The card's identity registers, read without starting anything.

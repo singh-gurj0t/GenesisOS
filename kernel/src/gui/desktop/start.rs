@@ -98,9 +98,11 @@ impl Desktop {
         lerp_rect(self.island_idle_rect(), self.start_panel(), self.start_progress())
     }
 
-    /// Everything drawing it touches, from the island to fully open.
+    /// Everything drawing it touches, from the island to fully open: its
+    /// shadow reaches 40 px round it and 56 below.
     pub(super) fn start_reach(&self) -> Rect {
-        union(grow(self.start_panel(), 46), grow(self.island_idle_rect(), 30))
+        let (x, y, w, h) = grow(self.start_panel(), 46);
+        union((x, y, w, h + 14), grow(self.island_idle_rect(), 30))
     }
 
     pub(super) fn open_start(&mut self, open: bool) {
@@ -113,7 +115,7 @@ impl Desktop {
         self.start.armed = None;
         self.start.progress.set(if open { 1000 } else { 0 });
         self.damage(self.start_reach());
-        self.damage(self.bar_rect());
+        self.damage(self.bar_reach());
         self.damage(self.dock_reach());
     }
 
