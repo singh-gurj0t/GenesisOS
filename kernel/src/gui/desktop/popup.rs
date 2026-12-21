@@ -110,7 +110,7 @@ struct Found {
 
 /// Where Control Center's parts are.
 struct ControlLayout {
-    tiles: [Rect; 4],
+    tiles: [Rect; 5],
     brightness: Rect,
     volume: Rect,
     settings: Rect,
@@ -190,7 +190,7 @@ impl Desktop {
     fn popup_rect_for(&self, kind: &Kind2) -> Rect {
         let right = self.width - 12 - PANEL_WIDTH;
         match kind {
-            Kind2::Control => (right, BAR_HEIGHT + 8, PANEL_WIDTH, 360),
+            Kind2::Control => (right, BAR_HEIGHT + 8, PANEL_WIDTH, 434),
             Kind2::Notifications => {
                 let cards = self.past.len().max(1) as i32;
                 let most = self.height - BAR_HEIGHT - 24;
@@ -267,7 +267,7 @@ impl Desktop {
         let part = match &popup.kind {
             Kind2::Control => {
                 let layout = control_layout(rect);
-                let parts = [layout.tiles[0], layout.tiles[1], layout.tiles[2], layout.tiles[3], layout.brightness, layout.volume, layout.settings, layout.lock];
+                let parts = [layout.tiles[0], layout.tiles[1], layout.tiles[2], layout.tiles[3], layout.tiles[4], layout.brightness, layout.volume, layout.settings, layout.lock];
                 parts.iter().position(|&r| inside(r, x, y)).map_or(0, |i| i + 1)
             }
             Kind2::Search(search) => self.search_rows(search, rect).iter().position(|(r, _)| inside(*r, x, y)).map_or(0, |i| i + 1),
@@ -298,11 +298,25 @@ impl Desktop {
             Kind2::Control => {
                 let layout = control_layout(rect);
                 if inside(layout.tiles[1], x, y) {
+                    // No driver yet. With a card, the tile tests starting it
+                    // (the next step towards one), saving how it went in the
+                    // hardware report; without, it says what works instead.
+                    let notice = if crate::wifi::start_in_background() {
+                        super::island::Notice::new(Badge::Symbol(Symbol::Wifi), String::from("Testing the Wi-Fi card"), String::from("a few seconds"))
+                    } else {
+                        super::island::Notice::new(
+                            Badge::Symbol(Symbol::Wifi),
+                            String::from("Wi-Fi doesn't work in Genesis yet"),
+                            String::from("a phone's USB tethering does"),
+                        )
+                    };
+                    self.notify(notice, 4000);
+                } else if inside(layout.tiles[2], x, y) {
                     let dark = palette().dark;
                     let _ = crate::gui::settings::change(if dark { "appearance=light" } else { "appearance=dark" });
-                } else if inside(layout.tiles[2], x, y) {
-                    self.do_not_disturb = !self.do_not_disturb;
                 } else if inside(layout.tiles[3], x, y) {
+                    self.do_not_disturb = !self.do_not_disturb;
+                } else if inside(layout.tiles[4], x, y) {
                     let answer = !net::with(|n| n.firewall.answer_pings).unwrap_or(false);
                     net::with(|n| n.firewall.answer_pings = answer);
                     let _ = crate::gui::settings::change(if answer { "pings=on" } else { "pings=off" });
@@ -590,8 +604,12 @@ impl Desktop {
             Some((true, _)) => ("Ethernet", String::from("Connecting…"), false),
             Some((false, _)) => ("Ethernet", String::from("No cable"), false),
         };
+        // Wi-Fi: the card, if there is one, and that it can't be used yet
+        // (the tile says why when clicked).
+        let wifi_detail = String::from(if crate::wifi::card_name().is_some() { "No driver yet · click to test the card" } else { "No Wi-Fi card" });
         let tiles = [
             (Symbol::Network, network_title, network_detail, connected),
+            (Symbol::Wifi, "Wi-Fi", wifi_detail, false),
             (Symbol::Moon, "Dark mode", String::from(if p.dark { "On" } else { "Off" }), p.dark),
             (Symbol::Bell, "Focus", String::from(if self.do_not_disturb { "On · notices wait" } else { "Off" }), self.do_not_disturb),
             (Symbol::Shield, "Firewall", String::from(if pings { "On · answers pings" } else { "On · stealth" }), true),
@@ -612,8 +630,8 @@ impl Desktop {
         }
         let brightness = backlight::level();
         let sliders = [
-            (layout.brightness, "Display", Symbol::Sun, brightness, 4005),
-            (layout.volume, "Sound", super::volume_symbol(volume), Some(volume), 4006),
+            (layout.brightness, "Display", Symbol::Sun, brightness, 4006),
+            (layout.volume, "Sound", super::volume_symbol(volume), Some(volume), 4007),
         ];
         for (card_rect, label, symbol, level, key) in sliders {
             let (cx, cy, _, _) = card_rect;
@@ -631,7 +649,7 @@ impl Desktop {
                 }
             }
         }
-        for (button, label, symbol, key) in [(layout.settings, "Settings", Symbol::Chevron, 4007), (layout.lock, "Lock", Symbol::Lock, 4008)] {
+        for (button, label, symbol, key) in [(layout.settings, "Settings", Symbol::Chevron, 4008), (layout.lock, "Lock", Symbol::Lock, 4009)] {
             card(frame, button, hover == key);
             let (bx, by, bw, bh) = button;
             let span = 16 + 8 + UI.width(label) as i32;
@@ -780,12 +798,13 @@ fn control_layout((x, y, w, _): Rect) -> ControlLayout {
     let tile_w = (w - 3 * PAD) / 2;
     let tile = |column: i32, row: i32| (x + PAD + column * (tile_w + PAD), y + PAD + row * 74, tile_w, 64);
     let card_w = w - 2 * PAD;
+    // Wired and Wi-Fi, dark mode and Focus, then the firewall across.
     ControlLayout {
-        tiles: [tile(0, 0), tile(1, 0), tile(0, 1), tile(1, 1)],
-        brightness: (x + PAD, y + PAD + 148, card_w, 64),
-        volume: (x + PAD, y + PAD + 222, card_w, 64),
-        settings: (x + PAD, y + PAD + 296, tile_w, 36),
-        lock: (x + 2 * PAD + tile_w, y + PAD + 296, tile_w, 36),
+        tiles: [tile(0, 0), tile(1, 0), tile(0, 1), tile(1, 1), (x + PAD, y + PAD + 148, card_w, 64)],
+        brightness: (x + PAD, y + PAD + 222, card_w, 64),
+        volume: (x + PAD, y + PAD + 296, card_w, 64),
+        settings: (x + PAD, y + PAD + 370, tile_w, 36),
+        lock: (x + 2 * PAD + tile_w, y + PAD + 370, tile_w, 36),
     }
 }
 

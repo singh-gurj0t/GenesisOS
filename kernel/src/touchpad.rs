@@ -383,6 +383,12 @@ fn read_forever(mut device: Device, mode: Mode, mouse: Option<Mouse>, numbered: 
     let (mut last_report, mut failures) = (0, 0u32);
     loop {
         let now = milliseconds();
+        // Scrolling carrying on after a flick.
+        if let Some(gestures) = &mut gestures {
+            for event in gestures.tick(now) {
+                mouse::inject(event.dx, event.dy, event.wheel, event.buttons);
+            }
+        }
         match device.input(&mut buffer) {
             Ok(0) => failures = 0,
             Ok(length) => {
@@ -405,7 +411,7 @@ fn read_forever(mut device: Device, mode: Mode, mouse: Option<Mouse>, numbered: 
                 {
                     MOUSE_REPORTS.fetch_add(1, Ordering::Relaxed);
                     let event = mouse.decode(body);
-                    mouse::inject(event.dx, event.dy, event.wheel, event.buttons);
+                    mouse::inject(event.dx, event.dy, event.wheel * mouse::NOTCH_ROWS, event.buttons);
                 }
             }
             Err(error) => {

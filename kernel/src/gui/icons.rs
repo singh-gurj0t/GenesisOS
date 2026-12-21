@@ -89,6 +89,8 @@ pub enum Symbol {
     List,
     /// A chip with pins: the hardware.
     Chip,
+    /// A dot with two arcs spreading up from it: Wi-Fi.
+    Wifi,
 }
 
 /// The dark centre of a program's icon, and the off-white of glyphs.
@@ -596,6 +598,25 @@ pub fn symbol(surface: &mut Surface, symbol: Symbol, x: i32, y: i32, size: i32, 
                 g.circle(surface, 14, row, 7, color);
                 g.line(surface, (32, row), (90, row), 8, color);
             }
+        }
+        Symbol::Wifi => {
+            // Rings round a point near the bottom, kept to the quarter of
+            // them above it (within 45 degrees of straight up), and a dot.
+            let (cx, cy) = g.point(50, 80);
+            let (dot, half) = (g.len(10), g.len(5));
+            let bounds = (x - 1, y - 1, x + size + 1, y + size + 1);
+            let radii = [g.len(34), g.len(60)];
+            surface.draw_shape(bounds, color, 255, |px, py| {
+                let (dx, dy) = (px - cx, py - cy);
+                // Above the point, between the two 45-degree lines.
+                let wedge = ((dx.abs() + dy) * 181) >> 8;
+                let arcs = radii
+                    .iter()
+                    .map(|&r| shape::circle(px, py, cx, cy, r + half).max(-shape::circle(px, py, cx, cy, r - half)).max(wedge))
+                    .min()
+                    .unwrap_or(i32::MAX);
+                arcs.min(shape::circle(px, py, cx, cy, dot))
+            });
         }
         Symbol::Chip => {
             let (x0, y0, w, h) = g.rect(22, 22, 56, 56);

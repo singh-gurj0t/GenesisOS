@@ -51,6 +51,9 @@ impl Desktop {
             .map(|(index, w)| (w.id, render_window(&self.glass, w, Some(index) == focused)))
             .collect::<Vec<_>>();
         let selected = pictures.len().saturating_sub(1);
+        if self.backdrop.is_none() {
+            self.backdrop = Some(crate::gui::wallpaper::backdrop(&self.wallpaper));
+        }
         let mut progress = Spring::new(0, anim::SNAPPY);
         progress.set(1000);
         self.overview = Some(Overview { progress, closing: false, pictures, selected });
@@ -78,6 +81,9 @@ impl Desktop {
         }
         if overview.closing && overview.progress.get() <= 4 {
             self.overview = None;
+            if self.lock.is_none() {
+                self.backdrop = None;
+            }
         }
         self.damage_all();
         true
@@ -164,7 +170,9 @@ impl Desktop {
         let progress = overview.progress.get().clamp(0, 1000);
         let blur = (progress * 255 / 1000) as u8;
         let targets: Vec<Rect> = self.grid(&sizes(&overview)).into_iter().map(|(_, rect)| rect).collect();
-        self.frame.fade_toward(&self.backdrop, (0, 0), blur);
+        if let Some(backdrop) = self.backdrop.as_ref() {
+            self.frame.fade_toward(backdrop, (0, 0), blur);
+        }
         self.frame.blend_rect(0, 0, self.width, self.height, BLACK, (progress * 60 / 1000) as u8);
         let hovered = self.hover.checked_sub(3000).map(|i| i as usize);
         for (index, ((id, picture), target)) in overview.pictures.iter().zip(&targets).enumerate() {

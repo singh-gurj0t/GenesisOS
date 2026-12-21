@@ -275,9 +275,15 @@ pub fn allocate_zeroed_frame() -> Option<u64> {
 /// `pages` zeroed frames in a row, for a device that reads and writes
 /// memory itself (DMA) a block at a time. Returns the first's address.
 pub fn allocate_contiguous(pages: u64) -> Option<u64> {
-    let start = FRAMES.lock().allocate_run(pages.max(1))?;
+    let start = allocate_contiguous_unzeroed(pages)?;
     unsafe { core::ptr::write_bytes(phys_to_virt(start) as *mut u8, 0, (pages.max(1) * PAGE_SIZE) as usize) };
     Some(start)
+}
+
+/// Like [`allocate_contiguous`], without clearing the memory first (for
+/// whoever will write all of it anyway).
+pub fn allocate_contiguous_unzeroed(pages: u64) -> Option<u64> {
+    FRAMES.lock().allocate_run(pages.max(1))
 }
 
 /// Gives back what [`allocate_contiguous`] gave.
@@ -295,6 +301,12 @@ pub struct Stats {
     /// Bytes of RAM the allocator manages.
     pub total: u64,
     pub free: u64,
+}
+
+/// Where RAM ends: the top of the highest memory the firmware said was
+/// free to use. Device registers must go above it.
+pub fn top_of_ram() -> u64 {
+    FRAMES.lock().frames * PAGE_SIZE
 }
 
 pub fn stats() -> Stats {

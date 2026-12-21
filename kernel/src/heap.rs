@@ -4,7 +4,13 @@
 //! Free memory is a list of blocks sorted by address. Allocating takes the
 //! first block that fits and splits off whatever is left; freeing puts the
 //! block back and merges it with its neighbours. When nothing fits, the heap
-//! maps more pages and grows.
+//! maps more pages and grows (and keeps them).
+//!
+//! Big allocations (`LARGE` and up: pictures the size of the screen, a
+//! photo being decoded, a window's snapshot) don't come from the heap but
+//! get whole pages of their own, reached through the direct map, which go
+//! straight back to the system when freed: so a big temporary doesn't leave
+//! the heap bigger for good, and memory in use is memory used.
 //!
 //! Interrupt handlers must not allocate: the code they interrupted may hold
 //! the heap lock.
@@ -21,6 +27,11 @@ use crate::memory::{self, HEAP_START, PAGE_SIZE};
 const BLOCK_ALIGN: usize = 16;
 const INITIAL_SIZE: usize = 1024 * 1024;
 const MIN_GROWTH: usize = 256 * 1024;
+/// Allocations at least this big get pages of their own.
+const LARGE: usize = 128 * 1024;
+
+/// Bytes in pages of their own, given out and not yet freed.
+static LARGE_BYTES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 struct FreeBlock {
     size: usize,
@@ -55,11 +66,25 @@ pub fn init() {
 
 pub fn stats() -> Stats {
     let heap = HEAP.0.lock();
-    Stats { mapped: heap.mapped, used: heap.used }
+    let large = LARGE_BYTES.load(core::sync::atomic::Ordering::Relaxed);
+    Stats { mapped: heap.mapped + large, used: heap.used + large }
+}
+
+/// Pages for an allocation of `size` bytes of its own.
+fn large_pages(size: usize) -> u64 {
+    size.div_ceil(PAGE_SIZE as usize) as u64
 }
 
 unsafe impl GlobalAlloc for KernelHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if layout.size() >= LARGE && layout.align() <= PAGE_SIZE as usize {
+            let pages = large_pages(layout.size());
+            if let Some(start) = memory::allocate_contiguous_unzeroed(pages) {
+                LARGE_BYTES.fetch_add((pages * PAGE_SIZE) as usize, core::sync::atomic::Ordering::Relaxed);
+                return memory::phys_to_virt(start) as *mut u8;
+            }
+            // No run of free pages that long: from the heap, then.
+        }
         let mut heap = self.0.lock();
         let size = block_size(layout);
         let align = layout.align().max(BLOCK_ALIGN);
@@ -75,6 +100,13 @@ unsafe impl GlobalAlloc for KernelHeap {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // Pages of its own are in the direct map, below the heap.
+        if (ptr as u64) < HEAP_START {
+            let pages = large_pages(layout.size());
+            memory::free_contiguous(ptr as u64 - memory::DIRECT_MAP, pages);
+            LARGE_BYTES.fetch_sub((pages * PAGE_SIZE) as usize, core::sync::atomic::Ordering::Relaxed);
+            return;
+        }
         let mut heap = self.0.lock();
         let size = block_size(layout);
         heap.used -= size;
