@@ -906,6 +906,18 @@ impl Surface {
         self.fill_rect(0, (bottom - amount) as i32, self.width as i32, amount as i32, fill);
     }
 
+    /// The opposite of `scroll_up`: moves the rows from `top` to `bottom`
+    /// down by `amount`, filling those it leaves at the top with `fill`.
+    pub fn scroll_down(&mut self, top: usize, bottom: usize, amount: usize, fill: Color) {
+        for row in (top + amount..bottom).rev() {
+            unsafe {
+                let source = self.pixels.add((row - amount) * self.stride);
+                core::ptr::copy_nonoverlapping(source, self.pixels.add(row * self.stride), self.width);
+            }
+        }
+        self.fill_rect(0, top as i32, self.width as i32, amount as i32, fill);
+    }
+
     /// `len` pixels from (x, y) on, running on into the rows below (each
     /// `stride` pixels after the last), cut short at the end of the
     /// surface.

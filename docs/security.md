@@ -53,6 +53,12 @@ shows what's open (each port is for one conversation Genesis started) and
 what's been turned away; `firewall pings on` answers pings (saved with the
 settings). Control Center has a tile for it.
 
+A Linux program may wait for connections (a server): it's reached from
+this computer itself (127.0.0.1) only, unless you open its port to other
+computers with `firewall open 8080` (until `firewall close 8080`, or a
+restart). A connection to a port nothing waits on is refused at once from
+this computer, and from others still dropped without a word.
+
 ## Secure Boot
 
 The bootloader is signed with Genesis's own key, so with that key enrolled
