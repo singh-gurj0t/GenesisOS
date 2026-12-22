@@ -66,12 +66,12 @@ const SECTION_NAMES: [(Section, &str); 5] = [
 ];
 
 /// The accents: setting value, name, and its colour (Graphite's swatch is
-/// half dark, half light).
+/// half its light-look ink, half its dark-look grey).
 const ACCENT_CHOICES: [(&str, &str, Color); 4] = [
     ("orange", "Orange", Color(255, 140, 26)),
     ("blue", "Blue", Color(10, 122, 255)),
     ("green", "Green", Color(40, 180, 84)),
-    ("graphite", "Graphite", Color(222, 222, 228)),
+    ("graphite", "Graphite", Color(108, 108, 116)),
 ];
 
 /// The wallpapers: setting value and name.

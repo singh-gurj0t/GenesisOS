@@ -15,6 +15,7 @@
 //! are no interrupts: this reads the card's registers, and the memory it
 //! writes to, until things happen. Its interrupt line is switched off.
 
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -23,9 +24,15 @@ use core::sync::atomic::{Ordering::SeqCst, fence};
 use genesis_wifi::boot::{self, Layout};
 use genesis_wifi::firmware::{FRAGMENTED_PNVM, Firmware, Image, Part};
 use genesis_wifi::pnvm;
+use genesis_wifi::ieee80211::{self, Address, Network};
+use genesis_wifi::{scan, setup, tx};
+use genesis_wifi::transport::{self, NOTIFICATION, Received};
 use spin::Mutex;
 
 use crate::memory::{self, PAGE_SIZE};
+
+mod join;
+pub use join::Joined;
 use crate::{interrupts, pci, scheduler};
 
 // Registers (offsets in the card's first memory area).
@@ -51,6 +58,9 @@ const IML_DATA_ADDR: u64 = 0x120;
 const IML_SIZE: u64 = 0x128;
 const HPET_MEM: u64 = 0x240;
 const LINK_PWR_MGMT: u64 = 0x250;
+/// Reading the card's own memory: an address, then words from it.
+const MEM_RADDR: u64 = 0x40C;
+const MEM_RDAT: u64 = 0x41C;
 const PRPH_WADDR: u64 = 0x444;
 const PRPH_RADDR: u64 = 0x448;
 const PRPH_WDAT: u64 = 0x44C;
@@ -114,6 +124,14 @@ const SO: u32 = 0x37;
 const RX_ENTRIES: usize = 4096;
 const RX_PAGES: usize = 64;
 const COMMAND_ENTRIES: usize = 128;
+/// The biggest command (with its header) this sends.
+const MAX_COMMAND: usize = 8192;
+/// A frame received over the air.
+const RX_MPDU: (u8, u8) = (0, 0xC1);
+/// Each send queue slot: the frame's command (and header) at its start,
+/// its body from `BODY_AT`.
+const SLOT: usize = 2048;
+const BODY_AT: usize = 128;
 
 /// Waits up to `ms` milliseconds for `done`. Returns how long it took.
 fn wait(ms: u64, mut done: impl FnMut() -> bool) -> Option<u64> {
@@ -134,6 +152,7 @@ fn wait(ms: u64, mut done: impl FnMut() -> bool) -> Option<u64> {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Card {
     base: u64,
 }
@@ -183,6 +202,14 @@ impl Card {
             self.write(PRPH_WDAT, value);
         })
         .is_some()
+    }
+
+    /// `words` words of the card's own memory from `address`.
+    fn read_memory(&self, address: u32, words: usize) -> Option<Vec<u32>> {
+        self.awake(|| {
+            self.write(MEM_RADDR, address);
+            (0..words).map(|_| self.read(MEM_RDAT)).collect()
+        })
     }
 
     fn read_prph(&self, address: u32) -> Option<u32> {
@@ -286,14 +313,21 @@ struct Memory {
     rx_status: Block,
     rx_pages: Vec<Block>,
     commands: Block,
+    /// A command being sent, and its first 20 bytes (which the card may
+    /// write back to): commands go one at a time, each answered before the
+    /// next.
+    command: Block,
+    first_piece: Block,
     iml: Block,
     /// The firmware's sections: LMAC, UMAC, paged.
     sections: [Vec<Block>; 3],
     /// Radio settings, and anything else given to it once alive.
-    extra: Vec<Block>,
+    extra: Mutex<Vec<Block>>,
 }
 
-static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
+/// Set aside once, and kept for good (see `Memory`): the running card
+/// uses it for as long as Wi-Fi is on.
+static MEMORY: Mutex<Option<&'static Memory>> = Mutex::new(None);
 
 fn set_aside(firmware: &Firmware, iml: &[u8]) -> Option<Memory> {
     let mut sections: [Vec<Block>; 3] = Default::default();
@@ -311,9 +345,11 @@ fn set_aside(firmware: &Firmware, iml: &[u8]) -> Option<Memory> {
         rx_status: Block::new(PAGE_SIZE as usize)?,
         rx_pages: (0..RX_PAGES).map(|_| Block::new(PAGE_SIZE as usize)).collect::<Option<_>>()?,
         commands: Block::new(COMMAND_ENTRIES * boot::COMMAND_DESCRIPTOR_SIZE)?,
+        command: Block::new(MAX_COMMAND)?,
+        first_piece: Block::new(transport::FIRST_PIECE)?,
         iml: Block::new(iml.len())?,
         sections,
-        extra: Vec::new(),
+        extra: Mutex::new(Vec::new()),
     })
 }
 
@@ -377,11 +413,25 @@ pub fn check_layout(firmware: &Firmware) -> bool {
         && at(context, 88) == memory.scratch.address
         && at(context, 60) == memory.rx_used.address
         && memory.iml.bytes()[..iml.len()] == *iml;
-    let Memory { context, scratch, info, rx_free, rx_used, rx_status, rx_pages, commands, iml, sections, extra } = memory;
-    for block in [context, scratch, info, rx_free, rx_used, rx_status, commands, iml].into_iter().chain(rx_pages).chain(sections.into_iter().flatten()).chain(extra) {
+    let Memory { context, scratch, info, rx_free, rx_used, rx_status, rx_pages, commands, command, first_piece, iml, sections, extra } = memory;
+    for block in [context, scratch, info, rx_free, rx_used, rx_status, commands, command, first_piece, iml]
+        .into_iter()
+        .chain(rx_pages)
+        .chain(sections.into_iter().flatten())
+        .chain(extra.into_inner())
+    {
         block.free();
     }
     ok
+}
+
+/// Something the firmware sent: an answer to a command (with its
+/// sequence), or a notification.
+struct Message {
+    group: u8,
+    command: u8,
+    sequence: u16,
+    data: Vec<u8>,
 }
 
 /// Reads what the card has sent, and hands the pages back.
@@ -403,9 +453,8 @@ impl Receiver {
         Receiver { read: 0, write: RX_PAGES }
     }
 
-    /// The packets the card has finished since last time, as (group,
-    /// command, data).
-    fn take(&mut self, card: &Card, memory: &Memory) -> Vec<(u8, u8, Vec<u8>)> {
+    /// The packets the card has finished since last time.
+    fn take(&mut self, card: &Card, memory: &Memory) -> Vec<Message> {
         let status = memory.rx_status.snapshot(0, 2);
         let closed = u16::from_le_bytes([status[0], status[1]]) as usize & (RX_ENTRIES - 1);
         let mut found = Vec::new();
@@ -415,7 +464,7 @@ impl Receiver {
             self.read = (self.read + 1) % RX_ENTRIES;
             let Some(page) = tag.checked_sub(1).and_then(|i| memory.rx_pages.get(i)) else { continue };
             let bytes = page.snapshot(0, PAGE_SIZE as usize);
-            found.extend(boot::packets(&bytes).into_iter().map(|p| (p.group, p.command, p.data.to_vec())));
+            found.extend(boot::packets(&bytes).into_iter().map(|p| Message { group: p.group, command: p.command, sequence: p.sequence, data: p.data.to_vec() }));
             // The page goes back on the free ring.
             let free = memory.rx_free.bytes();
             free[self.write * boot::FREE_DESCRIPTOR_SIZE..][..boot::FREE_DESCRIPTOR_SIZE].copy_from_slice(&boot::free_descriptor(tag as u16, page.address));
@@ -433,16 +482,280 @@ impl Receiver {
     fn wait_for(&mut self, card: &Card, memory: &Memory, wanted: (u8, u8), ms: u64, seen: &mut Vec<String>) -> Option<(Vec<u8>, u64)> {
         let mut result = None;
         let took = wait(ms, || {
-            for (group, command, data) in self.take(card, memory) {
-                if (group, command) == wanted && result.is_none() {
-                    result = Some(data);
+            for message in self.take(card, memory) {
+                if (message.group, message.command) == wanted && result.is_none() {
+                    result = Some(message.data);
                 } else {
-                    seen.push(format!("{group:x}.{command:02x} ({} bytes)", data.len()));
+                    seen.push(format!("{:x}.{:02x} ({} bytes)", message.group, message.command, message.data.len()));
                 }
             }
             result.is_some() || card.read(INT) & (INT_SW_ERR | INT_HW_ERR) != 0
         });
         Some((result?, took?))
+    }
+}
+
+/// A queue of frames to send (see `genesis_wifi::tx`): descriptors, the
+/// copies of each command's first 20 bytes, the table of lengths, and a
+/// buffer per slot.
+struct TxQueue {
+    /// The firmware's number for it, and the TID it's for.
+    id: u16,
+    tid: u8,
+    entries: usize,
+    descriptors: Block,
+    first: Block,
+    byte_counts: Block,
+    buffers: Block,
+    /// Frames put in, and done with (16-bit counts).
+    written: u16,
+    read: u16,
+}
+
+impl TxQueue {
+    fn free(&self) -> usize {
+        self.entries - self.written.wrapping_sub(self.read) as usize
+    }
+
+    fn release(self) {
+        for block in [self.descriptors, self.first, self.byte_counts, self.buffers] {
+            block.free();
+        }
+    }
+}
+
+/// A running card: commands to its firmware, and what comes back.
+struct Driver {
+    card: Card,
+    memory: &'static Memory,
+    device: pci::Device,
+    receiver: Receiver,
+    /// Commands sent so far (the ring's 16-bit count).
+    written: u16,
+    /// Messages that came while waiting for something else.
+    waiting: Vec<Message>,
+    /// Frames received over the air, for whoever's collecting them.
+    frames: Vec<Received>,
+    collecting: bool,
+    /// Where the firmware logs an error: the LMAC's and the UMAC's tables.
+    error_tables: (u32, u32),
+    /// Send queues.
+    queues: Vec<TxQueue>,
+    /// The association ID, once associated.
+    aid: u16,
+    /// How the last frames sent went (newest last).
+    sent: Vec<tx::Sent>,
+}
+
+impl Driver {
+    /// Takes what the card sent: frames to `frames` (while collecting),
+    /// the rest to `waiting`.
+    fn pump(&mut self) {
+        for message in self.receiver.take(&self.card, self.memory) {
+            // How a frame went: its queue's slots up to there are free.
+            if message.group <= 1 && message.command == tx::TX_COMMAND && message.sequence & NOTIFICATION == 0 {
+                if let Some(sent) = tx::sent(&message.data) {
+                    if let Some(queue) = self.queues.iter_mut().find(|q| q.id == sent.queue) {
+                        queue.read = sent.done_to;
+                    }
+                    if self.sent.len() >= 32 {
+                        self.sent.remove(0);
+                    }
+                    self.sent.push(sent);
+                }
+                continue;
+            }
+            if (message.group, message.command) == RX_MPDU {
+                if self.collecting
+                    && self.frames.len() < 2048
+                    && let Some(frame) = transport::received(&message.data)
+                {
+                    self.frames.push(frame);
+                }
+            } else if self.waiting.len() < 256 {
+                self.waiting.push(message);
+            }
+        }
+    }
+
+    fn failed(&self) -> bool {
+        self.card.read(INT) & (INT_SW_ERR | INT_HW_ERR) != 0
+    }
+
+    /// Sends a command (group, ID) and waits for its answer.
+    fn command(&mut self, id: (u8, u8), payload: &[u8]) -> Result<Vec<u8>, String> {
+        self.command_v(id, 0, payload)
+    }
+
+    /// Like `command`, with a version in its header.
+    fn command_v(&mut self, (group, id): (u8, u8), version: u8, payload: &[u8]) -> Result<Vec<u8>, String> {
+        let name = format!("command {group:x}.{id:02x}");
+        if self.failed() {
+            return Err(format!("{name} wasn't sent: the firmware had already stopped ({})", self.error_report()));
+        }
+        let sequence = self.written & 0xFF;
+        let bytes = transport::command_version(group, id, version, sequence, payload);
+        if bytes.len() > MAX_COMMAND {
+            return Err(format!("{name} is too big ({} bytes)", bytes.len()));
+        }
+        let first = bytes.len().min(transport::FIRST_PIECE);
+        self.memory.command.bytes()[..bytes.len()].copy_from_slice(&bytes);
+        self.memory.first_piece.bytes()[..first].copy_from_slice(&bytes[..first]);
+        let mut pieces = alloc::vec![(self.memory.first_piece.address, first as u16)];
+        if bytes.len() > first {
+            pieces.push((self.memory.command.address + first as u64, (bytes.len() - first) as u16));
+        }
+        let slot = (self.written as usize) % COMMAND_ENTRIES;
+        self.memory.commands.bytes()[slot * transport::TFD_SIZE..][..transport::TFD_SIZE].copy_from_slice(&transport::tfd(&pieces));
+        fence(SeqCst);
+        self.written = self.written.wrapping_add(1);
+        self.card.write(transport::WRITE_POINTER, self.written as u32);
+        // Its answer carries the same sequence (and isn't a notification);
+        // or the firmware turns it away with an error naming it.
+        let mut answer = None;
+        let mut turned_away = None;
+        let took = wait(2000, || {
+            self.pump();
+            // (REPLY_ERROR is 0x02 of the legacy group; other groups' 0x02
+            // are answers, NVM_GET_INFO's among them.)
+            let refused = |m: &Message| m.group <= 1 && m.command == setup::REPLY_ERROR;
+            let answer_to_us = |m: &Message| m.sequence & NOTIFICATION == 0 && (m.sequence >> 8) & 0x1F == 0 && m.sequence & 0xFF == sequence;
+            if let Some(i) = self.waiting.iter().position(|m| answer_to_us(m) && !refused(m)) {
+                answer = Some(self.waiting.remove(i).data);
+            }
+            let refusal = |m: &Message| m.group <= 1 && m.command == setup::REPLY_ERROR && setup::reply_error(&m.data).is_some_and(|(_, _, seq)| seq & 0xFF == sequence);
+            if let Some(i) = self.waiting.iter().position(refusal) {
+                turned_away = setup::reply_error(&self.waiting.remove(i).data);
+            }
+            answer.is_some() || turned_away.is_some() || self.failed()
+        });
+        if let Some((error, _, _)) = turned_away {
+            return Err(format!("{name} was turned away (error {error:#x})"));
+        }
+        match (answer, took) {
+            (Some(answer), Some(_)) => Ok(answer),
+            _ if self.failed() => Err(format!("{name} stopped the firmware ({})", self.error_report())),
+            _ => Err(format!("{name} got no answer within 2 seconds (it sent: {})", self.seen())),
+        }
+    }
+
+    /// Adds a send queue of `entries` for station `station`'s `tid`.
+    fn add_queue(&mut self, station: u8, tid: u8, entries: usize) -> Result<(), String> {
+        let blocks = (|| Some((Block::new(entries * transport::TFD_SIZE)?, Block::new(entries * 64)?, Block::new(tx::BYTE_COUNTS_SIZE)?, Block::new(entries * SLOT)?)))();
+        let Some((descriptors, first, byte_counts, buffers)) = blocks else {
+            return Err(String::from("no memory for a send queue"));
+        };
+        let command = tx::queue_add(station, tid, entries, byte_counts.address, descriptors.address);
+        let answer = self.command(tx::QUEUE_CONFIG, &command);
+        let configured = match &answer {
+            Ok(answer) => tx::queue_answer(answer).ok_or_else(|| format!("the firmware turned the queue down ({answer:02x?})")),
+            Err(why) => Err(why.clone()),
+        };
+        match configured {
+            Ok((id, start)) => {
+                self.queues.push(TxQueue { id, tid, entries, descriptors, first, byte_counts, buffers, written: start, read: start });
+                Ok(())
+            }
+            Err(why) => {
+                // The card may have been told about this memory after all
+                // (an answer this didn't understand): it's kept, never
+                // reused.
+                core::mem::forget((descriptors, first, byte_counts, buffers));
+                Err(why)
+            }
+        }
+    }
+
+    /// Sends `frame` (an 802.11 frame) on the queue for `tid`: with `rate`
+    /// (or the firmware's rate control), encrypted or not.
+    fn send(&mut self, tid: u8, frame: &[u8], rate: Option<u32>, encrypt: bool) -> Result<(), String> {
+        self.pump();
+        let Some(queue) = self.queues.iter_mut().find(|q| q.tid == tid) else {
+            return Err(format!("no send queue for TID {tid}"));
+        };
+        if queue.free() < 2 {
+            return Err(String::from("the send queue is full"));
+        }
+        let slot = queue.written as usize & (queue.entries - 1);
+        let laid = tx::lay_out(frame, queue.id, slot as u16, rate, encrypt);
+        let body = &frame[laid.body_at..];
+        if body.len() > SLOT - BODY_AT {
+            return Err(String::from("a frame too big to send"));
+        }
+        let buffer = &mut queue.buffers.bytes()[slot * SLOT..][..SLOT];
+        buffer[..laid.command.len()].copy_from_slice(&laid.command);
+        buffer[BODY_AT..BODY_AT + body.len()].copy_from_slice(body);
+        queue.first.bytes()[slot * 64..][..transport::FIRST_PIECE].copy_from_slice(&laid.command[..transport::FIRST_PIECE]);
+        let base = queue.buffers.address + (slot * SLOT) as u64;
+        let mut pieces = alloc::vec![(queue.first.address + (slot * 64) as u64, transport::FIRST_PIECE as u16), (base + transport::FIRST_PIECE as u64, laid.second as u16)];
+        if !body.is_empty() {
+            pieces.push((base + BODY_AT as u64, body.len() as u16));
+        }
+        queue.descriptors.bytes()[slot * transport::TFD_SIZE..][..transport::TFD_SIZE].copy_from_slice(&transport::tfd(&pieces));
+        queue.byte_counts.bytes()[slot * 2..][..2].copy_from_slice(&tx::byte_count(laid.length, pieces.len()).to_le_bytes());
+        fence(SeqCst);
+        queue.written = queue.written.wrapping_add(1);
+        self.card.write(transport::WRITE_POINTER, queue.written as u32 | (queue.id as u32) << 16);
+        Ok(())
+    }
+
+    /// Takes the send queues away again (the station going).
+    fn remove_queues(&mut self, station: u8) {
+        let _ = self.command(tx::TX_FLUSH, &tx::flush(station));
+        for queue in core::mem::take(&mut self.queues) {
+            match self.command(tx::QUEUE_CONFIG, &tx::queue_remove(station, queue.tid)) {
+                Ok(_) => queue.release(),
+                // The card may still use it: it's kept (and never reused).
+                Err(_) => core::mem::forget(queue),
+            }
+        }
+    }
+
+    /// Waits up to `ms` for a notification (group, ID).
+    fn notification(&mut self, wanted: (u8, u8), ms: u64) -> Option<Vec<u8>> {
+        let mut found = None;
+        wait(ms, || {
+            self.pump();
+            let matches = |m: &Message| m.command == wanted.1 && (m.group == wanted.0 || (wanted.0 == 0 && m.group == 1));
+            if let Some(i) = self.waiting.iter().position(matches) {
+                found = Some(self.waiting.remove(i).data);
+            }
+            found.is_some() || self.failed()
+        });
+        found
+    }
+
+    /// What's waiting, briefly, with sequences (leaving it there).
+    fn seen(&self) -> String {
+        let seen: Vec<String> = self.waiting.iter().map(|m| format!("{:x}.{:02x} #{:04x} ({} bytes)", m.group, m.command, m.sequence, m.data.len())).collect();
+        if seen.is_empty() { String::from("nothing") } else { seen.join(", ") }
+    }
+
+    /// What's waiting that nobody asked for, briefly.
+    fn others(&mut self) -> String {
+        let seen: Vec<String> = self.waiting.drain(..).map(|m| format!("{:x}.{:02x} ({} bytes)", m.group, m.command, m.data.len())).collect();
+        if seen.is_empty() { String::from("nothing else") } else { seen.join(", ") }
+    }
+
+    /// The firmware's error logs, when it has stopped: the error IDs and
+    /// what goes with them (Linux's `iwl_dump_*_error_log` reads the same).
+    fn error_report(&self) -> String {
+        let (lmac, umac) = self.error_tables;
+        let table = |address: u32, words: usize| -> String {
+            if address == 0 {
+                return String::from("none");
+            }
+            match self.card.read_memory(address, words) {
+                Some(words) => words.iter().map(|w| format!("{w:08x}")).collect::<Vec<_>>().join(" "),
+                None => String::from("unreadable"),
+            }
+        };
+        format!(
+            "{}; UMAC error log (valid, error, blink1, blink2, ilink1, ilink2, data1-3, major, minor, fp, sp, command header): {}; LMAC error log: {}",
+            state(&self.card, self.memory),
+            table(umac, 14),
+            table(lmac, 12)
+        )
     }
 }
 
@@ -465,17 +778,17 @@ fn state(card: &Card, memory: &Memory) -> String {
 /// Starts the card `device` with `firmware`, gives it its radio settings
 /// from `settings` (a `.pnvm` file), and stops it again, saying in `log`
 /// how each step went.
-pub fn start(device: &pci::Device, firmware: &Firmware, settings: Option<&[u8]>, log: &mut Vec<String>) {
+pub fn start(device: &pci::Device, firmware: &Firmware, settings: Option<&[u8]>, log: &mut Vec<String>) -> Option<Running> {
     let Some(iml) = firmware.iml else {
         log.push(String::from("The firmware has no loader (IML): it isn't for this kind of card."));
-        return;
+        return None;
     };
     if device.power_state().is_some_and(|state| state != 0) {
         device.power_on();
     }
     let Some(bar) = device.bar(0).filter(|&bar| bar != 0) else {
         log.push(String::from("The card has no address for its registers."));
-        return;
+        return None;
     };
     // Its registers on, and its interrupt line off (this doesn't use
     // interrupts). Its access to memory comes just before it's started.
@@ -483,28 +796,28 @@ pub fn start(device: &pci::Device, firmware: &Firmware, settings: Option<&[u8]>,
     device.write(0x04, command | MEMORY_SPACE | INTX_DISABLE);
     let Some(base) = memory::map_device_memory(bar, REGISTERS_SIZE) else {
         log.push(String::from("Couldn't map the card's registers."));
-        return;
+        return None;
     };
     let card = Card { base };
     let hw_rev = card.read(HW_REV);
     if hw_rev == u32::MAX {
         log.push(String::from("The card doesn't answer (its registers read as all ones)."));
-        return;
+        return None;
     }
     if (hw_rev >> 4) & 0xFFF != SO {
         log.push(format!("Starting is only written for the AX211's chip (So) so far; this one is {hw_rev:#010x}."));
-        return;
+        return None;
     }
 
     // 1. Owning it, after a reset.
     let Some(ms) = card.take_ownership() else {
         log.push(String::from("1. The card didn't let Genesis have it (it stayed not ready; Intel's management engine may hold it)."));
-        return;
+        return None;
     };
     card.reset();
     if card.take_ownership().is_none() {
         log.push(String::from("1. The card was ready, but not after a reset."));
-        return;
+        return None;
     }
     log.push(format!("1. The card is Genesis's (ready after {ms} ms, and again after a reset)."));
     card.quiet();
@@ -527,26 +840,29 @@ pub fn start(device: &pci::Device, firmware: &Firmware, settings: Option<&[u8]>,
     let Some(ms) = card.poll(GP_CNTRL, MAC_CLOCK_READY, MAC_CLOCK_READY, 25) else {
         log.push(format!("2. Its clock didn't start (control {:#010x}).", card.read(GP_CNTRL)));
         stop(&card, device, log);
-        return;
+        return None;
     };
     // Its interrupt causes the plain way (not MSI-X), which this reads.
     let chick = card.write_prph(UREG_CHICK, MSI_ENABLE);
     log.push(format!("2. Its clock is running (after {ms} ms){}.", if chick { "" } else { "; it didn't take the interrupt setting" }));
 
     // 3. The firmware and the rings in memory.
-    let mut guard = MEMORY.lock();
-    if guard.is_none() {
-        *guard = set_aside(firmware, iml);
-    }
-    let Some(memory) = guard.as_mut() else {
+    let memory = {
+        let mut kept = MEMORY.lock();
+        if kept.is_none() {
+            *kept = set_aside(firmware, iml).map(|memory| &*Box::leak(Box::new(memory)));
+        }
+        *kept
+    };
+    let Some(memory) = memory else {
         log.push(String::from("3. There isn't enough memory in a row for the firmware."));
         stop(&card, device, log);
-        return;
+        return None;
     };
     if let Err(why) = lay_out(memory, firmware, iml, hw_rev) {
         log.push(format!("3. {why}."));
         stop(&card, device, log);
-        return;
+        return None;
     }
     let count = |i: usize| memory.sections[i].len();
     log.push(format!(
@@ -561,7 +877,7 @@ pub fn start(device: &pci::Device, firmware: &Firmware, settings: Option<&[u8]>,
     // 4. Off it goes: the context info's address, the loader's, and start.
     card.write8(INT_COALESCING, COALESCING_DEFAULT);
     card.set(SHADOW_CTRL, SHADOW_ALL);
-    card.write(INT_MASK, INT_ALIVE | INT_FH_RX);
+    card.write(INT_MASK, INT_ALIVE | INT_FH_RX | INT_SW_ERR | INT_HW_ERR);
     device.write(0x04, (device.read(0x04) & 0xFFFF) | BUS_MASTER);
     fence(SeqCst);
     card.write64(CTXT_INFO_ADDR, memory.context.address);
@@ -575,7 +891,7 @@ pub fn start(device: &pci::Device, firmware: &Firmware, settings: Option<&[u8]>,
     if !card.write_prph(UREG_CPU_INIT_RUN, 1) {
         log.push(format!("4. Couldn't tell the card to run ({}).", state(&card, memory)));
         stop(&card, device, log);
-        return;
+        return None;
     }
     let start = interrupts::ticks();
     let mut loader = None;
@@ -605,7 +921,7 @@ pub fn start(device: &pci::Device, firmware: &Firmware, settings: Option<&[u8]>,
         };
         log.push(format!("5. Not running: {what} ({}).", state(&card, memory)));
         stop(&card, device, log);
-        return;
+        return None;
     };
     card.write(INT, INT_ALIVE);
     let mut receiver = Receiver::start(&card, memory);
@@ -618,13 +934,13 @@ pub fn start(device: &pci::Device, firmware: &Firmware, settings: Option<&[u8]>,
             if seen.is_empty() { String::from("none") } else { seen.join(", ") }
         ));
         stop(&card, device, log);
-        return;
+        return None;
     };
     let rf_id = card.read(HW_RF_ID);
     let Some(alive) = boot::alive(&data) else {
         log.push(format!("5. The firmware is running, but its alive message ({} bytes) didn't read right.", data.len()));
         stop(&card, device, log);
-        return;
+        return None;
     };
     let status = if alive.status == boot::ALIVE_OK { String::from("OK") } else { format!("{:#06x}, not OK", alive.status) };
     log.push(format!(
@@ -646,15 +962,38 @@ pub fn start(device: &pci::Device, firmware: &Firmware, settings: Option<&[u8]>,
     if alive.status != boot::ALIVE_OK {
         log.push(format!("   Its error logs are at {:#010x} and {:#010x} in the card.", alive.lmac_errors, alive.umac_errors));
         stop(&card, device, log);
-        return;
+        return None;
     }
 
     // 6. Its radio settings.
-    give_settings(&card, memory, firmware, &alive, hw_rev, rf_id, settings, &mut receiver, log);
-    drop(guard);
+    if !give_settings(&card, memory, firmware, &alive, hw_rev, rf_id, settings, &mut receiver, log) {
+        stop(&card, device, log);
+        return None;
+    }
 
-    // 7. That's as far as Genesis goes yet.
-    stop(&card, device, log);
+    // 7 and 8. Set up as a station, ready to scan and join.
+    let subsystem = (device.read(0x2C) >> 16) as u16;
+    let mut driver = Driver {
+        card,
+        memory,
+        device: device.clone(),
+        receiver,
+        written: 0,
+        waiting: Vec::new(),
+        frames: Vec::new(),
+        collecting: false,
+        error_tables: (alive.lmac_errors, alive.umac_errors),
+        queues: Vec::new(),
+        aid: 0,
+        sent: Vec::new(),
+    };
+    match set_up(&mut driver, subsystem, log) {
+        Some(own) => Some(Running { driver, own }),
+        None => {
+            stop(&card, device, log);
+            None
+        }
+    }
 }
 
 /// Hands the firmware the block of radio settings for its SKU, and waits
@@ -662,7 +1001,7 @@ pub fn start(device: &pci::Device, firmware: &Firmware, settings: Option<&[u8]>,
 #[allow(clippy::too_many_arguments)]
 fn give_settings(
     card: &Card,
-    memory: &mut Memory,
+    memory: &Memory,
     firmware: &Firmware,
     alive: &boot::Alive,
     hw_rev: u32,
@@ -670,57 +1009,57 @@ fn give_settings(
     settings: Option<&[u8]>,
     receiver: &mut Receiver,
     log: &mut Vec<String>,
-) {
+) -> bool {
     let Some(sku) = alive.sku.filter(|sku| *sku != [0; 3]) else {
         log.push(String::from("6. It didn't say which radio module it has, so it doesn't take radio settings."));
-        return;
+        return false;
     };
     let Some(file) = settings else {
         log.push(String::from("6. The radio settings file (.pnvm) isn't on the boot drive."));
-        return;
+        return false;
     };
     let blocks = match pnvm::parse(file) {
         Ok(blocks) => blocks,
         Err(why) => {
             log.push(format!("6. The radio settings file is there, but {why}."));
-            return;
+            return false;
         }
     };
     let mac_type = ((hw_rev >> 4) & 0xFFF) as u16;
     let radio_type = ((rf_id >> 12) & 0xFFF) as u16;
     let Some(block) = pnvm::find(&blocks, sku, mac_type, (radio_type != 0).then_some(radio_type)) else {
         log.push(format!("6. The radio settings file has nothing for this SKU and radio ({} blocks, none of them).", blocks.len()));
-        return;
+        return false;
     };
     let chunks: Vec<&[u8]> = block.sections.iter().map(|&(_, data)| data).collect();
     let size: usize = chunks.iter().map(|chunk| chunk.len()).sum();
     // In pieces (a table of their addresses), or in one block.
     let fragmented = firmware.has_capability(FRAGMENTED_PNVM);
     let address = if fragmented {
-        let Some(table) = Block::new(boot::MAX_SECTIONS * 8) else { return log.push(String::from("6. No memory for the radio settings.")) };
+        let Some(table) = Block::new(boot::MAX_SECTIONS * 8) else { { log.push(String::from("6. No memory for the radio settings.")); return false; } };
         for (i, chunk) in chunks.iter().enumerate().take(boot::MAX_SECTIONS) {
-            let Some(piece) = Block::holding(chunk) else { return log.push(String::from("6. No memory for the radio settings.")) };
+            let Some(piece) = Block::holding(chunk) else { { log.push(String::from("6. No memory for the radio settings.")); return false; } };
             table.bytes()[i * 8..][..8].copy_from_slice(&piece.address.to_le_bytes());
-            memory.extra.push(piece);
+            memory.extra.lock().push(piece);
         }
         let address = table.address;
-        memory.extra.push(table);
+        memory.extra.lock().push(table);
         address
     } else {
         if chunks.len() != 2 {
             log.push(format!("6. The radio settings come in {} pieces, and this firmware takes them as two.", chunks.len()));
-            return;
+            return false;
         }
-        let Some(whole) = Block::holding(&chunks.concat()) else { return log.push(String::from("6. No memory for the radio settings.")) };
+        let Some(whole) = Block::holding(&chunks.concat()) else { { log.push(String::from("6. No memory for the radio settings.")); return false; } };
         let address = whole.address;
-        memory.extra.push(whole);
+        memory.extra.lock().push(whole);
         address
     };
     boot::set_pnvm(memory.scratch.bytes(), address, size as u32);
     fence(SeqCst);
     if !card.write_prph(UREG_DOORBELL, DOORBELL_PNVM) {
         log.push(String::from("6. Couldn't ring the card's doorbell for its radio settings."));
-        return;
+        return false;
     }
     let version = block.version.map_or(String::new(), |version| format!(" (version {version:08x})"));
     let mut seen = Vec::new();
@@ -732,13 +1071,226 @@ fn give_settings(
                 if fragmented { " in pieces" } else { "" },
                 status.map_or(String::new(), |status| format!(", status {status:#x}"))
             ));
+            true
         }
-        None => log.push(format!(
-            "6. Gave it its radio settings{version}, but it didn't confirm within a second ({}; other messages: {}).",
-            state(card, memory),
-            if seen.is_empty() { String::from("none") } else { seen.join(", ") }
-        )),
+        None => {
+            log.push(format!(
+                "6. Gave it its radio settings{version}, but it didn't confirm within a second ({}; other messages: {}).",
+                state(card, memory),
+                if seen.is_empty() { String::from("none") } else { seen.join(", ") }
+            ));
+            false
+        }
     }
+}
+
+/// Steps 7 and 8: the firmware finishes starting (and says what the card
+/// has), then it's set up as a station, ready to scan. Returns the card's
+/// address.
+fn set_up(driver: &mut Driver, subsystem: u16, log: &mut Vec<String>) -> Option<Address> {
+    // 7. Its own setup, then what its NVM says.
+    let begun = driver
+        .command(setup::INIT_EXTENDED_CONFIG, &setup::init_extended_config())
+        .and_then(|_| driver.command(setup::NVM_ACCESS_COMPLETE, &[0; 4]));
+    if let Err(why) = begun {
+        log.push(format!("7. Setting the firmware up: {why}."));
+        return None;
+    }
+    if driver.notification((0, setup::INIT_COMPLETE), 2000).is_none() {
+        let what = if driver.failed() { driver.error_report() } else { driver.others() };
+        log.push(format!("7. The firmware didn't say it had finished starting ({what})."));
+        return None;
+    }
+    let answer = match driver.command(setup::NVM_GET_INFO, &[0; 4]) {
+        Ok(answer) => answer,
+        Err(why) => {
+            log.push(format!("7. The firmware finished starting, but asking what the card has: {why}."));
+            return None;
+        }
+    };
+    let Some(info) = setup::nvm_info(&answer) else {
+        log.push(format!("7. The firmware finished starting, but its answer about the card ({} bytes) didn't read right.", answer.len()));
+        return None;
+    };
+    let card = driver.card;
+    let own = setup::address((card.read(0x388), card.read(0x38C)), (card.read(0x380), card.read(0x384)));
+    let bands = match (info.band_24, info.band_5) {
+        (true, true) => "2.4 and 5 GHz",
+        (true, false) => "2.4 GHz only",
+        (false, true) => "5 GHz only",
+        (false, false) => "no bands it says",
+    };
+    let address: Vec<String> = own.iter().map(|b| format!("{b:02x}")).collect();
+    log.push(format!(
+        "7. The firmware finished starting. The card's address is {}; {bands}{}; antennas {:#x} to send, {:#x} to listen; {}.",
+        address.join(":"),
+        if info.wifi_6 { ", Wi-Fi 6" } else { "" },
+        info.tx_antennas,
+        info.rx_antennas,
+        if info.lar { "it picks the country's rules itself" } else { "fixed country rules" }
+    ));
+
+    // 8. Station mode: the antennas (both, as its firmware and NVM allow),
+    // Bluetooth sharing, the SoC's timing (the long-latency kind on HP's
+    // laptops), temperature, power saving off; the country; the scan
+    // configuration; a MAC and a link.
+    let antennas = match info.tx_antennas & 0x3 {
+        0 => 0x3,
+        antennas => antennas,
+    };
+    let listen = match info.rx_antennas & 0x3 {
+        0 => 0x3,
+        antennas => antennas,
+    };
+    let long_latency = subsystem == 0x0094;
+    let soc = if long_latency { setup::soc_config(true, 12_000) } else { setup::soc_config(false, 0) };
+    let steps: [(&str, (u8, u8), Vec<u8>); 5] = [
+        ("the antennas", setup::TX_ANTENNAS, setup::tx_antennas(antennas).to_vec()),
+        ("sharing with Bluetooth", setup::BT_CONFIG, setup::bt_config().to_vec()),
+        ("the chip's timing", setup::SOC_CONFIG, soc.to_vec()),
+        ("temperature handling", setup::TEMPERATURE_THRESHOLDS, setup::temperature_thresholds().to_vec()),
+        ("power saving", setup::POWER_TABLE, setup::power_table(false).to_vec()),
+    ];
+    for (what, id, payload) in steps {
+        if let Err(why) = driver.command(id, &payload) {
+            log.push(format!("8. Setting up {what}: {why}."));
+            return None;
+        }
+    }
+    // The country: "the world" to start with; the firmware narrows it down
+    // from what it hears.
+    let mut country = String::from("set by the card");
+    if info.lar {
+        match driver.command(scan::MCC_UPDATE, &scan::mcc_update()) {
+            Ok(answer) => match scan::mcc_answer(&answer) {
+                Some((status, code)) if status <= 1 => {
+                    country = if code == [0, 0] || code == *b"00" || code == *b"ZZ" {
+                        String::from("the world's rules")
+                    } else {
+                        format!("{}'s rules", String::from_utf8_lossy(&code))
+                    };
+                }
+                Some((status, _)) => {
+                    log.push(format!("8. Setting the country's rules: the firmware said no (status {status})."));
+                    return None;
+                }
+                None => {
+                    log.push(format!("8. Setting the country's rules: its answer ({} bytes) didn't read right.", answer.len()));
+                    return None;
+                }
+            },
+            Err(why) => {
+                log.push(format!("8. Setting the country's rules: {why}."));
+                return None;
+            }
+        }
+    }
+    let rest: [(&str, (u8, u8), Vec<u8>); 3] = [
+        ("scanning", scan::SCAN_CONFIG, scan::scan_config(antennas, listen).to_vec()),
+        ("its MAC", scan::MAC_CONFIG, scan::mac_config(&own).to_vec()),
+        ("its link", scan::LINK_CONFIG, scan::link_config(&own).to_vec()),
+    ];
+    for (what, id, payload) in rest {
+        if let Err(why) = driver.command(id, &payload) {
+            log.push(format!("8. Setting up {what}: {why}."));
+            return None;
+        }
+    }
+    log.push(format!("8. Set up as a station ({country}{}).", if long_latency { ", the long-latency crystal" } else { "" }));
+    Some(own)
+}
+
+/// A card that's running, set up as a station: Wi-Fi's thread keeps it.
+pub struct Running {
+    driver: Driver,
+    own: Address,
+}
+
+impl Running {
+    /// Scans for networks, saying how it went in `log`.
+    pub fn scan(&mut self, log: &mut Vec<String>) -> Vec<Found> {
+        scan_for_networks(&mut self.driver, &self.own, log)
+    }
+
+    /// Whether the firmware has stopped (an error it reported).
+    pub fn failed(&self) -> bool {
+        self.driver.failed()
+    }
+
+    /// The firmware's error logs, after it's stopped.
+    pub fn error_report(&self) -> String {
+        self.driver.error_report()
+    }
+
+    /// Stops the card (it can be started again).
+    pub fn stop(self, log: &mut Vec<String>) {
+        stop(&self.driver.card, &self.driver.device, log);
+    }
+}
+
+/// A network the scan found: what its router announced, and how strongly
+/// it was heard (dBm).
+#[derive(Clone)]
+pub struct Found {
+    pub network: Network,
+    pub signal: i8,
+}
+
+/// Scans every channel for networks (`own` is the card's address), saying
+/// what it found in `log`.
+fn scan_for_networks(driver: &mut Driver, own: &Address, log: &mut Vec<String>) -> Vec<Found> {
+    let channels = scan::channels();
+    driver.frames.clear();
+    driver.collecting = true;
+    let started = interrupts::ticks();
+    if let Err(why) = driver.command(scan::SCAN_REQUEST, &scan::scan_request(own, &channels, true)) {
+        log.push(format!("9. The scan didn't start: {why}."));
+        return Vec::new();
+    }
+    // Done when the firmware says so (Linux gives it 30 seconds).
+    let done = driver.notification((0, scan::SCAN_COMPLETE), 20_000);
+    driver.collecting = false;
+    let ms = (interrupts::ticks() - started) * 1000 / interrupts::TIMER_HZ;
+    let heard = driver.frames.len();
+    // One entry per router (its strongest), from beacons and probe answers.
+    let mut found: Vec<Found> = Vec::new();
+    for frame in driver.frames.drain(..) {
+        let Some(network) = ieee80211::network(&frame.frame) else { continue };
+        let signal = frame.signal.unwrap_or(-100);
+        match found.iter_mut().find(|f| f.network.bssid == network.bssid) {
+            Some(known) if known.signal < signal => known.signal = signal,
+            Some(_) => {}
+            None => found.push(Found { network, signal }),
+        }
+    }
+    found.sort_by_key(|f| -(f.signal as i32));
+    let how = match done.as_deref().and_then(scan::scan_complete) {
+        Some((_, 1)) => String::from("the scan finished"),
+        Some((_, status)) => format!("the scan ended (status {status})"),
+        None if driver.failed() => format!("the firmware stopped during the scan ({})", driver.error_report()),
+        None => format!("the scan didn't say it finished within 20 seconds ({})", driver.others()),
+    };
+    // Names, not the routers' addresses: the report may be shared.
+    let mut names: Vec<String> = Vec::new();
+    for f in &found {
+        let name = if f.network.ssid.is_empty() { String::from("(hidden)") } else { f.network.name() };
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    log.push(format!(
+        "9. Scanned {} channels in {ms} ms ({how}): heard {heard} frames, {} routers, {} networks{}",
+        channels.len(),
+        found.len(),
+        names.len(),
+        if names.is_empty() { String::from(".") } else { format!(": {}.", names.join(", ")) }
+    ));
+    for f in &found {
+        let band = if f.network.channel > 14 { "5 GHz" } else { "2.4 GHz" };
+        let name = if f.network.ssid.is_empty() { String::from("(hidden)") } else { f.network.name() };
+        log.push(format!("   {name}: channel {} ({band}), {}, {} dBm", f.network.channel, f.network.security.name(), f.signal));
+    }
+    found
 }
 
 /// Stops the card, resets it, and switches off its access to memory.
@@ -756,7 +1308,7 @@ fn stop(card: &Card, device: &pci::Device, log: &mut Vec<String>) {
     card.quiet();
     device.write(0x04, device.read(0x04) & 0xFFFF & !BUS_MASTER);
     log.push(format!(
-        "7. Stopped the card again and switched off its access to memory{}.",
+        "   Then stopped the card and switched off its access to memory{}.",
         match (receiving_stopped, master_stopped) {
             (true, true) => "",
             (false, true) => " (its receiving didn't say it had stopped)",

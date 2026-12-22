@@ -1,8 +1,8 @@
 //! Notes: a text editor, built with Genesis's app toolkit.
 //!
 //! Type, select with the mouse or with Shift and the arrow keys, copy and
-//! paste, undo with Ctrl+Z, and save to the data disk. Closing with
-//! unsaved changes asks first.
+//! paste, undo with Ctrl+Z, find (Ctrl+F) and replace (Ctrl+H), and save to
+//! the data disk. Closing with unsaved changes asks first.
 //!
 //!   notes            a new, empty note
 //!   notes todo.txt   opens todo.txt, in the current folder
@@ -16,6 +16,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use genesis::gui::fonts;
 use genesis::ui::{ListState, Rect, Style, TextArea, TextField, Ui};
@@ -37,6 +38,39 @@ const SAVE: u32 = 5;
 const FILES: u32 = 6;
 const OPEN_CHOSEN: u32 = 7;
 const CANCEL: u32 = 8;
+const FIND: u32 = 9;
+const FIND_PREVIOUS: u32 = 10;
+const FIND_NEXT: u32 = 11;
+const FIND_DONE: u32 = 12;
+const REPLACE: u32 = 13;
+const REPLACE_ONE: u32 = 14;
+const REPLACE_ALL: u32 = 15;
+/// The find bar's height (a row; two with replacing).
+const FIND_ROW: i32 = 48;
+
+/// Finding in the note, and replacing.
+struct Find {
+    query: TextField,
+    replacement: TextField,
+    replacing: bool,
+}
+
+/// Where `query` is in `text`, in order (letters in either case: ASCII's
+/// lowercase keeps every byte where it was).
+fn matches(text: &str, query: &str) -> Vec<Range<usize>> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let (haystack, needle) = (text.to_ascii_lowercase(), query.to_ascii_lowercase());
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(at) = haystack[from..].find(&needle) {
+        let start = from + at;
+        found.push(start..start + needle.len());
+        from = start + needle.len();
+    }
+    found
+}
 
 /// What to do once any unsaved changes are dealt with.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -67,6 +101,8 @@ struct Notes {
     /// What just happened, for the status bar.
     status: String,
     asking: Asking,
+    /// The find bar, while it's open.
+    find: Option<Find>,
     title: String,
     quit: bool,
 }
@@ -90,6 +126,7 @@ fn main() {
         saved_version: 0,
         status: String::new(),
         asking: Asking::Nothing,
+        find: None,
         title: String::new(),
         quit: false,
     };
@@ -213,6 +250,133 @@ impl Notes {
         }
     }
 
+    /// Opens the find bar (with replacing, for Ctrl+H), searching for the
+    /// selection if it's a bit of one line.
+    fn open_find(&mut self, replacing: bool) {
+        let selected = self.editor.buffer.selected().to_string();
+        let find = self.find.get_or_insert_with(|| Find { query: TextField::new("Find"), replacement: TextField::new("Replace with"), replacing });
+        find.replacing = replacing;
+        if !selected.is_empty() && !selected.contains('\n') {
+            find.query.set_text(&selected);
+        }
+        self.ui.focus(FIND);
+    }
+
+    /// Selects the next match after the selection (or the one before it),
+    /// going round from the end to the start. `from_start`: the match at
+    /// the selection itself counts (the query was just typed).
+    fn find_next(&mut self, forward: bool, from_start: bool) {
+        let Some(find) = &self.find else { return };
+        let found = matches(self.editor.text(), find.query.text());
+        if found.is_empty() {
+            return;
+        }
+        let selection = self.editor.buffer.selection();
+        let next = if !forward {
+            found.iter().rev().find(|m| m.start < selection.start).or(found.last())
+        } else if from_start {
+            found.iter().find(|m| m.start >= selection.start).or(found.first())
+        } else {
+            found.iter().find(|m| m.start >= selection.end && **m != selection).or(found.first())
+        };
+        if let Some(range) = next.cloned() {
+            self.editor.select(range);
+        }
+    }
+
+    /// Replaces the match that's selected (if it is one), then finds the next.
+    fn replace_one(&mut self) {
+        let Some(find) = &self.find else { return };
+        let selection = self.editor.buffer.selection();
+        if matches(self.editor.text(), find.query.text()).contains(&selection) {
+            let replacement = find.replacement.text().to_string();
+            self.editor.buffer.insert(&replacement);
+        }
+        self.find_next(true, false);
+    }
+
+    /// Replaces every match (one undo takes it all back).
+    fn replace_all(&mut self) {
+        let Some(find) = &self.find else { return };
+        let text = self.editor.text();
+        let found = matches(text, find.query.text());
+        if found.is_empty() {
+            self.status = String::from("Nothing to replace.");
+            return;
+        }
+        let mut replaced = String::with_capacity(text.len());
+        let mut last = 0;
+        for range in &found {
+            replaced.push_str(&text[last..range.start]);
+            replaced.push_str(find.replacement.text());
+            last = range.end;
+        }
+        replaced.push_str(&text[last..]);
+        self.editor.buffer.select_all();
+        self.editor.buffer.insert(&replaced);
+        self.status = format!("Replaced {} match{}.", found.len(), if found.len() == 1 { "" } else { "es" });
+    }
+
+    /// The find bar, under the toolbar. Returns where the page starts.
+    fn draw_find(&mut self) -> i32 {
+        let p = self.ui.palette();
+        let width = self.ui.width();
+        let Some(find) = &mut self.find else { return TOOLBAR };
+        let height = if find.replacing { 2 * FIND_ROW - 4 } else { FIND_ROW };
+        self.ui.window().fill_rect(0, TOOLBAR, width, height, p.chrome);
+        self.ui.window().fill_rect(0, TOOLBAR + height - 1, width, 1, p.stroke);
+        let y = TOOLBAR + 6;
+        let query = self.ui.text_field(FIND, Rect::new(12, y, 320, 36), &mut find.query);
+        let previous = self.ui.button(FIND_PREVIOUS, Rect::new(460, y, 44, 36), "↑", Style::Normal);
+        let next = self.ui.button(FIND_NEXT, Rect::new(510, y, 44, 36), "↓", Style::Normal);
+        let done = self.ui.button(FIND_DONE, Rect::new(width - 12 - 80, y, 80, 36), "Done", Style::Quiet);
+        let (mut replace_one, mut replace_all) = (false, false);
+        if find.replacing {
+            let y = y + FIND_ROW - 4;
+            let replacement = self.ui.text_field(REPLACE, Rect::new(12, y, 320, 36), &mut find.replacement);
+            replace_one = self.ui.button(REPLACE_ONE, Rect::new(344, y, 96, 36), "Replace", Style::Normal) || replacement.submitted;
+            replace_all = self.ui.button(REPLACE_ALL, Rect::new(448, y, 106, 36), "Replace all", Style::Normal);
+        }
+        let in_bar = matches!(self.ui.focused(), Some(FIND | REPLACE));
+        let closed = done || (in_bar && self.ui.take_key(genesis::gui::keys::ESCAPE));
+        if query.changed {
+            self.find_next(true, true);
+        } else if query.submitted || next {
+            self.find_next(true, false);
+        } else if previous {
+            self.find_next(false, false);
+        }
+        if replace_one {
+            self.replace_one();
+        }
+        if replace_all {
+            self.replace_all();
+        }
+        if closed {
+            self.find = None;
+            self.ui.focus(EDITOR);
+            return TOOLBAR;
+        }
+        TOOLBAR + height
+    }
+
+    /// Which match is selected, of how many: drawn last, once the page has
+    /// had the keys too (an undo there changes the matches).
+    fn draw_find_count(&mut self) {
+        let Some(find) = &self.find else { return };
+        let p = self.ui.palette();
+        let query = find.query.text();
+        let found = matches(self.editor.text(), query);
+        let selection = self.editor.buffer.selection();
+        let count = match found.iter().position(|m| *m == selection) {
+            _ if query.is_empty() => String::new(),
+            _ if found.is_empty() => String::from("No matches"),
+            Some(i) => format!("{} of {}", i + 1, found.len()),
+            None => format!("{} match{}", found.len(), if found.len() == 1 { "" } else { "es" }),
+        };
+        self.ui.label(344, fonts::UI.centered_top(TOOLBAR + 6, 36), &count, p.text_secondary);
+    }
+
     /// Does `then`, asking first about unsaved changes.
     fn request(&mut self, then: Then) {
         if self.edited() {
@@ -256,6 +420,12 @@ impl Notes {
             if self.ui.shortcut(b'n') {
                 self.request(Then::New);
             }
+            if self.ui.shortcut(b'f') {
+                self.open_find(false);
+            }
+            if self.ui.shortcut(b'h') {
+                self.open_find(true);
+            }
         }
         let asking = !matches!(self.asking, Asking::Nothing);
         self.ui.set_enabled(!asking);
@@ -284,9 +454,11 @@ impl Notes {
             self.ui.label(x, fonts::UI.centered_top(0, TOOLBAR), label, p.text_secondary);
         }
 
-        // The page.
-        let page = Rect::new(0, TOOLBAR, width, height - TOOLBAR - STATUS_BAR);
+        // The find bar, then the page.
+        let top = self.draw_find();
+        let page = Rect::new(0, top, width, height - top - STATUS_BAR);
         self.ui.text_area(EDITOR, page, &mut self.editor);
+        self.draw_find_count();
 
         // The status bar.
         let top = height - STATUS_BAR;
@@ -297,7 +469,7 @@ impl Notes {
         let position = format!("Line {line}, column {column}   ·   {words} word{}", if words == 1 { "" } else { "s" });
         let text_y = fonts::CAPTION.centered_top(top, STATUS_BAR);
         self.ui.text(14, text_y, &position, &fonts::CAPTION, p.text_secondary);
-        let note = if self.status.is_empty() { "Ctrl+S saves   ·   Ctrl+O opens   ·   Ctrl+N starts a new note" } else { &self.status };
+        let note = if self.status.is_empty() { "Ctrl+S saves   ·   Ctrl+O opens   ·   Ctrl+F finds   ·   Ctrl+N starts a new note" } else { &self.status };
         let note_x = width - 14 - fonts::CAPTION.width(note) as i32;
         self.ui.text(note_x, text_y, note, &fonts::CAPTION, p.text_secondary);
 

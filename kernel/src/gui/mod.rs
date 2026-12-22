@@ -12,6 +12,7 @@ mod desktop;
 mod icons;
 mod lock;
 pub mod profile;
+mod screenshot;
 pub mod settings;
 pub mod splash;
 pub mod surface;

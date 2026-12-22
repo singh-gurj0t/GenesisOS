@@ -15,14 +15,13 @@
 //! Alongside comes the "glass": the wallpaper blurred and covered by the
 //! title bar colour, for the front window's title bar, which then only
 //! needs copying (it's the wallpaper seen through frosted glass, wherever
-//! the window is); and the backdrop, the wallpaper blurred, for the lock
-//! screen. Together they're a [`Scenery`].
+//! the window is). Together they're a [`Scenery`]; the lock screen's
+//! backdrop is made from it when needed ([`backdrop`]).
 //!
 //! Drawing a scenery takes a while (reading and decoding the picture,
 //! scaling it to the screen, blurring it twice), so the desktop doesn't
 //! wait for it: [`prepare`] draws one on a thread of its own, on another
-//! core, ahead of time (the other appearance, ready for a switch between
-//! dark and light), and [`take_prepared`] hands it over.
+//! core, when the look changes, and [`take_prepared`] hands it over.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -158,13 +157,6 @@ fn work(_: usize) {
     }
 }
 
-/// The other appearance.
-pub fn opposite(appearance: Appearance) -> Appearance {
-    match appearance {
-        Appearance::Dark => Appearance::Light,
-        Appearance::Light => Appearance::Dark,
-    }
-}
 
 /// Paints the wallpaper. Returns whether it's a picture from the boot
 /// drive.

@@ -8,13 +8,19 @@
 //! Started from a USB stick, the drive with the account comes up a few
 //! seconds after the desktop does; until then the lock screen waits for it,
 //! rather than deciding there's no account and starting unlocked.
+//!
+//! Checking a password takes a moment on purpose (see `accounts`), so it's
+//! done on a thread of its own while the lock screen shows it's working;
+//! the desktop then fades in (see `Desktop::unlocked`).
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use spin::Mutex;
+
 use super::surface::{BODY, CAPTION, DISPLAY, SUBTITLE, Surface, TITLE, UI, shape};
 use super::theme::{RADIUS, palette};
-use crate::{accounts, fs, interrupts, keyboard};
+use crate::{accounts, fs, interrupts, keyboard, scheduler};
 
 type Rect = (i32, i32, i32, i32);
 
@@ -36,6 +42,11 @@ enum Mode {
 /// How long to wait for the drive the account is on.
 const WAIT_FOR_DRIVE_SECONDS: u64 = 30;
 
+/// A password on its way to the thread checking it, and what it found, on
+/// its way back.
+static TO_CHECK: Mutex<Option<String>> = Mutex::new(None);
+static CHECKED: Mutex<Option<accounts::Check>> = Mutex::new(None);
+
 pub struct Lock {
     mode: Mode,
     name: String,
@@ -44,6 +55,34 @@ pub struct Lock {
     focus: usize,
     /// What went wrong, shown under the fields.
     message: Option<&'static str>,
+    /// Signing in: since when (in ticks) the password's been checked.
+    checking: Option<u64>,
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // Nothing typed here stays in memory.
+        self.fields.iter_mut().for_each(wipe);
+    }
+}
+
+/// Zeroes a string (a password) before it's let go.
+fn wipe(text: &mut String) {
+    // SAFETY: zero bytes are still UTF-8; the writes are volatile so they
+    // aren't left out as "never read".
+    for byte in unsafe { text.as_bytes_mut() } {
+        unsafe { core::ptr::write_volatile(byte, 0) };
+    }
+    text.clear();
+}
+
+/// The thread that checks a password: it takes most of a second without
+/// the processor's SHA instructions, and the desktop goes on meanwhile.
+fn check_password(_: usize) {
+    let Some(mut password) = TO_CHECK.lock().take() else { return };
+    let found = accounts::check(&password);
+    wipe(&mut password);
+    *CHECKED.lock() = Some(found);
 }
 
 /// Where everything goes on a screen `width` by `height`.
@@ -63,11 +102,11 @@ impl Lock {
                 return None;
             }
             let until = interrupts::ticks() + WAIT_FOR_DRIVE_SECONDS * interrupts::TIMER_HZ;
-            return Some(Lock { mode: Mode::Waiting { until }, name: String::new(), has_password: false, fields: Vec::new(), focus: 0, message: None });
+            return Some(Lock { mode: Mode::Waiting { until }, name: String::new(), has_password: false, fields: Vec::new(), focus: 0, message: None, checking: None });
         }
         match accounts::load() {
             Some(_) => Lock::now(),
-            None => Some(Lock { mode: Mode::Setup, name: String::new(), has_password: false, fields: alloc::vec![String::new(); 3], focus: 0, message: None }),
+            None => Some(Lock { mode: Mode::Setup, name: String::new(), has_password: false, fields: alloc::vec![String::new(); 3], focus: 0, message: None, checking: None }),
         }
     }
 
@@ -87,7 +126,37 @@ impl Lock {
     pub fn now() -> Option<Lock> {
         let account = accounts::load()?;
         let fields = if account.has_password { alloc::vec![String::new()] } else { Vec::new() };
-        Some(Lock { mode: Mode::SignIn, name: account.name, has_password: account.has_password, fields, focus: 0, message: None })
+        Some(Lock { mode: Mode::SignIn, name: account.name, has_password: account.has_password, fields, focus: 0, message: None, checking: None })
+    }
+
+    /// Whether a password is being checked.
+    pub fn checking(&self) -> bool {
+        self.checking.is_some()
+    }
+
+    /// While checking: whether it's done. `Some(true)` signs in;
+    /// `Some(false)` means it wasn't right (the lock screen says so).
+    pub fn poll(&mut self) -> Option<bool> {
+        self.checking?;
+        let found = CHECKED.lock().take()?;
+        self.checking = None;
+        self.message = Some(match found {
+            accounts::Check::Right => return Some(true),
+            accounts::Check::Wrong => "That password isn't right. Try again.",
+            accounts::Check::Wait => "Too many wrong tries. Wait a moment, then try again.",
+        });
+        if let Some(field) = self.fields.first_mut() {
+            wipe(field);
+        }
+        Some(false)
+    }
+
+    /// What changes while checking: the field, the button and the line
+    /// under them.
+    pub fn busy_area(&self, width: i32, height: i32) -> Rect {
+        let layout = self.layout(width, height);
+        let (_, y, _, h) = layout.fields.first().copied().unwrap_or(layout.button);
+        (width / 2 - 220, y - 4, 440, h + 48)
     }
 
     fn layout(&self, width: i32, height: i32) -> Layout {
@@ -113,6 +182,9 @@ impl Lock {
 
     /// A key while locked. Returns true once it's unlocked.
     pub fn key(&mut self, key: u8) -> bool {
+        if self.checking() {
+            return false;
+        }
         match key {
             b'\t' | keyboard::DOWN | keyboard::UP if !self.fields.is_empty() => {
                 let back = key == keyboard::UP || keyboard::key_modifiers() & keyboard::MOD_SHIFT != 0;
@@ -153,6 +225,9 @@ impl Lock {
 
     /// A click while locked. Returns true once it's unlocked.
     pub fn click(&mut self, x: i32, y: i32, width: i32, height: i32) -> bool {
+        if self.checking() {
+            return false;
+        }
         let layout = self.layout(width, height);
         if inside(layout.button, x, y) {
             return self.submit();
@@ -187,16 +262,17 @@ impl Lock {
                 }
             }
             Mode::SignIn => {
-                let password = self.fields.first().map_or("", String::as_str);
-                self.message = Some(match accounts::check(password) {
-                    accounts::Check::Right => return true,
-                    accounts::Check::Wrong => "That password isn't right. Try again.",
-                    accounts::Check::Wait => "Too many wrong tries. Wait a moment, then try again.",
-                });
-                if let Some(field) = self.fields.first_mut() {
-                    field.clear();
+                // Checked on a thread of its own (see `poll`), or here if
+                // there's no room for one.
+                *CHECKED.lock() = None;
+                *TO_CHECK.lock() = Some(self.fields.first().cloned().unwrap_or_default());
+                self.message = None;
+                self.checking = Some(interrupts::ticks());
+                match scheduler::spawn("sign-in", check_password, 0) {
+                    Some(id) => scheduler::detach(id),
+                    None => check_password(0),
                 }
-                false
+                self.poll() == Some(true)
             }
         }
     }
@@ -252,20 +328,37 @@ impl Lock {
                 frame.draw_text(cx - TITLE.width(&initial) as i32 / 2, TITLE.centered_top(avatar_y - 44, 88), &initial, TITLE, on_accent(), None);
                 let name_y = avatar_y + 44 + 18;
                 frame.draw_text(cx - SUBTITLE.width(&self.name) as i32 / 2, name_y, &self.name, SUBTITLE, p.text, None);
-                let hovered = inside(layout.button, cursor.0, cursor.1);
+                let hovered = inside(layout.button, cursor.0, cursor.1) && !self.checking();
                 let below = if self.has_password {
                     let field = layout.fields[0];
                     self.draw_field(frame, field, 0, true);
                     let (bx, by, bw, bh) = layout.button;
                     let fill = if hovered { p.accent.mix(p.text, 40) } else { p.accent };
                     frame.fill_round_rect(bx, by, bw, bh, bh / 2, fill);
-                    frame.draw_text(bx + (bw - UI.width("→") as i32) / 2, UI.centered_top(by, bh), "→", UI, on_accent(), None);
+                    match self.checking {
+                        Some(since) => draw_busy(frame, (bx + bw / 2, by + bh / 2), since),
+                        None => {
+                            frame.draw_text(bx + (bw - UI.width("→") as i32) / 2, UI.centered_top(by, bh), "→", UI, on_accent(), None);
+                        }
+                    }
                     field.1 + field.3
                 } else {
-                    draw_button(frame, layout.button, "Sign in", hovered);
-                    layout.button.1 + layout.button.3
+                    let (bx, by, bw, bh) = layout.button;
+                    match self.checking {
+                        Some(since) => {
+                            frame.fill_round_rect(bx, by, bw, bh, bh / 2, p.accent);
+                            draw_busy(frame, (bx + bw / 2, by + bh / 2), since);
+                        }
+                        None => draw_button(frame, layout.button, "Sign in", hovered),
+                    }
+                    by + bh
                 };
-                let hint = self.message.unwrap_or(if self.has_password { "Type your password and press Enter" } else { "Press Enter to sign in" });
+                let hint = match self.message {
+                    Some(message) => message,
+                    None if self.checking() => "Signing in…",
+                    None if self.has_password => "Type your password and press Enter",
+                    None => "Press Enter to sign in",
+                };
                 let color = if self.message.is_some() { p.close_red } else { p.text_tertiary };
                 frame.draw_text(cx - CAPTION.width(hint) as i32 / 2, below + 16, hint, CAPTION, color, None);
             }
@@ -279,7 +372,7 @@ impl Lock {
     /// A text field; passwords show as dots.
     fn draw_field(&self, frame: &mut Surface, (x, y, w, h): Rect, index: usize, secret: bool) {
         let p = palette();
-        let focused = self.focus == index;
+        let focused = self.focus == index && !self.checking();
         // A translucent pill over the wallpaper.
         let (fill, amount) = if p.dark { (super::surface::BLACK, 96) } else { (super::surface::WHITE, 150) };
         frame.round_rect(x, y, w, h, h / 2, fill, amount, super::surface::corners::ALL);
@@ -297,6 +390,21 @@ impl Lock {
         if focused {
             frame.fill_rect(end + 1, y + 10, 2, h - 20, p.accent);
         }
+    }
+}
+
+/// Three dots taking turns to brighten, centred on `(cx, cy)`: working on
+/// it, since `since` (in ticks).
+fn draw_busy(frame: &mut Surface, (cx, cy): (i32, i32), since: u64) {
+    let p = palette();
+    let ms = (interrupts::ticks().saturating_sub(since) * 1000 / interrupts::TIMER_HZ) as i32;
+    for i in 0..3 {
+        // Each brightens and dims over 720 ms, a third of that after the one
+        // before it.
+        let phase = (ms - i * 240).rem_euclid(720);
+        let level = if phase < 360 { phase } else { 720 - phase };
+        let color = p.accent.mix(on_accent(), (90 + level * 165 / 360) as u8);
+        frame.fill_circle((cx + (i - 1) * 8) * shape::PX, cy * shape::PX, 5 * shape::PX / 2, color);
     }
 }
 
