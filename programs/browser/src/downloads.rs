@@ -4,8 +4,8 @@
 //! Ctrl+Shift+Y (Ctrl+J is the script console here), with each one's
 //! progress, speed and time left, and a link to stop it.
 //!
-//! Genesis's files are held in memory until they're closed, and can't be
-//! bigger than 64 MiB yet, so neither can a download.
+//! A download goes to the disk as it arrives (Genesis's files are written
+//! a piece at a time), so it can be as big as a FAT file can: 4 GiB.
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -16,30 +16,13 @@ use genesis_web::url::{self, Url};
 use crate::loader::JobId;
 
 pub const FOLDER: &str = "/data/Downloads";
-/// The biggest file Genesis can keep (see kernel/src/files.rs).
-pub const MAX_SIZE: u64 = 64 << 20;
-
-/// Free memory, in bytes, if the system says.
-pub fn free_memory() -> Option<u64> {
-    let info = genesis::system_info();
-    let field = |name: &str| info.lines().find_map(|line| line.strip_prefix(name)?.trim().parse::<u64>().ok());
-    let (total, used) = (field("memory=")?, field("memory_used=")?);
-    Some(total.saturating_sub(used) << 20)
-}
+/// The biggest file FAT keeps.
+pub const MAX_SIZE: u64 = u32::MAX as u64;
 
 /// Why a file of `size` bytes can't be downloaded, if it can't: it's
-/// bigger than Genesis's files can be, or than free memory can hold while
-/// it's saved (a file is kept in memory until it's closed; saving it
-/// briefly takes about four times its size: sealed copies, and the
-/// clusters it's written from).
+/// bigger than a FAT file can be.
 pub fn too_big(size: u64) -> Option<String> {
-    if size > MAX_SIZE {
-        return Some(format!("it's {}, and Genesis's files can only be up to 64 MiB for now", size_text(size)));
-    }
-    match free_memory() {
-        Some(free) if size > free / 5 => Some(format!("it's {}, more than there's free memory to hold while it's saved ({} free)", size_text(size), size_text(free))),
-        _ => None,
-    }
+    (size > MAX_SIZE).then(|| format!("it's {}, and files on a FAT drive can only be up to 4 GiB", size_text(size)))
 }
 
 /// What to call a download: the name the server gives it, or the last part

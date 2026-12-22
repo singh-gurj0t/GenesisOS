@@ -18,7 +18,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use super::island::Badge;
-use super::{BAR_HEIGHT, Desktop, Drag, Launch, Rect, Snap, WORK_TOP, grow, inside, launcher, pinned, weekday};
+use super::{BAR_HEIGHT, Desktop, Drag, Launch, Rect, Snap, WORK_TOP, grow, inside, launcher, other_apps, pinned, weekday};
 use crate::gui::anim::{self, Spring};
 use crate::gui::icons::{self, Icon, Symbol};
 use crate::gui::surface::{BLACK, BODY_STRONG, CAPTION, Color, SUBTITLE, Surface, UI, WHITE, corners, shape};
@@ -824,7 +824,7 @@ impl Desktop {
                 action: Action::Copy(answer),
             });
         }
-        let apps = pinned().into_iter().chain(self.console_programs.iter().map(|name| launcher(name, Icon::Letter(name.chars().next().unwrap_or('?').to_ascii_uppercase()), Launch::Console(name.clone()))));
+        let apps = pinned().into_iter().chain(other_apps()).chain(self.console_programs.iter().map(|name| launcher(name, Icon::Letter(name.chars().next().unwrap_or('?').to_ascii_uppercase()), Launch::Console(name.clone()))));
         for app in apps.filter(|a| matches(&a.name)).take(if query.is_empty() { 5 } else { 4 }) {
             let detail = String::from(if matches!(app.launch, Launch::Console(_)) { "Program, runs in the terminal" } else { "App" });
             found.push(Found { icon: app.icon, title: app.name, detail, group: if query.is_empty() { "Suggestions" } else { "Apps" }, action: Action::Launch(app.launch) });
