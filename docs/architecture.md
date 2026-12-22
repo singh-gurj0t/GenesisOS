@@ -123,6 +123,7 @@ Inside `kernel/src/`:
 |---|---|
 | `main.rs` | Startup sequence |
 | `console.rs` | Screen driver: pixels, text, scrolling, crash output |
+| `console/grid.rs` | The terminal's screen while a Linux program has it: a grid of characters and colours, changed by the codes terminals understand (VT100 and xterm's) |
 | `serial.rs` | Serial port, for debug output to the host PC |
 | `cpu.rs` | Wrappers for low-level CPU instructions |
 | `gdt.rs` | Each core's segment table and task state: kernel and user segments, emergency stack |
@@ -153,16 +154,17 @@ Inside `kernel/src/`:
 | `gui/apps.rs` | Terminal, Files (with file operations), text viewer, About |
 | `gui/taskman.rs` | Task Manager: processes (with End task), performance graphs, every thread, and the hardware; from counters the kernel keeps (ticks per thread and core, pages per program, bytes through disks and the network card) |
 | `gui/client.rs` | Windows for apps: pixels shared with the app (resized with the window), and the events sent to it |
+| `gui/wayland/` | The desktop's Wayland server, for Linux programs' windows: its thread and the objects each program has (`mod.rs`), the messages (`wire.rs`), a window on the desktop (`window.rs`), the keymap programs are given (`keymap.rs`) |
 | `pci.rs` | Finds devices on the PCI bus |
 | `ahci.rs` | SATA disk driver (AHCI): reads and writes sectors by DMA |
 | `nvme.rs` | NVMe SSD driver: admin and I/O queues, reading and writing up to 256 KiB a command (through a list of pages; less if the drive says), one at a time |
 | `usb.rs` | USB through xHCI: finding devices (and noticing them come and go), boot-protocol keyboards and mice, USB sticks and drives (SCSI over bulk-only transport, up to 256 KiB a command), hubs (up to five deep), and phones sharing their connection (RNDIS and CDC Ethernet) |
 | `block.rs` | Block devices: disks and slices of them (partitions) |
 | `storage.rs` | The disks found, and their partitions (MBR and GPT) |
-| `fat.rs` | The FAT16/FAT32 filesystem: read, write, folders, long names, formatting. Runs of neighbouring clusters are read and written in one go, and the FAT is written a sector at a time (each sector once per change), before what depends on it |
-| `fs.rs` | Mount points: `/boot` (read-only), `/data` (volumes labelled GENESIS), `/disk1`... (anything else, read-only) |
+| `fat.rs` | The FAT16/FAT32 filesystem: read, write, folders, long names, formatting. Runs of neighbouring clusters are read and written in one go, and the FAT is written a sector at a time (each sector once per change), before what depends on it. The 64 folders used last are kept as they are on the disk (up to 4 MiB), so a path's folders aren't read again for each file. `fat/stream.rs` reads a file a piece at a time (finding its clusters as reading reaches them) and writes one into new clusters that become its contents when it's finished, so the old contents stay until then |
+| `fs.rs` | Mount points: `/boot` (read-only), `/data` (volumes labelled GENESIS), `/disk1`... (anything else, read-only); files read and written a piece at a time (opened or sealed as they go); which files are open or being changed, so none is deleted, replaced or moved under a program reading or writing it |
 | `accounts.rs` | The user's account: name, and a check value made from the password's salted PBKDF2 |
-| `vault.rs` | Encrypted files: the file key (sealed with a key from the password, opened at sign-in), sealing files as they're written and opening them as they're read, and sealing the files already there |
+| `vault.rs` | Encrypted files: the file key (sealed with a key from the password, opened at sign-in), sealing files in pieces of 64 KiB as they're written and opening them a piece at a time as they're read (each piece's nonce says its number and whether it's the last), and sealing the files already there |
 | `crypto.rs` | SHA-256, HMAC and PBKDF2 (from `tls/`, with the processor's SHA instructions if it has them), checked against test vectors at boot |
 | `random.rs` | Random numbers (RDRAND where there is one, mixed with the clock) |
 | `hda.rs` | HD Audio driver: codec commands, finding the output path (to speakers and headphones before HDMI), the playback stream; Intel's own controller first, its "Smart Sound" DSP included |
@@ -170,15 +172,29 @@ Inside `kernel/src/`:
 | `e1000.rs` | Intel e1000 network card driver |
 | `rtl8168.rs` | Realtek RTL8111/8168 network card driver (the wired network in many laptops) |
 | `report.rs` | The hardware report saved to the GENESIS drive |
-| `net/` | TCP/IP: Ethernet, ARP, IPv4, ICMP, UDP (`mod.rs`, which also switches between a cable and a phone), DHCP, DNS (answers kept for their lifetime, up to 5 minutes) and TCP with HTTP (GET and POST, and unpacking gzip); apps' streaming downloads and the connections kept open for them, up to 6 per server (`stream.rs`), which can also switch to a WebSocket and then carry bytes both ways |
+| `net/` | TCP/IP: Ethernet, ARP, IPv4, ICMP, UDP (`mod.rs`, which also switches between a cable and a phone, and sends packets for this computer itself round again: the loopback), DHCP, DNS (answers kept for their lifetime, up to 5 minutes) and TCP with HTTP (GET and POST, and unpacking gzip), and waiting for connections for Linux programs' servers (`tcp.rs`); apps' streaming downloads and the connections kept open for them, up to 6 per server (`stream.rs`), which can also switch to a WebSocket and then carry bytes both ways |
 | `gui/lock.rs` | The lock screen (checking the password on a thread of its own), and making the account the first time |
-| `files.rs` | Each app's open files: keyboard, screen and files on disk |
+| `files.rs` | Each app's open files: keyboard, screen and files on disk, each with a lock of its own so a slow disk doesn't hold up the app's other files |
 | `memory.rs` | Physical memory manager, kernel page tables, kernel stacks |
-| `heap.rs` | Kernel heap, so kernel code can use `Box`, `Vec` and `String`. Big allocations (128 KiB and up: whole-screen pictures, photos, window snapshots) get pages of their own, which go straight back when freed, so the heap doesn't stay grown |
+| `heap.rs` | Kernel heap, so kernel code can use `Box`, `Vec` and `String`. Big allocations (128 KiB and up: whole-screen pictures, photos, window snapshots) get pages of their own, which go straight back when freed; every few seconds long free stretches give their pages back too, so the heap doesn't stay grown |
 | `scheduler.rs` | Threads and preemptive multitasking; apps' own threads (joining, futexes) |
 | `vectors.rs` | Each app thread's vector registers (x87, SSE, AVX), saved and loaded on every switch with XSAVE (or FXSAVE) |
-| `process.rs` | Apps: address spaces, the program loader, entering user mode |
-| `syscall.rs` | System calls, the only way apps can reach the kernel |
+| `process.rs` | Apps: address spaces, the program loader, entering user mode, apps' blocks of memory of their own (given back to the computer when freed, forgotten only by the cores running the app), and how much memory an app may have |
+| `syscall.rs` | System calls, the only way apps can reach the kernel (a Linux program's go to `linux.rs`) |
+| `linux.rs` | Linux programs: starting one as Linux does (its arguments, environment and auxiliary vector on its stack) and answering Linux's system calls with Genesis's files, memory, time and futexes (see [Linux programs](#linux-programs)) |
+| `linux/memory.rs` | A Linux program's memory: its areas (`mmap`, `munmap`, `mprotect`, `mremap`, `brk`), each page given when it's first touched |
+| `linux/memfd.rs` | Memory shared by its descriptor (`memfd_create`) or by a name in `/dev/shm` (`shm_open`): pages, made as they're touched, that every program mapping them (MAP_SHARED), and the desktop, see the same |
+| `linux/events.rs` | Waiting Linux's newer ways: on many files at once (epoll), and on a counter (eventfd) or a timer (timerfd) |
+| `linux/pty.rs` | Pseudo-terminals (`/dev/ptmx`, `/dev/pts/N`): a terminal app's shell's terminal, with Linux's line editing |
+| `linux/paths.rs` | Where a Linux program's files are: Genesis's drives, and every other top folder in `/data/linux`; symbolic links followed |
+| `linux/processes.rs` | Linux processes: their numbers, parents, groups and sessions, how each ended (for `wait4`), and the signals sent to each, in a table that a signal can be sent from anywhere into (Ctrl+C from the keyboard's interrupt) |
+| `linux/signals.rs` | What a Linux program does with each signal, which it blocks, and running its handler (a frame on its stack, which `rt_sigreturn` puts back) |
+| `linux/pipes.rs` | Pipes between Linux programs, and waiting for any of several files (`poll`, `select`) |
+| `linux/sockets.rs` | Network sockets for Linux programs over Genesis's own stack: TCP (made, or waited for: a server), UDP; `/etc/resolv.conf` as the network says |
+| `linux/unix.rs` | Sockets between Linux programs (AF_UNIX): named by files or abstract names, or made in pairs; streams, datagrams and packets, passing open files |
+| `linux/terminal.rs` | The terminal as Linux programs see it: lines or single keys, shown or not, the keys' codes, Ctrl+C as a signal, its process group |
+| `linux/procfs.rs` | `/proc`, made up as it's read: a folder for each process, how busy the processors are |
+| `linux/threads.rs` | A Linux program's threads: each one's number, the signals it blocks and those sent to it alone, the word cleared when it ends |
 | `shell.rs` | The `genesis>` command line |
 
 ## How it boots
@@ -214,8 +230,10 @@ start): see [Security](security.md#secure-boot).
 | Virtual address | Contents |
 |---|---|
 | `0x0000_0000_0040_0000` | the running app's code and data (each app has its own) |
-| `0x0000_1000_0000_0000` | the app's heap, growing upward as it asks for memory (up to 1 GiB) |
+| `0x0000_1000_0000_0000` | the app's heap of small blocks, growing upward as it asks for memory (up to 1 GiB) |
+| `0x0000_2000_0000_0000` | the app's big blocks (256 KiB and up), each with pages of its own and an unmapped page after it, given back when freed |
 | `0x0000_5000_0000_0000` | the app's windows' pixels, which the desktop reads too (32 MiB per window) |
+| `0x0000_6000_0000_0000` | the stacks of the threads the app starts (16 MiB apart) |
 | `0x0000_7FFF_FFFF_0000` | top of the running app's stack |
 | `0xFFFF_8000_0000_0000` | all physical memory (the "direct map") |
 | `0xFFFF_C000_0000_0000` | the kernel heap |
@@ -226,12 +244,329 @@ The kernel half is the same in every address space, but apps can't touch it.
 Anything not listed, including address 0, is unmapped, so a bad pointer
 faults instead of quietly corrupting memory.
 
+### Memory that goes back
+
+Since part 69, memory an app is done with goes back to the computer
+while the app runs, and files don't sit in memory while they're open:
+
+- **Big blocks of their own.** The `genesis` heap asks the kernel for a
+  block of its own (MEMORY_MAP) for anything of 256 KiB and up: just the
+  pages it needs (it used to be the next power of two, so a 36 MB photo
+  took 64 MiB), freed with MEMORY_UNMAP. Up to 16 MiB of freed blocks are
+  kept for the next ones of the same size (a video's frames), and
+  MEMORY_RESIZE grows a block where it is when nothing is after it, so a
+  `Vec` that keeps growing seldom moves.
+- **Forgotten by the right cores.** Before an unmapped page's frame is
+  reused, every core that may still have it in its TLB must forget it.
+  Each core says which page tables it has loaded (set before it loads
+  them), and only the cores with the app's tables loaded are asked: an
+  app with one thread asks none.
+- **A system call can't be pulled out from under.** If one of an app's
+  threads gives back memory another's system call is reading a file into,
+  the kernel's write faults: the fault handler puts a zero-filled page
+  there and the call finishes (`Process::fill_hole`), rather than the
+  kernel crashing. (The app's own code touching freed memory still
+  crashes the app, as it should.)
+- **A share for each app, and the kernel's own.** An app can have up to
+  three quarters of the computer's memory, and 1/32 of it (16 to 256 MiB)
+  is the kernel's alone, so an app that asks for everything gets a failed
+  allocation and the kernel goes on.
+- **Files a piece at a time.** Reading a file reads the disk as it's
+  asked for, straight into the app's buffer; writing one goes to new
+  clusters a megabyte at a time, which become the file's when it's
+  closed. Encrypted files are sealed in 64 KiB pieces for this. A file
+  open in one app can't be deleted or replaced by another meanwhile.
+- **The kernel heap shrinks back.** Every few seconds, free stretches of
+  256 KiB and up give their pages back.
+
+In QEMU (512 MiB of RAM), `bigtest`: 96 MiB freed took the computer's
+memory in use from 138 MiB back to 42; a 100 MiB file (bigger than files
+could be before) was written in 2.0 s and read back in 0.2 s, using a few
+megabytes of memory; a `Vec` grown a byte at a time to 40 MiB never
+moved; 150 buffers given back under reads into them left the kernel
+running.
+
 ## System calls
 
 System calls (`syscall.rs`) are the only way apps can reach the kernel.
 Apps make them through the `genesis` library (`user/`), where every call
 that can fail returns a `Result`: [Writing an app](writing-apps.md) lists
 what it offers.
+
+## Linux programs
+
+Since part 70, a program file without Genesis's ELF note (the `genesis`
+library puts one named "Genesis" in every Genesis program) runs as a
+Linux program:
+
+- **Started as Linux starts one.** It isn't relocated (one built to run
+  anywhere relocates itself), and its stack holds the number of
+  arguments, pointers to them and to the environment's variables, then
+  the auxiliary vector: where its program headers are, the page size, its
+  entry point, 16 random bytes, its name. A program that uses shared
+  libraries names its loader (`PT_INTERP`, such as
+  `/lib/ld-musl-x86_64.so.1`): that's loaded too, at the start of the area
+  for blocks of memory, and starts first (told where it is, `AT_BASE`),
+  to load the libraries and then the program (glibc's and musl's work).
+  One built to run anywhere is loaded at 4 MiB.
+- **Linux's system calls.** Each thread says whether it runs a Linux
+  program (each core keeps that for the thread it runs), and their calls
+  go to `linux.rs`, which answers over 100 of Linux's x86-64 calls with
+  Genesis's own: files and folders (with `getdents64`, `stat` and `ioctl`
+  for the terminal), memory, time, futexes, `uname`, `getrandom`. Errors
+  are Linux's numbers. One Genesis doesn't have answers ENOSYS, and the
+  terminal says so once.
+- **Its memory, in areas** (`linux/memory.rs`), each with what may be done
+  with it: made by `mmap` (anywhere, or where the program says,
+  `MAP_FIXED`, replacing what's there) and `brk`, changed by `mprotect`,
+  cut by `munmap` (a hole in the middle too), moved by `mremap` (its page
+  table entries, not its bytes). Memory that isn't a file's gets a page
+  only when it's first touched, by the program (the page fault fills it,
+  and it goes on) or by a system call (`check_user_memory` does), so
+  loaders' and allocators' big reservations cost nothing; `madvise`'s
+  `MADV_DONTNEED` gives pages back. Memory the program may do nothing
+  with (`PROT_NONE`) keeps its pages, out of its reach. A file's part is
+  read in when it's mapped. The stack is 8 MiB, as Linux's.
+- **Where its files are** (`linux/paths.rs`). Genesis's drives are where
+  they are (`/data`); every other top folder (`/bin`, `/lib`, `/usr`)
+  is in `/data/linux`, where a Linux system's files are unpacked (`/` lists
+  both). Symbolic links, which FAT doesn't have, are small files marked
+  with FAT's "system" attribute, holding `!<symlink>` and the target (as
+  Cygwin keeps them): a path is looked up whole first (a link can only be
+  its last part, as it's a file), and only if that fails, a part at a time
+  for a link on the way. An open file's inode comes from its path, as
+  loaders use it to tell whether they have a library already.
+- **What Linux keeps that Genesis didn't.** A system call leaves the
+  program's registers as they were, but for RAX (the result), RCX and R11,
+  as Linux does: `syscall_entry` saves every one of them at the top of the
+  thread's kernel stack (`Registers`), and puts back what's there as the
+  call returns, so a call can change where the program goes on. Each
+  thread has its FS base (`arch_prctl`), its thread-local storage, loaded
+  on every switch.
+- **Processes** (since part 72; `linux/processes.rs`). `fork` (and
+  `vfork`, and `clone` making a process) copies the program without
+  copying its memory: both share every page, each marked read-only and
+  copy-on-write (bit 10 of the page's entry), and a frame's other owners
+  are counted (`memory::share_frame`); the first to write gets a copy of
+  its own (`Process::linux_fill`, from the page fault or
+  `check_user_memory`), or just the page back if the other has let go of
+  it. So a shell that copies itself to run another program costs next to
+  nothing. The copy's thread starts from the same registers (RAX 0),
+  vector registers and FS base, its open files shared. `execve` loads the
+  new program (a `#!` script runs its interpreter) and, once the call has
+  let go of the old one, switches the thread to it
+  (`scheduler::replace_process`): the process keeps its number, parent,
+  folder, and open files but those marked close-on-exec. Each process has
+  a number, a parent, a process group and a session; when one ends, its
+  parent is sent SIGCHLD and woken, and `wait4` collects how it ended;
+  orphans become the children of process 1, which stands for Genesis's
+  shell and forgets them as they end. Its open files go as it ends, so the
+  other end of a pipe hears at once.
+- **Signals** (`linux/signals.rs`). Sent signals are kept in the process
+  table, each process's in a word of bits (with those it blocks, catches
+  and ignores), so they can be sent from anywhere without allocating: the
+  keyboard's interrupt sends Ctrl+C's. A signal is seen to as a system
+  call returns: a handler gets Linux's frame on the program's stack (its
+  registers, blocked signals and `siginfo`), and `rt_sigreturn` puts the
+  registers back; a call that was waiting when it came says EINTR, or
+  starts again if the handler asked (`SA_RESTART`). One the program does
+  nothing about does what Linux does: nothing, or ends it, at once if
+  it's busy (the timer's interrupt checks).
+- **Pipes and waiting** (`linux/pipes.rs`). A pipe holds up to 64 KiB; a
+  reader waits for something (or the end, once every writer has closed),
+  a writer for room (or gets EPIPE and SIGPIPE once every reader has).
+  `poll` and `select` wait on pipes, the terminal and files at once. Every
+  wait notes itself as waiting before it looks, so nothing that happens
+  in between is missed, and a signal ends it (`scheduler::block_for`,
+  which `wake` cuts short).
+- **The terminal** (`linux/terminal.rs`, `console/grid.rs`). A program run
+  from Genesis's terminal gets the terminal: its process group is the
+  terminal's (a shell gives it to the job it runs), and Ctrl+C sends that
+  group SIGINT. It reads lines (shown as typed, Backspace and Ctrl+U
+  editing them) or, if it asks (`TCSETS`), each key as it's pressed, the
+  arrows and Home, End and Delete sent as a terminal's codes. What it
+  writes goes to the screen, which is a grid while it has the terminal:
+  the codes terminals have understood since the VT100 (and xterm added)
+  move the cursor, clear, colour, scroll part of the screen and show a
+  second screen for full-screen programs, and the terminal answers where
+  its cursor is. Rows that scroll off the top go into the terminal's
+  history; when the program ends, what's on the screen does, and the
+  shell's lines go on below.
+- **The network** (since part 73; `linux/sockets.rs`). A Linux program's
+  sockets are Genesis's own TCP and UDP: a connection is made without the
+  program waiting on the network's lock (it notes itself on the
+  connection, and the network's thread wakes it when something comes),
+  and the C library asks the name server itself, the one the network gave
+  Genesis, which `/etc/resolv.conf` names. A server waits for connections
+  (`listen`, `accept`): from this computer itself, through the loopback
+  (packets to 127.0.0.1 or to its own address go round without reaching
+  a card, handled at once), and from others only on a port the user
+  opened (`firewall open`). `alarm` and `setitimer` send SIGALRM from the
+  first core's timer. `statfs` tells a drive's free space: FAT's free
+  clusters, counted once (a pass over the FAT) and kept up to date after.
+- **Threads** (since part 74; `linux/threads.rs`). `clone` with
+  CLONE_THREAD starts another of the scheduler's threads in the same
+  process (a worker, as Genesis's own programs start), on the stack the
+  program gave it, from the same registers (RAX 0), vector registers and
+  FS base (or the one it asked for), so its memory, open files and signal
+  handlers are shared. Each thread notes itself before running any of the
+  program's code: its number (from the same numbers as processes'), the
+  signals it blocks (Linux keeps them per thread), those sent to it alone
+  (`tgkill`), and the word to clear when it ends: cleared, and a futex
+  waiter woken, which is how `pthread_join` waits. `exit` ends one thread
+  (the first waits instead, while others run: the process ends with the
+  last), `exit_group` all of them; `execve` ends the others first. A
+  signal sent to the process wakes all its threads, and whichever doesn't
+  block it takes it. Futexes also requeue and `WAKE_OP`; `membarrier`
+  interrupts every other core.
+- **Sockets between programs** (since part 75; `linux/unix.rs`). A
+  socket's name is a file (`bind` makes it: FAT has no sockets, so it's a
+  small file marked as a link's is, holding a random number that a table
+  of named sockets is kept by; `ls -l` shows an `s`), or an abstract name
+  in that table only. What's sent waits in the receiving end's queue,
+  up to 256 KiB: a stream's bytes joined, or each message whole, with the
+  open files it passes (SCM_RIGHTS) and who sent it. A connection is
+  made at once, two queues, the server's end waiting in its listener's
+  backlog until `accept` takes it. A received file is a new descriptor
+  for the same open file, as `dup` makes. `socketpair` makes two ends
+  the same way.
+- **Windows, through Wayland** (since part 76; `gui/wayland/`,
+  `linux/memfd.rs`). Shared memory (`memfd_create`) is pages it keeps,
+  a share of each taken by every program that maps them (MAP_SHARED):
+  marked SHARED in its page tables (bit 11, Genesis's own), so `fork`
+  keeps them shared and writable, never copied. The desktop's Wayland
+  server is a kernel thread listening on `/run/wayland-0` (a Unix socket
+  the kernel owns), which reads every program's requests without waiting
+  on any (it notes itself on their sockets, and sleeps until one has
+  something), keeps each program's objects by number, and sends events
+  back as far as each takes them. A toplevel's first commit is answered
+  with a configure; once acknowledged, each picture committed is copied
+  from the program's memory into its window (the part its geometry says
+  is the window), the buffer given straight back; the desktop shows the
+  copy, and as it does, the frame callbacks are done, so a program draws
+  as fast as the desktop shows. The user resizing a window is a
+  configure with the new size; closing it, the toplevel's `close`.
+  Since part 77, the keyboard and the mouse: a program asking for a
+  keyboard is given an XKB keymap (the US layout, written out whole, in
+  sealed shared memory), and each key the window in front gets is sent
+  as its Linux key code (scancode set 1's, for the main keys) pressed and
+  let go, the modifiers held around it. The desktop tells windows when
+  they come to the front and leave it (keyboard enter and leave), and
+  when the mouse leaves their content; the mouse's moves, left button
+  and wheel go to the window under it. xdg-decoration tells programs
+  Genesis draws the title bar, and a program's name for itself
+  (`set_app_id`) gives its window's icon. Since part 78, real programs:
+  `wl_data_device_manager` and `wl_subcompositor` are there (taken, doing
+  nothing yet: programs need them to start), and shared memory is made a
+  page at a time as it's touched, and mapped so (a terminal reserves 512
+  MiB to scroll through and touches a few).
+- **Waiting, Linux's newer ways** (since part 78; `linux/events.rs`). An
+  epoll set notes which descriptors to watch and for what, without
+  keeping them open; waiting on it looks at each as `poll` does
+  (edge-triggered: reported as each becomes ready), sleeping until one
+  changes or a timer watched goes off. An eventfd is a counter, a timerfd
+  a timer counting how often it's gone off (by the timer tick). The
+  signal masks `epoll_pwait`, `ppoll` and `pselect6` are given hold while
+  they wait. A futex wait woken by something else returns 0, as Linux
+  allows (EINTR only for a signal: a C library's semaphore gives up on
+  EINTR).
+- **Pseudo-terminals** (since part 78; `linux/pty.rs`). `/dev/ptmx` makes
+  one; what its master writes is typed on its terminal (`/dev/pts/N`) as
+  the terminal's settings say, Linux's line discipline as Genesis's own
+  terminal has it, and what's written to the terminal the master reads.
+  A session that takes it (`setsid`, TIOCSCTTY) finds it at `/dev/tty`;
+  its foreground group gets Ctrl+C's signal and SIGWINCH. The master
+  closing hangs the session up; the last of the terminal closing makes
+  the master's reads say EIO.
+
+Tried in QEMU: `programs/linuxtest` (a Linux program of Genesis's own, made
+with no library and Linux's calls only) passes 86 checks, and BusyBox
+1.35's static build runs `ls`, `cat`, `cp`, `mv`, `rm`, `find`, `du`, `wc`,
+`sort`, `head`, `tail`, `grep`, `sed`, `awk`, `tr`, `seq`, `expr`,
+`md5sum`, `sha256sum` (the same as on the build machine), `gzip` and
+`gunzip` (the round trip gives the same file), `tar`, `hexdump`, `stat`,
+`touch`, `date`, `id`, `free`, `uptime` and `sh -c` scripts with loops.
+Since part 71, Alpine 3.25's mini root filesystem, unpacked into
+`/data/linux` by BusyBox's `tar` (340 links among its files), runs its own
+programs on musl: its BusyBox, `apk info` (with OpenSSL's and zlib's
+libraries), `getconf`, and musl's loader listing `apk`'s libraries; its
+`tar` unpacks Debian 13's glibc, whose loader runs GNU `hello` and lists
+its libraries. Since part 72, Alpine's shell runs in Genesis's terminal
+with its line editing: pipes (`ls /bin | wc -l`), loops, `#!` scripts,
+background jobs, `tar czf` and `tar xzf` (through a pipe to another
+process), Ctrl+C interrupting `sleep`, `ps`, and `vi` (editing and saving
+a file), `less` and `top` on their own screens. Since part 73, Linux
+programs reach the network: `wget` downloads, `nslookup` looks names up,
+and `apk update` and `apk add nano` install Alpine's packages over HTTPS.
+Since part 74, they start threads: `xz -T0` compresses with one per core,
+and the file comes back the same. Since part 75, they talk through
+sockets on this computer: BusyBox's `syslogd` keeps `/dev/log`, and
+`logger` writes to it. Since part 76, they show windows: `waylandtest` (a
+Wayland program of Genesis's own, with no library) opens one, draws into
+shared memory, and draws 60 frames, each as the last is shown. Since part
+77, `waylandtest keys` gets what's typed in its window and the mouse's
+clicks and wheel. Since part 78, Alpine's own Wayland programs run: `wev`
+(the event viewer, whose libxkbcommon reads Genesis's keymap: Shift+H is
+`H`) and `foot`, a terminal, with Alpine's shell in it, in colour and
+bold, with Noto Sans Mono; `apk add foot` (20 packages, thousands of
+files) takes 40 seconds in QEMU where it was minutes.
+
+## Floating point in apps
+
+The kernel is built for `x86_64-unknown-none`, without SSE: it never has
+vector registers of its own to save, and the few routines that use them
+(the desktop's pixel code, SHA) save the program's first. Apps are built
+for `x86_64-unknown-linux-gnu` instead, only for its hardware floating
+point (SSE2) and its prebuilt `core` and `alloc`: they're `no_std`, linked
+by Rust's own lld with no C library or dynamic loader, into the same
+position-independent ELF files as before (`.cargo/config.toml`,
+`run.ps1`). The kernel keeps each app thread's x87, SSE and AVX registers
+(`vectors.rs`), new threads start with every floating-point exception
+masked, and stacks start aligned as the ABI wants, so the compiler's SSE
+code just works. Code shared with the kernel picks hardware instructions
+with `#[cfg(target_feature = "sse")]` (genesis-svg's square root).
+
+In QEMU on the i7-12650H (release builds, the same steps run back to back
+twice, QEMU on the performance cores), against the soft-float builds
+before part 67:
+
+| | Soft float | Hardware |
+|---|---|---|
+| JavaScript number loop (`js/bench/loops.js`) | 1232 ms | 523 ms |
+| JavaScript calls, closures, arrays, properties | 201-737 ms | 158-612 ms (1.2-1.3x) |
+| JavaScript JSON, regex, strings | 169-574 ms | about the same |
+| A LaTeX paper's pages 1-3 in PDF | 103, 63, 85 ms | 58, 42, 48 ms |
+| A spec's page 2 in PDF | 188 ms | 108 ms |
+| Release notes' pages 1-2 in PDF | 125, 58 ms | 102, 42 ms |
+
+## Using every core
+
+Apps share one pool of threads, a thread per core
+(`genesis::thread::parallel`, see [Writing an app](writing-apps.md)).
+Video's VP9 and AV1 decoders split each frame over it. Since part 68:
+
+- **JPEG** (genesis-image, for Photos, Browser, Settings and PDF): the
+  inverse DCT, chroma upsampling and colour run on every core, a band of
+  rows each, after the (serial) reading of the compressed data. Reading
+  Huffman codes takes one table lookup for codes up to 9 bits, and the
+  inverse DCT is integer (the Loeffler-Ligtenberg-Moschytz factoring, as
+  libjpeg's accurate one), so it's quick in the kernel too, which has no
+  floating point. Colour is libjpeg's rounding: on a 9-megapixel photo,
+  97.8% of pixels are exactly libjpeg-turbo's (the rest 1 or 2 off).
+- **PDF**: the pages in view are drawn first (a page alone gets every
+  core for its pictures), then up to three screenfuls below at once, each
+  on a thread with its own `Document` over one shared copy of the file
+  (`Document::open_shared`), so Page Down finds them ready.
+
+In QEMU on the i7-12650H (4 virtual cores, the same steps run back to
+back, QEMU on the performance cores), against part 67:
+
+| | Part 67 | Part 68 |
+|---|---|---|
+| The kernel decoding the wallpaper at sign-in | 508 ms | 49 ms |
+| Photos decoding a 9-megapixel JPEG | 604 ms | 369 ms |
+| The same on the build machine, 4 threads | 215 ms | 74 ms |
+| PDF, the pages below the view | one at a time | 3-4 in about the time of 2 |
 
 ## Smooth drawing
 
@@ -260,10 +595,19 @@ to 5 times faster, well inside the 6.9 ms a frame lasts at 144 Hz.
 - The PCI bus is scanned once, at startup (tens of thousands of slow
   port reads), so Task Manager opens at once instead of freezing the
   desktop for a tenth of a second.
+- The processor runs at the speed the firmware left it: on the Victus,
+  turbo (4.6 GHz busy). Turning on Intel's Speed Shift, balanced, held it
+  at 2.9 GHz, so Genesis leaves it off. The boot log and the hardware
+  report say how fast a core runs when busy.
+- The touchpad is read every 2 ms while a finger's on it: it sends about
+  every 8 ms, and a report read a whole wait late moves the pointer
+  unevenly. The hardware report says how evenly its reports came and how
+  long each read took.
 - `frames` in the terminal shows how long the desktop took to draw
   since you last asked, part by part (wallpaper, windows, shadows, the
-  shelf, the island...), with the longest frame, and how long each app
-  took to open; and `.\tests\frames-bench.ps1` measures four everyday
+  shelf, the island...), with the longest frame, how many took longer
+  than a 144 Hz refresh, the waits between frames while things moved,
+  and how long each app took to open (the hardware report includes it); and `.\tests\frames-bench.ps1` measures four everyday
   situations headless. In QEMU on that i7, a frame takes about 0.5 ms
   while the pointer moves along the shelf or drags a window, and the
   first frame after signing in about 4 ms (it was 150 ms while it read

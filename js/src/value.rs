@@ -411,6 +411,7 @@ impl Props {
                 }
                 *shape = shape.add(key, flags);
                 values.push(value);
+                debug_assert_eq!(shape.len(), values.len(), "define");
                 values.len() - 1
             }
             Props::Dict(d) => d.push(key, value, flags),
