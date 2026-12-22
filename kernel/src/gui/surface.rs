@@ -256,6 +256,22 @@ impl Surface {
         unsafe { core::slice::from_raw_parts(self.pixels.add(y * self.stride), self.width) }
     }
 
+    /// The pixels in `rect` (clipped to the surface), row after row, as
+    /// 0x00RRGGBB (for saving: a screenshot), with its size.
+    pub fn copy_xrgb(&self, (x, y, w, h): (i32, i32, i32, i32)) -> (usize, usize, Vec<u32>) {
+        let (x0, y0) = (x.max(0) as usize, y.max(0) as usize);
+        let x1 = ((x + w).max(0) as usize).min(self.width);
+        let y1 = ((y + h).max(0) as usize).min(self.height);
+        let (w, h) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
+        let mut pixels = Vec::with_capacity(w * h);
+        for row in y0..y0 + h {
+            pixels.extend_from_slice(&self.row(row)[x0..x0 + w]);
+        }
+        // The screen's order to the usual one (the same swap).
+        from_xrgb(&mut pixels);
+        (w, h, pixels)
+    }
+
     pub fn row_mut(&mut self, y: usize) -> &mut [u32] {
         unsafe { core::slice::from_raw_parts_mut(self.pixels.add(y * self.stride), self.width) }
     }

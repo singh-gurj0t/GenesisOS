@@ -1,0 +1,362 @@
+//! Joining a network with the running card, staying in it, and leaving
+//! (see `genesis_wifi::join` for the 802.11 side and
+//! `genesis_wifi::station` for the firmware's): the card tuned to the
+//! router's channel with the router as station 0, then authentication,
+//! association and WPA2's handshake, then frames to and from the network
+//! stack (through a `net::Link`).
+
+use alloc::format;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::Ordering::Relaxed;
+
+use genesis_wifi::ieee80211::{self, Address, Network, PROTECTED, Security};
+use genesis_wifi::join::{Joiner, Phase, Step};
+use genesis_wifi::station::{self, ADD, LinkInfo, REMOVE};
+use genesis_wifi::transport::{DECRYPTED, NOTIFICATION};
+use genesis_wifi::{scan, tx, wpa};
+
+use super::{Driver, Running};
+use crate::{interrupts, net, random, scheduler};
+
+/// The router is station 0.
+const STATION: u8 = 0;
+/// The status bit saying a decrypted frame's MIC checked out.
+const MIC_OK: u32 = 1 << 6;
+/// How long to wait for each answer while authenticating and associating,
+/// and for the handshake's messages; and for all of it.
+const ANSWER_MS: u64 = 400;
+const HANDSHAKE_MS: u64 = 3000;
+const ALL_MS: u64 = 15_000;
+
+/// Frames sent and heard while joining, for saying how it went.
+#[derive(Default)]
+struct Tally {
+    sent: u32,
+    heard: u32,
+    from_router: u32,
+}
+
+/// In a network.
+pub struct Joined {
+    pub network: Network,
+    /// The way to the network stack.
+    pub link: Arc<net::Link>,
+    protected: bool,
+    /// The handshake, for group key updates.
+    joiner: Joiner,
+    /// Keys given to the card (pairwise, and group indexes), to take back.
+    group_keys: Vec<u8>,
+}
+
+fn now_ms() -> u64 {
+    interrupts::ticks() * 1000 / interrupts::TIMER_HZ
+}
+
+/// The link's settings for `network`.
+fn link_info(network: &Network, active: bool) -> LinkInfo {
+    LinkInfo {
+        active,
+        phy: 0,
+        short_preamble: network.capability & (1 << 5) != 0,
+        short_slot: network.capability & (1 << 10) != 0,
+        beacon_interval: network.beacon_interval.max(16),
+        dtim_period: network.dtim_period,
+    }
+}
+
+/// The fixed rate for frames before joining (the lowest basic one).
+fn join_rate(network: &Network) -> u32 {
+    if network.channel > 14 { tx::RATE_6M } else { tx::RATE_1M }
+}
+
+impl Running {
+    /// Joins `network` (with `password`, if it's protected), saying how in
+    /// `log`.
+    pub fn join(&mut self, network: &Network, password: &str, log: &mut Vec<String>) -> Result<Joined, String> {
+        let name = network.name();
+        log.push(format!("10. Joining {name} (channel {}, {}):", network.channel, network.security.name()));
+        let protected = network.security != Security::Open;
+        // The PMK first: the password and the network's name.
+        let pmk = protected.then(|| wpa::pmk(password.as_bytes(), &network.ssid));
+        let own = self.own;
+        let mut tally = Tally::default();
+        self.driver.sent.clear();
+        let result = join_network(&mut self.driver, &own, network, pmk, log, &mut tally);
+        match result {
+            Ok((joiner, group_keys)) => {
+                let link = Arc::new(net::Link::new(own, format!("Wi-Fi ({name})"), true));
+                log.push(format!("11. In {name}."));
+                Ok(Joined { network: network.clone(), link, protected, joiner, group_keys })
+            }
+            Err(why) => {
+                log.push(format!("10. Couldn't join {name}: {why}."));
+                // What the card said about each frame (0x01 and 0x02 are
+                // acknowledged, 0x82/0x83 not, others dropped), and what came back.
+                let statuses: Vec<String> = self.driver.sent.iter().map(|s| format!("{:#04x}", s.status)).collect();
+                log.push(format!(
+                    "   Frames sent: {}; the card's reports on them: {}; frames heard: {}, {} of them from the router.",
+                    tally.sent,
+                    if statuses.is_empty() { String::from("none") } else { statuses.join(", ") },
+                    tally.heard,
+                    tally.from_router
+                ));
+                undo(&mut self.driver, &own, &[0], protected);
+                Err(why)
+            }
+        }
+    }
+
+    /// While in a network: frames between the card and the network stack,
+    /// group key updates, and whether the router's still there. Returns why
+    /// the connection's gone, if it has.
+    pub fn service(&mut self, joined: &mut Joined) -> Option<String> {
+        let driver = &mut self.driver;
+        driver.pump();
+        if driver.failed() {
+            return Some(String::from("the card's firmware stopped"));
+        }
+        let router = joined.network.bssid;
+        let frames: Vec<_> = driver.frames.drain(..).collect();
+        for received in frames {
+            let frame = &received.frame;
+            if frame.len() < 24 || frame[10..16] != router {
+                continue;
+            }
+            if let Some(reason) = ieee80211::goodbye_reason(frame) {
+                return Some(format!("the router let us go (reason {reason})"));
+            }
+            let protected = frame[1] & PROTECTED != 0;
+            if protected && received.status & (DECRYPTED | MIC_OK) != DECRYPTED | MIC_OK {
+                continue; // not for us, or not decrypted
+            }
+            let header = if protected { 8 } else { 0 };
+            let Some(ethernet) = ieee80211::ethernet(frame, header) else { continue };
+            if ieee80211::eapol(&ethernet).is_some() {
+                // A new group key.
+                for step in joined.joiner.frame(frame, header) {
+                    match step {
+                        Step::SendEapol(reply) => {
+                            if let Some(mut data) = ieee80211::data(&reply, &router) {
+                                data[1] |= PROTECTED;
+                                let _ = driver.send(tx::DATA_TID, &data, None, true);
+                            }
+                        }
+                        Step::Group(index, key) => {
+                            if driver.command(station::SEC_KEY, &station::sec_key(ADD, index, true, &key)).is_ok() && !joined.group_keys.contains(&index) {
+                                joined.group_keys.push(index);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+            joined.link.deliver(ethernet);
+        }
+        // Out: what the network stack sent.
+        loop {
+            let next = joined.link.to_send.lock().pop_front();
+            let Some(ethernet) = next else { break };
+            let Some(mut data) = ieee80211::data(&ethernet, &router) else { continue };
+            if joined.protected {
+                data[1] |= PROTECTED;
+            }
+            // (The queue being full drops it, as a full cable card would.)
+            let _ = driver.send(tx::DATA_TID, &data, None, joined.protected);
+        }
+        // The router's beacons stopping: it's gone (Linux's limits).
+        let mut lost = None;
+        for message in driver.waiting.drain(..) {
+            if message.group <= 1 && message.command == station::MISSED_BEACONS && message.sequence & NOTIFICATION != 0 {
+                if let Some((since_heard, in_a_row)) = station::missed_beacons(&message.data)
+                    && in_a_row >= 19
+                    && since_heard >= 6
+                {
+                    lost = Some(String::from("the router's beacons stopped"));
+                }
+            }
+        }
+        lost
+    }
+
+    /// Leaves the network (saying goodbye, if it's still there).
+    pub fn leave(&mut self, joined: Joined, goodbye: bool, log: &mut Vec<String>) {
+        joined.link.alive.store(false, Relaxed);
+        let driver = &mut self.driver;
+        if goodbye {
+            let frame = ieee80211::deauthentication(&self.own, &joined.network.bssid);
+            let _ = driver.send(tx::MANAGEMENT_TID, &frame, Some(join_rate(&joined.network)), joined.protected);
+            scheduler::sleep(30);
+        }
+        let mut keys = alloc::vec![0];
+        keys.extend(joined.group_keys.iter().copied());
+        undo(driver, &self.own, &keys, joined.protected);
+        log.push(format!("   Left {}.", joined.network.name()));
+    }
+
+    /// While not in a network: what the card sent, let go (so it never
+    /// runs out of places to put it).
+    pub fn idle(&mut self) {
+        self.driver.pump();
+        self.driver.frames.clear();
+        self.driver.waiting.clear();
+    }
+}
+
+/// The firmware tuned to `network`'s channel, the router a station, then
+/// authentication, association and the handshake. Returns the handshake
+/// (for group key updates) and the group keys given to the card.
+fn join_network(driver: &mut Driver, own: &Address, network: &Network, pmk: Option<[u8; 32]>, log: &mut Vec<String>, tally: &mut Tally) -> Result<(Joiner, Vec<u8>), String> {
+    let band = if network.channel > 14 { scan::BAND_5GHZ } else { scan::BAND_24GHZ };
+    let rates = tx::legacy_rates(&[network.rates.as_slice(), network.extended_rates.as_slice()].concat());
+    let rates = if rates == 0 { if band == scan::BAND_5GHZ { 0x0FF0 } else { 0x0FFF } } else { rates };
+    // 1. The channel, the link, the router as a station.
+    let setup: [(&str, (u8, u8), u8, Vec<u8>); 7] = [
+        ("tuning to its channel", station::PHY_CONTEXT, 0, station::phy_context(ADD, network.channel, band).to_vec()),
+        ("listening on it", station::RLC_CONFIG, station::RLC_VERSION, station::rlc_config().to_vec()),
+        ("pointing the link at it", scan::LINK_CONFIG, 0, station::link_modify(own, 0, &link_info(network, false)).to_vec()),
+        ("making the link active", scan::LINK_CONFIG, 0, station::link_modify(own, station::LINK_ACTIVE | station::LINK_RATES, &link_info(network, true)).to_vec()),
+        ("power", station::MAC_POWER, 0, station::mac_power().to_vec()),
+        ("the router as a station", station::STA_CONFIG, 0, station::sta_config(&network.bssid, 0, true).to_vec()),
+        ("rate control", tx::TLC_CONFIG, 0, tx::tlc_config(STATION, rates, 3).to_vec()),
+    ];
+    for (what, id, version, payload) in setup {
+        driver.command_v(id, version, &payload).map_err(|why| format!("{what}: {why}"))?;
+    }
+    driver.add_queue(STATION, tx::MANAGEMENT_TID, 128).map_err(|why| format!("a queue for management frames: {why}"))?;
+    driver.add_queue(STATION, tx::DATA_TID, 256).map_err(|why| format!("a queue for data: {why}"))?;
+    driver.command(station::SESSION_PROTECTION, &station::session_protection(ADD)).map_err(|why| format!("time on its channel: {why}"))?;
+    log.push(String::from("   Tuned to its channel, the router a station, queues ready."));
+
+    // 2. Authentication, association, the handshake.
+    let mut snonce = [0u8; 32];
+    random::secure(&mut snonce);
+    let (mut joiner, mut steps) = Joiner::new(*own, network.clone(), pmk, snonce);
+    driver.frames.clear();
+    driver.collecting = true;
+    let rate = join_rate(network);
+    let started = now_ms();
+    let mut deadline = started + ANSWER_MS;
+    let mut group_keys = Vec::new();
+    let mut joined = false;
+    loop {
+        for step in core::mem::take(&mut steps) {
+            match step {
+                Step::Send(frame) => {
+                    driver.send(tx::MANAGEMENT_TID, &frame, Some(rate), false)?;
+                    tally.sent += 1;
+                    deadline = now_ms() + ANSWER_MS;
+                }
+                Step::SendEapol(ethernet) => {
+                    let frame = ieee80211::data(&ethernet, &network.bssid).ok_or("an EAPOL frame that didn't fit")?;
+                    driver.send(tx::DATA_TID, &frame, Some(rate), false)?;
+                    tally.sent += 1;
+                }
+                Step::Associated(aid) => {
+                    after_association(driver, own, network, aid)?;
+                    log.push(format!("   Authenticated and associated (ID {aid})."));
+                    deadline = now_ms() + HANDSHAKE_MS;
+                }
+                // (Message 4 went out first, unencrypted: the keys apply
+                // to what's sent after.)
+                Step::Pairwise(key) => {
+                    driver.command(station::SEC_KEY, &station::sec_key(ADD, 0, false, &key)).map_err(|why| format!("the pairwise key: {why}"))?;
+                }
+                Step::Group(index, key) => {
+                    driver.command(station::SEC_KEY, &station::sec_key(ADD, index, true, &key)).map_err(|why| format!("the group key: {why}"))?;
+                    group_keys.push(index);
+                }
+                Step::Joined => joined = true,
+                Step::Failed(why) => return Err(why),
+            }
+        }
+        if joined {
+            break;
+        }
+        driver.pump();
+        if driver.failed() {
+            return Err(format!("the firmware stopped ({})", driver.error_report()));
+        }
+        for received in driver.frames.drain(..).collect::<Vec<_>>() {
+            tally.heard += 1;
+            if received.frame.get(10..16) == Some(&network.bssid[..]) {
+                tally.from_router += 1;
+            }
+            let protected = received.frame.get(1).is_some_and(|f| f & PROTECTED != 0);
+            steps.extend(joiner.frame(&received.frame, if protected { 8 } else { 0 }));
+        }
+        let now = now_ms();
+        if steps.is_empty() && now > deadline {
+            steps = joiner.timeout();
+            deadline = now + if joiner.phase == Phase::Handshake { HANDSHAKE_MS } else { ANSWER_MS };
+        }
+        if now > started + ALL_MS {
+            return Err(String::from("it took too long"));
+        }
+        scheduler::sleep(1);
+    }
+    // 3. Authorized: data can flow.
+    let authorized: [(&str, (u8, u8), Vec<u8>); 3] = [
+        ("authorizing the MAC", scan::MAC_CONFIG, station::mac_modify(own, Some(aid_of(driver)), true).to_vec()),
+        ("authorizing the station", station::STA_CONFIG, station::sta_config(&network.bssid, aid_of(driver), false).to_vec()),
+        ("rate control", tx::TLC_CONFIG, tx::tlc_config(STATION, rates, 3).to_vec()),
+    ];
+    for (what, id, payload) in authorized {
+        driver.command(id, &payload).map_err(|why| format!("{what}: {why}"))?;
+    }
+    let _ = driver.command(station::SESSION_PROTECTION, &station::session_protection(REMOVE));
+    let acknowledged = driver.sent.iter().filter(|s| s.acknowledged()).count();
+    log.push(format!("   Sent {} frames ({acknowledged} acknowledged), heard {} ({} from the router); the keys are in.", tally.sent, tally.heard, tally.from_router));
+    Ok((joiner, group_keys))
+}
+
+/// The association ID given to the MAC (kept in the driver once
+/// associated).
+fn aid_of(driver: &Driver) -> u16 {
+    driver.aid
+}
+
+/// The firmware told the router took us in.
+fn after_association(driver: &mut Driver, own: &Address, network: &Network, aid: u16) -> Result<(), String> {
+    driver.aid = aid;
+    let steps: [(&str, (u8, u8), Vec<u8>); 4] = [
+        ("telling the link about the network", scan::LINK_CONFIG, station::link_modify(own, station::LINK_AFTER_ASSOC, &link_info(network, true)).to_vec()),
+        ("the station's association", station::STA_CONFIG, station::sta_config(&network.bssid, aid, true).to_vec()),
+        ("the MAC's association", scan::MAC_CONFIG, station::mac_modify(own, Some(aid), false).to_vec()),
+        ("multicast", station::MCAST_FILTER, station::mcast_filter(&network.bssid).to_vec()),
+    ];
+    for (what, id, payload) in steps {
+        driver.command(id, &payload).map_err(|why| format!("{what}: {why}"))?;
+    }
+    Ok(())
+}
+
+/// Takes back everything joining set up (as far as it got): keys, queues,
+/// the station, the association, the link's channel, the PHY context.
+fn undo(driver: &mut Driver, own: &Address, keys: &[u8], protected: bool) {
+    driver.collecting = false;
+    driver.frames.clear();
+    let _ = driver.command(station::SESSION_PROTECTION, &station::session_protection(REMOVE));
+    if protected {
+        for &index in keys {
+            let _ = driver.command(station::SEC_KEY, &station::sec_key(REMOVE, index, index != 0, &[]));
+        }
+    }
+    if !driver.queues.is_empty() {
+        driver.remove_queues(STATION);
+    }
+    let _ = driver.command(station::STA_REMOVE, &station::sta_remove());
+    driver.aid = 0;
+    let _ = driver.command(scan::MAC_CONFIG, &station::mac_modify(own, None, false));
+    let idle = LinkInfo { active: false, phy: u32::MAX, short_preamble: false, short_slot: false, beacon_interval: 100, dtim_period: 1 };
+    let _ = driver.command(scan::LINK_CONFIG, &station::link_modify(own, station::LINK_ACTIVE, &idle));
+    // The link removed and added afresh, as Linux does.
+    let mut remove = scan::link_config(own);
+    remove[..4].copy_from_slice(&REMOVE.to_le_bytes());
+    let _ = driver.command(scan::LINK_CONFIG, &remove);
+    let _ = driver.command(scan::LINK_CONFIG, &scan::link_config(own));
+    let _ = driver.command(station::PHY_CONTEXT, &station::phy_context(REMOVE, 1, scan::BAND_24GHZ));
+    driver.waiting.clear();
+}

@@ -1,6 +1,8 @@
 //! PNG (ISO/IEC 15948): every colour type and bit depth, palettes and
 //! their transparency, and Adam7 interlacing. The image data is zlib, each
 //! row first "filtered" (stored as its difference from its neighbours).
+//! And writing them ([`encode`]): 8-bit RGB, each row with the filter that
+//! leaves it smallest, compressed by [`crate::deflate`].
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -201,6 +203,103 @@ fn pixel(header: &Header, row: &[u8], x: usize, palette: &[u32], transparent: Op
     }
 }
 
+/// CRC-32 (PNG's chunk checksum), for `data`.
+fn crc32(parts: &[&[u8]]) -> u32 {
+    const TABLE: [u32; 256] = {
+        let mut table = [0u32; 256];
+        let mut n = 0;
+        while n < 256 {
+            let mut c = n as u32;
+            let mut k = 0;
+            while k < 8 {
+                c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+                k += 1;
+            }
+            table[n] = c;
+            n += 1;
+        }
+        table
+    };
+    let mut crc = u32::MAX;
+    for part in parts {
+        for &byte in *part {
+            crc = TABLE[((crc ^ byte as u32) & 0xFF) as usize] ^ (crc >> 8);
+        }
+    }
+    !crc
+}
+
+fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    out.extend_from_slice(&crc32(&[kind, data]).to_be_bytes());
+}
+
+fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let p = a as i16 + b as i16 - c as i16;
+    let (pa, pb, pc) = ((p - a as i16).abs(), (p - b as i16).abs(), (p - c as i16).abs());
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
+}
+
+/// A PNG of `width` by `height` pixels, given as 0x..RRGGBB (the top byte
+/// is ignored: it's opaque).
+pub fn encode(width: usize, height: usize, pixels: &[u32]) -> Vec<u8> {
+    let row = width * 3;
+    // Each row as bytes, then filtered: the filter whose output adds up
+    // smallest (as signed bytes) usually compresses best.
+    let mut raw = Vec::with_capacity(height * (row + 1));
+    let mut previous = vec![0u8; row];
+    let mut current = vec![0u8; row];
+    let mut trial = vec![0u8; row];
+    let mut best = vec![0u8; row];
+    for y in 0..height {
+        for (x, &pixel) in pixels[y * width..(y + 1) * width].iter().enumerate() {
+            current[x * 3..x * 3 + 3].copy_from_slice(&[(pixel >> 16) as u8, (pixel >> 8) as u8, pixel as u8]);
+        }
+        let mut best_kind = 0;
+        let mut best_cost = u64::MAX;
+        for kind in 0..5u8 {
+            for i in 0..row {
+                let a = if i >= 3 { current[i - 3] } else { 0 };
+                let b = previous[i];
+                let c = if i >= 3 { previous[i - 3] } else { 0 };
+                let predicted = match kind {
+                    0 => 0,
+                    1 => a,
+                    2 => b,
+                    3 => ((a as u16 + b as u16) / 2) as u8,
+                    _ => paeth(a, b, c),
+                };
+                trial[i] = current[i].wrapping_sub(predicted);
+            }
+            let cost: u64 = trial.iter().map(|&v| (v as i8).unsigned_abs() as u64).sum();
+            if cost < best_cost {
+                (best_cost, best_kind) = (cost, kind);
+                best.copy_from_slice(&trial);
+            }
+        }
+        raw.push(best_kind);
+        raw.extend_from_slice(&best);
+        core::mem::swap(&mut previous, &mut current);
+    }
+    let mut out = SIGNATURE.to_vec();
+    let mut header = Vec::with_capacity(13);
+    header.extend_from_slice(&(width as u32).to_be_bytes());
+    header.extend_from_slice(&(height as u32).to_be_bytes());
+    header.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit RGB, not interlaced
+    chunk(&mut out, b"IHDR", &header);
+    chunk(&mut out, b"IDAT", &crate::deflate::zlib(&raw));
+    chunk(&mut out, b"IEND", &[]);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use crate::testing::check;
@@ -210,5 +309,48 @@ mod tests {
         for name in ["rgba.png", "rgb-interlaced.png", "gray-alpha.png", "gray.png", "gray1.png", "gray16.png", "palette.png", "palette4.png"] {
             check(name, 0.0, 0);
         }
+    }
+
+    /// Writes a PNG to `$PNG_OUT`, for checking with another program:
+    ///   PNG_OUT=out.png cargo test -p genesis-image -- --ignored write_one
+    #[test]
+    #[ignore]
+    fn write_one() {
+        let (width, height) = (640, 360);
+        let pixels: alloc::vec::Vec<u32> = (0..width * height).map(|i| ((i % width) as u32 * 255 / 640) << 16 | ((i / width) as u32 * 255 / 360) << 8 | 0x60).collect();
+        std::fs::write(std::env::var("PNG_OUT").unwrap(), super::encode(width, height, &pixels)).unwrap();
+    }
+
+    #[test]
+    fn writes_pngs_that_read_back() {
+        // Something like a desktop: flat panels, a gradient, some noise.
+        let (width, height) = (321, 187);
+        let mut seed = 5u32;
+        let pixels: alloc::vec::Vec<u32> = (0..width * height)
+            .map(|i| {
+                let (x, y) = (i % width, i / width);
+                if y < 40 {
+                    0x00_20_22_28
+                } else if x < 100 {
+                    ((x as u32 * 2) << 16) | ((y as u32) << 8) | 0x80
+                } else {
+                    seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                    seed >> 8
+                }
+            })
+            .collect();
+        let png = super::encode(width, height, &pixels);
+        let read = super::decode(&png).unwrap();
+        assert_eq!((read.width, read.height), (width, height));
+        let opaque: alloc::vec::Vec<u32> = pixels.iter().map(|p| p & 0xFF_FFFF | 0xFF00_0000).collect();
+        assert_eq!(read.pixels, opaque);
+        // One pixel, and a flat screen (which shrinks to almost nothing).
+        assert_eq!(super::decode(&super::encode(1, 1, &[0x123456])).unwrap().pixels, [0xFF12_3456]);
+        let flat = alloc::vec![0x00_30_30_36u32; 1920 * 1080];
+        let png = super::encode(1920, 1080, &flat);
+        // (6 MB of pixels; the fixed codes cost about 12 bits a repeat of
+        // 258 bytes, so some 40 KB.)
+        assert!(png.len() < 60_000, "{} bytes", png.len());
+        assert_eq!(super::decode(&png).unwrap().pixels.len(), 1920 * 1080);
     }
 }

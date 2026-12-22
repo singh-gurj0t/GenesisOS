@@ -709,9 +709,10 @@ impl TaskManager {
             Resource::Processor => ("CPU", self.hardware.processor.clone()),
             Resource::Memory => ("Memory", format!("{} in all", bytes(ram.total))),
             Resource::Disk => ("Disk", storage::disks().first().map_or(String::from("No disks"), |d| d.model.clone())),
-            Resource::Network => match net::with(|n| (n.card().0, n.through_phone())) {
-                Some((card, true)) => ("Phone (USB)", card),
-                Some((card, false)) => ("Ethernet", card),
+            Resource::Network => match net::with(|n| (n.card().0, n.through_phone(), n.through_wifi())) {
+                Some((card, _, true)) => ("Wi-Fi", card),
+                Some((card, true, _)) => ("Phone (USB)", card),
+                Some((card, false, _)) => ("Ethernet", card),
                 None => ("Ethernet", String::from("No network card")),
             },
         };

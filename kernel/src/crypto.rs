@@ -1,6 +1,15 @@
 //! Hashing, for passwords: SHA-256 (FIPS 180-4), HMAC-SHA256 (RFC 2104)
-//! and PBKDF2 (RFC 8018), which runs HMAC thousands of times so that
-//! guessing passwords against a stolen hash is slow.
+//! and PBKDF2 (RFC 8018), which runs HMAC hundreds of thousands of times so
+//! that guessing passwords against a stolen hash is slow. PBKDF2 is
+//! `genesis_tls::pbkdf2`, with the processor's SHA instructions when it has
+//! them and they pass the self-test: about five times faster, so signing in
+//! takes a blink rather than most of a second.
+
+use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+use genesis_tls::pbkdf2::Pbkdf2;
+
+use crate::cpu;
 
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01,
@@ -141,18 +150,48 @@ pub fn from_hex(text: &str, out: &mut [u8]) -> Option<()> {
     Some(())
 }
 
+/// Whether PBKDF2 uses the processor's SHA instructions: it has them, and
+/// they gave the same answers as plain Rust in `self_test`.
+static SHA_INSTRUCTIONS: AtomicBool = AtomicBool::new(false);
+
+/// Rounds done at a time with the SHA instructions, with interrupts off
+/// (about 30 microseconds).
+const STEP: u32 = 256;
+
 /// PBKDF2-HMAC-SHA256, one 32-byte block.
 pub fn pbkdf2(password: &[u8], salt: &[u8], rounds: u32) -> [u8; 32] {
-    let hmac = Hmac::new(password);
-    let mut u = hmac.mac(&[salt, &1u32.to_be_bytes()]);
-    let mut out = u;
-    for _ in 1..rounds {
-        u = hmac.mac(&[&u]);
-        for (o, b) in out.iter_mut().zip(u) {
-            *o ^= b;
-        }
+    pbkdf2_with(password, salt, rounds, SHA_INSTRUCTIONS.load(Relaxed))
+}
+
+fn pbkdf2_with(password: &[u8], salt: &[u8], rounds: u32, sha_instructions: bool) -> [u8; 32] {
+    let mut work = Pbkdf2::new(password, salt, rounds);
+    if sha_instructions {
+        // SAFETY: the processor has them (`has_sha_instructions`), and every
+        // core turns SSE on before it runs any threads (`cpu::enable_sse`).
+        // This kernel doesn't keep threads' vector registers, so each step
+        // runs with interrupts off: nothing else runs on this core until
+        // it's done, and it leaves them zeroed.
+        while !cpu::without_interrupts(|| unsafe { work.run_ni(STEP) }) {}
+    } else {
+        work.run(u32::MAX);
     }
-    out
+    work.result()
+}
+
+/// Whether the processor has SHA instructions, and SSSE3 and SSE4.1, which
+/// the routine for them uses too.
+fn has_sha_instructions() -> bool {
+    if cpu::cpuid(0).0 < 7 {
+        return false;
+    }
+    let features = cpu::cpuid(1).2;
+    let extended = cpu::cpuid(7).1;
+    features & (1 << 9) != 0 && features & (1 << 19) != 0 && extended & (1 << 29) != 0
+}
+
+/// Whether PBKDF2 is using the processor's SHA instructions.
+pub fn uses_sha_instructions() -> bool {
+    SHA_INSTRUCTIONS.load(Relaxed)
 }
 
 /// Compares two hashes in the same time whatever they hold, so timing
@@ -172,5 +211,14 @@ pub fn self_test() -> bool {
         0xae, 0x4d, 0x0c, 0x95, 0xaf, 0x6b, 0x46, 0xd3, 0x2d, 0x0a, 0xdf, 0xf9, 0x28, 0xf0, 0x6d, 0xd0, 0x2a, 0x30, 0x3f, 0x8e,
         0xf3, 0xc2, 0x51, 0xdf, 0xd6, 0xe2, 0xd8, 0x5a, 0x95, 0x47, 0x4c, 0x43,
     ];
-    sha256(b"abc") == abc && pbkdf2(b"password", b"salt", 2) == two_rounds
+    let plain = sha256(b"abc") == abc && pbkdf2_with(b"password", b"salt", 2, false) == two_rounds;
+    // The SHA instructions are used only if they agree with plain Rust (a
+    // wrong answer would lock everyone out).
+    if plain && has_sha_instructions() {
+        let salt = b"0123456789abcdef";
+        let agree = pbkdf2_with(b"password", b"salt", 2, true) == two_rounds
+            && pbkdf2_with(b"Genesis", salt, 1000, true) == pbkdf2_with(b"Genesis", salt, 1000, false);
+        SHA_INSTRUCTIONS.store(agree, Relaxed);
+    }
+    plain
 }

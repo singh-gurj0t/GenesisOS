@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 
-const K256: [u32; 64] = [
+pub(crate) const K256: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
     0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
     0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
@@ -80,10 +80,18 @@ impl Sha256 {
 }
 
 fn compress256(state: &mut [u32; 8], block: &[u8; 64]) {
-    let mut w = [0u32; 64];
-    for (i, chunk) in block.chunks(4).enumerate() {
-        w[i] = u32::from_be_bytes(chunk.try_into().unwrap());
+    let mut words = [0u32; 16];
+    for (word, chunk) in words.iter_mut().zip(block.chunks(4)) {
+        *word = u32::from_be_bytes(chunk.try_into().unwrap());
     }
+    compress_words(state, &words);
+}
+
+/// SHA-256 of one block, given as its 16 words (each from four bytes, the
+/// first the most significant), on `state`.
+pub fn compress_words(state: &mut [u32; 8], words: &[u32; 16]) {
+    let mut w = [0u32; 64];
+    w[..16].copy_from_slice(words);
     for i in 16..64 {
         let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
         let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);

@@ -18,6 +18,10 @@
 #   .\run.ps1 -Hub         plug the USB keyboard and mouse (and, with -Laptop,
 #                          the stick) into a USB hub instead of the PC
 #   .\run.ps1 -Cpus 16     give the virtual PC 16 processor cores (4 normally)
+#   .\run.ps1 -CpuFeatures '+sha-ni,+ssse3,+sse4.1'
+#                          give its processor more features than the plain
+#                          64-bit one (here, SHA instructions, which password
+#                          hashing uses when it finds them)
 #   .\run.ps1 -Laptop -Stick stick.img
 #                          the same, starting from a USB stick image (in
 #                          target\) instead of this build's boot files
@@ -51,6 +55,7 @@ param(
     # Changes one program after signing, to see the bootloader notice.
     [switch]$TamperTest,
     [int]$Cpus = 4,
+    [string]$CpuFeatures = '',
     [string]$Stick = ''
 )
 if ($Laptop) { $Nvme = $true; $Usb = $true }
@@ -180,8 +185,9 @@ try {
     # Platform when it's there, many times faster than emulating one; QEMU
     # falls back to emulating it if not.
     $accelerators = if ($Software) { @('-accel', 'tcg') } else { @('-accel', 'whpx,kernel-irqchip=off', '-accel', 'tcg') }
+    $cpu = if ($CpuFeatures) { "qemu64,-svm,$CpuFeatures" } else { 'qemu64,-svm' }
     $qemuArgs = $accelerators + @(
-        '-machine', 'q35', '-cpu', 'qemu64,-svm', '-m', '512M', '-smp', "$Cpus", '-rtc', 'base=localtime',
+        '-machine', 'q35', '-cpu', $cpu, '-m', '512M', '-smp', "$Cpus", '-rtc', 'base=localtime',
         # Networking: an Intel e1000 card behind QEMU's built-in router
         # (10.0.2.2), which shares your PC's connection.
         # (-Tether: none, the connection comes over USB instead.)

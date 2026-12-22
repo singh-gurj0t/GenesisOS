@@ -204,7 +204,8 @@ extern "sysv64" fn _start(boot_info: &'static BootInfo) -> ! {
         None => console::warn(format_args!("No sound card found (Genesis knows Intel HD Audio)")),
     }
     if crypto::self_test() {
-        ok(format_args!("Password hashing checked (SHA-256, PBKDF2)"));
+        let how = if crypto::uses_sha_instructions() { ", with the processor's SHA instructions" } else { "" };
+        ok(format_args!("Password hashing checked (SHA-256, PBKDF2{how})"));
     } else {
         console::warn(format_args!("Password hashing failed its self-test"));
     }

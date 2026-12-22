@@ -9,3 +9,5 @@ edition.workspace = true
 #   cargo test -p genesis-wifi
 
 [dependencies]
+# AES, for WPA2's key wrap.
+genesis-tls = { path = "../tls" }
