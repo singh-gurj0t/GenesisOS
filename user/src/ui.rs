@@ -88,7 +88,7 @@ pub mod theme {
                 Some("orange" | "aurora" | "sunset") => Color(255, 140, 26),
                 Some("green" | "forest") => Color(40, 180, 84),
                 Some("graphite") if light => Color(48, 48, 54),
-                Some("graphite") => Color(222, 222, 228),
+                Some("graphite") => Color(108, 108, 116),
                 _ => Color(10, 122, 255),
             };
             // Dark text on light accents, light text on dark ones.
@@ -662,6 +662,10 @@ impl Ui {
         if self.hovered(rect) && self.scroll != 0 {
             area.first = area.first.saturating_add_signed(self.scroll as isize * 3);
         }
+        if area.reveal {
+            area.reveal = false;
+            area.keep_cursor_visible(visible);
+        }
 
         let mut changed = false;
         if self.has_focus(id)
@@ -1181,6 +1185,8 @@ pub struct TextArea {
     first: usize,
     /// How far across the cursor aims when moving up and down, in pixels.
     goal_x: Option<i32>,
+    /// Scroll to the cursor when next drawn (after `select`).
+    reveal: bool,
 }
 
 impl TextArea {
@@ -1193,7 +1199,16 @@ impl TextArea {
             rows_for: (u64::MAX, 0),
             first: 0,
             goal_x: None,
+            reveal: false,
         }
+    }
+
+    /// Selects bytes `range` (a match found, say), scrolling to it when
+    /// next drawn.
+    pub fn select(&mut self, range: Range<usize>) {
+        self.buffer.move_to(range.start, false);
+        self.buffer.move_to(range.end, true);
+        (self.reveal, self.goal_x) = (true, None);
     }
 
     pub fn text(&self) -> &str {

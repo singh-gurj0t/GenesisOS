@@ -1,0 +1,249 @@
+//! The firmware's side of joining a network as a station (Linux's iwlwifi
+//! with the MLD commands: `mvm/mld-mac80211.c`, `mvm/link.c`,
+//! `mvm/mld-sta.c`, `mvm/mld-key.c`, `mvm/phy-ctxt.c`, `mvm/time-event.c`,
+//! for the versions the AX211's firmware 89 takes):
+//!
+//! 1. A PHY context on the router's channel, the link pointed at it and
+//!    made active.
+//! 2. The router as station 0, and its rate control.
+//! 3. Time on the channel while authenticating and associating (session
+//!    protection).
+//! 4. Once associated: the MAC and link told so.
+//! 5. After WPA2's handshake: the keys.
+//!
+//! Everything is for MAC 0, link 0, PHY 0 and station 0.
+
+/// Commands (group, ID).
+pub const PHY_CONTEXT: (u8, u8) = (0, 0x08);
+pub const RLC_CONFIG: (u8, u8) = (5, 0x08);
+pub const STA_CONFIG: (u8, u8) = (3, 0x0A);
+pub const STA_REMOVE: (u8, u8) = (3, 0x0C);
+pub const SESSION_PROTECTION: (u8, u8) = (3, 0x05);
+pub const SEC_KEY: (u8, u8) = (5, 0x18);
+pub const MCAST_FILTER: (u8, u8) = (0, 0xD0);
+pub const MAC_POWER: (u8, u8) = (0, 0xA9);
+/// Notifications.
+pub const MISSED_BEACONS: u8 = 0xA2;
+
+pub const ADD: u32 = 1;
+pub const MODIFY: u32 = 2;
+pub const REMOVE: u32 = 3;
+
+/// RLC_CONFIG_CMD is sent as version 2 (in its header).
+pub const RLC_VERSION: u8 = 2;
+
+fn put(bytes: &mut [u8], at: usize, value: &[u8]) {
+    bytes[at..at + value.len()].copy_from_slice(value);
+}
+
+fn put32(bytes: &mut [u8], at: usize, value: u32) {
+    put(bytes, at, &value.to_le_bytes());
+}
+
+/// PHY_CONTEXT_CMD version 4: PHY 0 on `channel` (`band` as the firmware
+/// numbers them), 20 MHz wide.
+pub fn phy_context(action: u32, channel: u8, band: u8) -> [u8; 32] {
+    let mut bytes = [0u8; 32];
+    put32(&mut bytes, 4, action);
+    put32(&mut bytes, 8, channel as u32);
+    bytes[12] = band;
+    bytes
+}
+
+/// RLC_CONFIG_CMD version 2: PHY 0 listens with both antennas (A and B),
+/// one chain idle and one active.
+pub fn rlc_config() -> [u8; 32] {
+    let mut bytes = [0u8; 32];
+    put32(&mut bytes, 4, 0x3 << 1 | 1 << 10 | 1 << 12);
+    bytes
+}
+
+/// What LINK_CONFIG_CMD MODIFY says about the network.
+pub struct LinkInfo {
+    pub active: bool,
+    pub phy: u32,
+    pub short_preamble: bool,
+    pub short_slot: bool,
+    /// Beacon interval and DTIM period (in beacons).
+    pub beacon_interval: u16,
+    pub dtim_period: u8,
+}
+
+// LINK_CONFIG modify mask bits.
+pub const LINK_ACTIVE: u32 = 0x01;
+pub const LINK_RATES: u32 = 0x02;
+pub const LINK_AFTER_ASSOC: u32 = 0xDE;
+
+/// LINK_CONFIG_CMD MODIFY for link 0 (as Linux, every field filled; the
+/// mask says which apply).
+pub fn link_modify(own: &[u8; 6], mask: u32, info: &LinkInfo) -> [u8; 208] {
+    let mut bytes = [0u8; 208];
+    put32(&mut bytes, 0, MODIFY);
+    put32(&mut bytes, 12, info.phy);
+    put(&mut bytes, 16, own);
+    put32(&mut bytes, 24, mask);
+    put32(&mut bytes, 28, info.active as u32);
+    // Basic rates: 1, 2, 5.5, 11 Mb/s and 6, 12, 24 Mb/s.
+    put32(&mut bytes, 36, 0x0F);
+    put32(&mut bytes, 40, 0x15);
+    put32(&mut bytes, 44, info.short_preamble as u32);
+    put32(&mut bytes, 48, info.short_slot as u32);
+    // No QoS: every access class with the defaults (CW 15 to 1023, AIFS
+    // 2), each to its FIFO (BK, BE, VI, VO).
+    for (i, fifo) in [0x02u8, 0x04, 0x08, 0x10].iter().enumerate() {
+        let at = 60 + 8 * i;
+        put(&mut bytes, at, &15u16.to_le_bytes());
+        put(&mut bytes, at + 2, &1023u16.to_le_bytes());
+        bytes[at + 4] = 2;
+        bytes[at + 5] = *fifo;
+    }
+    let interval = info.beacon_interval as u32;
+    put32(&mut bytes, 136, interval);
+    put32(&mut bytes, 140, interval * info.dtim_period.max(1) as u32);
+    bytes
+}
+
+/// STA_CONFIG_CMD (version 1, 96 bytes): station 0, the router
+/// (`router`), on link 0; associated with `aid` (or not yet, with 0);
+/// `mfp` until it's authorized, as Linux does.
+pub fn sta_config(router: &[u8; 6], aid: u16, mfp: bool) -> [u8; 96] {
+    let mut bytes = [0u8; 96];
+    put(&mut bytes, 8, router);
+    put(&mut bytes, 16, router);
+    put32(&mut bytes, 28, aid as u32);
+    put32(&mut bytes, 36, mfp as u32);
+    bytes
+}
+
+/// STA_REMOVE_CMD: station 0.
+pub fn sta_remove() -> [u8; 4] {
+    [0; 4]
+}
+
+/// SESSION_PROTECTION_CMD version 2: time on the channel for link 0 while
+/// joining (900 ms, as Linux), or that time given back.
+pub fn session_protection(action: u32) -> [u8; 24] {
+    let mut bytes = [0u8; 24];
+    put32(&mut bytes, 4, action);
+    if action == ADD {
+        put32(&mut bytes, 12, 878);
+    }
+    bytes
+}
+
+/// MAC_CONFIG_CMD MODIFY: MAC 0, associated (with `aid`) or not;
+/// `authorized` once WPA2's handshake is done.
+pub fn mac_modify(own: &[u8; 6], aid: Option<u16>, authorized: bool) -> [u8; 52] {
+    let mut bytes = [0u8; 52];
+    put32(&mut bytes, 4, MODIFY);
+    put32(&mut bytes, 8, 5);
+    put(&mut bytes, 12, own);
+    // Group frames, and beacons until associated.
+    put32(&mut bytes, 20, if aid.is_some() { 0x04 } else { 0x0C });
+    put32(&mut bytes, 32, 1);
+    if let Some(aid) = aid {
+        bytes[36] = 1;
+        put(&mut bytes, 40, &(aid & 0x7FF).to_le_bytes());
+        if !authorized {
+            // Ahead of Bluetooth until the handshake's done.
+            put(&mut bytes, 44, &0x20u16.to_le_bytes());
+        }
+    }
+    bytes
+}
+
+/// MCAST_FILTER_CMD: every multicast frame from `bssid` let through.
+pub fn mcast_filter(bssid: &[u8; 6]) -> [u8; 12] {
+    let mut bytes = [0u8; 12];
+    bytes[3] = 1;
+    put(&mut bytes, 4, bssid);
+    bytes
+}
+
+/// MAC_PM_POWER_TABLE: MAC 0, no power saving, keep-alive 25 s.
+pub fn mac_power() -> [u8; 40] {
+    let mut bytes = [0u8; 40];
+    put(&mut bytes, 4, &1u16.to_le_bytes());
+    put(&mut bytes, 6, &25u16.to_le_bytes());
+    bytes
+}
+
+// SEC_KEY_CMD key flags.
+const CCMP: u32 = 0x02;
+const MULTICAST: u32 = 0x40;
+
+/// SEC_KEY_CMD version 1: a CCMP key for station 0, pairwise (index 0) or
+/// group (`index`); or that key removed.
+pub fn sec_key(action: u32, index: u8, group: bool, key: &[u8]) -> [u8; 80] {
+    let mut bytes = [0u8; 80];
+    put32(&mut bytes, 0, action);
+    put32(&mut bytes, 4, 1);
+    put32(&mut bytes, 8, index as u32);
+    put32(&mut bytes, 12, CCMP | if group { MULTICAST } else { 0 });
+    if action == ADD {
+        let length = key.len().min(32);
+        put(&mut bytes, 16, &key[..length]);
+    }
+    bytes
+}
+
+/// MISSED_BEACONS_NOTIFICATION: (missed since anything was heard, missed
+/// in a row).
+pub fn missed_beacons(data: &[u8]) -> Option<(u32, u32)> {
+    let word = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+    (data.len() >= 12).then(|| (word(4), word(8)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ROUTER: [u8; 6] = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60];
+    const US: [u8; 6] = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+
+    fn u32_at(bytes: &[u8], at: usize) -> u32 {
+        u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn channel_and_link() {
+        // Linux's bytes for channel 11 (2.4 GHz) and 44 (5 GHz).
+        assert_eq!(&phy_context(ADD, 11, 1)[..16], &[0, 0, 0, 0, 1, 0, 0, 0, 11, 0, 0, 0, 1, 0, 0, 0]);
+        assert_eq!(&phy_context(ADD, 44, 0)[..16], &[0, 0, 0, 0, 1, 0, 0, 0, 44, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(u32_at(&rlc_config(), 4), 0x1406);
+        let info = LinkInfo { active: true, phy: 0, short_preamble: true, short_slot: true, beacon_interval: 100, dtim_period: 3 };
+        let link = link_modify(&US, LINK_AFTER_ASSOC, &info);
+        assert_eq!((u32_at(&link, 0), u32_at(&link, 12), u32_at(&link, 24), u32_at(&link, 28)), (MODIFY, 0, 0xDE, 1));
+        assert_eq!(&link[16..22], &US);
+        assert_eq!((u32_at(&link, 36), u32_at(&link, 40)), (0x0F, 0x15));
+        assert_eq!((u32_at(&link, 136), u32_at(&link, 140)), (100, 300));
+        // Best effort: CW 15 to 1023, AIFS 2, its FIFO.
+        assert_eq!(&link[68..74], &[15, 0, 0xFF, 3, 2, 0x04]);
+    }
+
+    #[test]
+    fn station_and_keys() {
+        let sta = sta_config(&ROUTER, 0, true);
+        assert_eq!((u32_at(&sta, 0), u32_at(&sta, 4), u32_at(&sta, 24), u32_at(&sta, 36)), (0, 0, 0, 1));
+        assert_eq!(&sta[8..14], &ROUTER);
+        assert_eq!(&sta[16..22], &ROUTER);
+        assert_eq!(u32_at(&sta_config(&ROUTER, 5, false), 28), 5);
+        // Linux's bytes for the session protection.
+        assert_eq!(session_protection(ADD), [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0x6E, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let mac = mac_modify(&US, Some(0x801), false);
+        assert_eq!((u32_at(&mac, 4), u32_at(&mac, 20), mac[36], u16::from_le_bytes([mac[40], mac[41]]), mac[44]), (MODIFY, 0x04, 1, 1, 0x20));
+        assert_eq!(mac_modify(&US, Some(1), true)[44], 0);
+        assert_eq!(u32_at(&mac_modify(&US, None, false), 20), 0x0C);
+        let pairwise = sec_key(ADD, 0, false, &[7; 16]);
+        assert_eq!((u32_at(&pairwise, 4), u32_at(&pairwise, 8), u32_at(&pairwise, 12)), (1, 0, 0x02));
+        assert_eq!(&pairwise[16..32], &[7; 16]);
+        assert!(pairwise[32..].iter().all(|&b| b == 0));
+        let group = sec_key(ADD, 1, true, &[9; 16]);
+        assert_eq!((u32_at(&group, 8), u32_at(&group, 12)), (1, 0x42));
+        assert_eq!(&mcast_filter(&ROUTER)[3..10], &[1, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60]);
+        let mut missed = [0u8; 20];
+        missed[4] = 7;
+        missed[8] = 20;
+        assert_eq!(missed_beacons(&missed), Some((7, 20)));
+    }
+}

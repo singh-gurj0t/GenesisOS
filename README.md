@@ -95,8 +95,14 @@ whenever you step away. While it's locked, nothing else is drawn and no
 typing reaches anything else, including anything typed while Genesis was
 still starting.
 
-The password is never stored: only a salted PBKDF2-SHA256 hash of it
-(20,000 rounds), in `/data/genesis/account.txt`. **Settings → Account**
+Pressing Enter checks the password on a thread of its own, while three
+dots in the button show it's working, and the lock screen then fades away
+into the desktop (locking fades the other way). The check is slow on
+purpose, to make guessing slow; on processors with SHA instructions (most
+since 2019, the Victus's included) it takes a tenth of a second or less.
+
+The password is never stored: only a check value made from a salted
+PBKDF2-SHA256 hash of it (600,000 rounds), in `/data/genesis/account.txt`. **Settings → Account**
 changes your name or password (leave the new password empty to sign in
 without one). Without a data disk there's nowhere to keep an account, so
 there's no lock screen either.
@@ -130,20 +136,28 @@ Genesis mark is a disc cut by a horizon: something rising.
   the app in front (click it for its window's menu: minimize, maximize,
   snap, close); the right one has the network, the volume and the date.
 - **Control Center** (click the network or volume icon, or press
-  **Win+A**): tiles for the wired network, Wi-Fi (which shows the card, if
-  there is one, but can't be switched on: there's no driver yet. On a PC
-  with an AX211, clicking it tests starting the card, the next step towards
-  one, and the island says how far it got, which the hardware report keeps;
-  elsewhere it says what works instead), dark mode, Focus (Do Not
-  Disturb: news waits in the notification center instead of the island)
-  and the firewall,
+  **Win+A**): four tiles: the network (on PCs with an AX211, Wi-Fi: it
+  turns Wi-Fi on and opens the **Wi-Fi panel**, and says when the cable's
+  what's in use; on others, the cable), dark mode, Focus (Do Not Disturb:
+  news waits in the notification center instead of the island) and the
+  firewall,
   sliders for the screen's brightness (on laptops with Intel graphics) and
   the volume, and Settings and Lock.
+- **The Wi-Fi panel** (Control Center's Wi-Fi tile): a switch, the network
+  Wi-Fi is in, and the networks around (strongest first, each with its
+  signal and a lock if it has a password), and Scan. Click one and it opens
+  in place: what it is, the password (8 to 63 characters, shown as dots and
+  wiped from memory once used) and Connect; the network Wi-Fi is in opens
+  to Disconnect. Joining says how it went in the island.
 - **The notification center** (click the date, or press **Win+N**): this
   month's calendar, and everything the island has told you, with the time.
 - **Search** (**Ctrl+Space** or **Win+S**): a box in the middle of the
   screen that finds apps, settings and the files on your data drive as you
-  type; the arrow keys choose and **Enter** opens.
+  type; the arrow keys choose and **Enter** opens. Type a sum (`12*7+3`,
+  `2^10`, `(4+5)/3`) and its answer comes first; **Enter** copies it.
+- **Screenshots**: **Print Screen** saves the whole screen, **Alt+Print
+  Screen** the window in front, as a PNG in `/data/Pictures` (named for
+  when it was taken); the island says when it's saved.
 - **Task View** (**Genesis key+Tab**, or right-click the mark on the shelf):
   every window glides into a grid over the blurred wallpaper. Click one to
   bring it forward, or press **Esc** to put everything back.
@@ -385,9 +399,11 @@ Genesis mark is a disc cut by a horizon: something rising.
   kernel's or each other's; they can't open Genesis's own folder on the
   data drive (the account and settings), and nothing but the lock screen
   and Settings can change the account. Passwords are stretched with
-  600,000 rounds of PBKDF2-SHA256, and only a check value made from that
-  (an HMAC) is kept (older accounts are brought up to date at the next
-  unlock); wrong guesses make the lock screen wait longer and longer.
+  600,000 rounds of PBKDF2-SHA256 (with the processor's SHA instructions
+  when it has them and they pass a check at startup), and only a check
+  value made from that (an HMAC) is kept (older accounts are brought up to
+  date at the next unlock); wrong guesses make the lock screen wait longer
+  and longer. The password typed is wiped from memory once checked.
   Started from a USB stick, the lock screen waits for the stick's data
   drive to come up rather than starting unlocked.
 - **Secure Boot.** The bootloader is signed with Genesis's own key, so with
@@ -542,10 +558,11 @@ commands:
 - `net`, `ping`, `dns` and `fetch` use the network (see above). `wifi`
   says which Wi-Fi card the PC has, which firmware file it would run,
   whether that's on the boot drive, and what it and its radio settings
-  hold (no driver yet). On an AX211, `wifi start` (or a click on Control
-  Center's Wi-Fi tile) goes one step further: it starts the card with its
-  firmware and radio settings, writes down each step (in the hardware
-  report too), and stops the card again.
+  hold. On an AX211, `wifi start` (or a click on Control Center's Wi-Fi
+  tile) starts the card with its firmware and radio settings, sets the
+  firmware up as a station, scans the 2.4 and 5 GHz channels, lists the
+  networks it heard (name, channel, security, signal), writes down each
+  step (in the hardware report too), and stops the card again.
   `fetch https://example.com/cat.jpg cat.jpg` saves what it downloads.
 - `report` saves the hardware report (also saved by itself at every start)
   to `/data/genesis/hardware-report.txt`: the boot log, every device, the
@@ -602,6 +619,7 @@ has no driver yet). To try the same situations in QEMU first:
 .\run.ps1 -Usb         # adds a USB controller, keyboard and mouse
 .\run.ps1 -Laptop -Hub # ...with the keyboard, mouse and stick plugged into a USB hub
 .\run.ps1 -Cpus 16     # 16 processor cores, as an i7-12650H has
+.\run.ps1 -CpuFeatures '+sha-ni,+ssse3,+sse4.1'   # a processor with SHA instructions, for the fast password hashing
 .\run.ps1 -Tether      # no network card: online through a USB network device instead, as from a phone's USB tethering
 ```
 
@@ -619,12 +637,13 @@ tools fail on very long paths.
 | `fonts/` | Noto Sans, turned into glyph bitmaps at build time, for the desktop and apps |
 | `tools/secureboot/` | `genesis-sign`, Genesis's own signing tool (for the build machine): Authenticode signatures for EFI programs, and the signed list of the kernel's and programs' hashes; `make-key.ps1` makes the key. `secureboot/` holds the key's certificate |
 | `gfx/` | The desktop's pixel maths on whole rows (mixing, tinting, stretching, shrinking, blurring), in plain Rust and in SSE2 assembly that zeroes the vector registers when done. Tested on the build machine with `cargo test -p genesis-gfx`, which checks the two give exactly the same pixels |
-| `wifi/` | The start of Wi-Fi support, its hardware-free half: which Intel Wi-Fi card a PC has (from its PCI ID and its own registers), which firmware file that chip runs, reading such a file and its radio settings (`.pnvm`), and the memory layouts for starting an AX210-family card and reading what it sends back. Tested on the build machine with `cargo test -p genesis-wifi`, on the AX211's real files when they're in `firmware\iwlwifi` |
+| `wifi/` | Wi-Fi's hardware-free half: which Intel Wi-Fi card a PC has (from its PCI ID and its own registers), which firmware file that chip runs, reading such a file and its radio settings (`.pnvm`), the memory layouts for starting an AX210-family card, commands to its firmware and what it sends back (`transport`), setting it up and scanning (`setup`, `scan`), sending frames (`tx`), joining a network and what the firmware is told along the way (`join`, `station`), 802.11 frames (`ieee80211`), and WPA2-Personal: SHA-1, the passphrase into keys, AES key wrap and the 4-way handshake (`sha1`, `wpa`). Tested on the build machine with `cargo test -p genesis-wifi`, against Python's crypto libraries, RFC 3394 and IEEE 802.11's examples, and on the AX211's real files when they're in `firmware\iwlwifi` |
 | `firmware/` | Intel's Wi-Fi firmware for the AX211, from linux-firmware (`firmware/README.md` says where from, its hashes and its licence). The build copies it to `genesis\firmware` |
 | `hid/` | The touchpad driver's hardware-free half: HID report descriptors, touch gestures, and finding touchpads in the ACPI tables. Tested on the build machine with `cargo test -p genesis-hid` |
-| `image/` | Reading pictures, all our own: PNG (with DEFLATE), JPEG (baseline and progressive), GIF and BMP. Tested on the build machine with `cargo test -p genesis-image` against Pillow's decoding of the same files (`image/testdata/make.py` makes them) |
+| `image/` | Reading pictures, all our own: PNG (with DEFLATE), JPEG (baseline and progressive), GIF and BMP; and writing PNGs (DEFLATE with LZ77 and the fixed codes), for screenshots. Tested on the build machine with `cargo test -p genesis-image` against Pillow's decoding of the same files (`image/testdata/make.py` makes them), and the PNGs it writes read back exactly, by Pillow too |
+| `calc/` | Arithmetic for Search's answers: numbers, `+ - * / % ^`, brackets. Tested on the build machine with `cargo test -p genesis-calc` |
 | `web/` | The Browser's hardware-free half: addresses, HTTP responses, cookies (keeping them, and which to send where), reading HTML into a tree (a DOM, built the way browsers build it, with CSS selectors), style sheets and each element's style (the cascade, `@media`, `var()`), laying the page out as boxes (`boxes`: block and inline layout, flexbox, grid, tables), the tree into a reader view's document (forms included), running the page's scripts (`document`, elements, events, `window`, timers) and their requests (`fetch`, `XMLHttpRequest`, under CORS), laying it out in lines, what a form sends and where, a JSON reader (without recursion, so deep nesting can't overflow a stack), and reading YouTube's pages from their data. Tested on the build machine with `cargo test -p genesis-web` |
-| `tls/` | TLS 1.3 and 1.2 and their cryptography, all our own: SHA-2, HMAC, HKDF and the TLS 1.2 PRF, AES-GCM, ChaCha20-Poly1305, key exchange on X25519, P-256 and P-384, RSA and ECDSA (P-256, P-384) signature checks, X.509 certificates and chains, and the trusted roots (`tls/roots`, exported by `tools/export-roots.ps1`). Tested on the build machine with `cargo test -p genesis-tls` against published test vectors, signatures made by Windows, and values from OpenSSL (`tls/src/testdata/tls12.py`); `cargo run -p genesis-tls --example get -- xkcd.com` tries the client against a real server |
+| `tls/` | TLS 1.3 and 1.2 and their cryptography, all our own: SHA-2, HMAC, HKDF and the TLS 1.2 PRF, PBKDF2 (for Genesis's passwords, with the processor's SHA instructions where it has them), AES-GCM, ChaCha20-Poly1305, key exchange on X25519, P-256 and P-384, RSA and ECDSA (P-256, P-384) signature checks, X.509 certificates and chains, and the trusted roots (`tls/roots`, exported by `tools/export-roots.ps1`). Tested on the build machine with `cargo test -p genesis-tls` against published test vectors, signatures made by Windows, and values from OpenSSL (`tls/src/testdata/tls12.py`); `cargo run -p genesis-tls --example get -- xkcd.com` tries the client against a real server |
 | `user/` | `genesis`, the library every app uses: system calls, `println!`, files, memory, the clipboard, windows, the app toolkit, entry point |
 | `js/` | Genesis's JavaScript engine: reading scripts (tokens, then a syntax tree), running them (scopes, closures, classes, exceptions), and the built-in objects. A tree-walking interpreter: each call is a step down the program's stack, so calls may nest 150 deep and a script may run 50 million statements. Tested on the build machine with `cargo test -p genesis-js` |
 | `programs/` | Apps. Every folder here is built and put on the boot drive |
@@ -646,7 +665,7 @@ Inside `kernel/src/`:
 | `mouse.rs` | PS/2 mouse driver |
 | `i2c.rs` | I2C through the DesignWare controllers in Intel chipsets (waking them, and giving them a register address if the firmware left them without) |
 | `touchpad.rs` | Touchpads on I2C (HID over I2C): finding one (three tries, a stuck bus started again at standard speed), switching it to report fingers, and reading it |
-| `wifi/` | Wi-Fi cards: which one, which firmware it runs, and whether that's on the boot drive (reading its registers only). `card.rs` starts an AX211 with its firmware and radio settings for `wifi start`, then stops it: the first step of a driver. Not tried on a real card yet; `memtest` checks its memory layout |
+| `wifi/` | Wi-Fi cards: which one, which firmware it runs, and whether that's on the boot drive (reading its registers only). Turned on, a thread of its own runs the card: `card.rs` starts an AX211 with its firmware and radio settings, sends its firmware commands (reading its error log if it stops) and send queues, sets it up as a station and scans; `card/join.rs` joins a network (the channel, the router as a station, authentication, association, WPA2's keys), moves frames between the card and the network stack, and leaves. Starting and scanning work on the Victus; joining is waiting to be tried there; `memtest` checks its memory layout |
 | `rtc.rs` | The real-time clock: the date and time |
 | `gui/surface.rs` | Off-screen pictures: smooth rounded shapes, lines, shadows, text, copying, frosted glass; whole rows go through `gfx/` with SSE (interrupts off while it runs) |
 | `gui/theme.rs` | "Glass": the colours (dark or light, one accent of four) and the tints of frosted glass, looked up as the desktop draws |
@@ -655,7 +674,7 @@ Inside `kernel/src/`:
 | `gui/assets.rs` | Reading the pictures in `genesis\assets` on the boot drive, and stretching a wallpaper to the screen |
 | `gui/anim.rs` | Springs: how everything on the desktop moves, in fixed point, stepped by the timer |
 | `gui/cursor.rs` | The mouse pointer, drawn once with smooth edges and a soft shadow |
-| `gui/wallpaper.rs` | The wallpapers (Aurora's glows of colour, a contour map of invented terrain, dots, plain), and the blurred title-bar glass made from them, drawn ahead of time on a thread of their own, so switching dark and light is instant. The blurred backdrop for the lock screen and Task View is made when they open and let go after, as it's a whole screen's worth of memory |
+| `gui/wallpaper.rs` | The wallpapers (Aurora's glows of colour, a contour map of invented terrain, dots, plain), and the blurred title-bar glass made from them, drawn on a thread of their own when the look changes (then faded in), so the desktop never waits for it; the other appearance isn't kept ready, as that's two screens' worth of memory. The blurred backdrop for the lock screen and Task View is made when they open and let go after, as it's a whole screen's worth of memory |
 | `gui/desktop.rs` | Window manager and compositor: windows and their animations, the pointer; redraws only what changed (and any glass it touches) |
 | `gui/desktop/bar.rs`, `island.rs`, `dock.rs`, `start.rs` | The capsules along the top, the Dynamic Island, the shelf and the launcher |
 | `gui/splash.rs` | The boot animation: the mark rising (six pictures from `kernel/splash`, built into the kernel, fading into each other) and a bar filling as Genesis starts, drawn by a thread of its own |
@@ -672,7 +691,7 @@ Inside `kernel/src/`:
 | `fs.rs` | Mount points: `/boot` (read-only), `/data` (volumes labelled GENESIS), `/disk1`... (anything else, read-only) |
 | `accounts.rs` | The user's account: name, and a check value made from the password's salted PBKDF2 |
 | `vault.rs` | Encrypted files: the file key (sealed with a key from the password, opened at sign-in), sealing files as they're written and opening them as they're read, and sealing the files already there |
-| `crypto.rs` | SHA-256, HMAC and PBKDF2, checked against test vectors at boot |
+| `crypto.rs` | SHA-256, HMAC and PBKDF2 (from `tls/`, with the processor's SHA instructions if it has them), checked against test vectors at boot |
 | `random.rs` | Random numbers (RDRAND where there is one, mixed with the clock) |
 | `hda.rs` | HD Audio driver: codec commands, finding the output path (to speakers and headphones before HDMI), the playback stream; Intel's own controller first, its "Smart Sound" DSP included |
 | `audio.rs` | The mixer: programs' sound queues, volume, the startup chime |
@@ -680,7 +699,7 @@ Inside `kernel/src/`:
 | `rtl8168.rs` | Realtek RTL8111/8168 network card driver (the wired network in many laptops) |
 | `report.rs` | The hardware report saved to the GENESIS drive |
 | `net/` | TCP/IP: Ethernet, ARP, IPv4, ICMP, UDP (`mod.rs`, which also switches between a cable and a phone), DHCP, DNS and TCP with HTTP (GET and POST, and unpacking gzip) |
-| `gui/lock.rs` | The lock screen, and making the account the first time |
+| `gui/lock.rs` | The lock screen (checking the password on a thread of its own), and making the account the first time |
 | `files.rs` | Each app's open files: keyboard, screen and files on disk |
 | `memory.rs` | Physical memory manager, kernel page tables, kernel stacks |
 | `heap.rs` | Kernel heap, so kernel code can use `Box`, `Vec` and `String`. Big allocations (128 KiB and up: whole-screen pictures, photos, window snapshots) get pages of their own, which go straight back when freed, so the heap doesn't stay grown |
@@ -894,11 +913,14 @@ Known limits to fix next:
 - **Networking is basic.** Intel e1000 cards, Realtek RTL8111/8168 ones
   (whose driver hasn't met a real chip yet: QEMU has no such card; `net`
   shows what it says), and phones' USB tethering (tested with QEMU's RNDIS
-  device; not yet with a real phone). **No Wi-Fi yet**: Intel's cards run
-  a large firmware file the driver has to load and talk to, with 802.11 and
-  WPA2 on top. `wifi` names the card and checks its firmware, which is now
-  on the boot drive, and `wifi start` tries starting that firmware on an
-  AX211 (not yet tried on a real one): the first steps.
+  device; not yet with a real phone). **Wi-Fi is new**: on the Victus's
+  AX211 the firmware starts, is set up and scans (tried there); joining a
+  network (open or WPA2-Personal) and passing data to the network stack
+  are written, from Linux's iwlwifi for this firmware's command versions,
+  and the 802.11 and WPA2 sides are tested on the build machine, but
+  joining hasn't been tried on the laptop yet. Associations are the plain
+  (non-HT) kind for now, so Wi-Fi is slower than it could be; networks
+  aren't remembered; WPA3-only networks will need SAE.
   TCP is a simple client: data that
   arrives out of order is dropped and sent again, and the DHCP lease isn't
   renewed (QEMU's lasts a day).
@@ -972,9 +994,10 @@ Known limits to fix next:
   the boot drive, which Genesis keeps read-only; use `run.ps1 -Resolution`.
 - **Apps never give memory back while they run.** Their heap only grows;
   it all returns when the app ends.
-- **Notes is a first version.** No find and replace yet, the scrollbar
-  can't be dragged (the wheel and keys scroll), and a very long note gets
-  slow to edit, because it's laid out again after every change.
+- **Notes is a first version.** The scrollbar can't be dragged (the wheel
+  and keys scroll), find ignores case for English letters only, and a very
+  long note gets slow to edit, because it's laid out again after every
+  change. (**Ctrl+F** finds, **Ctrl+H** replaces.)
 - **Security is reviewed, not proven.** Every place outside data comes in
   (network packets, websites' TLS, drives and USB devices, programs'
   system calls) has been reviewed and hardened, but some gaps are known:

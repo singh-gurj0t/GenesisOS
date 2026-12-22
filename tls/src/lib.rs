@@ -3,6 +3,8 @@
 //!
 //! - [`sha2`], [`hmac`]: SHA-256, SHA-384 and SHA-512; HMAC, HKDF and TLS
 //!   1.2's PRF.
+//! - [`pbkdf2`]: PBKDF2-HMAC-SHA256, for passwords (Genesis's sign-in),
+//!   with the processor's SHA instructions where it has them.
 //! - [`aead`]: AES-128-GCM and ChaCha20-Poly1305, which encrypt records.
 //! - [`x25519`]: the key exchange most servers take.
 //! - [`bignum`], [`rsa`], [`ecdsa`]: checking signatures (RSA, and ECDSA on
@@ -23,6 +25,7 @@ pub mod client;
 pub mod der;
 pub mod ecdsa;
 pub mod hmac;
+pub mod pbkdf2;
 pub mod rng;
 pub mod roots;
 pub mod rsa;

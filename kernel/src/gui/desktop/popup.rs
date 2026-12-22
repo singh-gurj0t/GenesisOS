@@ -1,13 +1,17 @@
 //! Popups: panels of frosted glass that open over everything else, one at a
 //! time, and close when you click elsewhere or press Escape.
 //! - Control Center (the menu bar's status icons, or Win+A): tiles for the
-//!   network, dark mode, Do Not Disturb and the firewall, sliders for the
-//!   screen's brightness and the volume, and Settings and Lock.
+//!   network (Wi-Fi, or the cable on a PC without), dark mode, Do Not
+//!   Disturb and the firewall, sliders for the screen's brightness and the
+//!   volume, and Settings and Lock.
 //! - Notifications (the menu bar's date, or Win+N): this month's calendar,
 //!   and what the island has said.
-//! - Search (Ctrl+Space or Win+S): apps, files and settings, as you type.
+//! - Search (Ctrl+Space or Win+S): apps, files and settings, as you type;
+//!   and arithmetic's answer (`12*7+3`), which Enter copies.
 //! - Menus (the right mouse button): what can be done with what's under it.
 //! - Snap layouts (pointing at a window's green button): where to put it.
+//! - Wi-Fi (Control Center's Wi-Fi tile): on or off, the networks around,
+//!   and a password to join one.
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -46,6 +50,164 @@ pub(super) enum Kind2 {
     Menu(Menu),
     /// Where to snap window `window` (by id).
     Layouts { window: usize },
+    Wifi(WifiPanel),
+}
+
+/// The Wi-Fi panel: the network opened in it (to join, or to leave), and
+/// the password typed for it.
+pub(super) struct WifiPanel {
+    selected: Option<(crate::wifi::Network, String)>,
+}
+
+impl WifiPanel {
+    pub(super) fn new() -> WifiPanel {
+        WifiPanel { selected: None }
+    }
+
+    /// Whether the password field is showing (and takes typing).
+    fn asking(&self) -> bool {
+        self.selected.as_ref().is_some_and(|(network, _)| network.security != crate::wifi::Security::Open && !is_joined(network))
+    }
+}
+
+impl Drop for WifiPanel {
+    fn drop(&mut self) {
+        // A password typed and not used isn't left in memory.
+        if let Some((_, password)) = &mut self.selected {
+            wipe(password);
+        }
+    }
+}
+
+/// Zeroes a password before it's let go.
+fn wipe(text: &mut String) {
+    // SAFETY: zero bytes are still UTF-8; volatile, so it isn't skipped.
+    for byte in unsafe { text.as_bytes_mut() } {
+        unsafe { core::ptr::write_volatile(byte, 0) };
+    }
+    text.clear();
+}
+
+const WIFI_ROW: i32 = 40;
+const WIFI_HEADER: i32 = 50;
+const WIFI_SECTION: i32 = 26;
+const WIFI_ROWS: usize = 8;
+/// The panel at its tallest (for redrawing as it changes size).
+const WIFI_TALLEST: i32 = WIFI_HEADER + 2 * WIFI_SECTION + (WIFI_ROWS as i32 + 1) * (WIFI_ROW + 2) + 100 + 16;
+
+/// A network opened in the panel: its card, and its parts.
+struct Opened {
+    field: Option<Rect>,
+    /// Connect (or Disconnect), and Cancel.
+    main: Rect,
+    cancel: Rect,
+}
+
+/// Where the Wi-Fi panel's parts are.
+struct WifiLayout {
+    toggle: Rect,
+    scan: Option<Rect>,
+    sections: Vec<(i32, &'static str)>,
+    rows: Vec<(Rect, crate::wifi::Found)>,
+    opened: Option<Opened>,
+    /// Where text goes when there's nothing to list.
+    note: Option<i32>,
+    /// Where the last join's failure is said (if it failed).
+    failure: Option<i32>,
+    bottom: i32,
+}
+
+/// The networks to list: one row per name (its strongest router), named
+/// ones only, strongest first.
+fn wifi_list() -> Vec<crate::wifi::Found> {
+    let mut list: Vec<crate::wifi::Found> = Vec::new();
+    for found in crate::wifi::networks() {
+        if found.network.ssid.is_empty() || list.iter().any(|f| f.network.ssid == found.network.ssid) {
+            continue;
+        }
+        list.push(found);
+    }
+    list.truncate(WIFI_ROWS);
+    list
+}
+
+fn wifi_on(state: &crate::wifi::State) -> bool {
+    !matches!(state, crate::wifi::State::Off | crate::wifi::State::Failed(_))
+}
+
+/// The network Wi-Fi is in (or joining), by name.
+fn joined_name() -> Option<String> {
+    match crate::wifi::state() {
+        crate::wifi::State::Joined(name) | crate::wifi::State::Joining(name) => Some(name),
+        _ => None,
+    }
+}
+
+fn is_joined(network: &crate::wifi::Network) -> bool {
+    joined_name().is_some_and(|name| name == network.name())
+}
+
+fn wifi_layout(panel: &WifiPanel, (x, y, w, _): Rect) -> WifiLayout {
+    let toggle = (x + w - PAD - 40, y + PAD + 1, 40, 22);
+    let mut layout = WifiLayout { toggle, scan: None, sections: Vec::new(), rows: Vec::new(), opened: None, note: None, failure: None, bottom: 0 };
+    let mut top = y + WIFI_HEADER;
+    if wifi_on(&crate::wifi::state()) && crate::wifi::last_failure().is_some() {
+        layout.failure = Some(top);
+        top += 24;
+    }
+    if !wifi_on(&crate::wifi::state()) {
+        layout.note = Some(top);
+        layout.bottom = top + 34;
+        return layout;
+    }
+    let list = wifi_list();
+    let joined = joined_name();
+    let (connected, others): (Vec<_>, Vec<_>) = list.into_iter().partition(|f| joined.as_deref() == Some(f.network.name().as_str()));
+    let place = |layout: &mut WifiLayout, top: &mut i32, found: crate::wifi::Found| {
+        let opened = panel.selected.as_ref().is_some_and(|(n, _)| n.ssid == found.network.ssid);
+        let asks = opened && panel.asking();
+        let height = match (opened, asks) {
+            (false, _) => WIFI_ROW,
+            (true, true) => WIFI_ROW + 94,
+            (true, false) => WIFI_ROW + 50,
+        };
+        let row @ (rx, ry, rw, rh) = (x + 6, *top, w - 12, height);
+        if opened {
+            let main = (rx + rw - 12 - 100, ry + rh - 12 - 30, 100, 30);
+            let cancel = (main.0 - 8 - 84, main.1, 84, 30);
+            let field = asks.then_some((rx + 44, ry + 46, rw - 44 - 12, 34));
+            layout.opened = Some(Opened { field, main, cancel });
+        }
+        layout.rows.push((row, found));
+        *top += height + 2;
+    };
+    for found in connected {
+        layout.sections.push((top, "Connected"));
+        top += WIFI_SECTION;
+        place(&mut layout, &mut top, found);
+        top += 6;
+    }
+    layout.sections.push((top, "Networks"));
+    layout.scan = Some((x + w - PAD - 52, top - 3, 52, 22));
+    top += WIFI_SECTION;
+    if others.is_empty() {
+        layout.note = Some(top);
+        top += 34;
+    }
+    for found in others {
+        place(&mut layout, &mut top, found);
+    }
+    layout.bottom = top + 8;
+    layout
+}
+
+/// Arcs (1 to 3) of the Wi-Fi fan for a signal in dBm.
+fn strength(signal: i8) -> usize {
+    match signal {
+        -60.. => 3,
+        -72..=-61 => 2,
+        _ => 1,
+    }
 }
 
 pub(super) struct Popup {
@@ -77,6 +239,8 @@ pub(super) enum Action {
     ToggleIcons,
     /// Every window side by side.
     TaskView,
+    /// Puts this text on the clipboard (a sum's answer).
+    Copy(String),
 }
 
 pub(super) struct Item {
@@ -110,7 +274,7 @@ struct Found {
 
 /// Where Control Center's parts are.
 struct ControlLayout {
-    tiles: [Rect; 5],
+    tiles: [Rect; 4],
     brightness: Rect,
     volume: Rect,
     settings: Rect,
@@ -140,7 +304,10 @@ const SETTINGS_PAGES: [(&str, &str); 7] = [
 ];
 
 fn same_kind(a: &Kind2, b: &Kind2) -> bool {
-    matches!((a, b), (Kind2::Control, Kind2::Control) | (Kind2::Notifications, Kind2::Notifications) | (Kind2::Search(_), Kind2::Search(_)))
+    matches!(
+        (a, b),
+        (Kind2::Control, Kind2::Control) | (Kind2::Notifications, Kind2::Notifications) | (Kind2::Search(_), Kind2::Search(_)) | (Kind2::Wifi(_), Kind2::Wifi(_))
+    )
 }
 
 impl Desktop {
@@ -190,7 +357,7 @@ impl Desktop {
     fn popup_rect_for(&self, kind: &Kind2) -> Rect {
         let right = self.width - 12 - PANEL_WIDTH;
         match kind {
-            Kind2::Control => (right, BAR_HEIGHT + 8, PANEL_WIDTH, 434),
+            Kind2::Control => (right, BAR_HEIGHT + 8, PANEL_WIDTH, 360),
             Kind2::Notifications => {
                 let cards = self.past.len().max(1) as i32;
                 let most = self.height - BAR_HEIGHT - 24;
@@ -221,6 +388,11 @@ impl Desktop {
                         (bx + bw / 2, by + bh)
                     });
                 ((lx - width / 2).clamp(4, self.width - width - 4), ly + 6, width, PAD + LAYOUT_H + PAD)
+            }
+            Kind2::Wifi(panel) => {
+                let top = BAR_HEIGHT + 8;
+                let height = wifi_layout(panel, (right, top, PANEL_WIDTH, 0)).bottom - top;
+                (right, top, PANEL_WIDTH, height)
             }
         }
     }
@@ -267,7 +439,7 @@ impl Desktop {
         let part = match &popup.kind {
             Kind2::Control => {
                 let layout = control_layout(rect);
-                let parts = [layout.tiles[0], layout.tiles[1], layout.tiles[2], layout.tiles[3], layout.tiles[4], layout.brightness, layout.volume, layout.settings, layout.lock];
+                let parts = [layout.tiles[0], layout.tiles[1], layout.tiles[2], layout.tiles[3], layout.brightness, layout.volume, layout.settings, layout.lock];
                 parts.iter().position(|&r| inside(r, x, y)).map_or(0, |i| i + 1)
             }
             Kind2::Search(search) => self.search_rows(search, rect).iter().position(|(r, _)| inside(*r, x, y)).map_or(0, |i| i + 1),
@@ -278,6 +450,21 @@ impl Desktop {
                     1
                 } else {
                     0
+                }
+            }
+            Kind2::Wifi(panel) => {
+                let layout = wifi_layout(panel, rect);
+                let opened = layout.opened.as_ref();
+                if inside(layout.toggle, x, y) {
+                    1
+                } else if layout.scan.is_some_and(|scan| inside(scan, x, y)) {
+                    2
+                } else if opened.is_some_and(|o| inside(o.main, x, y)) {
+                    50
+                } else if opened.is_some_and(|o| inside(o.cancel, x, y)) {
+                    51
+                } else {
+                    layout.rows.iter().position(|(r, _)| inside(*r, x, y)).map_or(0, |i| i + 3)
                 }
             }
         };
@@ -292,31 +479,27 @@ impl Desktop {
             self.close_popup();
             return true;
         }
-        let Some(popup) = self.popup.take() else { return true };
+        let Some(mut popup) = self.popup.take() else { return true };
         let mut keep = true;
-        match &popup.kind {
+        let mut open_wifi = false;
+        match &mut popup.kind {
             Kind2::Control => {
                 let layout = control_layout(rect);
-                if inside(layout.tiles[1], x, y) {
-                    // No driver yet. With a card, the tile tests starting it
-                    // (the next step towards one), saving how it went in the
-                    // hardware report; without, it says what works instead.
-                    let notice = if crate::wifi::start_in_background() {
-                        super::island::Notice::new(Badge::Symbol(Symbol::Wifi), String::from("Testing the Wi-Fi card"), String::from("a few seconds"))
-                    } else {
-                        super::island::Notice::new(
-                            Badge::Symbol(Symbol::Wifi),
-                            String::from("Wi-Fi doesn't work in Genesis yet"),
-                            String::from("a phone's USB tethering does"),
-                        )
-                    };
-                    self.notify(notice, 4000);
-                } else if inside(layout.tiles[2], x, y) {
+                if inside(layout.tiles[0], x, y) {
+                    // The network: Wi-Fi on (if it isn't) and its panel. (On
+                    // a PC without Wi-Fi it just says how the cable is.)
+                    if crate::wifi::present() {
+                        if !wifi_on(&crate::wifi::state()) {
+                            crate::wifi::turn_on();
+                        }
+                        open_wifi = true;
+                    }
+                } else if inside(layout.tiles[1], x, y) {
                     let dark = palette().dark;
                     let _ = crate::gui::settings::change(if dark { "appearance=light" } else { "appearance=dark" });
-                } else if inside(layout.tiles[3], x, y) {
+                } else if inside(layout.tiles[2], x, y) {
                     self.do_not_disturb = !self.do_not_disturb;
-                } else if inside(layout.tiles[4], x, y) {
+                } else if inside(layout.tiles[3], x, y) {
                     let answer = !net::with(|n| n.firewall.answer_pings).unwrap_or(false);
                     net::with(|n| n.firewall.answer_pings = answer);
                     let _ = crate::gui::settings::change(if answer { "pings=on" } else { "pings=off" });
@@ -366,6 +549,59 @@ impl Desktop {
                     return true;
                 }
             }
+            Kind2::Wifi(panel) => {
+                let before = self.popup_reach_of_kind(&Kind2::Wifi(WifiPanel::new()));
+                self.damage(before);
+                let layout = wifi_layout(panel, rect);
+                let opened = layout.opened.as_ref();
+                if inside(layout.toggle, x, y) {
+                    if wifi_on(&crate::wifi::state()) {
+                        crate::wifi::request(crate::wifi::Request::Off);
+                    } else {
+                        crate::wifi::turn_on();
+                    }
+                    panel.selected = None;
+                } else if layout.scan.is_some_and(|scan| inside(scan, x, y)) {
+                    crate::wifi::request(crate::wifi::Request::Scan);
+                } else if let (Some(opened), Some((network, password))) = (opened, &mut panel.selected) {
+                    if inside(opened.main, x, y) {
+                        if is_joined(network) {
+                            crate::wifi::request(crate::wifi::Request::Leave);
+                            panel.selected = None;
+                        } else if network.security == crate::wifi::Security::Open || password.len() >= 8 {
+                            let password = core::mem::take(password);
+                            crate::wifi::request(crate::wifi::Request::Join(network.clone(), password));
+                            panel.selected = None;
+                        }
+                    } else if inside(opened.cancel, x, y) {
+                        panel.selected = None;
+                    } else if let Some((_, found)) = layout.rows.iter().find(|(r, _)| inside(*r, x, y))
+                        && found.network.ssid != network.ssid
+                    {
+                        // Another network: that one opens instead.
+                        wipe(password);
+                        panel.selected = Some((found.network.clone(), String::new()));
+                    }
+                } else if let Some((_, found)) = layout.rows.iter().find(|(r, _)| inside(*r, x, y)) {
+                    let security = found.network.security;
+                    if security.joinable() || is_joined(&found.network) {
+                        panel.selected = Some((found.network.clone(), String::new()));
+                    } else {
+                        let why = format!("Genesis can't join {} networks yet", security.name());
+                        let notice = super::island::Notice::new(Badge::Symbol(Symbol::Wifi), found.network.name(), why);
+                        self.notify(notice, 4000);
+                    }
+                }
+            }
+        }
+        if open_wifi {
+            self.popup = Some(popup);
+            self.close_popup();
+            self.popup = None;
+            self.open_popup(Kind2::Wifi(WifiPanel::new()));
+            // (What was under the pointer in Control Center isn't, now.)
+            self.update_hover();
+            return true;
         }
         self.popup = Some(popup);
         if keep {
@@ -378,7 +614,13 @@ impl Desktop {
     }
 
     fn popup_reach_of(&self, popup: &Popup) -> Rect {
-        let (x, y, w, h) = self.popup_rect_for(&popup.kind);
+        self.popup_reach_of_kind(&popup.kind)
+    }
+
+    fn popup_reach_of_kind(&self, kind: &Kind2) -> Rect {
+        let (x, y, w, h) = self.popup_rect_for(kind);
+        // (At its biggest, for panels that change size: the Wi-Fi one.)
+        let h = if matches!(kind, Kind2::Wifi(_)) { h.max(WIFI_TALLEST) } else { h };
         grow((x, y - 14, w, h + 14), 44)
     }
 
@@ -425,6 +667,27 @@ impl Desktop {
                     search.query.push(key as char);
                     search.selected = 0;
                 }
+                _ => {}
+            }
+        } else if let Kind2::Wifi(panel) = &mut popup.kind
+            && panel.asking()
+            && let Some((network, password)) = &mut panel.selected
+        {
+            match key {
+                crate::keyboard::BACKSPACE => {
+                    password.pop();
+                }
+                b'\n' if password.len() >= 8 => {
+                    let password = core::mem::take(password);
+                    crate::wifi::request(crate::wifi::Request::Join(network.clone(), password));
+                    panel.selected = None;
+                    self.popup = Some(popup);
+                    self.damage(before);
+                    self.close_popup();
+                    return true;
+                }
+                // WPA2's passwords are 8 to 63 characters.
+                b' '..=b'~' if password.len() < 63 => password.push(key as char),
                 _ => {}
             }
         } else {
@@ -506,6 +769,11 @@ impl Desktop {
                 self.damage_all();
             }
             Action::TaskView => self.toggle_overview(),
+            Action::Copy(text) => {
+                crate::clipboard::set(text.as_bytes());
+                let notice = super::island::Notice::new(Badge::App(Icon::Calculator), format!("Copied {text}"), String::new());
+                self.notify(notice, 2000);
+            }
         }
         true
     }
@@ -516,6 +784,17 @@ impl Desktop {
         let query = search.query.to_ascii_lowercase();
         let matches = |text: &str| text.to_ascii_lowercase().contains(&query);
         let mut found = Vec::new();
+        // A sum: its answer first.
+        if let Some(value) = genesis_calc::evaluate(&search.query) {
+            let answer = genesis_calc::format(value);
+            found.push(Found {
+                icon: Icon::Calculator,
+                title: format!("= {answer}"),
+                detail: String::from("Enter copies the answer"),
+                group: "Calculator",
+                action: Action::Copy(answer),
+            });
+        }
         let apps = pinned().into_iter().chain(self.console_programs.iter().map(|name| launcher(name, Icon::Letter(name.chars().next().unwrap_or('?').to_ascii_uppercase()), Launch::Console(name.clone()))));
         for app in apps.filter(|a| matches(&a.name)).take(if query.is_empty() { 5 } else { 4 }) {
             let detail = String::from(if matches!(app.launch, Launch::Console(_)) { "Program, runs in the terminal" } else { "App" });
@@ -585,6 +864,7 @@ impl Desktop {
             Kind2::Search(search) => self.draw_search(search, rect),
             Kind2::Menu(menu) => self.draw_menu(menu, rect),
             Kind2::Layouts { .. } => self.draw_layouts(rect),
+            Kind2::Wifi(panel) => self.draw_wifi(panel, rect),
         }
         if let Some(saved) = saved {
             self.frame.fade_toward(&saved, (around.0, around.1), 255 - alpha);
@@ -596,20 +876,35 @@ impl Desktop {
         let p = palette();
         let layout = control_layout(rect);
         let hover = self.hover;
-        let network = net::with(|n| (n.link_up(), n.ip()));
+        let network = net::with(|n| (n.link_up(), n.ip(), n.through_wifi()));
         let pings = net::with(|n| n.firewall.answer_pings).unwrap_or(false);
-        let (network_title, network_detail, connected) = match network {
-            None => ("Network", String::from("No network card"), false),
-            Some((_, ip)) if ip != [0; 4] => ("Ethernet", net::ip_text(&ip), true),
-            Some((true, _)) => ("Ethernet", String::from("Connecting…"), false),
-            Some((false, _)) => ("Ethernet", String::from("No cable"), false),
+        let cable_in_use = matches!(network, Some((true, ip, false)) if ip != [0; 4]);
+        // The network tile: Wi-Fi (opening its panel), or on a PC without
+        // Wi-Fi, the cable.
+        let wifi = crate::wifi::present();
+        let network_tile = if wifi {
+            let state = crate::wifi::state();
+            let detail = match &state {
+                crate::wifi::State::Off if cable_in_use => String::from("Off · Ethernet in use"),
+                crate::wifi::State::Off => String::from("Off"),
+                crate::wifi::State::Joined(name) => name.clone(),
+                state => {
+                    let text = crate::wifi::describe(state);
+                    let mut chars = text.chars();
+                    chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
+                }
+            };
+            (Symbol::Wifi, "Wi-Fi", detail, wifi_on(&state))
+        } else {
+            match network {
+                None => (Symbol::Network, "Network", String::from("No network card"), false),
+                Some((_, ip, _)) if ip != [0; 4] => (Symbol::Network, "Ethernet", net::ip_text(&ip), true),
+                Some((true, _, _)) => (Symbol::Network, "Ethernet", String::from("Connecting…"), false),
+                Some((false, _, _)) => (Symbol::Network, "Ethernet", String::from("No cable"), false),
+            }
         };
-        // Wi-Fi: the card, if there is one, and that it can't be used yet
-        // (the tile says why when clicked).
-        let wifi_detail = String::from(if crate::wifi::card_name().is_some() { "No driver yet · click to test the card" } else { "No Wi-Fi card" });
         let tiles = [
-            (Symbol::Network, network_title, network_detail, connected),
-            (Symbol::Wifi, "Wi-Fi", wifi_detail, false),
+            network_tile,
             (Symbol::Moon, "Dark mode", String::from(if p.dark { "On" } else { "Off" }), p.dark),
             (Symbol::Bell, "Focus", String::from(if self.do_not_disturb { "On · notices wait" } else { "Off" }), self.do_not_disturb),
             (Symbol::Shield, "Firewall", String::from(if pings { "On · answers pings" } else { "On · stealth" }), true),
@@ -618,7 +913,7 @@ impl Desktop {
         let frame = &mut self.frame;
         for (i, (symbol, title, detail, on)) in tiles.into_iter().enumerate() {
             let (tx, ty, tw, th) = layout.tiles[i];
-            let hovered = hover == 4001 + i as u64 && i != 0;
+            let hovered = hover == 4001 + i as u64 && (i != 0 || wifi);
             card(frame, layout.tiles[i], hovered);
             let (cx, cy) = (tx + 12 + 17, ty + th / 2);
             let circle = if on { p.accent } else if p.dark { Color(72, 72, 80) } else { Color(206, 206, 214) };
@@ -630,8 +925,8 @@ impl Desktop {
         }
         let brightness = backlight::level();
         let sliders = [
-            (layout.brightness, "Display", Symbol::Sun, brightness, 4006),
-            (layout.volume, "Sound", super::volume_symbol(volume), Some(volume), 4007),
+            (layout.brightness, "Display", Symbol::Sun, brightness, 4005),
+            (layout.volume, "Sound", super::volume_symbol(volume), Some(volume), 4006),
         ];
         for (card_rect, label, symbol, level, key) in sliders {
             let (cx, cy, _, _) = card_rect;
@@ -649,7 +944,7 @@ impl Desktop {
                 }
             }
         }
-        for (button, label, symbol, key) in [(layout.settings, "Settings", Symbol::Chevron, 4008), (layout.lock, "Lock", Symbol::Lock, 4009)] {
+        for (button, label, symbol, key) in [(layout.settings, "Settings", Symbol::Chevron, 4007), (layout.lock, "Lock", Symbol::Lock, 4008)] {
             card(frame, button, hover == key);
             let (bx, by, bw, bh) = button;
             let span = 16 + 8 + UI.width(label) as i32;
@@ -780,13 +1075,127 @@ impl Desktop {
         }
     }
 
+    fn draw_wifi(&mut self, panel: &WifiPanel, rect @ (x, y, w, _): Rect) {
+        let p = palette();
+        let hover = self.hover;
+        let state = crate::wifi::state();
+        let on = wifi_on(&state);
+        let layout = wifi_layout(panel, rect);
+        let frame = &mut self.frame;
+        // The header: its name, and the switch.
+        frame.draw_text(x + PAD + 2, UI.centered_top(layout.toggle.1, layout.toggle.3), "Wi-Fi", BODY_STRONG, p.text, None);
+        let (sx, sy, sw, sh) = layout.toggle;
+        let track = if on { p.accent } else if p.dark { Color(76, 76, 84) } else { Color(212, 212, 218) };
+        frame.fill_round_rect(sx, sy, sw, sh, sh / 2, track);
+        let knob = (if on { sx + sw - sh / 2 } else { sx + sh / 2 }, sy + sh / 2);
+        frame.fill_circle(knob.0 * shape::PX, (knob.1 + 1) * shape::PX, (sh / 2 - 2) * shape::PX, BLACK.mix(track, 180));
+        frame.fill_circle(knob.0 * shape::PX, knob.1 * shape::PX, (sh / 2 - 2) * shape::PX, self::knob());
+        frame.round_rect(x + PAD, y + WIFI_HEADER - 10, w - 2 * PAD, 1, 0, p.text, 34, corners::ALL);
+
+        // Sections, and Scan.
+        for &(top, label) in &layout.sections {
+            frame.draw_text(x + PAD + 2, top + 2, label, CAPTION, p.text_secondary, None);
+        }
+        if let Some((bx, by, bw, bh)) = layout.scan {
+            if hover == 4002 {
+                button_fill(frame, (bx, by, bw, bh), bh / 2, true);
+            }
+            let busy = matches!(state, crate::wifi::State::Starting | crate::wifi::State::Scanning);
+            let label = if busy { "…" } else { "Scan" };
+            frame.draw_text(bx + (bw - CAPTION.width(label) as i32) / 2, CAPTION.centered_top(by, bh), label, CAPTION, p.accent, None);
+        }
+        if let (Some(top), Some(failure)) = (layout.failure, crate::wifi::last_failure()) {
+            frame.draw_text(x + PAD + 2, top, &CAPTION.ellipsize(&failure, (w - 2 * PAD - 4) as usize), CAPTION, p.close_red, None);
+        }
+        if let Some(top) = layout.note {
+            let note = match &state {
+                crate::wifi::State::Off => "Wi-Fi is off",
+                crate::wifi::State::Failed(_) => "Wi-Fi stopped · turn it on to try again",
+                crate::wifi::State::Starting | crate::wifi::State::Scanning => "Looking for networks…",
+                _ => "No networks found",
+            };
+            frame.draw_text(x + PAD + 2, top + 6, note, UI, p.text_tertiary, None);
+        }
+
+        // The networks.
+        for (i, ((rx, ry, rw, rh), found)) in layout.rows.iter().enumerate() {
+            let network = &found.network;
+            let opened = panel.selected.as_ref().is_some_and(|(n, _)| n.ssid == network.ssid);
+            let joined = is_joined(network);
+            if opened {
+                card(frame, (*rx, *ry, *rw, *rh), false);
+            } else if hover == 4003 + i as u64 {
+                button_fill(frame, (*rx, *ry, *rw, *rh), 10, false);
+            }
+            // The badge: the signal's fan in a circle (the accent colour
+            // for the network Wi-Fi is in).
+            let (cx, cy) = (rx + 8 + 13, ry + WIFI_ROW / 2);
+            let badge = if joined { p.accent } else if p.dark { Color(70, 70, 78) } else { Color(224, 224, 230) };
+            frame.fill_circle(cx * shape::PX, cy * shape::PX, 13 * shape::PX, badge);
+            let ink = if joined { WHITE } else { p.text };
+            icons::wifi_signal(frame, cx - 8, cy - 9, 16, strength(found.signal), ink);
+            // Its name; opened, what it is (Windows' way).
+            let name = network.name();
+            let secured = network.security != crate::wifi::Security::Open;
+            let room = (rw - 44 - 34) as usize;
+            if opened {
+                frame.draw_text(rx + 44, ry + 7, &UI.ellipsize(&name, room), BODY_STRONG, p.text, None);
+                let detail = match &state {
+                    crate::wifi::State::Joining(_) if joined => String::from("Connecting…"),
+                    _ if joined => String::from("Connected"),
+                    _ if secured => format!("Secured ({})", network.security.name()),
+                    _ => String::from("Open"),
+                };
+                frame.draw_text(rx + 44, ry + 25, &detail, CAPTION, p.text_secondary, None);
+            } else {
+                let font = if joined { BODY_STRONG } else { UI };
+                frame.draw_text(rx + 44, font.centered_top(*ry, WIFI_ROW), &font.ellipsize(&name, room), font, p.text, None);
+            }
+            if secured {
+                icons::symbol(frame, Symbol::Lock, rx + rw - 26, ry + WIFI_ROW / 2 - 7, 14, p.text_secondary);
+            }
+        }
+
+        // The opened network: its password, Connect (or Disconnect) and
+        // Cancel.
+        if let (Some(opened), Some((network, password))) = (&layout.opened, &panel.selected) {
+            if let Some((fx, fy, fw, fh)) = opened.field {
+                let (fill, amount) = if p.dark { (BLACK, 90) } else { (WHITE, 200) };
+                frame.round_rect(fx, fy, fw, fh, 8, fill, amount, corners::ALL);
+                frame.round_outline(fx, fy, fw, fh, 8, p.accent, 255);
+                if password.is_empty() {
+                    frame.draw_text(fx + 12, UI.centered_top(fy, fh), "Password", UI, p.text_tertiary, None);
+                    frame.fill_rect(fx + 11, fy + 9, 2, fh - 18, p.accent);
+                } else {
+                    let dots: String = password.chars().map(|_| '•').collect();
+                    let end = frame.draw_text(fx + 12, UI.centered_top(fy, fh), &dots, UI, p.text, None);
+                    frame.fill_rect(end + 1, fy + 9, 2, fh - 18, p.accent);
+                }
+            }
+            let joined = is_joined(network);
+            let ready = joined || network.security == crate::wifi::Security::Open || password.len() >= 8;
+            let label = if joined { "Disconnect" } else { "Connect" };
+            let (bx, by, bw, bh) = opened.main;
+            let fill = if hover == 4050 && ready { p.accent.mix(p.text, 40) } else { p.accent };
+            frame.round_rect(bx, by, bw, bh, 8, fill, if ready { 255 } else { 110 }, corners::ALL);
+            frame.draw_text(bx + (bw - UI.width(label) as i32) / 2, UI.centered_top(by, bh), label, UI, WHITE, None);
+            let (cx, cy, cw, ch) = opened.cancel;
+            button_fill(frame, (cx, cy, cw, ch), 8, hover == 4051);
+            frame.draw_text(cx + (cw - UI.width("Cancel") as i32) / 2, UI.centered_top(cy, ch), "Cancel", UI, p.text, None);
+        }
+    }
+
     fn draw_layouts(&mut self, rect: Rect) {
         let p = palette();
         let hover = self.hover;
         let frame = &mut self.frame;
         for (index, ((zx, zy, zw, zh), _)) in layout_zones(rect).into_iter().enumerate() {
             let hovered = hover == 4001 + index as u64;
-            let (fill, amount) = if hovered { (p.accent, 255) } else { (p.hover, if p.dark { 60 } else { 40 }) };
+            let (fill, amount) = match (hovered, p.dark) {
+                (true, _) => (p.accent, 255),
+                (false, true) => (Color(72, 72, 82), 230),
+                (false, false) => (p.hover, 40),
+            };
             frame.round_rect(zx, zy, zw, zh, 4, fill, amount, corners::ALL);
         }
     }
@@ -798,13 +1207,13 @@ fn control_layout((x, y, w, _): Rect) -> ControlLayout {
     let tile_w = (w - 3 * PAD) / 2;
     let tile = |column: i32, row: i32| (x + PAD + column * (tile_w + PAD), y + PAD + row * 74, tile_w, 64);
     let card_w = w - 2 * PAD;
-    // Wired and Wi-Fi, dark mode and Focus, then the firewall across.
+    // The network and dark mode, Focus and the firewall.
     ControlLayout {
-        tiles: [tile(0, 0), tile(1, 0), tile(0, 1), tile(1, 1), (x + PAD, y + PAD + 148, card_w, 64)],
-        brightness: (x + PAD, y + PAD + 222, card_w, 64),
-        volume: (x + PAD, y + PAD + 296, card_w, 64),
-        settings: (x + PAD, y + PAD + 370, tile_w, 36),
-        lock: (x + 2 * PAD + tile_w, y + PAD + 370, tile_w, 36),
+        tiles: [tile(0, 0), tile(1, 0), tile(0, 1), tile(1, 1)],
+        brightness: (x + PAD, y + PAD + 148, card_w, 64),
+        volume: (x + PAD, y + PAD + 222, card_w, 64),
+        settings: (x + PAD, y + PAD + 296, tile_w, 36),
+        lock: (x + 2 * PAD + tile_w, y + PAD + 296, tile_w, 36),
     }
 }
 
@@ -850,29 +1259,44 @@ fn layout_zones((x, y, _, _): Rect) -> Vec<(Rect, Snap)> {
 }
 
 /// A rounded, slightly lighter (or darker) patch of the glass.
-fn card(frame: &mut Surface, (x, y, w, h): Rect, hovered: bool) {
+fn card(frame: &mut Surface, rect @ (x, y, w, h): Rect, hovered: bool) {
     let p = palette();
-    let amount = match (p.dark, hovered) {
-        (true, false) => 20,
-        (true, true) => 36,
-        (false, false) => 120,
-        (false, true) => 180,
-    };
-    let fill = if p.dark { WHITE } else { WHITE };
-    frame.round_rect(x, y, w, h, 12, fill, amount, corners::ALL);
-    if !p.dark {
+    if p.dark {
+        // Dark grey, solid enough that a bright wallpaper behind the glass
+        // doesn't turn it pale; a little lighter under the pointer.
+        button_fill(frame, rect, 12, hovered);
+    } else {
+        frame.round_rect(x, y, w, h, 12, WHITE, if hovered { 180 } else { 120 }, corners::ALL);
         frame.round_outline(x, y, w, h, 12, BLACK, 18);
     }
 }
 
 /// A slider's track, filled to `level` (0 to 100), with its knob.
+/// A button's face (or a row under the pointer): dark grey in the dark
+/// look, a whisper of black in the light one.
+fn button_fill(frame: &mut Surface, (x, y, w, h): Rect, radius: i32, hovered: bool) {
+    if palette().dark {
+        let fill = if hovered { Color(64, 64, 74) } else { Color(46, 46, 54) };
+        frame.round_rect(x, y, w, h, radius, fill, 225, corners::ALL);
+        frame.round_outline(x, y, w, h, radius, WHITE, 14);
+    } else {
+        frame.round_rect(x, y, w, h, radius, BLACK, if hovered { 40 } else { 22 }, corners::ALL);
+    }
+}
+
+/// A knob (on a slider or a switch): white in the light look, a soft
+/// light grey in the dark one.
+fn knob() -> Color {
+    if palette().dark { Color(218, 218, 226) } else { WHITE }
+}
+
 fn slider(frame: &mut Surface, (x, y, w, h): Rect, level: u8) {
     let p = palette();
     let filled = w * level.min(100) as i32 / 100;
     frame.round_rect(x, y, w, h, h / 2, p.text, if p.dark { 50 } else { 40 }, corners::ALL);
     frame.fill_round_rect(x, y, filled.max(h), h, h / 2, p.accent);
     let (kx, ky) = ((x + filled) * shape::PX, (y + h / 2) * shape::PX);
-    frame.fill_circle(kx, ky, 10 * shape::PX, WHITE);
+    frame.fill_circle(kx, ky, 10 * shape::PX, knob());
     frame.faint_circle(kx, ky, 10 * shape::PX, shape::PX, BLACK, 50);
 }
 

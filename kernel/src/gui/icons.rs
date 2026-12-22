@@ -451,6 +451,26 @@ fn paint(surface: &mut Surface, icon: Icon, x: i32, y: i32, size: i32) {
     }
 }
 /// Draws a single-colour `symbol` in a `size` square at (x, y).
+/// The Wi-Fi fan showing a signal's strength: a dot and three arcs, the
+/// first `strength` of them (1 to 3) solid and the rest faint.
+pub fn wifi_signal(surface: &mut Surface, x: i32, y: i32, size: i32, strength: usize, color: Color) {
+    let g = Grid { x, y, size };
+    let (cx, cy) = g.point(50, 84);
+    let (dot, half) = (g.len(11), g.len(6));
+    let bounds = (x - 1, y - 1, x + size + 1, y + size + 1);
+    let radii = [g.len(32), g.len(56), g.len(80)];
+    let arc = move |px: i32, py: i32, r: i32| {
+        let (dx, dy) = (px - cx, py - cy);
+        let wedge = ((dx.abs() + dy) * 181) >> 8;
+        shape::circle(px, py, cx, cy, r + half).max(-shape::circle(px, py, cx, cy, r - half)).max(wedge)
+    };
+    for (i, &r) in radii.iter().enumerate() {
+        let amount = if i < strength { 255 } else { 70 };
+        surface.draw_shape(bounds, color, amount, |px, py| arc(px, py, r));
+    }
+    surface.draw_shape(bounds, color, 255, |px, py| shape::circle(px, py, cx, cy, dot));
+}
+
 pub fn symbol(surface: &mut Surface, symbol: Symbol, x: i32, y: i32, size: i32, color: Color) {
     let g = Grid { x, y, size };
     match symbol {
