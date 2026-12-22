@@ -1,12 +1,14 @@
 //! Reading pictures: PNG, JPEG (baseline and progressive), GIF (its first
-//! frame) and BMP, into 32-bit pixels. Each decoder is our own; PNG's
-//! compression (DEFLATE) is in [`inflate`].
+//! frame) and BMP, into 32-bit pixels; and writing PNGs (screenshots).
+//! Each decoder and encoder is our own; PNG's compression (DEFLATE) is in
+//! [`inflate`] and [`deflate`].
 
 #![cfg_attr(not(test), no_std)]
 
 extern crate alloc;
 
 pub mod bmp;
+pub mod deflate;
 pub mod gif;
 pub mod inflate;
 pub mod jpeg;

@@ -31,11 +31,36 @@ const SBOX: [u8; 256] = {
     table
 };
 
+/// The S-box backwards, for decrypting.
+const INVERSE_SBOX: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut i = 0;
+    while i < 256 {
+        table[SBOX[i] as usize] = i as u8;
+        i += 1;
+    }
+    table
+};
+
 fn xtime(x: u8) -> u8 {
     (x << 1) ^ if x & 0x80 != 0 { 0x1B } else { 0 }
 }
 
-/// AES-128, encrypting only (GCM never decrypts with AES).
+/// Multiplication in AES's GF(2^8).
+fn multiply(mut x: u8, mut y: u8) -> u8 {
+    let mut product = 0;
+    while y != 0 {
+        if y & 1 != 0 {
+            product ^= x;
+        }
+        x = xtime(x);
+        y >>= 1;
+    }
+    product
+}
+
+/// AES-128 (FIPS 197). GCM only ever encrypts with it; Wi-Fi's key wrap
+/// (WPA2's group keys) decrypts too.
 pub struct Aes128 {
     round_keys: [[u8; 16]; 11],
 }
@@ -87,6 +112,31 @@ impl Aes128 {
                 }
             }
             add(block, &self.round_keys[round]);
+        }
+    }
+
+    /// The inverse of [`encrypt`](Self::encrypt).
+    pub fn decrypt(&self, block: &mut [u8; 16]) {
+        let add = |block: &mut [u8; 16], key: &[u8; 16]| block.iter_mut().zip(key).for_each(|(b, k)| *b ^= k);
+        add(block, &self.round_keys[10]);
+        for round in (0..10).rev() {
+            // ShiftRows and SubBytes undone (row r turns right by r).
+            let s = *block;
+            for column in 0..4 {
+                for row in 0..4 {
+                    block[row + 4 * column] = INVERSE_SBOX[s[row + 4 * ((column + 4 - row) % 4)] as usize];
+                }
+            }
+            add(block, &self.round_keys[round]);
+            if round > 0 {
+                for column in block.chunks_mut(4) {
+                    let [a0, a1, a2, a3] = [column[0], column[1], column[2], column[3]];
+                    column[0] = multiply(a0, 14) ^ multiply(a1, 11) ^ multiply(a2, 13) ^ multiply(a3, 9);
+                    column[1] = multiply(a0, 9) ^ multiply(a1, 14) ^ multiply(a2, 11) ^ multiply(a3, 13);
+                    column[2] = multiply(a0, 13) ^ multiply(a1, 9) ^ multiply(a2, 14) ^ multiply(a3, 11);
+                    column[3] = multiply(a0, 11) ^ multiply(a1, 13) ^ multiply(a2, 9) ^ multiply(a3, 14);
+                }
+            }
         }
     }
 }
@@ -344,6 +394,20 @@ mod tests {
         let mut block: [u8; 16] = hex("00112233445566778899aabbccddeeff").try_into().unwrap();
         aes.encrypt(&mut block);
         assert_eq!(block.to_vec(), hex("69c4e0d86a7b0430d8cdb78070b4c55a"));
+        aes.decrypt(&mut block);
+        assert_eq!(block.to_vec(), hex("00112233445566778899aabbccddeeff"));
+        // And back, for blocks of all kinds.
+        let mut seed = 7u8;
+        for _ in 0..200 {
+            let original: [u8; 16] = core::array::from_fn(|_| {
+                seed = seed.wrapping_mul(97).wrapping_add(31);
+                seed
+            });
+            let mut block = original;
+            aes.encrypt(&mut block);
+            aes.decrypt(&mut block);
+            assert_eq!(block, original);
+        }
     }
 
     #[test]

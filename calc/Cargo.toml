@@ -1,0 +1,9 @@
+[package]
+name = "genesis-calc"
+version.workspace = true
+edition.workspace = true
+
+# Arithmetic for Search's answers. Tested on the build machine:
+#   cargo test -p genesis-calc
+
+[dependencies]

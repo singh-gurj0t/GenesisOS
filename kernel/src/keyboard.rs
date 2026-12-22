@@ -64,6 +64,9 @@ pub const SEARCH: u8 = 0x95;
 pub const WIN_A: u8 = 0x96;
 /// Windows key + N: notifications.
 pub const WIN_N: u8 = 0x97;
+/// Print Screen: a screenshot; with Alt, of the window in front.
+pub const PRINT_SCREEN: u8 = 0x98;
+pub const PRINT_WINDOW: u8 = 0x99;
 
 // Scancode set 1.
 const EXTENDED_PREFIX: u8 = 0xE0;
@@ -248,7 +251,7 @@ pub fn handle_interrupt() {
 /// Keys the desktop always handles, even when the terminal is in front:
 /// switching windows, the menu and scrolling.
 fn for_desktop_anyway(key: u8) -> bool {
-    matches!(key, ALT_TAB | ALT_F4 | START | PAGE_UP | PAGE_DOWN | WIN_L | WIN_TAB | SEARCH | WIN_A | WIN_N) || (WIN_LEFT..=WIN_E).contains(&key)
+    matches!(key, ALT_TAB | ALT_F4 | START | PAGE_UP | PAGE_DOWN | WIN_L | WIN_TAB | SEARCH | WIN_A | WIN_N | PRINT_SCREEN | PRINT_WINDOW) || (WIN_LEFT..=WIN_E).contains(&key)
 }
 
 /// Whether Ctrl+`letter`'s code is also another key's (Backspace, Tab or
@@ -358,6 +361,10 @@ fn decode(scancode: u8) -> Option<u8> {
         (TAB, false) if pressed && ALT_HELD.load(Relaxed) => return Some(ALT_TAB),
         (F4, false) if pressed && ALT_HELD.load(Relaxed) => return Some(ALT_F4),
         (ENTER, true) if pressed => return Some(b'\n'), // keypad Enter
+        // Print Screen (extended 0x37; with Alt held, keyboards send SysRq,
+        // 0x54, instead).
+        (0x37, true) if pressed => return Some(if ALT_HELD.load(Relaxed) { PRINT_WINDOW } else { PRINT_SCREEN }),
+        (0x54, false) if pressed => return Some(PRINT_WINDOW),
         (F2_KEY, false) if pressed => return Some(F2),
         (_, true) if pressed => return EXTENDED_KEYS.iter().find(|&&(scancode, _)| scancode == code).map(|&(_, key)| key),
         (_, false) if pressed => return character(code),

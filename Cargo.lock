@@ -115,6 +115,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "genesis-calc"
+version = "0.3.0"
+
+[[package]]
 name = "genesis-fonts"
 version = "0.3.0"
 dependencies = [
@@ -146,6 +150,7 @@ name = "genesis-kernel"
 version = "0.3.0"
 dependencies = [
  "common",
+ "genesis-calc",
  "genesis-fonts",
  "genesis-gfx",
  "genesis-hid",
@@ -171,6 +176,9 @@ dependencies = [
 [[package]]
 name = "genesis-wifi"
 version = "0.3.0"
+dependencies = [
+ "genesis-tls",
+]
 
 [[package]]
 name = "hashbrown"

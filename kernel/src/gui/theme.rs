@@ -27,7 +27,8 @@ pub enum Accent {
     Orange,
     Blue,
     Green,
-    /// No colour at all: off-white on dark, ink on light.
+    /// No colour at all: a mid grey on dark (light enough to stand out,
+    /// dark enough for white on it: not a white glare), ink on light.
     Graphite,
 }
 
@@ -37,7 +38,7 @@ impl Accent {
             (Accent::Orange, _) => Color(255, 140, 26),
             (Accent::Blue, _) => Color(10, 122, 255),
             (Accent::Green, _) => Color(40, 180, 84),
-            (Accent::Graphite, Appearance::Dark) => Color(222, 222, 228),
+            (Accent::Graphite, Appearance::Dark) => Color(108, 108, 116),
             (Accent::Graphite, Appearance::Light) => Color(48, 48, 54),
         }
     }

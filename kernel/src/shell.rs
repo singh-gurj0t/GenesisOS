@@ -410,12 +410,15 @@ fn ls(path: &str) {
     if entries.is_empty() {
         println!("  (empty)");
     }
+    // Names as wide as the longest (at least 32), so long ones don't run
+    // into their sizes.
+    let width = entries.iter().map(|e| e.name.chars().count() + 2).max().unwrap_or(0).max(32);
     for entry in entries {
         let date = entry.modified_text().unwrap_or_default();
         if entry.is_dir {
-            println!("  {:<44}{date}", format!("{}/", entry.name));
+            println!("  {:<w$}{date}", format!("{}/", entry.name), w = width + 12);
         } else {
-            println!("  {:<32}{:<12}{date}", entry.name, size_text(entry.size as u64));
+            println!("  {:<width$}{:<12}{date}", entry.name, size_text(entry.size as u64));
         }
     }
 }
@@ -533,8 +536,8 @@ fn ps() {
 }
 
 fn network() {
-    let status = crate::net::with(|net| (net.mac, net.config, net.received, net.sent, net.dhcp.lease_seconds, net.link_up(), net.speed(), net.card(), net.through_phone()));
-    let Some((mac, config, received, sent, lease, link, speed, (card, errors), phone)) = status else {
+    let status = crate::net::with(|net| (net.mac, net.config, net.received, net.sent, net.dhcp.lease_seconds, net.link_up(), net.speed(), net.card(), net.through_phone(), net.through_wifi()));
+    let Some((mac, config, received, sent, lease, link, speed, (card, errors), phone, wifi)) = status else {
         return println!(
             "No network card (Genesis knows Intel e1000 and Realtek RTL8111/8168 cards).\n\
              To get online through a phone: plug it in with a USB cable and turn on\n\
@@ -544,6 +547,8 @@ fn network() {
     let text = crate::net::ip_text;
     println!("  Card       {card}, address {}", crate::net::mac_text(&mac));
     match (link, speed, phone) {
+        _ if wifi && link => println!("  Link       Wi-Fi"),
+        _ if wifi => println!("  Link       Wi-Fi left its network"),
         (true, _, true) => println!("  Link       through the phone's Wi-Fi or mobile data"),
         (false, _, true) => println!("  Link       the phone was unplugged, or stopped sharing"),
         (true, Some(speed), false) => println!("  Cable      connected, {speed}"),

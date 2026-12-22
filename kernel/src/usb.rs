@@ -5,7 +5,7 @@
 //! transfers ("bulk-only transport"); hubs, whose ports it looks after much
 //! as the controller does its own; and phones sharing their connection (USB
 //! tethering), over RNDIS (as Android phones speak it) or CDC Ethernet,
-//! whose frames it passes to and from the network (see `net::UsbLink`).
+//! whose frames it passes to and from the network (see `net::Link`).
 //!
 //! The controller works from rings of 16-byte "TRBs" in memory: we put
 //! commands on the command ring and transfers on each endpoint's transfer
@@ -22,7 +22,7 @@ use core::sync::atomic::{AtomicU32, Ordering, fence};
 use spin::Mutex;
 
 use crate::block::{self, BlockDevice, SECTOR_SIZE};
-use crate::net::UsbLink;
+use crate::net::Link;
 use crate::{console, fs, interrupts, keyboard, memory, mouse, net, pci, scheduler, storage};
 
 // Capability, operational and runtime registers.
@@ -174,7 +174,7 @@ struct NetDevice {
     out_packet: u32,
     /// The page frames are sent from.
     send_page: u64,
-    link: Arc<UsbLink>,
+    link: Arc<Link>,
     /// Frames moved each way so far.
     frames_in: u64,
     frames_out: u64,
@@ -345,7 +345,7 @@ struct Controller {
     nets: Vec<NetDevice>,
     /// Phones plugged in since the USB thread last looked, for it to give
     /// the network (outside the controllers' lock).
-    net_plugged: Vec<Arc<UsbLink>>,
+    net_plugged: Vec<Arc<Link>>,
     /// Drives plugged in or out since the USB thread last looked, for it to
     /// add or take away as disks (outside the controllers' lock, since
     /// mounting a drive reads it).
@@ -431,7 +431,7 @@ fn run(_: usize) {
             (plugged, unplugged, phones)
         };
         for link in phones {
-            console::ok(format_args!("{}", net::attach_usb(link)));
+            console::ok(format_args!("{}", net::attach_link(link)));
         }
         // Drives come and go outside the lock: mounting one reads it.
         for (id, name, sectors) in plugged {
@@ -1024,7 +1024,7 @@ impl Controller {
         let mac = if rndis { self.rndis_start(slot, ep0, buffer, control)? } else { self.ecm_address(slot, ep0, buffer, control, mac_string)? };
         let send_page = memory::allocate_zeroed_frame().ok_or(MEMORY)?;
         let name = String::from(if rndis { "Phone sharing its connection (USB, RNDIS)" } else { "USB network (CDC Ethernet)" });
-        let link = Arc::new(UsbLink::new(mac, name));
+        let link = Arc::new(Link::new(mac, name, false));
         let mut device = NetDevice {
             slot,
             place,
@@ -1654,7 +1654,8 @@ fn scancode(usage: u8) -> (&'static [u8], bool) {
         }
         table
     };
-    static EXTENDED: [(u8, [u8; 2]); 10] = [
+    static EXTENDED: [(u8, [u8; 2]); 11] = [
+        (0x46, [0xE0, 0x37]), // Print Screen
         (0x49, [0xE0, 0x52]),
         (0x4A, [0xE0, 0x47]),
         (0x4B, [0xE0, 0x49]),

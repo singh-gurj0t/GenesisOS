@@ -471,11 +471,9 @@ pub struct Desktop {
     /// down shows it (made then, and let go after: see
     /// `wallpaper::backdrop`).
     backdrop: Option<Surface>,
-    /// What those show; the other appearance's, drawn ahead of time; the
-    /// look being drawn (in the background) to show next; and the fade
-    /// from the last look to this one.
+    /// What those show; the look being drawn (in the background) to show
+    /// next; and the fade from the last look to this one.
     look: Look,
-    spare: Option<Scenery>,
     waiting: Option<(Scene, Appearance, Accent)>,
     fade: Option<Fade>,
     width: i32,
@@ -568,8 +566,6 @@ impl Desktop {
         crate::audio::set_system_sounds(settings.sounds);
         net::with(|net| net.firewall.answer_pings = settings.answer_pings);
         let Scenery { look, wallpaper, glass } = Scenery::render(settings.wallpaper, settings.appearance, settings.accent, screen.width, screen.height);
-        // The other appearance, ready for a switch.
-        wallpaper::prepare(settings.wallpaper, wallpaper::opposite(settings.appearance), settings.accent, screen.width, screen.height);
 
         let pinned = pinned();
         let mut console_programs: Vec<String> = process::programs()
@@ -588,7 +584,6 @@ impl Desktop {
             glass,
             backdrop: None,
             look,
-            spare: None,
             waiting: None,
             fade: None,
             width,
@@ -917,6 +912,10 @@ impl Desktop {
         self.dragging = None;
         self.show_snap_preview(None);
         self.lock = Lock::now();
+        if self.lock.is_some() {
+            // The desktop blurs away into the lock screen.
+            self.fade_from_screen(LOCK_FADE_MS);
+        }
         self.damage_all();
     }
 
@@ -1102,8 +1101,18 @@ impl Desktop {
         power.now()
     }
 
-    /// The lock screen has gone: says hello.
+    /// From what's on the screen now to whatever is drawn next, fading over
+    /// `ms` milliseconds.
+    fn fade_from_screen(&mut self, ms: u64) {
+        let mut from = Surface::new(self.width as usize, self.height as usize);
+        from.blit(&self.frame, 0, 0);
+        self.fade = Some(Fade { from, started: interrupts::ticks(), ms });
+    }
+
+    /// The lock screen has gone (fading away, the desktop clearing from
+    /// behind its blur): says hello.
     fn unlocked(&mut self) {
+        self.fade_from_screen(UNLOCK_FADE_MS);
         self.lock = None;
         if self.overview.is_none() {
             self.backdrop = None;
@@ -1113,6 +1122,22 @@ impl Desktop {
         }
         self.welcome();
         self.damage_all();
+    }
+
+    /// A screenshot: the whole screen, or the window in front (as drawn,
+    /// without the pointer), saved as a PNG on a thread of its own (see
+    /// `screenshot`).
+    fn screenshot(&mut self, window_only: bool) {
+        let front = self.focused().filter(|_| window_only).map(|i| self.windows[i].rect());
+        let rect = front.unwrap_or((0, 0, self.width, self.height));
+        let (width, height, pixels) = self.frame.copy_xrgb(rect);
+        if width == 0 || height == 0 {
+            return;
+        }
+        if !super::screenshot::save(width, height, pixels) {
+            let notice = Notice::new(island::Badge::App(Icon::Picture), String::from("Still saving the last screenshot"), String::new());
+            self.notify(notice, 2500);
+        }
     }
 
     fn welcome(&mut self) {
@@ -1138,6 +1163,10 @@ impl Desktop {
             match key {
                 keyboard::WIN_TAB => {
                     self.toggle_overview();
+                    continue;
+                }
+                keyboard::PRINT_SCREEN | keyboard::PRINT_WINDOW => {
+                    self.screenshot(key == keyboard::PRINT_WINDOW);
                     continue;
                 }
                 keyboard::SEARCH => {
@@ -1268,11 +1297,6 @@ impl Desktop {
             self.waiting = None;
             return;
         }
-        if self.spare.as_ref().is_some_and(|spare| spare.look.fits(scene, appearance, accent)) {
-            let spare = self.spare.take().unwrap();
-            self.show_look(spare, accent);
-            return;
-        }
         self.waiting = Some((scene, appearance, accent));
         // (It may be ready already.)
         self.collect_prepared();
@@ -1282,47 +1306,31 @@ impl Desktop {
         }
     }
 
-    /// Takes a scenery drawn in the background: to show, if it's the one
-    /// waited for, or as the spare, if it's the other appearance's.
+    /// Takes a scenery drawn in the background, to show if it's the one
+    /// waited for (an older one, from a look since changed again, is let go).
     fn collect_prepared(&mut self) {
         let Some(made) = wallpaper::take_prepared() else { return };
         if let Some((scene, appearance, accent)) = self.waiting
             && made.look.fits(scene, appearance, accent)
         {
             self.show_look(made, accent);
-            return;
-        }
-        let s = &self.settings;
-        if made.look.fits(s.wallpaper, wallpaper::opposite(s.appearance), s.accent) {
-            self.spare = Some(made);
         }
     }
 
     /// Puts `scenery` on the screen, fading from how it looked. The look it
-    /// replaces is kept as the spare if it's the other appearance (so
-    /// switching back is instant), or the other appearance is drawn.
-    fn show_look(&mut self, scenery: Scenery, accent: Accent) {
-        let mut from = Surface::new(self.width as usize, self.height as usize);
-        from.blit(&self.frame, 0, 0);
-        self.fade = Some(Fade { from, started: interrupts::ticks() });
+    /// replaces is let go: the other appearance isn't kept ready (it's two
+    /// whole screens' worth of memory, for a switch that's rare), so
+    /// switching draws it then, on another core, a moment before the fade.
+    fn show_look(&mut self, scenery: Scenery, _accent: Accent) {
+        self.fade_from_screen(FADE_MS);
         let Scenery { look, wallpaper, glass } = scenery;
-        let old = Scenery {
-            look: core::mem::replace(&mut self.look, look),
-            wallpaper: core::mem::replace(&mut self.wallpaper, wallpaper),
-            glass: core::mem::replace(&mut self.glass, glass),
-        };
+        self.look = look;
+        self.wallpaper = wallpaper;
+        self.glass = glass;
         // Made again from the new wallpaper when next needed.
         self.backdrop = None;
         self.waiting = None;
         self.scenery_changes += 1;
-        let other = wallpaper::opposite(look.appearance);
-        if old.look.fits(look.scene, other, accent) {
-            self.spare = Some(old);
-        } else {
-            drop(old);
-            self.spare = None;
-            wallpaper::prepare(look.scene, other, accent, self.width as usize, self.height as usize);
-        }
         // Windows' title bars show the glass.
         for window in &mut self.windows {
             window.snapshot = None;
@@ -1702,10 +1710,27 @@ impl Desktop {
     /// Tells the island when the network connects or goes, and when a
     /// drive is plugged in or taken out.
     fn watch_devices(&mut self) {
-        // A Wi-Fi card test from Control Center finished: how far it got.
-        if let Some(step) = crate::wifi::take_finished() {
-            let detail = UI.ellipsize(&step, 420);
-            self.notify(Notice::new(island::Badge::Symbol(Symbol::Wifi), String::from("Wi-Fi card test done"), detail), 9000);
+        // A screenshot saved (or not).
+        match super::screenshot::finished() {
+            Some(Ok(path)) => {
+                let shown = path.strip_prefix("/data/").unwrap_or(&path);
+                let notice = Notice::new(island::Badge::App(Icon::Picture), String::from("Screenshot saved"), UI.ellipsize(shown, 420));
+                self.notify(notice, 4000);
+            }
+            Some(Err(why)) => {
+                let notice = Notice::new(island::Badge::App(Icon::Picture), String::from("Couldn't save the screenshot"), why);
+                self.notify(notice, 4000);
+            }
+            None => {}
+        }
+        // Wi-Fi's news (networks found, joined, what went wrong); and its
+        // panel kept up to date while it's open.
+        if let Some((title, detail)) = crate::wifi::take_news() {
+            let detail = UI.ellipsize(&detail, 420);
+            self.notify(Notice::new(island::Badge::Symbol(Symbol::Wifi), title, detail), 6000);
+        }
+        if self.popup.as_ref().is_some_and(|p| matches!(p.kind, popup::Kind2::Wifi(_) | popup::Kind2::Control)) {
+            self.damage(self.popup_reach());
         }
         let network = net::with(|net| (net.link_up(), net.ip()));
         if let (Some(before), Some(now)) = (self.network, network)
@@ -1745,6 +1770,14 @@ impl Desktop {
     /// Moves everything that's moving on to now, and marks where it was and
     /// is to be drawn again.
     fn animate(&mut self) {
+        // Signing in: the password is being checked on a thread of its own.
+        if let Some((done, area)) = self.lock.as_mut().filter(|lock| lock.checking()).map(|lock| (lock.poll(), lock.busy_area(self.width, self.height))) {
+            match done {
+                Some(true) => self.unlocked(),
+                Some(false) => self.damage_all(),
+                None => self.damage(area),
+            }
+        }
         if self.fade.is_some() {
             if self.fade.as_ref().is_some_and(Fade::over) {
                 self.fade = None;
@@ -1922,6 +1955,9 @@ impl Desktop {
             }
             let backdrop = self.backdrop.as_ref().expect("made just now");
             lock.draw(&mut self.frame, backdrop, &self.clock, &self.long_date, self.cursor);
+            if let Some(fade) = &self.fade {
+                self.frame.mix_part(&fade.from, area, fade.amount());
+            }
             self.frame.reset_clip();
             return;
         }
@@ -2340,19 +2376,24 @@ fn start_program(name: &str) -> bool {
 
 /// How long switching looks (dark and light, wallpapers) takes to fade.
 const FADE_MS: u64 = 260;
+/// How long the lock screen takes to fade away on signing in, and in on
+/// locking.
+const UNLOCK_FADE_MS: u64 = 420;
+const LOCK_FADE_MS: u64 = 300;
 
-/// A switch of looks: the screen as it was, fading away from `started`
-/// (in ticks).
+/// The screen as it was, fading away over what's there now, from `started`
+/// (in ticks) for `ms` milliseconds: switching looks, signing in, locking.
 struct Fade {
     from: Surface,
     started: u64,
+    ms: u64,
 }
 
 impl Fade {
     /// How much of the old screen still shows, in 256ths: easing out.
     fn amount(&self) -> u32 {
-        let elapsed = (interrupts::ticks().saturating_sub(self.started) * 1000 / interrupts::TIMER_HZ).min(FADE_MS);
-        let left = (FADE_MS - elapsed) * 256 / FADE_MS;
+        let elapsed = (interrupts::ticks().saturating_sub(self.started) * 1000 / interrupts::TIMER_HZ).min(self.ms);
+        let left = (self.ms - elapsed) * 256 / self.ms;
         (left * left / 256) as u32
     }
 

@@ -1,6 +1,7 @@
 //! Networking: a small TCP/IP stack of our own, over the e1000 or Realtek
-//! RTL8111/8168 driver, or a phone sharing its connection over USB (USB
-//! tethering: see `usb`), which takes over while the cable is out.
+//! RTL8111/8168 driver, Wi-Fi (see `wifi`), or a phone sharing its
+//! connection over USB (USB tethering: see `usb`); Wi-Fi or the phone takes
+//! over while the cable is out.
 //!
 //! It speaks Ethernet, ARP (finding the card behind an address), IPv4,
 //! ICMP (ping), UDP, DHCP (getting an address from the network), DNS
@@ -60,24 +61,35 @@ pub struct Config {
     pub dns: Ip,
 }
 
-/// The most frames kept waiting either way on a USB link.
-const USB_QUEUE: usize = 256;
+/// The most frames kept waiting either way on a link.
+const LINK_QUEUE: usize = 256;
 
-/// A network link over USB: a phone sharing its connection (USB
-/// tethering). The USB driver's thread moves frames between the phone and
-/// these queues; the network's thread takes and gives them here.
-pub struct UsbLink {
+/// A network link run by a thread of its own: a phone sharing its
+/// connection over USB (USB tethering), or Wi-Fi. That thread moves frames
+/// (Ethernet ones) between the device and these queues; the network's
+/// thread takes and gives them here.
+pub struct Link {
     pub mac: Mac,
     pub name: String,
-    /// Still plugged in.
+    /// Wi-Fi (rather than a phone).
+    pub wifi: bool,
+    /// Still plugged in (or still joined).
     pub alive: AtomicBool,
     pub received: Mutex<VecDeque<Vec<u8>>>,
     pub to_send: Mutex<VecDeque<Vec<u8>>>,
 }
 
-impl UsbLink {
-    pub fn new(mac: Mac, name: String) -> UsbLink {
-        UsbLink { mac, name, alive: AtomicBool::new(true), received: Mutex::new(VecDeque::new()), to_send: Mutex::new(VecDeque::new()) }
+impl Link {
+    pub fn new(mac: Mac, name: String, wifi: bool) -> Link {
+        Link { mac, name, wifi, alive: AtomicBool::new(true), received: Mutex::new(VecDeque::new()), to_send: Mutex::new(VecDeque::new()) }
+    }
+
+    /// A frame for the network (dropped if it's fallen far behind).
+    pub fn deliver(&self, frame: Vec<u8>) {
+        let mut queue = self.received.lock();
+        if queue.len() < LINK_QUEUE {
+            queue.push_back(frame);
+        }
     }
 }
 
@@ -85,7 +97,7 @@ impl UsbLink {
 enum Card {
     Intel(E1000),
     Realtek(Rtl8168),
-    Usb(Arc<UsbLink>),
+    Link(Arc<Link>),
 }
 
 impl Card {
@@ -93,9 +105,9 @@ impl Card {
         match self {
             Card::Intel(card) => card.send(frame),
             Card::Realtek(card) => card.send(frame),
-            Card::Usb(link) => {
+            Card::Link(link) => {
                 let mut queue = link.to_send.lock();
-                if link.alive.load(Relaxed) && queue.len() < USB_QUEUE {
+                if link.alive.load(Relaxed) && queue.len() < LINK_QUEUE {
                     queue.push_back(frame.to_vec());
                 }
             }
@@ -106,7 +118,7 @@ impl Card {
         match self {
             Card::Intel(card) => card.receive(),
             Card::Realtek(card) => card.receive(),
-            Card::Usb(link) => link.received.lock().pop_front(),
+            Card::Link(link) => link.received.lock().pop_front(),
         }
     }
 
@@ -114,7 +126,7 @@ impl Card {
         match self {
             Card::Intel(card) => card.mac,
             Card::Realtek(card) => card.mac,
-            Card::Usb(link) => link.mac,
+            Card::Link(link) => link.mac,
         }
     }
 
@@ -122,12 +134,13 @@ impl Card {
         match self {
             Card::Intel(card) => card.link_up(),
             Card::Realtek(card) => card.link_up(),
-            Card::Usb(link) => link.alive.load(Relaxed),
+            Card::Link(link) => link.alive.load(Relaxed),
         }
     }
 
-    fn is_usb(&self) -> bool {
-        matches!(self, Card::Usb(_))
+    /// Whether it's a link run by another thread (a phone, or Wi-Fi).
+    fn is_link(&self) -> bool {
+        matches!(self, Card::Link(_))
     }
 }
 
@@ -209,7 +222,7 @@ pub fn init(devices: &[pci::Device]) -> Option<String> {
     let name = match &nic {
         Card::Intel(_) => String::from("Intel Ethernet (e1000)"),
         Card::Realtek(card) => card.name(),
-        Card::Usb(link) => link.name.clone(),
+        Card::Link(link) => link.name.clone(),
     };
     {
         let mut guard = NET.lock();
@@ -226,29 +239,29 @@ pub fn init(devices: &[pci::Device]) -> Option<String> {
     Some(format!("{name}, address {}", mac_text(&mac)))
 }
 
-/// A phone sharing its connection was plugged in (USB tethering): it
-/// becomes the way to the network if there's no other, or the cable is
-/// out; otherwise it waits as the spare, for when it is. Says what
-/// happened, for the boot log.
-pub fn attach_usb(link: Arc<UsbLink>) -> String {
+/// A phone sharing its connection was plugged in (USB tethering), or
+/// Wi-Fi joined a network: it becomes the way to the network if there's no
+/// other, or the cable is out; otherwise it waits as the spare, for when it
+/// is. Says what happened, for the boot log.
+pub fn attach_link(link: Arc<Link>) -> String {
     let name = link.name.clone();
     let mut start = false;
     let used = {
         let mut guard = NET.lock();
         match guard.as_mut() {
             None => {
-                *guard = Some(Net::new(Card::Usb(link)));
+                *guard = Some(Net::new(Card::Link(link)));
                 start = true;
                 true
             }
             Some(net) if !net.nic.link_up() => {
-                let old = core::mem::replace(&mut net.nic, Card::Usb(link));
-                net.spare = (!old.is_usb()).then_some(old);
+                let old = core::mem::replace(&mut net.nic, Card::Link(link));
+                net.spare = (!old.is_link()).then_some(old);
                 net.restart();
                 true
             }
             Some(net) => {
-                net.spare = Some(Card::Usb(link));
+                net.spare = Some(Card::Link(link));
                 false
             }
         }
@@ -300,10 +313,10 @@ impl Net {
     /// phone was unplugged, or the cable pulled with a phone plugged in),
     /// and back to a cable once it has a link (it's used before a phone).
     fn switch_if_down(&mut self) {
-        if matches!(&self.spare, Some(Card::Usb(link)) if !link.alive.load(Relaxed)) {
+        if matches!(&self.spare, Some(Card::Link(link)) if !link.alive.load(Relaxed)) {
             self.spare = None;
         }
-        let cable_back = self.nic.is_usb() && self.spare.as_ref().is_some_and(|spare| !spare.is_usb() && spare.link_up());
+        let cable_back = self.nic.is_link() && self.spare.as_ref().is_some_and(|spare| !spare.is_link() && spare.link_up());
         if !cable_back && (self.nic.link_up() || !self.spare.as_ref().is_some_and(Card::link_up)) {
             return;
         }
@@ -311,7 +324,7 @@ impl Net {
         let old = core::mem::replace(&mut self.nic, spare);
         // A phone that's gone is let go; a card stays, for when its cable
         // comes back.
-        if !old.is_usb() || old.link_up() {
+        if !old.is_link() || old.link_up() {
             self.spare = Some(old);
         }
         self.restart();
@@ -422,13 +435,18 @@ impl Net {
         match &self.nic {
             Card::Intel(_) => (String::from("Intel Ethernet (e1000)"), 0),
             Card::Realtek(card) => (card.name(), card.errors),
-            Card::Usb(link) => (link.name.clone(), 0),
+            Card::Link(link) => (link.name.clone(), 0),
         }
     }
 
     /// Whether the connection is through a phone (USB tethering).
     pub fn through_phone(&self) -> bool {
-        self.nic.is_usb()
+        matches!(&self.nic, Card::Link(link) if !link.wifi)
+    }
+
+    /// Whether the connection is over Wi-Fi.
+    pub fn through_wifi(&self) -> bool {
+        matches!(&self.nic, Card::Link(link) if link.wifi)
     }
 
     pub fn ip(&self) -> Ip {

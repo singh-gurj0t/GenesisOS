@@ -9,15 +9,22 @@
 //! The firmware files aren't on Genesis's signed list: the card checks
 //! Intel's signature on the firmware itself before it runs any of it.
 //!
-//! `wifi start` goes further, on the AX211: it starts the card with its
-//! firmware and radio settings, and stops it again ([`card`]).
+//! Turning Wi-Fi on (Control Center's Wi-Fi tile, or `wifi start`) goes
+//! further, on the AX211: a thread of its own starts the card with its
+//! firmware and radio settings, sets it up as a station and scans for
+//! networks ([`card`]), then does what it's asked: scan again, join a
+//! network, leave it, or turn off.
 
 mod card;
 
+use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+pub use card::Found;
+pub use genesis_wifi::ieee80211::{Network, Security};
 
 use genesis_wifi::chip::{self, CSR_HW_REV, CSR_HW_RF_ID, Chip, NEWEST_API, OLDEST_API};
 use genesis_wifi::firmware::{self, Image, Part};
@@ -32,11 +39,82 @@ const FOLDER: &str = "/boot/genesis/firmware";
 const TETHERING: &str = "To get online without a cable: plug in a phone with a USB cable and turn on USB tethering.";
 
 static REPORT: Mutex<Vec<String>> = Mutex::new(Vec::new());
-/// The card found, for `wifi start`.
+/// The card found, for turning Wi-Fi on.
 static CARD: Mutex<Option<(pci::Device, Chip)>> = Mutex::new(None);
-/// How the last `wifi start` went.
+/// What Wi-Fi's thread has done since it was last turned on, step by step
+/// (for `wifi` and the hardware report).
 static STARTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
-static STARTING: AtomicBool = AtomicBool::new(false);
+/// Wi-Fi's thread is running.
+static RUNNING: AtomicBool = AtomicBool::new(false);
+/// The networks the last scan found, strongest first.
+static NETWORKS: Mutex<Vec<Found>> = Mutex::new(Vec::new());
+
+/// The networks the last scan found, strongest first.
+pub fn networks() -> Vec<Found> {
+    NETWORKS.lock().clone()
+}
+
+/// What Wi-Fi is doing.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum State {
+    Off,
+    /// Starting the card and scanning.
+    Starting,
+    /// On, scanning again.
+    Scanning,
+    /// On, not in a network.
+    On,
+    /// Joining the network named.
+    Joining(String),
+    /// In the network named.
+    Joined(String),
+    /// It stopped; why.
+    Failed(String),
+}
+
+static STATE: Mutex<State> = Mutex::new(State::Off);
+
+pub fn state() -> State {
+    STATE.lock().clone()
+}
+
+fn set_state(state: State) {
+    *STATE.lock() = state;
+}
+
+/// What Wi-Fi's thread is asked to do.
+pub enum Request {
+    Scan,
+    /// Join `network` (with its password, if it has one).
+    Join(Network, String),
+    Leave,
+    Off,
+}
+
+static REQUESTS: Mutex<VecDeque<Request>> = Mutex::new(VecDeque::new());
+
+/// Asks Wi-Fi's thread to do something (if Wi-Fi is on).
+pub fn request(request: Request) {
+    if RUNNING.load(SeqCst) {
+        REQUESTS.lock().push_back(request);
+    }
+}
+
+/// News for the island: a title and a line (the scan's results, joining,
+/// what went wrong).
+static NEWS: Mutex<VecDeque<(String, String)>> = Mutex::new(VecDeque::new());
+
+fn tell(title: &str, detail: String) {
+    let mut news = NEWS.lock();
+    if news.len() < 8 {
+        news.push_back((String::from(title), detail));
+    }
+}
+
+/// The next piece of news for the island, if there is some.
+pub fn take_news() -> Option<(String, String)> {
+    NEWS.lock().pop_front()
+}
 
 /// What the firmware files on the boot drive hold, once they've been found.
 static FIRMWARE: Mutex<Option<Vec<String>>> = Mutex::new(None);
@@ -56,13 +134,14 @@ pub fn status() -> Vec<String> {
         }
         None => {}
     }
-    lines.push(match lines.first().is_some_and(|line| line.starts_with("No Wi-Fi card")) {
-        true => String::from(TETHERING),
-        false => format!("Genesis can't use Wi-Fi yet. {TETHERING}"),
-    });
+    if lines.first().is_some_and(|line| line.starts_with("No Wi-Fi card")) {
+        lines.push(String::from(TETHERING));
+    } else {
+        lines.push(format!("Wi-Fi: {}.", describe(&state())));
+    }
     let started = STARTED.lock();
     if !started.is_empty() {
-        lines.push(String::from("The last 'wifi start':"));
+        lines.push(String::from("Since Wi-Fi was last turned on:"));
         lines.extend(started.iter().cloned());
     }
     lines
@@ -80,68 +159,231 @@ fn firmware_lines(chip: &Chip) -> Vec<String> {
     lines
 }
 
-/// Starts the Wi-Fi card with its firmware, as far as Genesis can yet, and
-/// stops it again (see [`card`]). Says how it went, and saves the hardware
-/// report with it.
-pub fn start() -> Vec<String> {
-    if STARTING.swap(true, SeqCst) {
-        return alloc::vec![String::from("It's already being started.")];
+/// A state in words.
+pub fn describe(state: &State) -> String {
+    match state {
+        State::Off => String::from("off"),
+        State::Starting => String::from("starting"),
+        State::Scanning => String::from("looking for networks"),
+        State::On => String::from("on, not in a network"),
+        State::Joining(name) => format!("joining {name}"),
+        State::Joined(name) => format!("in {name}"),
+        State::Failed(why) => format!("stopped: {why}"),
     }
-    let mut log = Vec::new();
-    let found = CARD.lock().clone();
-    match found {
-        None => log.push(String::from("There's no Intel Wi-Fi card here that Genesis knows the firmware for.")),
-        Some((device, chip)) => match read_firmware(&chip.firmware) {
-            None => log.push(format!("Its firmware ({}-{NEWEST_API}.ucode) isn't in genesis\\firmware on the boot drive.", chip.firmware)),
-            Some((name, bytes)) => match firmware::parse(&bytes) {
-                Err(why) => log.push(format!("{name} is there, but {why}.")),
-                Ok(parsed) => {
-                    log.push(format!("Starting the card with {name}:"));
-                    let settings = fs::read(&format!("{FOLDER}/{}.pnvm", chip.firmware)).ok();
-                    card::start(&device, &parsed, settings.as_deref(), &mut log);
-                }
-            },
-        },
-    }
-    *STARTED.lock() = log.clone();
-    match crate::report::save() {
-        Ok(_) => log.push(String::from("(Saved in the hardware report too.)")),
-        Err(why) => log.push(format!("(Couldn't save the hardware report: {why}.)")),
-    }
-    STARTING.store(false, SeqCst);
-    log
 }
 
-/// How the last test started from Control Center went, until the
-/// desktop takes it (to say so in the island): its last step.
-static FINISHED: Mutex<Option<String>> = Mutex::new(None);
+/// Whether there's a Wi-Fi card Genesis can start.
+pub fn present() -> bool {
+    CARD.lock().is_some()
+}
 
-/// Runs `start` (the card test `wifi start` runs) in a thread of its own,
-/// for Control Center's Wi-Fi tile: one click, and the results are saved in
-/// the hardware report. Returns whether it started: not with no card, or
-/// one already starting.
-pub fn start_in_background() -> bool {
-    if CARD.lock().is_none() || STARTING.load(SeqCst) {
+/// Turns Wi-Fi on: a thread of its own starts the card and scans. Returns
+/// whether it's on (or turning on): not without a card.
+pub fn turn_on() -> bool {
+    if CARD.lock().is_none() {
         return false;
     }
-    fn work(_: usize) {
-        let log = start();
-        // The furthest numbered step it got to says how it went.
-        let step = log.iter().rev().find(|line| line.chars().next().is_some_and(|c| c.is_ascii_digit()));
-        *FINISHED.lock() = Some(step.or(log.first()).cloned().unwrap_or_default());
+    if RUNNING.swap(true, SeqCst) {
+        return true;
     }
-    match crate::scheduler::spawn("wifi test", work, 0) {
+    REQUESTS.lock().clear();
+    set_state(State::Starting);
+    match crate::scheduler::spawn("Wi-Fi", run, 0) {
         Some(id) => {
             crate::scheduler::detach(id);
             true
         }
-        None => false,
+        None => {
+            RUNNING.store(false, SeqCst);
+            set_state(State::Off);
+            false
+        }
     }
 }
 
-/// How the last test from Control Center went, once it has.
-pub fn take_finished() -> Option<String> {
-    FINISHED.lock().take()
+/// For `wifi start`: turns Wi-Fi on and waits for it to start and scan.
+/// Says how it went.
+pub fn start() -> Vec<String> {
+    if !turn_on() {
+        return alloc::vec![String::from("There's no Intel Wi-Fi card here that Genesis knows the firmware for.")];
+    }
+    let until = crate::interrupts::ticks() + 40 * crate::interrupts::TIMER_HZ;
+    while matches!(state(), State::Starting) && crate::interrupts::ticks() < until {
+        crate::scheduler::sleep(50);
+    }
+    let mut lines = STARTED.lock().clone();
+    lines.push(format!("Wi-Fi is {}.", describe(&state())));
+    lines
+}
+
+/// Notes `log` for `wifi` and the hardware report, and saves the report,
+/// all the way onto the drive (USB sticks keep writes in a cache of their
+/// own, which a power-off loses).
+fn keep(log: &[String]) {
+    *STARTED.lock() = log.to_vec();
+    let _ = crate::report::save();
+    crate::storage::flush_all();
+}
+
+/// Why the last try at joining failed, for the Wi-Fi panel (until the
+/// next try, scan, or Wi-Fi turning off).
+static LAST_FAILURE: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn last_failure() -> Option<String> {
+    LAST_FAILURE.lock().clone()
+}
+
+/// The furthest numbered step in `log`: how far it got.
+fn furthest(log: &[String]) -> String {
+    let step = log.iter().rev().find(|line| line.chars().next().is_some_and(|c| c.is_ascii_digit()));
+    step.or(log.last()).cloned().unwrap_or_default()
+}
+
+/// The networks found, by name (once each), for the island.
+fn names(found: &[Found]) -> String {
+    let mut names: Vec<String> = Vec::new();
+    for f in found {
+        let name = f.network.name();
+        if !name.is_empty() && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    if names.is_empty() { String::from("No networks found") } else { format!("{} networks: {}", names.len(), names.join(", ")) }
+}
+
+/// Wi-Fi's thread: starts the card, scans, then does what it's asked.
+fn run(_: usize) {
+    let mut log = Vec::new();
+    let running = boot(&mut log);
+    let Some(mut running) = running else {
+        keep(&log);
+        let why = furthest(&log);
+        tell("Wi-Fi didn't start", why.clone());
+        set_state(State::Failed(why));
+        RUNNING.store(false, SeqCst);
+        return;
+    };
+    let found = running.scan(&mut log);
+    tell("Wi-Fi is on", names(&found));
+    *NETWORKS.lock() = found;
+    keep(&log);
+    set_state(State::On);
+    let mut joined: Option<card::Joined> = None;
+    loop {
+        let request = REQUESTS.lock().pop_front();
+        match request {
+            // (Scanning while in a network would take the card off its
+            // channel: the list stays as it was.)
+            Some(Request::Scan) if joined.is_none() => {
+                *LAST_FAILURE.lock() = None;
+                set_state(State::Scanning);
+                let found = running.scan(&mut log);
+                *NETWORKS.lock() = found;
+                set_state(State::On);
+                keep(&log);
+            }
+            Some(Request::Scan) => {}
+            Some(Request::Join(network, mut password)) => {
+                if let Some(old) = joined.take() {
+                    running.leave(old, true, &mut log);
+                }
+                let name = network.name();
+                *LAST_FAILURE.lock() = None;
+                set_state(State::Joining(name.clone()));
+                let result = running.join(&network, &password, &mut log);
+                wipe(&mut password);
+                match result {
+                    Ok(now) => {
+                        log.push(format!("   {}", crate::net::attach_link(now.link.clone())));
+                        tell("Wi-Fi", format!("Joined {name}"));
+                        set_state(State::Joined(name));
+                        joined = Some(now);
+                    }
+                    Err(why) => {
+                        *LAST_FAILURE.lock() = Some(format!("Couldn't join {name}: {why}"));
+                        tell(&format!("Couldn't join {name}"), why);
+                        set_state(State::On);
+                    }
+                }
+                keep(&log);
+            }
+            Some(Request::Leave) => {
+                if let Some(old) = joined.take() {
+                    running.leave(old, true, &mut log);
+                    keep(&log);
+                }
+                set_state(State::On);
+            }
+            Some(Request::Off) => {
+                *LAST_FAILURE.lock() = None;
+                if let Some(old) = joined.take() {
+                    running.leave(old, true, &mut log);
+                }
+                running.stop(&mut log);
+                keep(&log);
+                set_state(State::Off);
+                RUNNING.store(false, SeqCst);
+                return;
+            }
+            None => {}
+        }
+        // In a network: frames both ways, every millisecond or so.
+        if let Some(now) = joined.as_mut() {
+            if let Some(why) = running.service(now) {
+                let name = now.network.name();
+                log.push(format!("   Lost {name}: {why}."));
+                if let Some(old) = joined.take() {
+                    running.leave(old, false, &mut log);
+                }
+                keep(&log);
+                tell(&format!("Left {name}"), why);
+                set_state(State::On);
+            }
+        } else {
+            running.idle();
+        }
+        if running.failed() {
+            log.push(format!("The firmware stopped: {}.", running.error_report()));
+            if let Some(old) = joined.take() {
+                old.link.alive.store(false, SeqCst);
+            }
+            running.stop(&mut log);
+            keep(&log);
+            tell("Wi-Fi stopped", String::from("its firmware reported an error"));
+            set_state(State::Failed(String::from("its firmware reported an error")));
+            RUNNING.store(false, SeqCst);
+            return;
+        }
+        crate::scheduler::sleep(if joined.is_some() { 1 } else { 20 });
+    }
+}
+
+/// Zeroes a password before it's let go.
+fn wipe(text: &mut String) {
+    // SAFETY: zero bytes are still UTF-8; volatile, so it isn't skipped.
+    for byte in unsafe { text.as_bytes_mut() } {
+        unsafe { core::ptr::write_volatile(byte, 0) };
+    }
+    text.clear();
+}
+
+/// Starts the card (see [`card::start`]), saying how in `log`.
+fn boot(log: &mut Vec<String>) -> Option<card::Running> {
+    let (device, chip) = CARD.lock().clone()?;
+    let Some((name, bytes)) = read_firmware(&chip.firmware) else {
+        log.push(format!("Its firmware ({}-{NEWEST_API}.ucode) isn't in genesis\\firmware on the boot drive.", chip.firmware));
+        return None;
+    };
+    let parsed = match firmware::parse(&bytes) {
+        Ok(parsed) => parsed,
+        Err(why) => {
+            log.push(format!("{name} is there, but {why}."));
+            return None;
+        }
+    };
+    log.push(format!("Starting the card with {name}:"));
+    let settings = fs::read(&format!("{FOLDER}/{}.pnvm", chip.firmware)).ok();
+    card::start(&device, &parsed, settings.as_deref(), log)
 }
 
 /// For `memtest`: lays the AX211's firmware out in memory as `wifi start`
@@ -195,14 +437,6 @@ pub fn init(devices: &[pci::Device]) -> Option<String> {
     }
     *REPORT.lock() = report;
     summary
-}
-
-/// The Wi-Fi card found, by name, for Control Center (none if there's
-/// none).
-pub fn card_name() -> Option<&'static str> {
-    let card = CARD.lock();
-    let (device, _) = card.as_ref()?;
-    chip::name(device.device)
 }
 
 /// The card's identity registers, read without starting anything.
