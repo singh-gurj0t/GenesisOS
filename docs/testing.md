@@ -67,6 +67,205 @@ against test vectors at every boot.
 - `programs/simdtest` checks AVX2 on several threads, and that every YMM
   register survives the thread being switched away: see [Threads and
   SIMD](writing-apps.md#threads-and-simd).
+- `programs/bigtest`, in Genesis, checks files a piece at a time and memory
+  going back: `bigtest write /data/big.bin 100` writes 100 MiB of a known
+  pattern a mebibyte at a time and reads it back whole and at scattered
+  places (`verify` and `append` too); `bigtest busy FILE` checks a file
+  open in a program can't be deleted or replaced; `bigtest memory` checks
+  big blocks go back to the computer, come back zero-filled and grow where
+  they are; `bigtest race FILE` gives buffers back while another thread's
+  system call reads into them, 150 times (a read whose buffer went first
+  fails; the kernel goes on); `bigtest sealed FILE BYTES`
+  checks an encrypted file is kept in 64 KiB pieces (turning encryption on
+  can't be undone, so try that on a copy of the test disk). Each ends with
+  `bigtest: PASS`.
+  (The shell's own `memtest` checks the kernel's heap.)
+- `programs/linuxtest` is a Linux program (no Genesis library, no Genesis
+  note, Linux's system calls made directly): `linuxtest a "b c"` checks
+  what Linux programs find on their stack at the start, that system calls
+  keep their registers, thread-local storage, memory (`MAP_FIXED`,
+  `mprotect`, holes, a 1 GiB reservation, pages given as they're touched,
+  `madvise`), files, folders, symbolic links, the Linux folder, time, the
+  terminal, futexes, and processes (`fork` with its memory its own, `wait4`,
+  a pipe between two, `execve` of itself, signal handlers and blocking, a
+  child ended by a signal, SIGCHLD, a wait cut short by a signal, process
+  groups, `vfork`, `poll`, a timer's SIGALRM), `statfs` and `flock`,
+  sockets (TCP between two
+  processes over the loopback, a refused connection, a connection made
+  without waiting, UDP both ways, `socketpair`, `/etc/resolv.conf`),
+  sockets between programs (a server named by a file and a child
+  connecting to it, SO_PEERCRED, refused once closed and gone once
+  removed, an abstract name, datagrams each whole, an open file passed to
+  a child, pairs of packets and of datagrams), shared memory
+  (`memfd_create` mapped twice and shared with a child, a private
+  mapping, seals, 256 MiB made only as touched, `/dev/shm`), epoll (level
+  and edge, with a signal mask), eventfd, timerfd, a pseudo-terminal (a
+  line typed, raw mode, Ctrl+C to its session, EIO once closed),
+  threads (two sharing memory, joined as `pthread_join` does, a futex
+  between them, `tgkill` to one, `exit_group` from one, a process going on
+  after its first thread ends, `fork` from a thread, `execve` with another
+  running), memory taken away from a thread's system call by another
+  thread (a write waiting for room in a full pipe and in a half-full one,
+  its buffer unmapped; a read waiting for a pipe, its buffer unmapped,
+  made `PROT_NONE` or made read-only; 1 MiB read from `/dev/zero` and
+  written to `/dev/null`, 300 times each, while another thread keeps
+  unmapping and mapping again the buffer's last page), and ends with
+  `linuxtest: PASS`. After it, the shell's `mem` says how many copies
+  stopped short at memory taken away. For a real one,
+  BusyBox's static x86-64 build (from busybox.net; kept outside the
+  repository, in `%LOCALAPPDATA%\genesis-os\linux`) can be served to
+  QEMU and fetched onto the test disk (`fetch http://10.0.2.2:8077/busybox
+  /data/busybox`).
+- Shared libraries: Alpine's mini root filesystem and Debian's `libc6`
+  and `hello` packages (also kept outside the repository) are served the
+  same way, the Debian ones repacked on the build machine as one tar of
+  glibc's libraries and `hello`, with the `/lib64` link. On the test disk,
+  BusyBox unpacks Alpine into `/data/linux` (made first: `mkdir
+  /data/linux`; then `tar xzf /data/alpine.tar.gz -C /`), then Alpine's
+  `apk info`, `/bin/ls`, `getconf` and
+  `/lib/ld-musl-x86_64.so.1 --list /sbin/apk` run; Alpine's `tar` unpacks
+  the glibc tar, and `/usr/bin/hello` and
+  `/lib64/ld-linux-x86-64.so.2 --list /usr/bin/hello` run.
+- Processes and the terminal: typed into Alpine's `sh` on the test disk
+  (`-Type` steps, Esc and Ctrl+C as `@key esc` and `@key ctrl-c`): pipes,
+  a loop, a `#!` script, `sleep 4 &` and `wait`, `tar czf` then `tar xzf`,
+  `yes | head -3` (SIGPIPE), `ps`, `sleep 30` stopped by Ctrl+C, and
+  screenshots of `vi` (typing a line, `:wq`), `less` and `top`.
+- The network, from Alpine's `sh`: `nslookup` (QEMU's name server), `wget`
+  of the static BusyBox from the build machine's server on 8077 (its hash
+  checked), and `apk update` then `apk add nano` from Alpine's servers
+  (the downloads OK'd beforehand), then `nano` (typing, Ctrl+O, Ctrl+X).
+- Sockets between real programs: in `sh`, `syslogd -n -O
+  /tmp/messages.txt &`, `ls -l /dev/log` (an `s`), `logger -t genesis
+  hello`, `kill %1`, then `cat /tmp/messages.txt` has the messages.
+- Windows: `waylandtest 40` (a Wayland program of Genesis's own) checks
+  the server as it goes (the registry, shared memory, a window configured,
+  its first picture shown, 60 frames each drawn as the last is shown) and
+  keeps its window up for a screenshot; `mem` before and after is the
+  same (its shared memory went back). `waylandtest keys Hello` checks the
+  keymap and xdg-decoration, then waits for `Hello` and Enter typed in its
+  window (run.ps1 types it), the mouse moved onto it with a click
+  (`@move -560 -200`, `@click`), and the wheel (`@wheel 1`).
+- `waylandtest` also puts a half-clear square over its window (a
+  subsurface: a screenshot shows it), and copies text and pastes it back
+  through Genesis's clipboard; then `foot`, with Ctrl+Shift+V
+  (`@key ctrl-shift-v`), pastes that same text into its shell, and
+  `sleep 30` there stops at Ctrl+C. `trace wayland` in Genesis's shell
+  logs the Wayland messages (how a lost key was found).
+- Menus: `waylandtest` opens one at its window's bottom right where it
+  doesn't fit, and checks it was flipped up and left, to (340, 220) (a
+  screenshot shows it drawn). `waylandtest keys` opens one where the
+  mouse is, holding the keyboard; the keyboard must go to it, and a click
+  in the window outside it (`@move -30 -30`, `@click`) must close it.
+- A GTK 3 program (its download OK'd beforehand: `apk add galculator`,
+  48 packages): `galculator`, then `6*7` and Enter (42), Ctrl+C, a click
+  on View (its menu, a screenshot), Esc, Help and About (a dialog with
+  its icon: glycin decoding it), Esc, Alt+F4; then `foot` and
+  Ctrl+Shift+V pastes the 42 into its shell. `gdk-pixbuf-pixdata` on a
+  small PNG checks image loading alone. `linuxtest` checks files opened
+  to change, written into again, and replaced while open; /proc/self/fd;
+  close_range; and PR_SET_PDEATHSIG. `trace` shows the paths calls name,
+  and takes a program's whole name (it matches the first 15 letters).
+- Wake-ups: `linuxtest wakeups N C` runs C copies at once (processes of
+  their own) of N rounds each of a futex passed between two threads, an
+  eventfd heard in epoll and armed again by another thread, the same
+  with poll, and two processes talking over a socket pair with an epoll
+  thread and a reader each; every wait is at most two seconds, and one
+  that runs out after what it waited for happened counts as lost. Plain
+  `linuxtest` runs two copies of 300 rounds. `trace a,b,c` traces several
+  programs at once; traced in full, a call that may wait is also noted as
+  it starts ("waits..."), so a thread's last line says where it's stuck,
+  and the descriptors a pipe, a socket pair or a message hand back are
+  shown (`-> [0, 13]`): how the GTK stall was found.
+- Real Wayland programs (their downloads OK'd beforehand): `apk add wev`,
+  then `wev` in `sh`, with `Hi` typed in its window, the mouse, the wheel
+  and Alt+F4 (its log shows each key as libxkbcommon read it). `apk add
+  foot`, Genesis's `NotoSansMono.ttf` fetched from the build machine's
+  server into `/usr/share/fonts/noto`, then `foot`, a command typed in it
+  (plain, and coloured with `printf`), a screenshot, and Alt+F4.
+- Windows programs through Wine (its download OK'd beforehand: `apk add
+  wine`, about 240 MB; 93 packages on a fresh test disk), with
+  `-Memory 2G`: in `sh`, `export WINEDLLOVERRIDES="mscoree,mshtml="`
+  first (a new prefix otherwise offers to download Wine Mono, and a
+  typed Enter would say yes), then `time wine cmd /c echo hello from
+  Windows` (five minutes the first time, as it makes `/data/.wine`;
+  5.5 seconds after), `wine notepad &` (a screenshot shows its window)
+  and Alt+F4. `linuxtest` checks names with `:` and `?` (a link named
+  `c:`, as Wine's drives), faults going to handlers (SIGSEGV on an
+  alternate stack with its address, `int3`), ARCH_SET_GS, a file mapped
+  shared and writable (a child sees what's written; the file has it
+  after), shared memory mapped private following others' writes until
+  it writes, and a thread's `read` arriving while another forks;
+  `waylandtest` a viewport (its square's top-left quarter at twice the
+  size: a screenshot shows a 192-pixel square). `trace` shows `mmap`'s
+  descriptor and offset too. With `+loaddll,+timestamp,+pid` in
+  `WINEDEBUG`, Wine's log says when each process loaded what: how the
+  stalls were told from slowness (a full `trace` of Wine slows it to a
+  crawl, the serial port taking every line).
+- Windows' own title bars (part 84), with `-Memory 2G`: after `wine
+  notepad &` (about three minutes the first time in QEMU), a screenshot
+  shows one title bar, Windows'. Its caption pressed (`@down`), dragged
+  (`@move 200 100`) and let go (`@up`) moves the window; its maximize
+  button fills the work area and its restore button puts it back; its
+  bottom-right corner dragged (`@move -200 -150`) resizes it; its X
+  closes it, and so does Alt+F4. `waylandtest`, which makes no
+  decoration object, has no title bar of Genesis's (a screenshot),
+  checks that `set_maximized` and `unset_maximized` are answered with
+  the work area's size and its own, and closes on Alt+F4;
+  `waylandtest keys` (xdg-decoration),
+  `foot` (the same) and `galculator` (KDE's server-decoration) keep
+  Genesis's title bars. On a busy host Wine can give up waiting for its
+  explorer ("The explorer process failed to start"): `wineserver -p`
+  and a `wine cmd /c echo` first let it start.
+- Keys held: `@hold name ms` holds a key down (later key steps wait
+  behind it, mouse steps don't, so `@monitor sendkey right 9000` then a
+  click moves focus with the key still down). `waylandtest keys Hello`
+  also checks each key goes down, then comes up, and `repeat_info`. In
+  `sh`, under `trace keys` (each key a Wayland program hears, with its
+  time): `wev`, with `@hold a 10000` (down, then up), `@hold shift-b 800`
+  (Shift's modifiers around B), and Alt held while a click moves focus
+  to Task Manager (wev hears Alt come up, then leave; back, no keys
+  held); `foot`, with `cat > /tmp/held5` and `@hold a 25000` (it repeats
+  the key: 301 of them for the 10.7 s between its down and up, where
+  `repeat_info` makes it 306); Bounce shows "blowing →" while an arrow
+  is held, and stops when a click moves focus away; Notes types as
+  before. The guest's clock runs slow in headless runs, and unevenly
+  (slowest when idle), so check counts against `trace keys`' times, not
+  real seconds.
+- Sound (Linux's, ALSA's): `linuxtest` checks the control device (the
+  card, its one stream, none to record), a stream's version and name,
+  the status page refused (ENXIO, so alsa-lib uses SYNC_PTR), parameters
+  narrowed by Linux's rules (HW_REFINE: a buffer worked out from its
+  periods, a time from a rate, three channels refused) and fixed
+  (HW_PARAMS), SW_PARAMS, PREPARE, WRITEI_FRAMES, REWIND, FORWARD,
+  START, poll, DRAIN (EAGAIN when it mustn't wait), a stream run dry
+  (XRUN, then EPIPE), one written through its mapped buffer, two at
+  once, and a request sign-extended as musl passes it; it plays silence.
+  `linuxtest tone RATE s16|s32|float CHANNELS MS` plays a 1 kHz tone at
+  half loudness; in a headless run, QEMU's `target\audio.wav` then has
+  it at 48 kHz (a scratch script finds each tone, its pitch, how much of
+  it is the tone, and steps in its phase: one of 1024 frames is QEMU
+  dropping its buffer). With alsa-utils (its download OK'd beforehand:
+  `apk add alsa-utils`, 8 packages, 2.4 MiB), in `sh`: `aplay -l` lists
+  the card, `speaker-test -t sine -l 1` plays 440 Hz for three seconds,
+  and `aplay` plays WAVs fetched from the build machine (a server on a
+  port no other session uses: 8091 was taken): 44.1 kHz 16-bit stereo,
+  and 11.025 kHz 8-bit mono, which alsa-lib's `plug` converts and writes
+  into the mapped buffer (`aplay -v` shows it). Wine (`-Memory 2G`, with
+  `WINEDEBUG=warn+alsa,warn+mmdevapi`): a 3 KB Windows program built on
+  the build machine (no C runtime, kept outside the repository) plays
+  the 44.1 kHz WAV with `PlaySoundW`, through winmm, mmdevapi and
+  winealsa (`wine /tmp/playsound.exe` says "played", and the tone is in
+  `audio.wav`); libpulse, tried first, gives up quietly. `linuxtest`
+  checks FUTEX_LOCK_PI says EOPNOTSUPP.
+- What a Linux program asks Genesis for: `trace NAME` in Genesis's shell
+  sends its system calls (with how long each took) to the serial port as
+  it makes them, `trace NAME 20` those taking 20 ms or more; `trace off`
+  stops. How `apk`'s slow installs and `foot`'s needs were found.
+- Threads in a real program: `apk add xz` (OK'd beforehand), then
+  `xz -T0 -1 -vv` compresses an 8 MB file with four threads in QEMU (its
+  bigger presets need more memory than a 512 MB guest lets it use for
+  more than one) and `xz -d` gives back the same hash.
 
 ## Headless runs
 
@@ -82,20 +281,31 @@ as `target\name.png`.
 - mouse: `@move dx dy`, `@click`, `@doubleclick`, `@down`, `@up`,
   `@wheel n`
 - keys: `@key name`, using QEMU's key names such as `pgup` or `alt-tab`
+  (each held a tenth of a second), and `@hold name ms`, held that long
 - screenshots: `@shot name`
 - pauses: `@wait seconds`
 - QEMU monitor commands: `@monitor command` (the replies go to
   `target\monitor.log`)
 
 Headless runs record the sound to `target\audio.wav`, and use a data disk
-of their own (`target\test-data.img`), so tests never touch your account or
-files. Tests that sign in use the account in `tests/test-account.txt`, which
+of their own (`target\test-data.img`, made 4 GiB, as Wine needs the room;
+format it with `format sata1` at its first boot), so tests never touch
+your account or files. `-Memory 2G` gives the virtual PC 2 GiB rather than
+512 MiB (Wine's processes need more). Tests that sign in use the account in `tests/test-account.txt`, which
 only ever exists on that test disk. That file isn't in the repository: on a
 fresh copy, make the account at the test disk's first boot and write its
 name and password there.
 
 If the OS shuts down or restarts during a test, QEMU closes and the test
 ends there.
+
+## Trying a site's scripts on the build machine
+
+`cargo run -p genesis-web --release --example sitecheck -- <folder> <address>` runs
+a saved page (`index.html`, with its scripts and modules under the same
+paths as on the site) through Browser's script engine and DOM, and prints
+what the scripts logged and the body they left: quicker than QEMU for
+finding what a site needs, and a panic comes with a backtrace.
 
 ## Measuring the desktop's speed
 
@@ -123,6 +333,28 @@ wrote its table once per cluster, those were 8, 9 and 2 MB/s writing and
 42, 84 and 250 MB/s reading. QEMU doesn't hold a drive to its real speed,
 so these show the overhead left, not what a real stick does: run
 `diskbench` on the laptop for that.
+
+## Checking PDFs
+
+`cargo run -p genesis-pdf --release --example pdfcheck -- file.pdf <page> out.ppm [width]`
+draws a page as the PDF app does and says how long it took; with
+`--fonts` or `--xobjects` in place of the picture it lists the page's
+fonts (and what draws each) or images. `.\pdf\tools\compare.ps1 file.pdf
+<pages> <folder>` puts Genesis's pages beside Windows' own PDF engine's,
+and `python pdf/tools/make_font_tests.py` writes Type 1 and CFF font test
+files.
+
+Drawing a page, in QEMU (release build, the PDF app's window at its
+first size, timed in the app), before and after part 65 (glyphs drawn once per size and
+quarter-pixel position, clips over the whole page skipped, a table-driven
+inflate, images' repeated colours not worked out again, fonts kept from
+page to page):
+
+| Page | Before | After |
+|---|---|---|
+| A LaTeX paper (Type 1 fonts), pages 1 to 4 | 294, 373, 160, 202 ms | 77, 55, 63, 36 ms |
+| A spec that clips to its page 91 times | 611 ms | 29 ms |
+| Release notes with a CMYK picture | 708 ms | 127 ms |
 
 ## Test data and where it comes from
 
