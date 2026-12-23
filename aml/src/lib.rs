@@ -22,6 +22,8 @@
 extern crate alloc;
 
 pub mod battery;
+pub mod lpit;
+pub mod lps0;
 mod name;
 mod object;
 mod run;

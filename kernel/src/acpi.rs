@@ -58,6 +58,24 @@ static AML: Once<Vec<&'static [u8]>> = Once::new();
 /// Every table: signature, the maker's ID and the table's ID.
 static TABLES: Once<Vec<alloc::string::String>> = Once::new();
 
+/// The low-power idle table (LPIT), if there's one: where the firmware says
+/// to count how long the platform spent in its low-power idle states
+/// (S0ix), which shows whether sleeping really reached them.
+static LPIT: Once<&'static [u8]> = Once::new();
+
+/// The LPIT, headers and all.
+pub fn lpit() -> Option<&'static [u8]> {
+    LPIT.get().copied()
+}
+
+/// Whether the FADT says the platform's low-power idle in S0 (S0ix) is
+/// as good as S3 or better: such PCs sleep by idling (suspend-to-idle).
+static LOW_POWER_S0: Once<bool> = Once::new();
+
+pub fn low_power_s0() -> bool {
+    LOW_POWER_S0.get().copied().unwrap_or(false)
+}
+
 /// The ACPI tables the firmware provided, for the hardware report.
 pub fn tables() -> Vec<alloc::string::String> {
     TABLES.get().cloned().unwrap_or_default()
@@ -156,6 +174,9 @@ pub fn init(rsdp: u64) -> Result<&'static Madt, &'static str> {
                     }
                 }
                 b"SSDT" => aml.push(whole(table)),
+                b"LPIT" => {
+                    LPIT.call_once(|| whole(table));
+                }
                 b"FACP" => {
                     let length = read::<u32>(table, 4) as usize;
                     let wide_dsdt = if length >= 148 { read::<u64>(table, 140) } else { 0 };
@@ -170,6 +191,7 @@ pub fn init(rsdp: u64) -> Result<&'static Madt, &'static str> {
                         POWER_OFF.call_once(|| power_off);
                     }
                     let flags = if length >= 116 { read::<u32>(table, 112) } else { 0 };
+                    LOW_POWER_S0.call_once(|| flags & (1 << 21) != 0);
                     EVENTS.call_once(|| Events {
                         smi_command: read::<u32>(table, 48) as u16,
                         acpi_enable: read::<u8>(table, 52),

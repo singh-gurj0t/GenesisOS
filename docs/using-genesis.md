@@ -92,14 +92,16 @@ The Dynamic Island is the black pill at the top in the middle, showing the
 time. It grows smoothly into whatever it has to say:
 
 - point at it (or click it) for a glance at the time, the date, the
-  network, the volume and the open apps. Drag the volume slider (or
-  click along it) to set the volume, and click the speaker to mute; the
-  mouse wheel over the island or the speaker at the top right turns it
-  up and down too;
+  battery (how full, and how long it lasts or that it's charging), the
+  volume and the open apps. On a PC without a battery, Focus takes the
+  battery's place: click it to hold notices back, or let them through.
+  Drag the volume slider (or click along it) to set the volume, and
+  click the speaker to mute; the mouse wheel over the island or the
+  speaker at the top right turns it up and down too;
 - while an app opens, it says so, with a spinner until the window
-  appears; it also says when the network connects or its cable comes
-  out, when a drive is plugged in or taken out, and when the volume
-  changes;
+  appears; it also says when a drive is plugged in or taken out, when
+  the volume changes, and when Wi-Fi fails. The network itself shows in
+  the top bar (`net` in the terminal says more);
 - and it grows into the [launcher](#the-launcher).
 
 ![The Dynamic Island opened by pointing at it: the time, the network, the volume](island.png)
@@ -210,6 +212,12 @@ island says when it's saved.
   turns red under the pointer). The title and the app's icon are at the
   left. Double-clicking a title bar maximizes or restores the window.
   **Alt+F4** closes the window in front.
+- Some programs draw their own title bar (Windows programs, through
+  Wine): their windows have no title bar of Genesis's, only its shadow
+  and rounded corners. Their own title bar moves the window when you drag
+  it, and its buttons minimize, maximize, restore and close it; their
+  edges resize it. Snapping and the Windows key shortcuts work on them as
+  on any window.
 - If an app stops responding, click its close button again after a few
   seconds and Genesis ends it.
 
@@ -225,7 +233,8 @@ windows, and **Alt+F4** closes the one in front. With the **Windows key**:
 on its own it opens Start; **+ arrows** snap windows, **+ Tab** opens Task
 View, **+ A** Control Center, **+ N** notifications, **+ S** search,
 **+ D** shows the desktop (and again brings the windows back), **+ E**
-opens Files, and **+ L** locks the computer. All together:
+opens Files, **+ L** locks the computer, and **+ Space** switches to
+typing Hindi or Punjabi. All together:
 
 | Keys | What they do |
 |---|---|
@@ -239,6 +248,7 @@ opens Files, and **+ L** locks the computer. All together:
 | Windows key + D | Show the desktop (again: bring the windows back) |
 | Windows key + E | [Files](#files) |
 | Windows key + L | Lock |
+| Windows key + Space | [Typing in Hindi or Punjabi](#typing-in-hindi-and-punjabi), and back to English |
 | Alt+Tab | Switch windows |
 | Alt+F4 | Close the window in front |
 | Print Screen, Alt+Print Screen | [Screenshot](#screenshots) of the screen, or of the window in front |
@@ -248,10 +258,34 @@ opens Files, and **+ L** locks the computer. All together:
 
 [Browser](browser.md#keys) and the [apps](#apps) have keys of their own.
 
+### Typing in Hindi and Punjabi
+
+**Windows key + Space** switches what the keys type: English, then Hindi
+(Devanagari), then Punjabi (Gurmukhi), then English again. The island says
+which, and while it isn't English the top bar shows **HI** or **PA**
+(click it to switch too). The layouts are **InScript**, India's standard
+one, with every key where Windows' "Hindi Traditional" and "Punjabi"
+keyboards have it: K types क (ਕ), Shift+K ख (ਖ), D the halant ् (੍)
+that joins letters, F the vowel sign ि (ਿ); क्ष, त्र, ज्ञ and श्र have keys
+of their own (Shift+7, 6, 5 and 8). So **vcmdls** types नमस्ते, and in
+Punjabi **mlf m#r Dken** types ਸਤਿ ਸ੍ਰੀ ਅਕਾਲ. Backspace takes back one
+letter or vowel sign at a time.
+
+The letters go to apps' text boxes: Notes, Browser's address bar and
+pages' forms, Settings. They're shaped as they should be (joined letters,
+vowel signs in their places) with the Noto fonts. The terminal, Start's
+search, Files and the lock screen keep typing English letters, so your
+password always types the same.
+
 ### A laptop's keys, battery and power button
 
 The volume keys (and mute) and the brightness keys work wherever you are,
-even locked, and the island shows the level. The battery shows along the
+even locked, and the island shows the level. Caps Lock's light comes on
+with Caps Lock, and on laptops whose mute key has a light that Genesis
+knows how to set (so far HP's Victus 15, board 8A4F), it shows when the
+sound is muted (the volume at 0). After two minutes without a key or a
+move (and nothing playing), the screen dims to a third of its
+brightness; the first key or move brings it back. The battery shows along the
 top, and the island warns at 20%, 10% and 5%. The power button opens the
 launcher with **Shut down** ready to confirm; press it again to shut down.
 Locked, or at the sign-in screen, it shuts down at once, unless a program's
@@ -260,6 +294,20 @@ battery, the charger, the brightness keys and the power button come through
 the firmware's ACPI tables, which Genesis runs with an AML interpreter of
 its own ([`aml/`](architecture.md#aml)); `battery` in the terminal shows
 what it found and did.
+
+### Sleeping when the lid closes
+
+On laptops that sleep the modern way (suspend-to-idle, as most made since
+2020 do, the HP Victus among them), Genesis can sleep when the lid closes:
+turn on **Sleep when the lid closes** in Settings, Power. It's off until
+it has been tried on a real laptop. Closing the lid locks the screen,
+turns Wi-Fi off, turns the screen's backlight off and lets the processor
+idle; opening it (or pressing the power button) brings it all back, to the
+lock screen, and Wi-Fi joins its network again. `standby 10` in the
+terminal tries it for ten seconds without closing the lid, and `battery`
+then says how it went: how long it slept, what the firmware was told, and
+how much of the time the processor and the platform spent in their
+deepest idle states.
 
 ### Scrolling
 
@@ -307,6 +355,7 @@ everywhere, apps included:
   [Security](security.md#encrypted-files)).
 - Sound: the volume and the startup chime.
 - Pointer and clock: how fast the pointer moves, and 24- or 12-hour time.
+- Power: how the PC sleeps, and **Sleep when the lid closes** (laptops).
 - About this PC: the processor, memory, screen, network and sound card.
 
 Settings are saved in `/data/genesis/settings.txt` and come back at the
@@ -342,6 +391,32 @@ and Ctrl+V; Ctrl+Z undoes. Long lines wrap. Type a name and press **Save**
 and `notes ideas.txt` opens one from the terminal. Closing with unsaved
 changes asks whether to save them.
 
+### Code
+
+An editor for programs. Lines are numbered and coloured by language: Rust,
+C and C++, Python, JavaScript and TypeScript, Go, Java, C#,
+shell scripts, PowerShell, HTML and XML, CSS, JSON, TOML, INI, YAML and
+Markdown (by the file's name). Files opens source files in it, and
+`code main.rs` opens one from the terminal.
+
+- **Enter** keeps the line's indent, and adds one after an opening
+  bracket (or a colon in Python and YAML); typing a closing bracket at the
+  start of a line takes one away. **Tab** and **Shift+Tab** indent and
+  outdent the selected lines, with the file's own indent (tabs, or 2, 4 or
+  8 spaces, worked out when it's opened).
+- **Ctrl+/** comments the selected lines out, or back in. **Alt+Up** and
+  **Alt+Down** move them, **Ctrl+D** duplicates the line (or selection),
+  **Ctrl+Shift+K** deletes it, and **Ctrl+L** selects it. **Ctrl+C** and
+  **Ctrl+X** with nothing selected take the whole line.
+- **Ctrl+Z** undoes and **Ctrl+Y** (or **Ctrl+Shift+Z**) redoes, up to
+  2,000 steps back. **Ctrl+F** finds (every match is marked),
+  **Ctrl+H** replaces, and **Ctrl+G** goes to a line.
+- Home goes to the line's first character, then its start; Ctrl+arrows
+  move by words; double-click selects a word and triple-click a line.
+  The bracket by the cursor and its partner are outlined.
+- Saving keeps the file's line endings (CRLF stays CRLF) and a UTF-8
+  byte order mark if it had one.
+
 ### Photos
 
 Shows pictures (PNG, JPEG, GIF, BMP, WebP and SVG files), fitted to the window,
@@ -372,6 +447,37 @@ says how fast. Double-clicking a `.webm` (or `.ivf`) file in Files opens it
 here. YouTube itself is the goal: [Video in Genesis](video.md) says where
 each stage stands.
 
+### Music
+
+Plays the songs in a folder, one after another: MP3 (MPEG-1 Layer III, at
+32, 44.1 and 48 kHz, gapless where the file says how: LAME's header or
+iTunes' note), FLAC (16 and 24 bits, any rate), WAV, and Opus in Ogg
+(`.opus`, `.ogg`), each decoded by Genesis's own decoders and changed to
+the sound card's 48 kHz. It opens on
+`/data/Music` (or `/data`); `music song.flac` plays a song and lists its
+folder, `music folder` lists another. Double-clicking a song in Files, or
+dropping one on Music or its dock icon, plays it. The song's name and
+artist come from its tags (ID3 in MP3s, in any script: a Hindi title shows
+in Devanagari). **Space** plays and pauses, **←** and **→** jump
+5 seconds, **Enter** plays the song chosen, and a click on the bar jumps
+there; Back goes to the start of the song (or, near its start, the one
+before). The sound is fed from a thread of its own, so drawing the window
+never leaves a gap.
+
+### PDF
+
+Shows a PDF's pages, one under another, at the window's width:
+`pdf file.pdf`, or double-click a `.pdf` in Files (or drop one on the
+window or its dock icon). The mouse wheel, the arrow keys, **Page Up** and
+**Page Down** (or Space), **Home** and **End** scroll; **+** and **-** (or
+the toolbar) zoom from 50% to 200%, and **0** or Fit goes back to the
+width. Pages are drawn by Genesis's own PDF reader (`pdf/`): paths,
+colours (CMYK as Windows shows it), images (JPEG, CMYK too, and the PDF's
+own), gradients, and text in the fonts the PDF embeds (TrueType,
+OpenType, CFF and Type 1, as LaTeX and Acrobat use), or in Noto where it
+doesn't. Encrypted PDFs that open without a password (RC4 and AES, up to
+AES-256) are read too.
+
 ### Paint
 
 Pick a colour and a brush from the toolbar and drag to paint. **C** clears,
@@ -381,12 +487,17 @@ pick a brush.
 ### Bounce
 
 Balls bouncing about 50 times a second. Click or press **Space** to add a
-ball, and **C** to start over.
+ball, and **C** to start over. Hold an arrow key to blow the balls that
+way.
 
 ## Files
 
 - Click to select, double-click to open: a folder opens, a text file
-  opens in Notes, a picture in Photos, and a program (`.elf`) runs.
+  opens in Notes (source code in Code), a picture in Photos, a program
+  (`.elf`) runs, and a zip
+  archive is unpacked into a folder beside it (named after it). Paths in
+  an archive that would lead outside that folder are skipped, and one that
+  would unpack to more than 512 MB or 10,000 files isn't unpacked.
 - The toolbar makes a **New folder** (then type its name), **Renames**,
   **Cuts**, **Copies** and **Pastes** (folders with everything in them;
   paste into another folder, or the same one for a copy; pasting what
@@ -395,6 +506,18 @@ ball, and **C** to start over.
 - By keyboard: arrow keys to move, Enter to open, Backspace to go up a
   folder; **Ctrl+N** new folder, **F2** rename, **Ctrl+X** cut,
   **Ctrl+C** copy, **Ctrl+V** paste, **Delete** delete, **Esc** cancels.
+- **Drag and drop.** Drag a file or folder (from Files, or an icon off the
+  desktop) and let go:
+  - on a folder (a row in Files, a place in its sidebar, a folder or
+    drive icon on the desktop), or anywhere in a Files window to put it in
+    the folder that window shows;
+  - on the desktop, to put it in the Desktop folder (`/data/Desktop`);
+  - on Notes, Code, Photos or Video, or their dock icons, to open it there.
+
+  On the same drive it's moved; onto another drive (or from the Genesis
+  drive, which can't change) it's copied, and holding **Ctrl** copies it
+  anywhere, as "name (copy)" if the name's taken. A label by the pointer
+  says what letting go will do, or why it can't; **Esc** puts it back.
 
 ![Files, with its toolbar for organizing](files-organize.png)
 
@@ -426,9 +549,14 @@ commands:
   `js script.js` runs a file. [Browser](browser.md#the-javascript-engine)
   says what the engine has.
 - `net`, `ping`, `dns`, `fetch` and `wifi` use the network: see
-  [Networking](networking.md).
+  [Networking](networking.md). `bluetooth` names the Bluetooth controller,
+  and `bluetooth start` starts it ([Bluetooth](networking.md#bluetooth)).
 - `firewall` shows what's open and what's been turned away: see
   [Security](security.md#the-firewall).
+- `gpu` says what Intel graphics the PC has, reading the chip's registers
+  (its fuses, clocks, power saving and what the display shows); `gpu
+  blit` gives its blitter a first job, filling a test picture. Nothing
+  else uses the GPU yet: see [Graphics](architecture.md#graphics-the-gpu).
 - `battery` shows the battery and charger, and what the firmware's AML
   did: whether ACPI mode was on, the embedded controller, each event
   (`_Q11`, say) and what it told which device.
@@ -441,11 +569,145 @@ commands:
 - `cp /boot/genesis/programs/counter.elf counter.elf`, then
   `run counter.elf`, installs an app on the data disk and runs it from
   there.
+- `a | b` sends what `a` prints to `b`; `> file` saves the output to a
+  file, and `>> file` adds it to the end. `grep` (lines with some words;
+  `-i` ignores case), `head` and `tail` (the first or last 10 lines, or as
+  many as you say), `sort` (`-r` backwards) and `wc` (lines, words and
+  bytes) read what's piped in, or a file:
+  - `help | grep wifi`
+  - `ls /boot/genesis/programs | sort -r | head 3`
+  - `grep -i todo notes.txt`, `wc notes.txt`
+  - `help > help.txt`, then `uptime >> help.txt`
+
+  A program reads a pipe as its input, and its output goes down the pipe
+  or to the file: `cat notes.txt | run wc`, `tree /boot | head 4`. What
+  goes along a pipe is bytes, so a program's binary output survives
+  (`/data/busybox gzip -c paper.pdf > paper.gz`).
 - Type an app's name to run it, with arguments after it:
-  - `wc notes.txt` counts lines, words and bytes.
   - `journal Bought milk` adds an entry to `journal.txt`, which stays on
     disk between restarts.
   - `tree` draws the current folder (or `tree /boot`) as a tree.
+
+### Linux programs
+
+Genesis runs Linux programs too: ones built as a single file (statically
+linked), which is how many small Linux tools come, and a Linux system's
+own, which use shared libraries (see below). Put the file on the data
+drive and run it by its path, with arguments after it, as any program;
+quotes keep words together (`"two words"`). BusyBox, the set of Unix
+commands in one program, is a good first one (its static build for x86-64
+is on busybox.net):
+
+- `/data/busybox ls -l /data`, `/data/busybox sha256sum photo.jpg`
+- `/data/busybox awk "{ s += $1 } END { print s }" numbers.txt`
+- `/data/busybox seq 1 20 > n.txt`, then `/data/busybox sort -rn n.txt |
+  /data/busybox head -n 3`
+- `/data/busybox gzip -c paper.pdf > paper.gz`, `/data/busybox tar cf
+  files.tar a.txt b.txt`
+- `/data/busybox sh -c "for i in 1 2 3; do echo $i; done"` runs a little
+  shell script
+
+A Linux program sees Linux: `uname` says Linux, files and folders are
+where Genesis has them (`/data`, `/boot`), your files belong to it, and
+`free`, `uptime` and `ps` work. When one asks for something Genesis
+doesn't do yet (a network socket, say), the terminal says so once and the
+program carries on as it would on a Linux without it. See
+[Known limits](limits.md#linux-programs) for what doesn't work yet.
+
+**A Linux system's programs.** Most Linux programs use shared libraries,
+which they find in the folders of the Linux system they're from (`/lib`,
+`/usr/lib`). A Linux program sees Genesis's drives where they are
+(`/data`, `/boot`), and every other folder at the top (`/bin`, `/lib`,
+`/usr`, `/etc`, `/tmp` ...) is in `/data/linux`: unpack a Linux system's
+files there, and its programs run. Alpine Linux's "mini root filesystem"
+(a 4 MB download from alpinelinux.org) is a small one to start with:
+
+- `mkdir /data/linux`
+- `/data/busybox tar xzf /data/alpine-minirootfs-3.25.1-x86_64.tar.gz -C /`
+
+Then its programs run by name (the shell looks in `/data/linux`'s
+`/usr/bin`, `/bin` and the rest for a program it doesn't know) or by their
+Linux path: `apk info` lists Alpine's packages, `/bin/ls -l /etc`,
+`getconf PAGESIZE`. Its BusyBox commands (`/bin/ls`, `/bin/tar`) are
+links to `/bin/busybox`; FAT has no links, so Genesis keeps each as a
+small file marked as one, and follows it. Programs from other systems can
+share the folder: Debian's, which use glibc, find their libraries in
+`/usr/lib/x86_64-linux-gnu`, given the link `/lib64` to `usr/lib64` that
+Debian has (`/bin/ln -s usr/lib64 /lib64`).
+
+**A Linux shell.** A Linux program run in the terminal has the terminal
+while it runs, as on Linux: it can start other programs, pipe between
+them, take each key as it's pressed, and draw anywhere on the screen.
+`sh` runs Alpine's shell (BusyBox's `ash`), and from there it's Linux:
+
+- its line editing (the arrow keys, Home and End, Tab to complete, the
+  commands typed before);
+- pipes and scripts: `ls /bin | wc -l`, `for i in 1 2 3; do echo $i;
+  done`, a file starting `#!/bin/sh` run by its name;
+- jobs in the background: `sleep 9 &`, `jobs`, `wait`;
+- `tar xzf archive.tar.gz` and `tar czf` (they zip and unzip through a
+  pipe to another process), `ps`, `free`; programs that use several
+  threads, such as `xz -T0` (one per core);
+- programs that talk through sockets: `syslogd &` keeps a log (in
+  `/var/log/messages`), and `logger hello` writes to it through
+  `/dev/log`, a socket's file (`ls -l` shows it with an `s`);
+- programs with windows, made for Wayland: their windows open on the
+  desktop (Genesis tells them where with `WAYLAND_DISPLAY`), and are typed
+  in, clicked, scrolled, resized and closed as Genesis's own are.
+  `waylandtest 30` shows one for 30 seconds; `apk add foot`, then `foot`,
+  opens a terminal of its own with a shell in it (it needs a font in
+  `/usr/share/fonts`: `apk add font-dejavu`, say). Text they copy goes on
+  Genesis's clipboard, and what's there they paste (in `foot`,
+  Ctrl+Shift+C and Ctrl+Shift+V). GTK 3 programs run too: `apk add
+  galculator`, then `galculator`, is a scientific calculator, its menus,
+  dialogs and pictures and all;
+- programs that play sound, through ALSA (Linux's sound devices,
+  `/dev/snd`): `apk add alsa-utils`, then `speaker-test -t sine -l 1`
+  says "front left", "front right" in tones, and `aplay song.wav` plays
+  a WAV file. Several play at once, mixed with Genesis's own sound, at
+  Genesis's volume. They can't record yet;
+- Windows programs, through Wine: `apk add wine` (about 240 MB to
+  download), then `wine notepad` opens Windows' Notepad in a window, and
+  `wine cmd` gives Windows' command line in the terminal. The first time,
+  Wine makes its Windows folder, `/data/.wine` (its C: drive is
+  `drive_c`), which takes a few minutes, and offers to download Wine Mono
+  for .NET programs (Cancel is fine; `export
+  WINEDLLOVERRIDES="mscoree,mshtml="` first and it doesn't ask). Their
+  windows have Windows' own title bar, and no title bar of Genesis's:
+  drag it to move the window, and use its buttons. Their sound plays,
+  through Wine's ALSA driver. Real 64-bit programs run too (32-bit
+  ones don't yet):
+  - 7-Zip: its installer, `wine 7z2606-x64.exe /S`, puts it in
+    `C:\Program Files\7-Zip` without asking anything; then `wine
+    "/data/.wine/drive_c/Program Files/7-Zip/7z.exe" a files.7z folder`
+    packs a folder (in a few seconds, on several threads), and `l`, `t` and
+    `x` list, test and unpack an archive (`a -tzip` makes a zip), and
+    `7zFM.exe` is its window, a file manager of archives and folders;
+  - Notepad++ (its portable package, unpacked by 7-Zip: `7z.exe x
+    npp.8.9.9.1.portable.x64.7z -onpp`): `wine npp/notepad++.exe file.txt`
+    opens a file to change, with its menus, toolbar and tabs, and Ctrl+S
+    (or File, Save) saves it;
+  - PuTTY (`putty.exe`, one file): `wine putty.exe -raw host -P port`
+    connects in a window of its own (closed when the other end closes
+    it), and `-sessionlog file` keeps what came back; for now what's
+    typed goes out as two bytes a letter, so it isn't much use for
+    logging in to anything yet (SSH hasn't been tried);
+- full-screen programs: `vi file.txt` (`i` to type, Esc, then `:wq` to save
+  and leave), `less file.txt` (Space for the next page, `q` to leave),
+  `top` (`q` to leave).
+
+Ctrl+C interrupts the program that has the terminal (at the shell's
+prompt, it clears the line). `exit` goes back to Genesis's shell.
+
+**The network.** Linux programs reach the network as Genesis's own apps
+do: `apk update`, then `apk add nano`, installs Alpine's packages (from
+its servers, checked with their keys), `wget` downloads, `nslookup` looks
+up a name, `df -h` tells the drives' free space. They ask for names themselves, of the name server the network
+gave Genesis (which Genesis writes in `/etc/resolv.conf` for them).
+Programs on this computer can talk to each other over 127.0.0.1; one that
+waits for connections (a server) is reached only from this computer,
+unless you open its port to others: `firewall open 8080`, until Genesis
+restarts or `firewall close 8080`.
 
 `frames` and `gfxbench` measure the desktop's drawing: see
 [Smooth drawing](architecture.md#smooth-drawing). `diskbench /data 32` times
