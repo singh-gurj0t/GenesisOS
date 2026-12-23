@@ -13,17 +13,17 @@ boot menu differ.
 
 | | |
 |---|---|
-| Screen | Works, at the panel's resolution, through the firmware's framebuffer (no graphics acceleration yet) |
+| Screen | Works, at the panel's resolution, through the firmware's framebuffer (no graphics acceleration yet). The GPU driver's first steps, `gpu` and `gpu blit`, are waiting to be tried (see below) |
 | Built-in keyboard | Should work: laptop keyboards behave like PS/2 ones |
 | Touchpad | **Works** (2 Dec: the ELAN pad's touches came through, about 1,800 reports in one session). Tap to click (two fingers for a right click), two fingers to scroll, press the pad to click (on the right with two fingers, or in the bottom right corner). `touchpad` (and the hardware report) says how it went |
 | USB keyboard and mouse | Should work (xHCI), plugged into the laptop or into a USB hub |
 | SSD (NVMe) | Should work. Windows' EFI partition shows up read-only; Genesis only ever writes to a partition labelled GENESIS |
 | Ethernet | **Works** (30 Nov: the Victus's Realtek RTL8111H got an address from the router at 100 Mb/s). Plug in a cable: Genesis gets an address by itself, and `net` shows the chip, the link speed and the address |
-| Wi-Fi | **Joins, but no traffic yet** (2 Dec: the AX211 scanned, joined a WPA2 network and finished the handshake, but nothing came through after that, so no address). The build after it accepts what the card decrypts the way Linux does, and its hardware report says what arrives after joining ("Traffic since joining"). Turn it on in Control Center's Wi-Fi tile; the firmware is on the stick in `genesis\firmware` |
+| Wi-Fi | **Works** (2 Dec: the AX211 joined a WPA2 network on 2.4 GHz, got an address by DHCP and carried 1,007 packets in and 765 out in its first two minutes, with none it couldn't decrypt; the build before it joined but threw away what the card decrypted). Turn it on in Control Center's Wi-Fi tile; the firmware is on the stick in `genesis\firmware` |
 | Phone tethering | **Should work, untried with a real phone** (tested with QEMU's emulated one). To get online without a cable: plug an Android phone in with a USB cable and turn on *USB tethering* (*Settings → Network & internet → Hotspot & tethering*). Genesis uses the phone's Wi-Fi or mobile data; `net` says so, and `usb` counts the frames going each way |
 | Sound | **Should work now.** On the first try the sound went to the NVIDIA card's HDMI output. Genesis now prefers Intel's audio (the "Smart Sound" controller works as plain HD Audio) and the codec with the speakers: on 30 Nov it chose the Victus's Realtek ALC245, "playing through the speaker and headphones" (whether it was heard isn't in the report). The microphones need firmware Genesis doesn't load |
 | Secure Boot | **Works** (30 Nov: "Secure Boot on: the bootloader, kernel and programs are all signed with Genesis's key"); see [secure-boot.md](secure-boot.md) |
-| Battery, keys, power button | **Battery works** (2 Dec: its level in the top bar, through the firmware's AML). HP's firmware keeps the battery's rate to itself, so the time left now comes from the embedded controller's current, read as the firmware's own code would (not yet tried on the laptop). The brightness-down key's events reached Genesis; whether the screen dimmed, the other keys and the power button weren't checked yet |
+| Battery, keys, power button | **Battery works** (2 Dec: its level in the top bar, through the firmware's AML). HP's firmware keeps the battery's rate to itself, so the time left now comes from the embedded controller's current, read as the firmware's own code would (not yet tried on the laptop). The brightness-down key's events reached Genesis; whether the screen dimmed, the other keys and the power button weren't checked yet Fn+F3 (brighter) came through the firmware (its `_Q11`), and Fn+F2 (dimmer) is its `_Q10`; an unknown key, E0 2B, came with them, which the report now times so it can be matched. Caps Lock's light, and the mute key's light (through the ALC245 codec, as Linux does for board 8A4F), are new and not yet tried there |
 | USB stick | Genesis starts from it and reads it while running. Named GENESIS, it also keeps your account, settings and files |
 | Other USB drives | Show up when plugged in, even while Genesis is running: at `/data2` if named GENESIS, otherwise read-only at `/disk2` (and so on). Sticks formatted FAT32 only, for now |
 
@@ -213,7 +213,32 @@ since. In Genesis's terminal, too:
 - `wifi` names the Wi-Fi card, and checks the firmware on the stick fits it;
   `wifi start` tries starting the card with that firmware (see below),
 - `touchpad` says how the touchpad was looked for, step by step, and what it
-  answered (a photo of this is the most useful thing if it doesn't work).
+  answered (a photo of this is the most useful thing if it doesn't work),
+- `gpu` says what it read from the Intel graphics chip (see below).
+
+### Trying `gpu` and `gpu blit`
+
+These are the GPU driver's first steps, and haven't met a real chip yet
+(QEMU has none). Nothing touches the GPU at boot. `gpu`:
+
+1. reads the chip's PCI configuration (its ID, where its registers are,
+   how big its GGTT and stolen memory are),
+2. reads registers that are always on: its clocks, and what the display
+   is showing (pipe A and its first plane, against where Genesis draws),
+3. wakes the GT and render domains (forcewake, each wait at most 50 ms),
+4. reads its fuses (how many EUs: 64 on the i7-12650H), which engines it
+   has, and whether its power saving (RC6) is on,
+5. lets them sleep again, and reads one GGTT entry per MiB.
+
+`gpu blit` then gives the blitter, one of the GPU's engines, its first
+job: it puts 64 KiB of memory in unused GGTT entries, turns execlists on
+for the blitter, submits a ring that fills a 64 x 64 picture, and checks
+every pixel. If the blitter doesn't finish within half a second, the
+driver stops its ring and resets the blitter alone, and says what its
+registers showed. Neither should change what's on screen. If the laptop
+stops responding, hold the power button. Type `gpu`, then `gpu blit`,
+then `report`, and bring back `genesis\hardware-report.txt`: its
+"Graphics (the GPU)" section has both.
 
 ### Trying `wifi start`
 

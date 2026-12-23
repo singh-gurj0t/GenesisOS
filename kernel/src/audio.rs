@@ -56,6 +56,9 @@ static MIXER: Once<Mutex<Mixer>> = Once::new();
 static QUEUES: Mutex<Vec<Queue>> = Mutex::new(Vec::new());
 static DESCRIPTION: Once<String> = Once::new();
 static VOLUME: AtomicU8 = AtomicU8::new(70);
+/// Whether the mute key's light was last set to muted (1) or not (0); 2
+/// before it's been set.
+static LIGHT_SHOWS: AtomicU8 = AtomicU8::new(2);
 static SYSTEM_SOUNDS: AtomicBool = AtomicBool::new(true);
 
 /// Finds the sound card and starts playing (silence, to begin with).
@@ -98,6 +101,12 @@ pub fn description() -> Option<&'static str> {
 /// 0 to 100.
 pub fn set_volume(percent: u8) {
     VOLUME.store(percent.min(100), Relaxed);
+}
+
+/// Whether anything is being played (a program's sound waiting to be
+/// heard).
+pub fn playing() -> bool {
+    QUEUES.lock().iter().any(|q| !q.samples.is_empty() || !q.in_ring.is_empty())
 }
 
 /// Whether Genesis plays its own sounds (the startup chime).
@@ -152,6 +161,16 @@ pub fn flush(owner: usize) {
     }
 }
 
+/// Takes back up to `count` of the last samples `owner` queued that haven't
+/// been mixed yet (a Linux program rewinding): how many it took.
+pub fn take_back(owner: usize, count: usize) -> usize {
+    let mut queues = QUEUES.lock();
+    let Some(queue) = queues.iter_mut().find(|q| q.owner == owner) else { return 0 };
+    let taken = count.min(queue.samples.len()) & !1;
+    queue.samples.truncate(queue.samples.len() - taken);
+    taken
+}
+
 /// Genesis's chime: two soft bell tones, rising.
 pub fn chime() {
     static CHIME: Once<Vec<i16>> = Once::new();
@@ -171,7 +190,13 @@ pub fn startup() {
 fn run(_: usize) {
     loop {
         if let Some(mixer) = MIXER.get() {
-            fill(&mut mixer.lock());
+            let mut mixer = mixer.lock();
+            // Muted is the volume at 0: the mute key's light follows it.
+            let muted = VOLUME.load(Relaxed) == 0;
+            if LIGHT_SHOWS.swap(muted as u8, Relaxed) != muted as u8 {
+                mixer.hda.show_muted(muted);
+            }
+            fill(&mut mixer);
         }
         scheduler::sleep(4);
     }
@@ -185,7 +210,7 @@ fn fill(mixer: &mut Mixer) {
     mixer.last_position = playing;
     mixer.played += step as u64;
     mixer.biggest_step = (mixer.biggest_step - mixer.biggest_step / 512).max(step);
-    let lead = (2 * mixer.biggest_step + CHUNK).next_multiple_of(CHUNK).clamp(AHEAD, RING_BYTES - 4 * CHUNK);
+    let lead = lead(mixer.biggest_step);
     let mut ahead = (mixer.write + RING_BYTES - playing) % RING_BYTES;
     if ahead > RING_BYTES - 2 * CHUNK {
         // The card caught up with us (we were held up): start again just
@@ -226,6 +251,21 @@ fn fill(mixer: &mut Mixer) {
         mixer.written += CHUNK as u64;
         ahead += CHUNK;
     }
+}
+
+/// How far ahead of the card to write, in bytes, for a card that's been
+/// seen to move `biggest_step` bytes at once.
+fn lead(biggest_step: usize) -> usize {
+    (2 * biggest_step + CHUNK).next_multiple_of(CHUNK).clamp(AHEAD, RING_BYTES - 4 * CHUNK)
+}
+
+/// How far ahead of the card the mixer writes, in milliseconds: a program
+/// that keeps less than this queued is heard with gaps (QEMU's card moves
+/// in big steps, so it's longer there).
+pub fn lead_ms() -> usize {
+    let Some(mixer) = MIXER.get() else { return AHEAD / 4 * 1000 / RATE };
+    let biggest_step = mixer.lock().biggest_step;
+    lead(biggest_step) / 4 * 1000 / RATE
 }
 
 /// sin(2π i / 4096) for i in 0..4096, out of 32767, from the recurrence
