@@ -297,6 +297,44 @@ pub fn free_frame(frame: u64) {
     FRAMES.lock().set_free(frame / PAGE_SIZE, true);
 }
 
+/// Frames more than one program has (a Linux program and its copy, made by
+/// `fork`, share their pages until one of them writes): how many others
+/// besides the first have each. A frame that isn't here has one owner.
+static SHARED: Mutex<alloc::collections::BTreeMap<u64, u32>> = Mutex::new(alloc::collections::BTreeMap::new());
+/// How many frames are shared; while none are, nothing need be looked up.
+static ANY_SHARED: AtomicUsize = AtomicUsize::new(0);
+
+/// Another program has `frame` too now.
+pub fn share_frame(frame: u64) {
+    let mut shared = SHARED.lock();
+    let count = shared.entry(frame).or_insert(0);
+    if *count == 0 {
+        ANY_SHARED.fetch_add(1, SeqCst);
+    }
+    *count += 1;
+}
+
+/// Whether some other program has `frame` too.
+pub fn is_shared(frame: u64) -> bool {
+    ANY_SHARED.load(SeqCst) != 0 && SHARED.lock().contains_key(&frame)
+}
+
+/// A program lets go of `frame`: it's freed if no other has it.
+pub fn release_frame(frame: u64) {
+    if ANY_SHARED.load(SeqCst) != 0 {
+        let mut shared = SHARED.lock();
+        if let Some(count) = shared.get_mut(&frame) {
+            *count -= 1;
+            if *count == 0 {
+                shared.remove(&frame);
+                ANY_SHARED.fetch_sub(1, SeqCst);
+            }
+            return;
+        }
+    }
+    free_frame(frame);
+}
+
 pub struct Stats {
     /// Bytes of RAM the allocator manages.
     pub total: u64,
@@ -409,6 +447,57 @@ pub fn flush_everywhere(start: u64, pages: u64) {
     while FLUSH_WAITING.load(SeqCst) != 0 {
         core::hint::spin_loop();
     }
+}
+
+/// Makes the cores that may remember the program's pages (the program whose
+/// page tables are at `tables`) forget `pages` pages from `start`, which
+/// were just unmapped: only the cores that have its tables loaded. A core
+/// that loads them later reads the tables as they are now, and one that
+/// loaded others since forgot the program's pages then. Must be called with
+/// interrupts on and no locks held.
+pub fn flush_program(tables: u64, start: u64, pages: u64) {
+    let _only_one_at_a_time = loop {
+        match FLUSH_LOCK.try_lock() {
+            Some(guard) => break guard,
+            None => core::hint::spin_loop(),
+        }
+    };
+    // Staying on this core while looking at the others.
+    cpu::disable_interrupts();
+    let here = smp::current().index;
+    let mut asked = 0;
+    FLUSH_START.store(start, Relaxed);
+    FLUSH_PAGES.store(pages, Relaxed);
+    FLUSH_WAITING.store(0, SeqCst);
+    for cpu in smp::cpus().filter(|cpu| cpu.online.load(Relaxed) && cpu.address_space.load(SeqCst) == tables) {
+        if cpu.index == here {
+            flush_here(start, pages);
+        } else {
+            FLUSH_WAITING.fetch_add(1, SeqCst);
+            asked += 1;
+            apic::interrupt_core(cpu.apic_id.load(Relaxed), interrupts::FLUSH_VECTOR);
+        }
+    }
+    cpu::enable_interrupts();
+    if asked > 0 {
+        while FLUSH_WAITING.load(SeqCst) != 0 {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+/// How much RAM programs can't take: the kernel's own, for its heap and
+/// its work, so a program using all it can doesn't bring it down.
+fn reserved_frames() -> u64 {
+    let total = FRAMES.lock().total;
+    (total / 32).clamp((16 << 20) / PAGE_SIZE, (256 << 20) / PAGE_SIZE)
+}
+
+/// Whether programs may have `pages` more pages of RAM: what's left after
+/// them must be more than the kernel's reserve.
+pub fn room_for_program(pages: u64) -> bool {
+    let reserved = reserved_frames();
+    FRAMES.lock().free >= pages.saturating_add(reserved)
 }
 
 /// Called on each other core by `flush_everywhere`'s interrupt.

@@ -1,4 +1,5 @@
 /target
+/tests/*/target
 
 # Copies of the boot stick's old files, made before each update.
 /stick-backups
@@ -7,10 +8,11 @@
 # home network's addresses.
 /hardware-reports
 
-# Intel's Wi-Fi firmware. Download it as firmware/README.md says (its licence
-# asks for Intel's notice wherever the files are shared). The build and the
-# tests work without it.
+# Intel's Wi-Fi and Bluetooth firmware. Download it as firmware/README.md
+# says (its licence asks for Intel's notice wherever the files are shared).
+# The build and the tests work without it.
 /firmware/iwlwifi
+/firmware/ibt
 
 # The test account's password (for the test disk only).
 /tests/test-account.txt
