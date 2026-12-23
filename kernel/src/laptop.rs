@@ -327,7 +327,8 @@ impl Laptop {
                 0x81 if self.battery.as_ref() == Some(&path) => info = true,
                 _ => {}
             }
-            note(format!("{why}: Notify ({path}, {value:#x})"));
+            let at = interrupts::ticks();
+            note(format!("{why}: Notify ({path}, {value:#x}) at {}.{:02} s", at / 1000, at % 1000 / 10));
         }
         if info {
             self.info = None;

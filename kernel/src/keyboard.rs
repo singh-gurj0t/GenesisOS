@@ -6,10 +6,10 @@
 //! until the shell reads them. Bytes from the mouse arrive through the same
 //! data port, marked as such in the status register, with IRQ 12.
 
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicUsize, Ordering::*};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 
 use crate::cpu::{self, inb, outb};
-use crate::{mouse, scheduler};
+use crate::{interrupts, mouse, scheduler};
 
 const DATA_PORT: u16 = 0x60;
 const STATUS_PORT: u16 = 0x64;
@@ -24,6 +24,13 @@ const WRITE_CONFIG: u8 = 0x60;
 const ENABLE_KEYBOARD_PORT: u8 = 0xAE;
 const CONFIG_KEYBOARD_IRQ: u8 = 1 << 0;
 const CONFIG_TRANSLATE_TO_SET1: u8 = 1 << 6;
+
+/// Setting the keyboard's lights: the command, then a byte of lights (bit 2
+/// Caps Lock); the keyboard answers each with ACK, or asks for it again.
+const SET_LIGHTS: u8 = 0xED;
+const ACK: u8 = 0xFA;
+const RESEND: u8 = 0xFE;
+const CAPS_LOCK_LIGHT: u8 = 1 << 2;
 
 pub const BACKSPACE: u8 = 0x08;
 // Keys that aren't characters get codes above ASCII.
@@ -77,6 +84,91 @@ pub const BRIGHTNESS_UP: u8 = 0x9D;
 pub const BRIGHTNESS_DOWN: u8 = 0x9E;
 /// The power button, pressed briefly.
 pub const POWER_BUTTON: u8 = 0x9F;
+/// Windows key + Space: the next keyboard layout (English, Hindi, Punjabi).
+pub const WIN_SPACE: u8 = 0xA0;
+
+mod layouts;
+
+/// What typing makes, in a program's window: US English letters, or
+/// Hindi's or Punjabi's in the InScript layout (India's standard: the keys
+/// where Windows has them). The terminal, the lock screen and the desktop's
+/// own boxes always get English letters.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Layout {
+    English,
+    Hindi,
+    Punjabi,
+}
+
+impl Layout {
+    pub const ALL: [Layout; 3] = [Layout::English, Layout::Hindi, Layout::Punjabi];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Layout::English => "English (US)",
+            Layout::Hindi => "Hindi (InScript)",
+            Layout::Punjabi => "Punjabi (InScript)",
+        }
+    }
+
+    /// Two letters for the menu bar.
+    pub fn short(self) -> &'static str {
+        match self {
+            Layout::English => "EN",
+            Layout::Hindi => "HI",
+            Layout::Punjabi => "PA",
+        }
+    }
+
+    /// What each key types, by the US character on it, where that differs.
+    fn keys(self) -> &'static [(u8, &'static str)] {
+        match self {
+            Layout::English => &[],
+            Layout::Hindi => &layouts::HINDI,
+            Layout::Punjabi => &layouts::PUNJABI,
+        }
+    }
+}
+
+static LAYOUT: AtomicU8 = AtomicU8::new(0);
+/// Whether the window in front takes text in any script (a program's):
+/// only then does the layout apply.
+static TEXT_WANTED: AtomicBool = AtomicBool::new(false);
+
+pub fn layout() -> Layout {
+    Layout::ALL[LAYOUT.load(Relaxed) as usize % Layout::ALL.len()]
+}
+
+pub fn set_layout(layout: Layout) {
+    LAYOUT.store(Layout::ALL.iter().position(|&l| l == layout).unwrap_or(0) as u8, Relaxed);
+}
+
+/// Switches to the next layout; returns it.
+pub fn next_layout() -> Layout {
+    let next = Layout::ALL[(LAYOUT.load(Relaxed) as usize + 1) % Layout::ALL.len()];
+    set_layout(next);
+    next
+}
+
+/// Whether the window in front takes text in any script.
+pub fn wants_text(on: bool) {
+    TEXT_WANTED.store(on, Relaxed);
+}
+
+/// What `key` types in the layout, if that isn't the key itself.
+fn typed_text(key: u8) -> Option<&'static str> {
+    if !TEXT_WANTED.load(Relaxed) || !(0x20..0x7F).contains(&key) || CTRL_HELD.load(Relaxed) || ALT_HELD.load(Relaxed) {
+        return None;
+    }
+    // Caps Lock doesn't change what InScript's keys type: look the key up
+    // as Shift alone made it.
+    let key = if key.is_ascii_alphabetic() && CAPS_LOCK_ON.load(Relaxed) { key ^ 0x20 } else { key };
+    layout().keys().iter().find(|&&(k, _)| k == key).map(|&(_, text)| text)
+}
+
+/// In the desktop's queue, a character typed (in its low bits) rather than
+/// a key.
+const TEXT_ENTRY: u32 = 1 << 31;
 
 // Scancode set 1.
 const EXTENDED_PREFIX: u8 = 0xE0;
@@ -113,6 +205,13 @@ const SHIFTED: &[u8; 58] = b"\0\x1b!@#$%^&*()_+\x08\tQWERTYUIOP{}\n\0ASDFGHJKL:\
 static SHIFT_HELD: AtomicBool = AtomicBool::new(false);
 static CTRL_HELD: AtomicBool = AtomicBool::new(false);
 static CAPS_LOCK_ON: AtomicBool = AtomicBool::new(false);
+/// The lights the keyboard should show, and those last sent; and how far
+/// telling it has got (0 not telling it, 1 the command sent, 2 the lights
+/// sent), since when (in timer ticks).
+static LIGHTS: AtomicU8 = AtomicU8::new(0);
+static LIGHTS_SENT: AtomicU8 = AtomicU8::new(0);
+static LIGHTS_STEP: AtomicU8 = AtomicU8::new(0);
+static LIGHTS_SINCE: AtomicU64 = AtomicU64::new(0);
 static ALT_HELD: AtomicBool = AtomicBool::new(false);
 static AFTER_PREFIX: AtomicBool = AtomicBool::new(false);
 /// The Windows key is down, and whether another key was pressed with it:
@@ -142,17 +241,17 @@ pub fn inject_scancodes(codes: &[u8]) {
 /// pressed, in its top byte). Only the interrupt handler writes and only
 /// one thread reads, so two indexes are enough to keep them apart.
 struct KeyQueue {
-    keys: [AtomicU16; 64],
+    keys: [AtomicU32; 64],
     head: AtomicUsize, // next slot to write
     tail: AtomicUsize, // next slot to read
 }
 
 impl KeyQueue {
     const fn new() -> KeyQueue {
-        KeyQueue { keys: [const { AtomicU16::new(0) }; 64], head: AtomicUsize::new(0), tail: AtomicUsize::new(0) }
+        KeyQueue { keys: [const { AtomicU32::new(0) }; 64], head: AtomicUsize::new(0), tail: AtomicUsize::new(0) }
     }
 
-    fn push(&self, key: u16) {
+    fn push(&self, key: u32) {
         let head = self.head.load(Relaxed);
         let next = (head + 1) % self.keys.len();
         if next == self.tail.load(Acquire) {
@@ -162,7 +261,7 @@ impl KeyQueue {
         self.head.store(next, Release);
     }
 
-    fn pop(&self) -> Option<u16> {
+    fn pop(&self) -> Option<u32> {
         let tail = self.tail.load(Relaxed);
         if tail == self.head.load(Acquire) {
             return None;
@@ -249,7 +348,7 @@ pub fn handle_interrupt() {
         let byte = unsafe { inb(DATA_PORT) };
         if status & FROM_MOUSE != 0 {
             mouse::handle_byte(byte);
-        } else {
+        } else if !lights_answer(byte) {
             let _input = INPUT.lock();
             if let Some(key) = decode(byte) {
                 deliver(key);
@@ -258,12 +357,58 @@ pub fn handle_interrupt() {
     }
 }
 
+/// Tells the keyboard which lights to show (`LIGHTS`), unless it's being
+/// told already: the command first, and the lights when it answers
+/// (`lights_answer`). A keyboard that never answers is asked again after a
+/// second.
+fn show_lights() {
+    let step = LIGHTS_STEP.load(Relaxed);
+    let now = interrupts::ticks();
+    if step != 0 && now.saturating_sub(LIGHTS_SINCE.load(Relaxed)) < interrupts::TIMER_HZ {
+        return;
+    }
+    LIGHTS_SINCE.store(now, Relaxed);
+    LIGHTS_STEP.store(1, Relaxed);
+    LIGHTS_ASKED.fetch_add(1, Relaxed);
+    let _ = send_data(SET_LIGHTS);
+}
+
+/// The keyboard's answers while its lights are being set: sends the lights
+/// after the command, and again for as long as they changed meanwhile.
+/// Returns whether `byte` was such an answer (and so not a key).
+fn lights_answer(byte: u8) -> bool {
+    let step = LIGHTS_STEP.load(Relaxed);
+    match (step, byte) {
+        (1, ACK) => {
+            let lights = LIGHTS.load(Relaxed);
+            LIGHTS_SENT.store(lights, Relaxed);
+            LIGHTS_STEP.store(2, Relaxed);
+            let _ = send_data(lights);
+        }
+        (1, RESEND) => {
+            let _ = send_data(SET_LIGHTS);
+        }
+        (2, ACK) => {
+            LIGHTS_STEP.store(0, Relaxed);
+            LIGHTS_TAKEN.fetch_add(1, Relaxed);
+            if LIGHTS.load(Relaxed) != LIGHTS_SENT.load(Relaxed) {
+                show_lights();
+            }
+        }
+        (2, RESEND) => {
+            let _ = send_data(LIGHTS_SENT.load(Relaxed));
+        }
+        _ => return false,
+    }
+    true
+}
+
 /// Keys the desktop always handles, even when the terminal is in front:
 /// switching windows, the menu and scrolling.
 fn for_desktop_anyway(key: u8) -> bool {
     matches!(key, ALT_TAB | ALT_F4 | START | PAGE_UP | PAGE_DOWN | WIN_L | WIN_TAB | SEARCH | WIN_A | WIN_N | PRINT_SCREEN | PRINT_WINDOW)
         || (WIN_LEFT..=WIN_E).contains(&key)
-        || (VOLUME_UP..=POWER_BUTTON).contains(&key)
+        || (VOLUME_UP..=WIN_SPACE).contains(&key)
 }
 
 /// Whether Ctrl+`letter`'s code is also another key's (Backspace, Tab or
@@ -274,14 +419,29 @@ fn shares_a_code(letter: u8) -> bool {
 
 fn deliver(key: u8) {
     if TO_DESKTOP.load(Relaxed) || for_desktop_anyway(key) {
+        // In Hindi or Punjabi, a letter key types that script's letters
+        // (one key can type several: क्ष).
+        if TO_DESKTOP.load(Relaxed)
+            && let Some(text) = typed_text(key)
+        {
+            for c in text.chars() {
+                DESKTOP_KEYS.push(TEXT_ENTRY | c as u32);
+            }
+            return;
+        }
         // With the modifiers held now: by the time a window gets the key,
         // a quick Ctrl+L may already have let go of Ctrl.
-        DESKTOP_KEYS.push(key as u16 | (modifiers() as u16) << 8);
+        DESKTOP_KEYS.push(key as u32 | modifiers() << 8);
         return;
     }
     // The terminal knows no Ctrl flag: Ctrl+H is Backspace there, as ever.
     let key = if CTRL_HELD.load(Relaxed) && key.is_ascii_alphabetic() && shares_a_code(key) { key.to_ascii_uppercase() - b'@' } else { key };
-    TERMINAL_KEYS.push(key as u16);
+    // Ctrl+C to a Linux program that has the terminal is a signal, at once,
+    // whether or not it's reading (see linux/terminal.rs).
+    if crate::linux::terminal_signal_key(key) {
+        return;
+    }
+    TERMINAL_KEYS.push(key as u32);
     if let Some(waiter) = WAITER.swap(0, Relaxed).checked_sub(1) {
         scheduler::wake(waiter);
     }
@@ -299,11 +459,21 @@ pub fn discard_terminal_keys() {
     while TERMINAL_KEYS.pop().is_some() {}
 }
 
-/// The next key for the desktop, if any.
-pub fn next_desktop_key() -> Option<u8> {
+/// Something typed, for the desktop.
+pub enum Input {
+    Key(u8),
+    /// A character in the layout's script (see `Layout`).
+    Text(char),
+}
+
+/// The next thing typed for the desktop, if any.
+pub fn next_desktop_input() -> Option<Input> {
     let entry = DESKTOP_KEYS.pop()?;
-    TAKEN_MODIFIERS.store((entry >> 8) as u32, Relaxed);
-    Some(entry as u8)
+    if entry & TEXT_ENTRY != 0 {
+        return Some(Input::Text(char::from_u32(entry & !TEXT_ENTRY).unwrap_or('\u{FFFD}')));
+    }
+    TAKEN_MODIFIERS.store(entry >> 8 & 0xFF, Relaxed);
+    Some(Input::Key(entry as u8))
 }
 
 /// The modifier keys that were held when the key `next_desktop_key` last
@@ -340,7 +510,9 @@ fn decode(scancode: u8) -> Option<u8> {
         (CTRL, _) => CTRL_HELD.store(pressed, Relaxed),
         (ALT, _) => ALT_HELD.store(pressed, Relaxed),
         (CAPS_LOCK, false) if pressed => {
-            CAPS_LOCK_ON.fetch_xor(true, Relaxed);
+            let on = !CAPS_LOCK_ON.fetch_xor(true, Relaxed);
+            LIGHTS.store(if on { CAPS_LOCK_LIGHT } else { 0 }, Relaxed);
+            show_lights();
         }
         (LEFT_WINDOWS | RIGHT_WINDOWS, true) => {
             if pressed {
@@ -366,6 +538,7 @@ fn decode(scancode: u8) -> Option<u8> {
                 (0x1F, false) => Some(SEARCH),
                 (0x1E, false) => Some(WIN_A),
                 (0x31, false) => Some(WIN_N),
+                (0x39, false) => Some(WIN_SPACE),
                 _ => None,
             };
         }
@@ -394,21 +567,70 @@ fn decode(scancode: u8) -> Option<u8> {
     None
 }
 
+/// The key a Linux program knows `key` by (Linux's key code: for the main
+/// keys, the same as scancode set 1's), and whether Shift is what makes it.
+pub fn linux_key(key: u8) -> Option<(u32, bool)> {
+    let extended = match key {
+        UP => 103,
+        DOWN => 108,
+        LEFT => 105,
+        RIGHT => 106,
+        PAGE_UP => 104,
+        PAGE_DOWN => 109,
+        HOME => 102,
+        END => 107,
+        DELETE => 111,
+        _ => 0,
+    };
+    if extended != 0 {
+        return Some((extended, false));
+    }
+    if key == 0 {
+        return None;
+    }
+    // Ctrl and a letter come as its control code (Ctrl+V is 0x16; see
+    // `character`): the letter's key (Ctrl is among the modifiers held).
+    if (1..=26).contains(&key) && !matches!(key, 8 | 9 | 10 | 13) {
+        let letter = key + b'`';
+        return NORMAL.iter().position(|&k| k == letter).map(|code| (code as u32, false));
+    }
+    // The main keyboard's key first, where both have it (* is Shift+8
+    // and the keypad's): the keypad's codes start at its *.
+    const KEYPAD: usize = 55;
+    let find = |table: &[u8], keys: core::ops::Range<usize>, shift: bool| {
+        table.get(keys.clone())?.iter().position(|&k| k == key).map(|at| ((keys.start + at) as u32, shift))
+    };
+    find(NORMAL, 0..KEYPAD, false)
+        .or_else(|| find(SHIFTED, 0..KEYPAD, true))
+        .or_else(|| find(NORMAL, KEYPAD..NORMAL.len(), false))
+        .or_else(|| find(SHIFTED, KEYPAD..SHIFTED.len(), true))
+}
+
 /// The last few extended keys that meant nothing to Genesis (their codes
-/// after 0xE0), for the hardware report: what a laptop's special keys send.
-static UNKNOWN: [AtomicU8; 8] = [const { AtomicU8::new(0) }; 8];
+/// after 0xE0, and when, in timer ticks), for the hardware report: what a
+/// laptop's special keys send.
+static UNKNOWN: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 static UNKNOWN_NEXT: AtomicUsize = AtomicUsize::new(0);
 
 fn note_unknown(code: u8) {
     let at = UNKNOWN_NEXT.fetch_add(1, Relaxed) % UNKNOWN.len();
-    UNKNOWN[at].store(code, Relaxed);
+    UNKNOWN[at].store(interrupts::ticks() << 8 | code as u64, Relaxed);
 }
 
-/// Those keys' codes, oldest first.
-pub fn unknown_keys() -> alloc::vec::Vec<u8> {
+/// Those keys' codes and when they came (in timer ticks), oldest first.
+pub fn unknown_keys() -> alloc::vec::Vec<(u8, u64)> {
     let next = UNKNOWN_NEXT.load(Relaxed);
     let count = next.min(UNKNOWN.len());
-    (next - count..next).map(|i| UNKNOWN[i % UNKNOWN.len()].load(Relaxed)).collect()
+    (next - count..next).map(|i| UNKNOWN[i % UNKNOWN.len()].load(Relaxed)).map(|entry| (entry as u8, entry >> 8)).collect()
+}
+
+/// How often the keyboard was told its lights, and how often it took them,
+/// for the hardware report.
+static LIGHTS_ASKED: AtomicU32 = AtomicU32::new(0);
+static LIGHTS_TAKEN: AtomicU32 = AtomicU32::new(0);
+
+pub fn lights_counts() -> (u32, u32) {
+    (LIGHTS_ASKED.load(Relaxed), LIGHTS_TAKEN.load(Relaxed))
 }
 
 /// A key that came another way than from a keyboard: the brightness keys
@@ -441,11 +663,47 @@ fn character(code: u8) -> Option<u8> {
     Some(c)
 }
 
+/// The next key pressed, if one is waiting.
+pub fn try_read_key() -> Option<u8> {
+    TERMINAL_KEYS.pop().map(|key| key as u8)
+}
+
+/// Waits for the next key press until tick `until` (if given), or until
+/// something else wakes the thread (a signal, say): `None` then.
+pub fn wait_key(until: Option<u64>) -> Option<u8> {
+    cpu::without_interrupts(|| {
+        // Waiting is said first: a key that comes (on another core) between
+        // looking and waiting then ends the wait at once.
+        WAITER.store(scheduler::current() + 1, Relaxed);
+        if let Some(key) = TERMINAL_KEYS.pop() {
+            return Some(key as u8);
+        }
+        scheduler::block_for(until);
+        TERMINAL_KEYS.pop().map(|key| key as u8)
+    })
+}
+
+/// Notes the running thread as the one waiting for a key, without waiting
+/// yet (it waits for several things at once: see linux/pipes.rs).
+pub fn watch() {
+    WAITER.store(scheduler::current() + 1, Relaxed);
+}
+
+/// Makes the thread waiting for a key (if any) look again (the terminal's
+/// input changed another way: an answer to a program's question).
+pub fn nudge() {
+    if let Some(waiter) = WAITER.swap(0, Relaxed).checked_sub(1) {
+        scheduler::wake(waiter);
+    }
+}
+
 /// Waits for the next key press; other threads run in the meantime.
 pub fn read_key() -> u8 {
     // Interrupts stay off from the check until the thread is blocked, so a
     // key can't arrive in between and leave it waiting.
     cpu::without_interrupts(|| loop {
+        // (Waiting is said before looking: see `wait_key`.)
+        WAITER.store(scheduler::current() + 1, Relaxed);
         if let Some(key) = TERMINAL_KEYS.pop() {
             return key as u8;
         }
@@ -453,7 +711,6 @@ pub fn read_key() -> u8 {
         if scheduler::should_stop() {
             return 0;
         }
-        WAITER.store(scheduler::current() + 1, Relaxed);
         scheduler::block();
     })
 }
