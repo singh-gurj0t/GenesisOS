@@ -1,0 +1,336 @@
+"""Generates audio/src/opus/{celt,silk}/tables.rs from libopus's C source,
+so no constant table is typed by hand.
+
+Run with the libopus source directory (a release tarball from
+downloads.xiph.org, unpacked) and the crate's src/opus directory:
+
+    python -I audio/tools/gen_tables.py <libopus dir> audio/src/opus
+
+It reads the files as text (a small C preprocessor keeps the fixed-point,
+non-custom-mode branches) and evaluates each table entry, including the
+QCONST16 / SILK_FIX_CONST style constant macros.
+"""
+
+import os
+import re
+import sys
+
+DEFINES = {'FIXED_POINT': 1}
+
+
+def preprocess(text):
+    out = []
+    stack = []  # (parent_active, this_active, any_taken)
+    active = True
+    for line in text.split('\n'):
+        s = line.strip()
+        m = re.match(r'#\s*(ifdef|ifndef|if|elif|else|endif)\b(.*)', s)
+        if not m:
+            if active and not s.startswith('#'):
+                out.append(line)
+            continue
+        kind, rest = m.group(1), m.group(2).strip()
+        rest = re.sub(r'/\*.*?\*/', '', rest).strip()
+        if kind in ('ifdef', 'ifndef', 'if'):
+            if kind == 'ifdef':
+                cond = rest in DEFINES
+            elif kind == 'ifndef':
+                cond = rest not in DEFINES
+            else:
+                cond = eval_cond(rest)
+            stack.append((active, cond, cond))
+            active = active and cond
+        elif kind == 'elif':
+            parent, _, taken = stack[-1]
+            cond = (not taken) and eval_cond(rest)
+            stack[-1] = (parent, cond, taken or cond)
+            active = parent and cond
+        elif kind == 'else':
+            parent, _, taken = stack[-1]
+            stack[-1] = (parent, not taken, True)
+            active = parent and not taken
+        elif kind == 'endif':
+            parent, _, _ = stack.pop()
+            active = parent
+    return '\n'.join(out)
+
+
+def eval_cond(expr):
+    expr = re.sub(r'defined\s*\(\s*(\w+)\s*\)', lambda m: '1' if m.group(1) in DEFINES else '0', expr)
+    expr = re.sub(r'defined\s+(\w+)', lambda m: '1' if m.group(1) in DEFINES else '0', expr)
+    expr = re.sub(r'[A-Za-z_]\w*', lambda m: str(DEFINES.get(m.group(0), 0)), expr)
+    expr = expr.replace('&&', ' and ').replace('||', ' or ').replace('!', ' not ')
+    expr = expr.replace(' not =', '!=')
+    return bool(eval(expr))
+
+
+def strip_comments(text):
+    text = re.sub(r'/\*.*?\*/', ' ', text, flags=re.S)
+    return re.sub(r'//[^\n]*', ' ', text)
+
+
+SOURCES = {}
+
+
+def source(lib, rel):
+    if rel not in SOURCES:
+        with open(os.path.join(lib, rel), encoding='latin-1') as f:
+            SOURCES[rel] = strip_comments(preprocess(f.read()))
+    return SOURCES[rel]
+
+
+# Constant macros used inside tables, as Python.
+def QCONST16(x, bits):
+    return int(.5 + x * (1 << bits))
+
+
+def QCONST32(x, bits):
+    return int(.5 + x * (1 << bits))
+
+
+def SILK_FIX_CONST(c, q):
+    return int(c * (1 << q) + 0.5)
+
+
+MACROS = {}
+
+
+def c_eval(tok):
+    tok = tok.strip()
+    tok = re.sub(r'\((opus_int16|opus_int32|opus_uint32|opus_int8|opus_val16|opus_val32|short|int|unsigned char)\)', '', tok)
+    tok = re.sub(r'(\d+\.\d*(?:[eE][-+]?\d+)?|\.\d+(?:[eE][-+]?\d+)?|\d+[eE][-+]?\d+)[fF]', r'\1', tok)
+    tok = re.sub(r'\b(0[xX][0-9a-fA-F]+|\d+)[uUlL]+\b', r'\1', tok)
+    for name, value in MACROS.items():
+        tok = re.sub(r'\b%s\b' % name, str(value), tok)
+    return eval(tok, {'QCONST16': QCONST16, 'QCONST32': QCONST32, 'SILK_FIX_CONST': SILK_FIX_CONST})
+
+
+def tokens(body):
+    """Like split_top, but commas inside parentheses don't split."""
+    items = []
+    depth = 0
+    cur = ''
+    for ch in body:
+        if ch in '{}':
+            if cur.strip():
+                items.append(cur)
+            cur = ''
+            continue
+        if ch == '(':
+            depth += 1
+        elif ch == ')':
+            depth -= 1
+        if ch == ',' and depth == 0:
+            if cur.strip():
+                items.append(cur)
+            cur = ''
+            continue
+        cur += ch
+    if cur.strip():
+        items.append(cur)
+    return items
+
+
+def table(lib, rel, name):
+    text = source(lib, rel)
+    m = re.search(r'\b%s\s*((?:\[[^\]]*\]\s*)*)=\s*\{' % re.escape(name), text)
+    if not m:
+        raise SystemExit('%s not found in %s' % (name, rel))
+    start = m.end() - 1
+    depth = 0
+    for i in range(start, len(text)):
+        if text[i] == '{':
+            depth += 1
+        elif text[i] == '}':
+            depth -= 1
+            if depth == 0:
+                end = i
+                break
+    body = text[start + 1:end]
+    values = []
+    for t in tokens(body):
+        try:
+            values.append(c_eval(t))
+        except NameError:
+            values.append(None)
+    return values
+
+
+def scalar(lib, rel, name):
+    text = source(lib, rel)
+    m = re.search(r'\b%s\s*=\s*([^;]+);' % re.escape(name), text)
+    return c_eval(m.group(1))
+
+
+class Out:
+    def __init__(self, path, doc):
+        self.path = path
+        self.lines = ['//! Generated by audio/tools/gen_tables.py from libopus %s; do not edit.' % VERSION,
+                      '//! ' + doc, '', '#![allow(dead_code)]', '']
+
+    def array(self, rust_name, ty, values, per_line=16, check_len=None, comment=None):
+        if check_len is not None and len(values) != check_len:
+            raise SystemExit('%s: %d values, expected %d' % (rust_name, len(values), check_len))
+        lo, hi = {'u8': (0, 255), 'i8': (-128, 127), 'u16': (0, 65535), 'i16': (-32768, 32767),
+                  'i32': (-2**31, 2**31 - 1), 'u32': (0, 2**32 - 1)}[ty]
+        for v in values:
+            if not (lo <= v <= hi) or v != int(v):
+                raise SystemExit('%s: %r out of range for %s' % (rust_name, v, ty))
+        if comment:
+            self.lines.append('/// ' + comment)
+        self.lines.append('pub static %s: [%s; %d] = [' % (rust_name, ty, len(values)))
+        for i in range(0, len(values), per_line):
+            self.lines.append('    ' + ', '.join(str(int(v)) for v in values[i:i + per_line]) + ',')
+        self.lines.append('];')
+        self.lines.append('')
+
+    def const(self, rust_name, ty, value):
+        self.lines.append('pub const %s: %s = %d;' % (rust_name, ty, value))
+
+    def write(self):
+        with open(self.path, 'w', newline='\n') as f:
+            f.write('\n'.join(self.lines).rstrip() + '\n')
+
+
+VERSION = ''
+
+
+def celt_tables(lib, out_dir):
+    o = Out(os.path.join(out_dir, 'celt', 'tables.rs'), 'CELT constants: the 48 kHz / 960-sample mode, PVQ codebook sizes, probability models.')
+    smf = 'celt/static_modes_fixed.h'
+    o.array('EBANDS', 'i16', table(lib, 'celt/modes.c', 'eband5ms'), check_len=22)
+    o.array('BAND_ALLOCATION', 'u8', table(lib, 'celt/modes.c', 'band_allocation'), per_line=21, check_len=11 * 21)
+    o.array('LOGN', 'i16', table(lib, smf, 'logN400'), check_len=21)
+    o.array('WINDOW', 'i16', table(lib, smf, 'window120'), check_len=120)
+    o.array('CACHE_INDEX', 'i16', table(lib, smf, 'cache_index50'), check_len=105)
+    o.array('CACHE_BITS', 'u8', table(lib, smf, 'cache_bits50'), check_len=392)
+    o.array('CACHE_CAPS', 'u8', table(lib, smf, 'cache_caps50'), check_len=168)
+    o.array('FFT_TWIDDLES', 'i16', table(lib, smf, 'fft_twiddles48000_960'), check_len=960,
+            comment='(real, imaginary) pairs')
+    for n in (480, 240, 120, 60):
+        o.array('FFT_BITREV%d' % n, 'i16', table(lib, smf, 'fft_bitrev%d' % n), check_len=n)
+    # The four FFT states: nfft, scale, scale_shift, shift, factors[16].
+    states = []
+    for k in range(4):
+        st = table(lib, smf, 'fft_state48000_960_%d' % k)
+        states.append(st[:4 + 16])
+    o.array('FFT_STATES', 'i32', [v for st in states for v in st], per_line=20,
+            comment='per FFT size (480, 240, 120, 60): nfft, scale, scale_shift, shift, factors[16]')
+    o.array('MDCT_TWIDDLES', 'i16', table(lib, smf, 'mdct_twiddles960'), check_len=1800)
+    o.array('E_MEANS', 'i8', table(lib, 'celt/quant_bands.c', 'eMeans'), check_len=25)
+    o.array('PRED_COEF', 'i16', table(lib, 'celt/quant_bands.c', 'pred_coef'), check_len=4)
+    o.array('BETA_COEF', 'i16', table(lib, 'celt/quant_bands.c', 'beta_coef'), check_len=4)
+    o.const('BETA_INTRA', 'i16', scalar(lib, 'celt/quant_bands.c', 'beta_intra'))
+    o.array('E_PROB_MODEL', 'u8', table(lib, 'celt/quant_bands.c', 'e_prob_model'), per_line=14, check_len=4 * 2 * 42,
+            comment='[LM][intra][band*2 + (0: probability of zero, 1: decay)]')
+    o.array('SMALL_ENERGY_ICDF', 'u8', table(lib, 'celt/quant_bands.c', 'small_energy_icdf'))
+    o.array('TRIM_ICDF', 'u8', table(lib, 'celt/celt.h', 'trim_icdf'))
+    o.array('SPREAD_ICDF', 'u8', table(lib, 'celt/celt.h', 'spread_icdf'))
+    o.array('TAPSET_ICDF', 'u8', table(lib, 'celt/celt.h', 'tapset_icdf'))
+    o.array('TF_SELECT_TABLE', 'i8', table(lib, 'celt/celt.c', 'tf_select_table'), per_line=8, check_len=32)
+    o.array('COMB_GAINS', 'i16', table(lib, 'celt/celt.c', 'gains'), check_len=9)
+    o.array('LOG2_FRAC_TABLE', 'u8', table(lib, 'celt/rate.c', 'LOG2_FRAC_TABLE'), check_len=24)
+    o.array('EXP2_TABLE8', 'i16', table(lib, 'celt/bands.c', 'exp2_table8'), check_len=8)
+    o.array('ORDERY_TABLE', 'i8', table(lib, 'celt/bands.c', 'ordery_table'), check_len=30)
+    o.array('BIT_INTERLEAVE_TABLE', 'u8', table(lib, 'celt/bands.c', 'bit_interleave_table'), check_len=16)
+    o.array('BIT_DEINTERLEAVE_TABLE', 'u8', table(lib, 'celt/bands.c', 'bit_deinterleave_table'), check_len=16)
+    o.array('SPREAD_FACTOR', 'i16', table(lib, 'celt/vq.c', 'SPREAD_FACTOR'), check_len=3)
+    o.array('PVQ_U_DATA', 'u32', table(lib, 'celt/cwrs.c', 'CELT_PVQ_U_DATA'), per_line=8, check_len=1272)
+    rows = table_raw_offsets(lib, 'celt/cwrs.c', 'CELT_PVQ_U_ROW')
+    o.array('PVQ_U_ROW', 'u16', rows, check_len=15, comment='where each row of PVQ_U_DATA starts')
+    o.write()
+
+
+def table_raw_offsets(lib, rel, name):
+    text = source(lib, rel)
+    m = re.search(r'\b%s\s*\[[^\]]*\]\s*=\s*\{([^}]*)\}' % re.escape(name), text)
+    return [int(x) for x in re.findall(r'CELT_PVQ_U_DATA\s*\+\s*(\d+)', m.group(1))]
+
+
+def silk_tables(lib, out_dir):
+    o = Out(os.path.join(out_dir, 'silk', 'tables.rs'), 'SILK constants: probability models, codebooks, quantisers, resampler filters.')
+    other = 'silk/tables_other.c'
+    # Plain numeric constants (OFFSET_VL_Q10 and the like) from define.h.
+    with open(os.path.join(lib, 'silk', 'define.h'), encoding='latin-1') as f:
+        for name, value in re.findall(r'^#define\s+(\w+)\s+(-?\d+)\s*(?:/\*.*)?$', f.read(), flags=re.M):
+            MACROS[name] = int(value)
+    o.array('STEREO_PRED_QUANT_Q13', 'i16', table(lib, other, 'silk_stereo_pred_quant_Q13'), check_len=16)
+    o.array('STEREO_PRED_JOINT_ICDF', 'u8', table(lib, other, 'silk_stereo_pred_joint_iCDF'), check_len=25)
+    o.array('STEREO_ONLY_CODE_MID_ICDF', 'u8', table(lib, other, 'silk_stereo_only_code_mid_iCDF'))
+    o.array('LBRR_FLAGS_2_ICDF', 'u8', table(lib, other, 'silk_LBRR_flags_2_iCDF'))
+    o.array('LBRR_FLAGS_3_ICDF', 'u8', table(lib, other, 'silk_LBRR_flags_3_iCDF'))
+    o.array('LSB_ICDF', 'u8', table(lib, other, 'silk_lsb_iCDF'))
+    o.array('LTPSCALE_ICDF', 'u8', table(lib, other, 'silk_LTPscale_iCDF'))
+    o.array('TYPE_OFFSET_VAD_ICDF', 'u8', table(lib, other, 'silk_type_offset_VAD_iCDF'))
+    o.array('TYPE_OFFSET_NO_VAD_ICDF', 'u8', table(lib, other, 'silk_type_offset_no_VAD_iCDF'))
+    o.array('NLSF_INTERPOLATION_FACTOR_ICDF', 'u8', table(lib, other, 'silk_NLSF_interpolation_factor_iCDF'))
+    o.array('QUANTIZATION_OFFSETS_Q10', 'i16', table(lib, other, 'silk_Quantization_Offsets_Q10'), check_len=4)
+    o.array('LTP_SCALES_TABLE_Q14', 'i16', table(lib, other, 'silk_LTPScales_table_Q14'), check_len=3)
+    for n in (3, 4, 5, 6, 8):
+        o.array('UNIFORM%d_ICDF' % n, 'u8', table(lib, other, 'silk_uniform%d_iCDF' % n), check_len=n)
+    o.array('NLSF_EXT_ICDF', 'u8', table(lib, other, 'silk_NLSF_EXT_iCDF'), check_len=7)
+    gain = 'silk/tables_gain.c'
+    o.array('GAIN_ICDF', 'u8', table(lib, gain, 'silk_gain_iCDF'), check_len=24, comment='[signal type][8]')
+    o.array('DELTA_GAIN_ICDF', 'u8', table(lib, gain, 'silk_delta_gain_iCDF'), check_len=41)
+    ltp = 'silk/tables_LTP.c'
+    o.array('LTP_PER_INDEX_ICDF', 'u8', table(lib, ltp, 'silk_LTP_per_index_iCDF'))
+    for k, n in enumerate((8, 16, 32)):
+        o.array('LTP_GAIN_ICDF_%d' % k, 'u8', table(lib, ltp, 'silk_LTP_gain_iCDF_%d' % k), check_len=n)
+        o.array('LTP_GAIN_VQ_%d' % k, 'i8', table(lib, ltp, 'silk_LTP_gain_vq_%d' % k), per_line=5, check_len=n * 5)
+    pl = 'silk/tables_pitch_lag.c'
+    o.array('PITCH_LAG_ICDF', 'u8', table(lib, pl, 'silk_pitch_lag_iCDF'), check_len=32)
+    o.array('PITCH_DELTA_ICDF', 'u8', table(lib, pl, 'silk_pitch_delta_iCDF'), check_len=21)
+    o.array('PITCH_CONTOUR_ICDF', 'u8', table(lib, pl, 'silk_pitch_contour_iCDF'), check_len=34)
+    o.array('PITCH_CONTOUR_NB_ICDF', 'u8', table(lib, pl, 'silk_pitch_contour_NB_iCDF'), check_len=11)
+    o.array('PITCH_CONTOUR_10_MS_ICDF', 'u8', table(lib, pl, 'silk_pitch_contour_10_ms_iCDF'), check_len=12)
+    o.array('PITCH_CONTOUR_10_MS_NB_ICDF', 'u8', table(lib, pl, 'silk_pitch_contour_10_ms_NB_iCDF'), check_len=3)
+    pb = 'silk/tables_pulses_per_block.c'
+    o.array('PULSES_PER_BLOCK_ICDF', 'u8', table(lib, pb, 'silk_pulses_per_block_iCDF'), per_line=18, check_len=180)
+    o.array('RATE_LEVELS_ICDF', 'u8', table(lib, pb, 'silk_rate_levels_iCDF'), per_line=9, check_len=18)
+    for k in range(4):
+        o.array('SHELL_CODE_TABLE%d' % k, 'u8', table(lib, pb, 'silk_shell_code_table%d' % k), check_len=152)
+    o.array('SHELL_CODE_TABLE_OFFSETS', 'u8', table(lib, pb, 'silk_shell_code_table_offsets'), check_len=17)
+    o.array('SIGN_ICDF', 'u8', table(lib, pb, 'silk_sign_iCDF'), check_len=42)
+    for tag, f, cb1, wght, icdf, sel, icdf2, pred, dmin, nvec, order in (
+            ('NB_MB', 'silk/tables_NLSF_CB_NB_MB.c', 'silk_NLSF_CB1_NB_MB_Q8', 'silk_NLSF_CB1_Wght_Q9', 'silk_NLSF_CB1_iCDF_NB_MB',
+             'silk_NLSF_CB2_SELECT_NB_MB', 'silk_NLSF_CB2_iCDF_NB_MB', 'silk_NLSF_PRED_NB_MB_Q8', 'silk_NLSF_DELTA_MIN_NB_MB_Q15', 32, 10),
+            ('WB', 'silk/tables_NLSF_CB_WB.c', 'silk_NLSF_CB1_WB_Q8', 'silk_NLSF_CB1_WB_Wght_Q9', 'silk_NLSF_CB1_iCDF_WB',
+             'silk_NLSF_CB2_SELECT_WB', 'silk_NLSF_CB2_iCDF_WB', 'silk_NLSF_PRED_WB_Q8', 'silk_NLSF_DELTA_MIN_WB_Q15', 32, 16)):
+        o.array('NLSF_CB1_%s_Q8' % tag, 'u8', table(lib, f, cb1), check_len=nvec * order)
+        o.array('NLSF_CB1_WGHT_%s_Q9' % tag, 'i16', table(lib, f, wght), check_len=nvec * order)
+        o.array('NLSF_CB1_ICDF_%s' % tag, 'u8', table(lib, f, icdf), check_len=64)
+        o.array('NLSF_CB2_SELECT_%s' % tag, 'u8', table(lib, f, sel), check_len=nvec * order // 2)
+        o.array('NLSF_CB2_ICDF_%s' % tag, 'u8', table(lib, f, icdf2), check_len=72)
+        o.array('NLSF_PRED_%s_Q8' % tag, 'u8', table(lib, f, pred), check_len=2 * (order - 1))
+        o.array('NLSF_DELTA_MIN_%s_Q15' % tag, 'i16', table(lib, f, dmin), check_len=order + 1)
+        cb = table(lib, f, 'silk_NLSF_CB_%s' % tag)
+        if cb[0] != nvec or cb[1] != order:
+            raise SystemExit('NLSF codebook %s: unexpected header %r' % (tag, cb[:4]))
+        o.const('NLSF_QUANT_STEP_SIZE_%s_Q16' % tag, 'i16', cb[2])
+        o.const('NLSF_INV_QUANT_STEP_SIZE_%s_Q6' % tag, 'i16', cb[3])
+    o.array('LSF_COS_TAB_FIX_Q12', 'i16', table(lib, 'silk/table_LSF_cos.c', 'silk_LSFCosTab_FIX_Q12'), check_len=129)
+    pe = 'silk/pitch_est_tables.c'
+    o.array('CB_LAGS_STAGE2', 'i8', table(lib, pe, 'silk_CB_lags_stage2'), per_line=11, check_len=44, comment='[subframe][11]')
+    o.array('CB_LAGS_STAGE3', 'i8', table(lib, pe, 'silk_CB_lags_stage3'), per_line=34, check_len=136, comment='[subframe][34]')
+    o.array('CB_LAGS_STAGE2_10_MS', 'i8', table(lib, pe, 'silk_CB_lags_stage2_10_ms'), per_line=3, check_len=6, comment='[subframe][3]')
+    o.array('CB_LAGS_STAGE3_10_MS', 'i8', table(lib, pe, 'silk_CB_lags_stage3_10_ms'), per_line=12, check_len=24, comment='[subframe][12]')
+    o.array('RESAMPLER_FRAC_FIR_12', 'i16', table(lib, 'silk/resampler_rom.c', 'silk_resampler_frac_FIR_12'), per_line=4, check_len=48,
+            comment='[12][4]')
+    o.array('RESAMPLER_UP2_HQ_0', 'i16', table(lib, 'silk/resampler_rom.h', 'silk_resampler_up2_hq_0'), check_len=3)
+    o.array('RESAMPLER_UP2_HQ_1', 'i16', table(lib, 'silk/resampler_rom.h', 'silk_resampler_up2_hq_1'), check_len=3)
+    o.array('RESAMPLER_DELAY_MATRIX_DEC', 'i8', table(lib, 'silk/resampler.c', 'delay_matrix_dec'), per_line=5, check_len=15,
+            comment='[in: 8, 12, 16 kHz][out: 8, 12, 16, 24, 48 kHz]')
+    o.write()
+
+
+def main():
+    global VERSION
+    lib, out_dir = sys.argv[1], sys.argv[2]
+    with open(os.path.join(lib, 'package_version')) as f:
+        VERSION = re.search(r'PACKAGE_VERSION="([^"]+)"', f.read()).group(1)
+    celt_tables(lib, out_dir)
+    silk_tables(lib, out_dir)
+
+
+if __name__ == '__main__':
+    main()

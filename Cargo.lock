@@ -106,6 +106,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "genesis-audio"
+version = "0.3.0"
+
+[[package]]
 name = "genesis-boot"
 version = "0.3.0"
 dependencies = [
@@ -163,6 +167,10 @@ dependencies = [
 
 [[package]]
 name = "genesis-tls"
+version = "0.3.0"
+
+[[package]]
+name = "genesis-video"
 version = "0.3.0"
 
 [[package]]
@@ -413,6 +421,15 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "video"
+version = "0.3.0"
+dependencies = [
+ "genesis",
+ "genesis-audio",
+ "genesis-video",
+]
 
 [[package]]
 name = "wc"

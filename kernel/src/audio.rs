@@ -34,12 +34,22 @@ struct Mixer {
     /// taken lately.
     last_position: usize,
     biggest_step: usize,
+    /// Bytes the card has played since the start, and bytes written: they
+    /// differ by how far the mixer is ahead of the card. Pieces of a
+    /// program's sound are labelled with where they end in this count, so
+    /// it can be told how much of what it queued is still to be heard.
+    played: u64,
+    written: u64,
 }
 
-/// One program's sound (or the system's, owner 0): samples still to play.
+/// One program's sound (or the system's, owner 0): samples still to mix,
+/// and the pieces already mixed into the ring but not yet played.
 struct Queue {
     owner: usize,
     samples: VecDeque<i16>,
+    /// (where the piece ends in `Mixer::written`, how many of its samples
+    /// are this program's)
+    in_ring: VecDeque<(u64, usize)>,
 }
 
 static MIXER: Once<Mutex<Mixer>> = Once::new();
@@ -74,7 +84,7 @@ pub fn init(devices: &[pci::Device]) -> Option<&'static str> {
         _ => "",
     };
     DESCRIPTION.call_once(|| format!("{maker} HD Audio, {}", hda.description).trim_start().into());
-    MIXER.call_once(|| Mutex::new(Mixer { hda, write: 0, last_position: 0, biggest_step: 0 }));
+    MIXER.call_once(|| Mutex::new(Mixer { hda, write: 0, last_position: 0, biggest_step: 0, played: 0, written: 0 }));
     let thread = scheduler::spawn("audio", run, 0)?;
     scheduler::detach(thread);
     DESCRIPTION.get().map(String::as_str)
@@ -100,13 +110,46 @@ pub fn queue(owner: usize, samples: &[i16]) {
     let mut queues = QUEUES.lock();
     match queues.iter_mut().find(|q| q.owner == owner) {
         Some(queue) => queue.samples.extend(samples),
-        None => queues.push(Queue { owner, samples: samples.iter().copied().collect() }),
+        None => queues.push(Queue { owner, samples: samples.iter().copied().collect(), in_ring: VecDeque::new() }),
     }
 }
 
-/// How many samples `owner` has waiting.
+/// How many samples `owner` has waiting to be mixed.
 pub fn queued(owner: usize) -> usize {
     QUEUES.lock().iter().find(|q| q.owner == owner).map_or(0, |q| q.samples.len())
+}
+
+/// How many of `owner`'s samples haven't been heard yet: those waiting to
+/// be mixed, and those in the ring ahead of where the card is playing.
+/// A player keeps time by this: what it has queued minus this is what has
+/// played.
+pub fn pending(owner: usize) -> usize {
+    let Some(mixer) = MIXER.get() else { return 0 };
+    let mixer = mixer.lock();
+    let step = (mixer.hda.position() + RING_BYTES - mixer.last_position) % RING_BYTES;
+    let played = mixer.played + step as u64;
+    let queues = QUEUES.lock();
+    let Some(queue) = queues.iter().find(|q| q.owner == owner) else { return 0 };
+    queue.samples.len() + queue.in_ring.iter().map(|&(end, count)| unplayed(end, count, played)).sum::<usize>()
+}
+
+/// Of `count` samples at the start of the piece ending at `end`, how many
+/// the card hasn't reached when it has played `played` bytes.
+fn unplayed(end: u64, count: usize, played: u64) -> usize {
+    let start = end - CHUNK as u64;
+    if played <= start {
+        count
+    } else {
+        count.saturating_sub(((played - start) / 2) as usize)
+    }
+}
+
+/// Forgets `owner`'s samples that haven't been mixed yet (for seeking);
+/// what's already in the ring, a few tens of milliseconds, still plays.
+pub fn flush(owner: usize) {
+    if let Some(queue) = QUEUES.lock().iter_mut().find(|q| q.owner == owner) {
+        queue.samples.clear();
+    }
 }
 
 /// Genesis's chime: two soft bell tones, rising.
@@ -140,6 +183,7 @@ fn fill(mixer: &mut Mixer) {
     // smoothly: stay ahead of the biggest step lately seen.
     let step = (playing + RING_BYTES - mixer.last_position) % RING_BYTES;
     mixer.last_position = playing;
+    mixer.played += step as u64;
     mixer.biggest_step = (mixer.biggest_step - mixer.biggest_step / 512).max(step);
     let lead = (2 * mixer.biggest_step + CHUNK).next_multiple_of(CHUNK).clamp(AHEAD, RING_BYTES - 4 * CHUNK);
     let mut ahead = (mixer.write + RING_BYTES - playing) % RING_BYTES;
@@ -148,6 +192,7 @@ fn fill(mixer: &mut Mixer) {
         // ahead of it.
         mixer.write = (playing / CHUNK + 1) * CHUNK % RING_BYTES;
         ahead = (mixer.write + RING_BYTES - playing) % RING_BYTES;
+        mixer.written = mixer.played + ahead as u64;
     }
     // A squared curve, so the volume steps sound even.
     let volume = VOLUME.load(Relaxed) as i32;
@@ -155,13 +200,22 @@ fn fill(mixer: &mut Mixer) {
     while ahead < lead {
         let mut mixed = [0i32; CHUNK / 2];
         {
+            let end = mixer.written + CHUNK as u64;
+            let played = mixer.played;
             let mut queues = QUEUES.lock();
             for queue in queues.iter_mut() {
-                for (out, sample) in mixed.iter_mut().zip(queue.samples.drain(..(CHUNK / 2).min(queue.samples.len()))) {
+                let count = (CHUNK / 2).min(queue.samples.len());
+                for (out, sample) in mixed.iter_mut().zip(queue.samples.drain(..count)) {
                     *out += sample as i32;
                 }
+                if count > 0 {
+                    queue.in_ring.push_back((end, count));
+                }
+                while queue.in_ring.front().is_some_and(|&(end, count)| unplayed(end, count, played) == 0) {
+                    queue.in_ring.pop_front();
+                }
             }
-            queues.retain(|q| !q.samples.is_empty());
+            queues.retain(|q| !q.samples.is_empty() || !q.in_ring.is_empty());
         }
         let page = memory::phys_to_virt(mixer.hda.ring[mixer.write / 4096]) + (mixer.write % 4096) as u64;
         for (i, &value) in mixed.iter().enumerate() {
@@ -169,6 +223,7 @@ fn fill(mixer: &mut Mixer) {
             unsafe { (page as *mut i16).add(i).write_volatile(sample) };
         }
         mixer.write = (mixer.write + CHUNK) % RING_BYTES;
+        mixer.written += CHUNK as u64;
         ahead += CHUNK;
     }
 }

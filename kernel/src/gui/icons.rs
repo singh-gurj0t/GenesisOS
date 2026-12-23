@@ -29,6 +29,8 @@ pub enum Icon {
     Picture,
     /// The picture viewer.
     Photos,
+    /// The video player.
+    Video,
     Calculator,
     Browser,
     /// Any other app: its initial on a tile.
@@ -44,6 +46,7 @@ impl Icon {
             "notes" => Icon::Notes,
             "settings" => Icon::Settings,
             "photos" => Icon::Photos,
+            "video" => Icon::Video,
             "calculator" => Icon::Calculator,
             "browser" => Icon::Browser,
             _ => Icon::Letter(name.chars().next().unwrap_or('?').to_ascii_uppercase()),
@@ -179,6 +182,22 @@ impl Grid {
     }
 }
 
+/// The signed distance to a triangle (negative inside), as `shape`'s
+/// functions measure: the farthest of its three edges' lines.
+fn triangle(px: i32, py: i32, corners: [(i32, i32); 3]) -> i32 {
+    let mut distance = i32::MIN;
+    for i in 0..3 {
+        let (a, b, other) = (corners[i], corners[(i + 1) % 3], corners[(i + 2) % 3]);
+        let (ex, ey) = ((b.0 - a.0) as i64, (b.1 - a.1) as i64);
+        let side = |x: i32, y: i32| (x - a.0) as i64 * ey - (y - a.1) as i64 * ex;
+        // Positive away from the third corner, so negative inside.
+        let sign = if side(other.0, other.1) > 0 { -1 } else { 1 };
+        let length = shape::length(ex as i32, ey as i32).max(1) as i64;
+        distance = distance.max((sign * side(px, py) / length) as i32);
+    }
+    distance
+}
+
 /// An icon drawn once: each pixel's colour (already scaled by its
 /// opacity) and opacity.
 type Picture = Arc<Vec<(Color, u8)>>;
@@ -194,12 +213,13 @@ pub fn forget() {
 
 /// The apps' icons, and the sizes the desktop shows them at (title bars,
 /// the island's notices, the launcher, the shelf).
-const APPS: [Icon; 11] = [
+const APPS: [Icon; 12] = [
     Icon::Files,
     Icon::Terminal,
     Icon::Browser,
     Icon::Notes,
     Icon::Photos,
+    Icon::Video,
     Icon::Calculator,
     Icon::Monitor,
     Icon::Paint,
@@ -374,6 +394,13 @@ fn paint(surface: &mut Surface, icon: Icon, x: i32, y: i32, size: i32) {
             g.circle(surface, 64, 34, 11, Color(255, 214, 64));
             g.circle_within(surface, tile, (26, 116, 48), Color(110, 200, 110));
             g.circle_within(surface, tile, (82, 124, 46), Color(52, 156, 84));
+        }
+        Icon::Video => {
+            // A play button: a white triangle on violet.
+            g.gradient_tile(surface, Color(132, 108, 255), Color(62, 40, 180));
+            let corners = [g.point(39, 30), g.point(39, 70), g.point(74, 50)];
+            let bounds = (g.x - 1, g.y - 1, g.x + g.size + 1, g.y + g.size + 1);
+            surface.draw_shape(bounds, GLYPH, 255, move |px, py| triangle(px, py, corners));
         }
         Icon::Calculator => {
             g.gradient_tile(surface, Color(76, 76, 84), Color(30, 30, 34));
