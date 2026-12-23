@@ -21,6 +21,15 @@ const HUGE: u64 = 1 << 7;
 /// something else, such as a window's pixels, and isn't freed with the
 /// page tables.
 pub const BORROWED: u64 = 1 << 9;
+/// Ours too (bit 10): the page's frame may be another program's as well
+/// (a Linux program and the copy of it `fork` made share their memory
+/// until one of them writes to a page), so it's kept read-only, and a
+/// write gets a copy of its own first.
+pub const COPY_ON_WRITE: u64 = 1 << 10;
+/// Ours too (bit 11): the page is memory a Linux program shares on purpose
+/// (MAP_SHARED, see linux/memfd.rs), so a copy `fork` makes shares it too,
+/// writable, and it's never copied on writing.
+pub const SHARED: u64 = 1 << 11;
 pub const NO_EXECUTE: u64 = 1 << 63;
 /// The bits of an entry that hold the physical address it points to.
 pub const ADDRESS: u64 = 0x000F_FFFF_FFFF_F000;
@@ -113,6 +122,54 @@ pub fn lookup(frames: &impl FrameSource, root: u64, virt: u64) -> Option<(u64, u
         return None;
     }
     Some(((*entry & ADDRESS & !(size - 1)) + virt % size, *entry & !ADDRESS))
+}
+
+/// The first address from `virt` on whose page may be mapped: past every
+/// page table that isn't there (so a walk over a big, mostly empty range
+/// skips what's empty a table at a time).
+pub fn skip_unmapped(frames: &impl FrameSource, root: u64, virt: u64) -> u64 {
+    let mut table = table_at(frames, root);
+    for level in (1..=3).rev() {
+        let entry = table[index(virt, level)];
+        if entry & PRESENT == 0 {
+            let span = PAGE_SIZE << (9 * level);
+            return (virt / span + 1) * span;
+        }
+        if entry & HUGE != 0 {
+            return virt;
+        }
+        table = table_at(frames, entry & ADDRESS);
+    }
+    virt
+}
+
+/// Calls `f` with every 4 KiB page mapped in the lower half (a program's
+/// memory), its address and its entry (which `f` may change), going
+/// through the tables themselves rather than looking each page up.
+pub fn for_each_page(frames: &impl FrameSource, root: u64, mut f: impl FnMut(u64, &mut u64)) {
+    let top = table_at(frames, root);
+    for (i3, &e3) in top[..256].iter().enumerate() {
+        if e3 & PRESENT == 0 {
+            continue;
+        }
+        for (i2, &e2) in table_at(frames, e3 & ADDRESS).iter().enumerate() {
+            if e2 & PRESENT == 0 || e2 & HUGE != 0 {
+                continue;
+            }
+            for (i1, &e1) in table_at(frames, e2 & ADDRESS).iter().enumerate() {
+                if e1 & PRESENT == 0 || e1 & HUGE != 0 {
+                    continue;
+                }
+                let pages = table_at(frames, e1 & ADDRESS);
+                for (i0, entry) in pages.iter_mut().enumerate() {
+                    if *entry & PRESENT != 0 {
+                        let virt = ((i3 as u64) << 39) | ((i2 as u64) << 30) | ((i1 as u64) << 21) | ((i0 as u64) << 12);
+                        f(virt, entry);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Removes the 4 KiB page at `virt` and returns the frame it pointed to.

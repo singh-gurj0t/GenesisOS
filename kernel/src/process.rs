@@ -7,6 +7,7 @@
 //! threads (`start_thread`), each with a stack of its own.
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -16,14 +17,18 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering
 use common::boot_info::Module;
 use common::elf::{Elf, PF_EXECUTE, PF_WRITE};
 use common::layout::{PAGE_SIZE, USER_END};
-use common::paging::{self, ADDRESS, BORROWED, NO_EXECUTE, PRESENT, USER, WRITABLE};
+use common::paging::{self, ADDRESS, BORROWED, COPY_ON_WRITE, NO_EXECUTE, PRESENT, SHARED, USER, WRITABLE};
 use spin::{Mutex, Once};
 
 use crate::files::FileTable;
+use crate::fs::cache::Mapped;
 use crate::gdt::{USER_CODE, USER_DATA};
+use crate::linux::InitialArea;
 use crate::gui::client::{self, AppWindow};
 use crate::memory::{self, KernelFrames};
 use crate::scheduler::{self, ThreadId};
+use crate::syscall::Registers;
+use crate::vectors::VectorState;
 
 /// A running program.
 pub struct Process {
@@ -32,7 +37,10 @@ pub struct Process {
     /// The program's memory, freed along with the process.
     memory: Mutex<AddressSpace>,
     /// The folder relative paths start from.
-    pub cwd: String,
+    cwd: Mutex<String>,
+    /// A Linux program's own state (`None` for Genesis's programs): it
+    /// makes Linux's system calls (see `linux`).
+    pub linux: Option<crate::linux::State>,
     /// Everything typed after the program's name.
     pub args: String,
     pub files: Mutex<FileTable>,
@@ -44,6 +52,9 @@ pub struct Process {
     killed: AtomicBool,
     /// Where the program's heap ends: it grows upward from `HEAP_AREA`.
     heap_end: Mutex<u64>,
+    /// Its blocks of memory of their own (`map`): where each starts, and
+    /// how many pages it has.
+    blocks: Mutex<BTreeMap<u64, Block>>,
     /// What went wrong in the last system call that failed.
     last_error: Mutex<String>,
     /// Pages of memory the program has (code, data, stack and heap), and
@@ -63,6 +74,15 @@ pub struct Process {
 }
 
 impl Process {
+    /// The folder relative paths start from.
+    pub fn cwd(&self) -> String {
+        self.cwd.lock().clone()
+    }
+
+    pub fn set_cwd(&self, folder: String) {
+        *self.cwd.lock() = folder;
+    }
+
     /// Records why a system call failed (the first 200 characters), and
     /// returns the failure value.
     pub fn fail(&self, problem: &str) -> u64 {
@@ -198,6 +218,7 @@ impl Process {
             return Err("the program is ending");
         }
         let size = stack_size.clamp(MIN_THREAD_STACK, MAX_THREAD_STACK).next_multiple_of(PAGE_SIZE);
+        self.may_have(size / PAGE_SIZE)?;
         // The slot stays locked until the thread's id is in it, so the
         // thread can't exit (and free a slot it isn't in yet) before then.
         let mut stacks = self.thread_stacks.lock();
@@ -250,6 +271,7 @@ impl Process {
         if end.checked_add(size).is_none_or(|new_end| new_end > HEAP_AREA + MAX_HEAP) {
             return Err(TOO_MUCH);
         }
+        self.may_have(size / PAGE_SIZE)?;
         let mut memory = self.memory.lock();
         let grown = (*end..*end + size).step_by(PAGE_SIZE as usize).try_for_each(|page| memory.page(page, WRITABLE | memory::no_execute()).map(drop));
         self.own_pages.store(memory.pages, Relaxed);
@@ -272,21 +294,362 @@ impl Drop for Process {
     }
 }
 
+/// A block of memory of a program's own.
+#[derive(Clone, Copy)]
+struct Block {
+    pages: u64,
+    /// Being given back: its pages stay out of use until every core has
+    /// forgotten them.
+    going: bool,
+}
+
+impl Process {
+    /// Checks the program may have `pages` more pages of memory: no more
+    /// than three quarters of the computer's, leaving the kernel its own.
+    fn may_have(&self, pages: u64) -> Result<(), &'static str> {
+        let share = memory::stats().total / PAGE_SIZE / 4 * 3;
+        if self.own_pages.load(Relaxed) + self.window_pages.load(Relaxed) + pages > share {
+            return Err("a program can have at most three quarters of the computer's memory");
+        }
+        if !memory::room_for_program(pages) {
+            return Err(OUT_OF_MEMORY);
+        }
+        Ok(())
+    }
+
+    /// Gives the program a block of `bytes` of zero-filled memory of its
+    /// own, which goes straight back to the computer when the program gives
+    /// it back (`unmap`). Returns where it is.
+    pub fn map(&self, bytes: u64) -> Result<u64, &'static str> {
+        let pages = bytes.div_ceil(PAGE_SIZE).max(1);
+        if pages > (MAP_AREA_END - MAP_AREA) / PAGE_SIZE / 2 {
+            return Err(OUT_OF_MEMORY);
+        }
+        self.may_have(pages)?;
+        let mut blocks = self.blocks.lock();
+        // The first gap it fits in, with an unmapped page after it, so
+        // running off its end faults rather than reaching the next block.
+        let mut start = MAP_AREA;
+        for (&at, block) in blocks.iter() {
+            if at >= start + (pages + 1) * PAGE_SIZE {
+                break;
+            }
+            start = at + (block.pages + 1) * PAGE_SIZE;
+        }
+        if start + (pages + 1) * PAGE_SIZE > MAP_AREA_END {
+            return Err("the program's memory is too broken up for a block that big");
+        }
+        self.fill(start, pages)?;
+        blocks.insert(start, Block { pages, going: false });
+        Ok(start)
+    }
+
+    /// Maps zero-filled pages at `start` on. All or nothing.
+    fn fill(&self, start: u64, pages: u64) -> Result<(), &'static str> {
+        let flags = WRITABLE | memory::no_execute();
+        let mut space = self.memory.lock();
+        let mut done = 0;
+        while done < pages && space.page(start + done * PAGE_SIZE, flags).is_some() {
+            done += 1;
+        }
+        self.own_pages.store(space.pages, Relaxed);
+        if done == pages {
+            return Ok(());
+        }
+        // Out of memory part way: what was mapped goes (a thread of the
+        // program could have touched it already).
+        let frames = space.take(start, done);
+        self.own_pages.store(space.pages, Relaxed);
+        let tables = space.tables;
+        drop(space);
+        memory::flush_program(tables, start, done);
+        frames.into_iter().for_each(memory::release_frame);
+        Err(OUT_OF_MEMORY)
+    }
+
+    /// Gives back the block at `address` of `bytes` (as `map` gave it): its
+    /// memory goes back to the computer.
+    pub fn unmap(&self, address: u64, bytes: u64) -> Result<(), &'static str> {
+        let pages = bytes.div_ceil(PAGE_SIZE).max(1);
+        self.shrink(address, pages, 0)?;
+        self.blocks.lock().remove(&address);
+        Ok(())
+    }
+
+    /// Changes the size of the block at `address` from `old_bytes` to
+    /// `new_bytes` where it is: smaller always works; bigger, only if nothing
+    /// is in the way. Returns where it is (the same place).
+    pub fn resize(&self, address: u64, old_bytes: u64, new_bytes: u64) -> Result<u64, &'static str> {
+        let (old, new) = (old_bytes.div_ceil(PAGE_SIZE).max(1), new_bytes.div_ceil(PAGE_SIZE).max(1));
+        if new <= old {
+            if new < old {
+                self.shrink(address, old, new)?;
+                if let Some(block) = self.blocks.lock().get_mut(&address) {
+                    *block = Block { pages: new, going: false };
+                }
+            }
+            return Ok(address);
+        }
+        let mut blocks = self.blocks.lock();
+        match blocks.get(&address) {
+            Some(block) if block.pages == old && !block.going => {}
+            _ => return Err("that isn't a block of memory the program has"),
+        }
+        let end = address + (new + 1) * PAGE_SIZE;
+        let next = blocks.range(address + 1..).next().map_or(MAP_AREA_END, |(&at, _)| at);
+        if end > next {
+            return Err("there's something in the way");
+        }
+        self.may_have(new - old)?;
+        self.fill(address + old * PAGE_SIZE, new - old)?;
+        blocks.insert(address, Block { pages: new, going: false });
+        Ok(address)
+    }
+
+    /// Takes the pages of the block at `address` (of `pages`) from `keep`
+    /// on out of the program and gives them back: once every core has
+    /// forgotten them, so no thread of the program can reach them after.
+    fn shrink(&self, address: u64, pages: u64, keep: u64) -> Result<(), &'static str> {
+        {
+            let mut blocks = self.blocks.lock();
+            match blocks.get_mut(&address) {
+                Some(block) if block.pages == pages && !block.going => block.going = true,
+                _ => return Err("that isn't a block of memory the program has"),
+            }
+        }
+        let start = address + keep * PAGE_SIZE;
+        let mut space = self.memory.lock();
+        let frames = space.take(start, pages - keep);
+        self.own_pages.store(space.pages, Relaxed);
+        let tables = space.tables;
+        drop(space);
+        memory::flush_program(tables, start, pages - keep);
+        frames.into_iter().for_each(memory::release_frame);
+        Ok(())
+    }
+}
+
+/// A Linux program's memory, a page at a time: linux/memory.rs keeps which
+/// areas it has and what may be done with each, and calls these.
+impl Process {
+    /// Puts `data` into the pages from `start` on, each with exactly
+    /// `flags`; the rest of the last page is zero. On failure the pages put
+    /// there stay, for the caller to take back.
+    pub(crate) fn linux_install(&self, start: u64, data: &[u8], flags: u64) -> Result<(), &'static str> {
+        let pages = (data.len() as u64).div_ceil(PAGE_SIZE);
+        self.may_have(pages)?;
+        let mut space = self.memory.lock();
+        let (mut changed, mut result) = (false, Ok(()));
+        for (i, piece) in data.chunks(PAGE_SIZE as usize).enumerate() {
+            let Some((frame, was)) = space.set_page(start + i as u64 * PAGE_SIZE, flags) else {
+                result = Err(OUT_OF_MEMORY);
+                break;
+            };
+            changed |= was;
+            let page = unsafe { core::slice::from_raw_parts_mut(memory::phys_to_virt(frame) as *mut u8, PAGE_SIZE as usize) };
+            page[..piece.len()].copy_from_slice(piece);
+            page[piece.len()..].fill(0);
+        }
+        self.own_pages.store(space.pages, Relaxed);
+        let tables = space.tables;
+        drop(space);
+        if changed {
+            memory::flush_program(tables, start, pages);
+        }
+        result
+    }
+
+    /// Maps `frames` (memory it shares: see linux/memfd.rs, which took a
+    /// share of each for it) one page after another from `start` on, where
+    /// nothing is, with `flags`. On failure the shares not used go back,
+    /// and the pages mapped stay, for the caller to take back.
+    pub(crate) fn linux_share(&self, start: u64, frames: &[u64], flags: u64) -> Result<(), &'static str> {
+        // (Shared, unless it's to be copied once written: then it's as a
+        // page shared with a copy of the program after `fork`.)
+        let flags = if flags & COPY_ON_WRITE != 0 { flags } else { flags | SHARED };
+        let mut result = self.may_have(frames.len() as u64);
+        let mut space = self.memory.lock();
+        let mut mapped = 0;
+        if result.is_ok() {
+            for (i, &frame) in frames.iter().enumerate() {
+                if paging::map(&mut KernelFrames, space.tables, start + i as u64 * PAGE_SIZE, frame, flags, false).is_none() {
+                    result = Err(OUT_OF_MEMORY);
+                    break;
+                }
+                space.pages += 1;
+                mapped += 1;
+            }
+        }
+        self.own_pages.store(space.pages, Relaxed);
+        drop(space);
+        frames[mapped..].iter().copied().for_each(memory::release_frame);
+        result
+    }
+
+    /// Takes the pages from `start` on (`pages` of them) out of the program
+    /// and gives them back.
+    pub(crate) fn linux_drop(&self, start: u64, pages: u64) {
+        let mut space = self.memory.lock();
+        let frames = space.take(start, pages);
+        self.own_pages.store(space.pages, Relaxed);
+        let tables = space.tables;
+        drop(space);
+        if !frames.is_empty() {
+            memory::flush_program(tables, start, pages);
+            frames.into_iter().for_each(memory::release_frame);
+        }
+    }
+
+    /// The frame at `page`, if there's one, and its flags.
+    pub(crate) fn linux_page(&self, page: u64) -> Option<(u64, u64)> {
+        paging::lookup(&KernelFrames, self.memory.lock().tables, page)
+    }
+
+    /// Gives the pages there are from `start` on (of `pages`) exactly `flags`.
+    pub(crate) fn linux_protect(&self, start: u64, pages: u64, flags: u64) {
+        let mut space = self.memory.lock();
+        let (end, mut at, mut changed) = (start + pages * PAGE_SIZE, start, false);
+        while let Some(page) = space.next_present(at, end) {
+            changed |= space.protect_page(page, flags);
+            at = page + PAGE_SIZE;
+        }
+        let tables = space.tables;
+        drop(space);
+        if changed {
+            memory::flush_program(tables, start, pages);
+        }
+    }
+
+    /// The program (or a system call for it) touched `page`, which it may
+    /// use with `flags` (and is `write`ing to): a zero-filled page goes
+    /// there if there's none yet (memory it has but hadn't used); a page it
+    /// shares with a copy of itself (see `linux_fork_memory`) becomes its
+    /// own, copied if the other still has it. Returns whether it may go on.
+    pub(crate) fn linux_fill(&self, page: u64, flags: u64, write: bool) -> bool {
+        let mut space = self.memory.lock();
+        let Some((frame, existing)) = paging::lookup(&KernelFrames, space.tables, page) else {
+            let there = self.may_have(1).is_ok() && space.set_page(page, flags).is_some();
+            self.own_pages.store(space.pages, Relaxed);
+            return there;
+        };
+        if !write || existing & COPY_ON_WRITE == 0 {
+            return !write || existing & WRITABLE != 0;
+        }
+        let own = if memory::is_shared(frame) {
+            let Some(copy) = self.may_have(1).ok().and_then(|()| memory::allocate_frame()) else { return false };
+            unsafe { core::ptr::copy_nonoverlapping(memory::phys_to_virt(frame) as *const u8, memory::phys_to_virt(copy) as *mut u8, PAGE_SIZE as usize) };
+            copy
+        } else {
+            frame
+        };
+        paging::unmap(&KernelFrames, space.tables, page);
+        // (Its page tables are there, so this can't fail.)
+        let _ = paging::map(&mut KernelFrames, space.tables, page, own, flags, false);
+        let tables = space.tables;
+        drop(space);
+        if own != frame {
+            memory::release_frame(frame);
+        }
+        memory::flush_program(tables, page, 1);
+        true
+    }
+
+    /// A copy of a Linux program's memory, for the copy of it `fork` makes:
+    /// the same frames, which both then share, each page read-only in both
+    /// until one of them writes to it (and gets a copy of its own: see
+    /// `linux_fill`). So a program that's copied, then runs another program
+    /// in the copy (as a shell does), costs next to nothing.
+    fn linux_fork_memory(&self) -> Result<AddressSpace, &'static str> {
+        let mut copy = AddressSpace::new().ok_or(OUT_OF_MEMORY)?;
+        let space = self.memory.lock();
+        let mut failed = false;
+        paging::for_each_page(&KernelFrames, space.tables, |page, entry| {
+            if failed || *entry & BORROWED != 0 {
+                return;
+            }
+            let frame = *entry & ADDRESS;
+            // Memory shared on purpose stays shared, as it is.
+            let flags = if *entry & SHARED != 0 { *entry & !ADDRESS } else { (*entry & !ADDRESS & !WRITABLE) | COPY_ON_WRITE };
+            if paging::map(&mut KernelFrames, copy.tables, page, frame, flags, false).is_none() {
+                failed = true;
+                return;
+            }
+            *entry = frame | flags;
+            copy.pages += 1;
+            memory::share_frame(frame);
+        });
+        let tables = space.tables;
+        drop(space);
+        // Its pages are read-only now: every core it runs on must know.
+        memory::flush_program(tables, 0, 1 << 30);
+        // (Dropping the copy lets go of what it has.)
+        if failed { Err(OUT_OF_MEMORY) } else { Ok(copy) }
+    }
+
+    /// Moves the pages there are from `from` on (of `pages`) to `to`, where
+    /// nothing is yet. All or nothing.
+    pub(crate) fn linux_move(&self, from: u64, to: u64, pages: u64) -> Result<(), &'static str> {
+        const KEPT: u64 = USER | WRITABLE | NO_EXECUTE | COPY_ON_WRITE | SHARED;
+        let space = self.memory.lock();
+        let tables = space.tables;
+        let (end, mut at) = (from + pages * PAGE_SIZE, from);
+        let mut moved: Vec<(u64, u64)> = Vec::new();
+        let mut result = Ok(());
+        while let Some(page) = space.next_present(at, end) {
+            at = page + PAGE_SIZE;
+            let Some((frame, flags)) = paging::lookup(&KernelFrames, tables, page) else { continue };
+            paging::unmap(&KernelFrames, tables, page);
+            if paging::map(&mut KernelFrames, tables, to + (page - from), frame, flags & KEPT, false).is_none() {
+                // Out of memory for a page table: everything goes back
+                // (where page tables are, so that can't fail).
+                let _ = paging::map(&mut KernelFrames, tables, page, frame, flags & KEPT, false);
+                for &(back, flags) in &moved {
+                    if let Some(frame) = paging::unmap(&KernelFrames, tables, to + (back - from)) {
+                        let _ = paging::map(&mut KernelFrames, tables, back, frame, flags, false);
+                    }
+                }
+                result = Err(OUT_OF_MEMORY);
+                break;
+            }
+            moved.push((page, flags & KEPT));
+        }
+        drop(space);
+        if !moved.is_empty() {
+            memory::flush_program(tables, from, pages);
+            if result.is_err() {
+                memory::flush_program(tables, to, pages);
+            }
+        }
+        result
+    }
+}
+
 /// Where position-independent programs are loaded.
 const PROGRAM_BASE: u64 = 0x40_0000;
+/// Where a Linux program that's position-independent is: high, as Linux
+/// puts one (its 0x5555_5555_4000, scaled to fit below the heap), not
+/// in the low memory Wine reserves for Windows (its preloader takes
+/// everything from 64 KiB to 1.6 GiB).
+const LINUX_PROGRAM_BASE: u64 = 0x0555_5555_4000;
 /// The program's heap grows upward from here, up to `MAX_HEAP`; the program
 /// itself must fit below.
-const HEAP_AREA: u64 = 0x1000_0000_0000;
+pub(crate) const HEAP_AREA: u64 = 0x1000_0000_0000;
 const MAX_HEAP: u64 = 1 << 30;
 /// The most memory a program's own segments may take.
 const MAX_PROGRAM: u64 = 256 << 20;
+/// Blocks of memory of a program's own (`Process::map`) are between these.
+pub(crate) const MAP_AREA: u64 = 0x2000_0000_0000;
+pub(crate) const MAP_AREA_END: u64 = 0x4000_0000_0000;
 /// Windows' pixels appear from here on in a program's memory, a slot each.
 const WINDOW_AREA: u64 = 0x5000_0000_0000;
 /// Room for the biggest window, 2048 by 2048 pixels, with space between.
 const WINDOW_SLOT: u64 = 32 * 1024 * 1024;
 const MAX_WINDOWS: usize = 16;
 /// Each program's stack ends here, just below the top of the lower half.
-const STACK_TOP: u64 = 0x7FFF_FFFF_0000;
+pub(crate) const STACK_TOP: u64 = 0x7FFF_FFFF_0000;
+/// A Linux program's stack: 8 MiB, as Linux gives, its pages given as it
+/// first touches them.
+pub(crate) const LINUX_STACK: u64 = 8 << 20;
 /// The stacks of threads a program starts: slot `n` ends at the top of
 /// the `n`th piece of this size from `THREAD_STACK_AREA` up, and what's
 /// below its stack in the piece stays unmapped.
@@ -298,7 +661,7 @@ const MAX_THREAD_STACK: u64 = 8 << 20;
 const MAX_STARTED_THREADS: usize = 32;
 /// 1 MiB: room for deep calls (the JavaScript engine runs a script's
 /// calls on it, one Rust call nested in another).
-const STACK_SIZE: u64 = 1024 * 1024;
+pub(crate) const STACK_SIZE: u64 = 1024 * 1024;
 /// Flags a program starts with: interrupts on.
 const USER_FLAGS: u64 = 0x202;
 
@@ -378,6 +741,106 @@ impl AddressSpace {
         Some(())
     }
 
+    /// Takes `pages` pages of its own from `address` on out of the address
+    /// space and returns their frames, to be freed once every core has
+    /// forgotten them. (Pages that aren't there are skipped.)
+    fn take(&mut self, address: u64, pages: u64) -> Vec<u64> {
+        let mut frames = Vec::new();
+        let end = address + pages * PAGE_SIZE;
+        let mut at = address;
+        while let Some(page) = self.next_present(at, end) {
+            at = page + PAGE_SIZE;
+            match paging::lookup(&KernelFrames, self.tables, page) {
+                Some((_, flags)) if flags & BORROWED == 0 => {}
+                _ => continue,
+            }
+            if let Some(frame) = paging::unmap(&KernelFrames, self.tables, page) {
+                frames.push(frame);
+                self.pages -= 1;
+            }
+        }
+        frames
+    }
+
+    /// The first page from `at` on, before `end`, that's mapped (skipping
+    /// what has no page tables a table at a time).
+    fn next_present(&self, mut at: u64, end: u64) -> Option<u64> {
+        while at < end {
+            let next = paging::skip_unmapped(&KernelFrames, self.tables, at);
+            if next > at {
+                at = next;
+                continue;
+            }
+            if paging::lookup(&KernelFrames, self.tables, at).is_some() {
+                return Some(at);
+            }
+            at += PAGE_SIZE;
+        }
+        None
+    }
+
+    /// Gives `page` exactly `flags` (USER among them if the program may
+    /// reach it at all; a Linux program's memory it may not touch is kept
+    /// without): a fresh zero-filled frame if there's none yet. Returns the
+    /// frame, and whether a page that was there changed (cores may still
+    /// remember it as it was).
+    ///
+    /// A page it shares with a copy of the program (after `fork`) becomes
+    /// its own first, copied if the other still has it, as the caller may
+    /// write to it.
+    fn set_page(&mut self, page: u64, flags: u64) -> Option<(u64, bool)> {
+        const KEPT: u64 = USER | WRITABLE | NO_EXECUTE | COPY_ON_WRITE;
+        let Some((frame, existing)) = paging::lookup(&KernelFrames, self.tables, page) else {
+            let frame = memory::allocate_zeroed_frame()?;
+            if paging::map(&mut KernelFrames, self.tables, page, frame, flags, false).is_none() {
+                memory::free_frame(frame);
+                return None;
+            }
+            self.pages += 1;
+            return Some((frame, false));
+        };
+        if existing & BORROWED != 0 {
+            return None;
+        }
+        let own = if existing & COPY_ON_WRITE != 0 && memory::is_shared(frame) {
+            let copy = memory::allocate_frame()?;
+            unsafe { core::ptr::copy_nonoverlapping(memory::phys_to_virt(frame) as *const u8, memory::phys_to_virt(copy) as *mut u8, PAGE_SIZE as usize) };
+            copy
+        } else {
+            frame
+        };
+        if own == frame && existing & KEPT == flags & KEPT {
+            return Some((frame, false));
+        }
+        paging::unmap(&KernelFrames, self.tables, page)?;
+        if own != frame {
+            memory::release_frame(frame);
+        }
+        if paging::map(&mut KernelFrames, self.tables, page, own, flags, false).is_none() {
+            // (Can't happen: its page tables are there.)
+            memory::release_frame(own);
+            self.pages -= 1;
+            return None;
+        }
+        Some((own, true))
+    }
+
+    /// Gives `page`, if it's there, `flags`, but a page shared with a copy
+    /// of the program stays read-only (written to, it becomes the
+    /// program's own: see `Process::linux_fill`). Returns whether it
+    /// changed.
+    fn protect_page(&mut self, page: u64, flags: u64) -> bool {
+        const KEPT: u64 = USER | WRITABLE | NO_EXECUTE | COPY_ON_WRITE | SHARED;
+        let Some((frame, existing)) = paging::lookup(&KernelFrames, self.tables, page) else { return false };
+        let flags = if existing & COPY_ON_WRITE != 0 { (flags & !WRITABLE) | COPY_ON_WRITE } else { flags | (existing & SHARED) };
+        if existing & BORROWED != 0 || existing & KEPT == flags & KEPT {
+            return false;
+        }
+        paging::unmap(&KernelFrames, self.tables, page);
+        let _ = paging::map(&mut KernelFrames, self.tables, page, frame, flags, false);
+        true
+    }
+
     /// Takes `pages` borrowed pages from `address` on out of the address
     /// space (their frames aren't freed: they belong to someone else).
     fn unshare(&mut self, address: u64, pages: u64) {
@@ -390,10 +853,20 @@ impl AddressSpace {
     /// already be mapped there. Only the program's own memory: never the
     /// kernel's (whose tables the upper half shares).
     fn write(&self, address: u64, data: &[u8]) -> Option<()> {
+        self.write_below(address, data, HEAP_AREA)
+    }
+
+    /// The same, for the top of the stack (a Linux program's arguments).
+    fn write_stack(&self, address: u64, data: &[u8]) -> Option<()> {
+        (address >= STACK_TOP - STACK_SIZE).then_some(())?;
+        self.write_below(address, data, STACK_TOP)
+    }
+
+    fn write_below(&self, address: u64, data: &[u8], limit: u64) -> Option<()> {
         let mut done = 0;
         while done < data.len() {
             let at = address.checked_add(done as u64)?;
-            if at >= HEAP_AREA {
+            if at >= limit {
                 return None;
             }
             let (phys, flags) = paging::lookup(&KernelFrames, self.tables, at)?;
@@ -428,36 +901,180 @@ fn free_tables(entries: &[u64], level: u32) {
             free_tables(paging::table_at(&KernelFrames, frame), level - 1);
         } else if entry & BORROWED != 0 {
             continue;
+        } else {
+            // (A page shared with a copy of the program stays for it.)
+            memory::release_frame(frame);
+            continue;
         }
         memory::free_frame(frame);
     }
 }
 
-/// Copies a program into a new address space. Returns the space, the
-/// program's entry point and its initial stack pointer.
-fn load(file: &[u8]) -> Result<(AddressSpace, u64, u64), &'static str> {
+/// What `load` made: the program's memory, where its thread starts and its
+/// stack pointer, and (a Linux program's) the areas of memory it has, each
+/// with what may be done with it (see linux/memory.rs).
+struct Loaded {
+    space: AddressSpace,
+    entry: u64,
+    stack: u64,
+    areas: Vec<InitialArea>,
+}
+
+/// What a Linux program is started with: its arguments (the first its name,
+/// as it was asked for), its environment's variables, where its file is
+/// (as Linux programs see it), and the page cache's handle on its file, if
+/// it could be cached (see `read_program`).
+pub struct LinuxStart<'a> {
+    pub argv: &'a [String],
+    pub env: &'a [String],
+    pub path: &'a str,
+    pub file: Option<Arc<Mapped>>,
+}
+
+/// A segment placed in memory: where it starts and ends, its flags, and
+/// the whole pages of it that show the file's pages in the page cache (a
+/// Linux program's, mapped private as they're touched, as Linux maps
+/// them): where they start and end, the cache's handle, and the place in
+/// the file they start at. The rest of it is copied in.
+struct Placed {
+    start: u64,
+    end: u64,
+    flags: u32,
+    cached: Option<(u64, u64, Arc<Mapped>, u64)>,
+}
+
+/// Copies a program into a new address space. A Linux program (`linux`:
+/// what it's started with) isn't relocated (one built to run anywhere
+/// relocates itself), and finds its arguments, environment and what it's
+/// told about itself on its stack, as Linux leaves them; the whole pages
+/// of its file's it has are the page cache's, if it could be cached. One
+/// that uses shared libraries names its loader (Linux's "interpreter",
+/// such as "/lib/ld-musl-x86_64.so.1"): that's loaded too, the same way,
+/// and starts first, to load the libraries and then start the program.
+fn load(file: &[u8], linux: Option<&LinuxStart>) -> Result<Loaded, &'static str> {
     let elf = Elf::parse(file)?;
-    let bias = if elf.is_position_independent() { PROGRAM_BASE } else { 0 };
+    let bias = match (elf.is_position_independent(), linux.is_some()) {
+        (true, true) => LINUX_PROGRAM_BASE,
+        (true, false) => PROGRAM_BASE,
+        (false, _) => 0,
+    };
     let mut space = AddressSpace::new().ok_or(OUT_OF_MEMORY)?;
 
-    // Where each segment went, and which hold code: relocations may only
-    // write inside the program's own segments, and it must start in code.
+    // Where each segment went, and how it may be used: relocations may
+    // only write inside the program's own segments, and it must start in
+    // code.
     let mut segments = Vec::new();
     let mut total = 0u64;
+    let cached = linux.and_then(|start| start.file.as_ref());
+    place_segments(&mut space, &elf, bias, PAGE_SIZE..HEAP_AREA, cached, &mut segments, &mut total)?;
+
+    let Some(start) = linux else {
+        let mut relocated = true;
+        elf.relocate(bias, |address, value| {
+            let inside = segments.iter().any(|placed| address >= placed.start && address.checked_add(8).is_some_and(|last| last <= placed.end));
+            relocated &= inside && space.write(address, &value.to_le_bytes()).is_some();
+        })?;
+        if !relocated {
+            return Err("the program has a relocation outside its memory");
+        }
+        // The stack, with an unmapped guard page below it.
+        for page in (STACK_TOP - STACK_SIZE..STACK_TOP).step_by(PAGE_SIZE as usize) {
+            space.page(page, WRITABLE | memory::no_execute()).ok_or(OUT_OF_MEMORY)?;
+        }
+        let entry = bias.checked_add(elf.entry()).ok_or("the program is malformed")?;
+        starts_in_code(&segments, entry)?;
+        // As if the entry point had been called: the ABI wants RSP + 8 to
+        // be 16-byte aligned at the start of a function.
+        return Ok(Loaded { space, entry, stack: STACK_TOP - 8, areas: Vec::new() });
+    };
+
+    let program_entry = bias.checked_add(elf.entry()).ok_or("the program is malformed")?;
+    let (mut entry, mut loader_base) = (program_entry, 0);
+    if let Some(path) = elf.interpreter() {
+        let program = crate::linux::read_loader(path)?;
+        let loader = Elf::parse(&program.bytes)?;
+        if !loader.is_position_independent() || loader.interpreter().is_some() {
+            return Err("the program's loader isn't one Genesis can start");
+        }
+        // At the start of the area for blocks of memory, before anything
+        // the program maps itself.
+        let low = loader.loadable().map(|s| s.vaddr / PAGE_SIZE * PAGE_SIZE).min().ok_or("the program's loader is malformed")?;
+        loader_base = MAP_AREA.checked_sub(low).ok_or("the program's loader is malformed")?;
+        place_segments(&mut space, &loader, loader_base, MAP_AREA..MAP_AREA_END, program.cached.as_ref(), &mut segments, &mut total)?;
+        entry = loader_base.checked_add(loader.entry()).ok_or("the program's loader is malformed")?;
+    }
+    starts_in_code(&segments, entry)?;
+
+    // The stack: its pages come as the program touches them, besides those
+    // its arguments are put in now.
+    let (image, stack) = crate::linux::initial_stack(&elf, bias, program_entry, loader_base, start, STACK_TOP)?;
+    for page in (stack / PAGE_SIZE * PAGE_SIZE..STACK_TOP).step_by(PAGE_SIZE as usize) {
+        space.page(page, WRITABLE | memory::no_execute()).ok_or(OUT_OF_MEMORY)?;
+    }
+    space.write_stack(STACK_TOP - image.len() as u64, &image).ok_or("the program's arguments don't fit on its stack")?;
+
+    // Its areas: a page two segments share is in the first one's, which
+    // may then be used as both may; the pages that are the cache's are
+    // areas of their own.
+    let mut areas: Vec<InitialArea> = Vec::new();
+    for placed in &segments {
+        let prot = crate::linux::prot_of_segment(placed.flags);
+        let (mut first, last) = (placed.start / PAGE_SIZE * PAGE_SIZE, placed.end.next_multiple_of(PAGE_SIZE));
+        if let Some(previous) = areas.last_mut().filter(|previous| previous.end > first) {
+            previous.prot |= prot;
+            first = previous.end;
+        }
+        let mut add = |start: u64, end: u64, file: Option<(Arc<dyn crate::linux::Pages>, u64)>| {
+            if start < end {
+                areas.push(InitialArea { start, end, prot, file });
+            }
+        };
+        match &placed.cached {
+            Some((shown_from, shown_to, cached, offset)) => {
+                let from = (*shown_from).max(first);
+                add(first, from, None);
+                add(from, *shown_to, Some((cached.clone() as Arc<dyn crate::linux::Pages>, offset + (from - shown_from))));
+                add(*shown_to, last, None);
+            }
+            None => add(first, last, None),
+        }
+    }
+    areas.push(InitialArea { start: STACK_TOP - LINUX_STACK, end: STACK_TOP, prot: crate::linux::PROT_READ | crate::linux::PROT_WRITE, file: None });
+    Ok(Loaded { space, entry, stack, areas })
+}
+
+/// Copies `elf`'s segments into `space`, `bias` bytes above where they
+/// were linked to run, which must be within `room`. Notes each one's
+/// start, end and flags in `segments`, and their size in `total`. With
+/// the page cache's handle on the file (`cached`), a segment's whole pages
+/// of the file aren't copied, but left to show the cache's (see `Placed`):
+/// all but a page another segment has part of too, and the last part of
+/// the file's (the rest of that page is zeros: the segment's "bss").
+fn place_segments(space: &mut AddressSpace, elf: &Elf, bias: u64, room: core::ops::Range<u64>, cached: Option<&Arc<Mapped>>, segments: &mut Vec<Placed>, total: &mut u64) -> Result<(), &'static str> {
+    // Where the last segment's pages end.
+    let mut previous_end = 0;
     for segment in elf.loadable() {
         let start = bias.checked_add(segment.vaddr).ok_or("the program is malformed")?;
         let end = start.checked_add(segment.mem_size).ok_or("the program is malformed")?;
-        if start < PAGE_SIZE || end > HEAP_AREA {
+        if start < room.start || end > room.end {
             return Err("the program wants memory outside the program area");
         }
         if segment.file_size > segment.mem_size {
             return Err("the program is malformed");
         }
-        total = total.saturating_add(segment.mem_size);
-        if total > MAX_PROGRAM {
+        *total = total.saturating_add(segment.mem_size);
+        if *total > MAX_PROGRAM {
             return Err("the program is too big (at most 256 MiB)");
         }
-        segments.push((start, end, segment.flags & PF_EXECUTE != 0));
+        let data = elf.segment_data(&segment).ok_or("the program file is truncated")?;
+        let first = start / PAGE_SIZE * PAGE_SIZE;
+        // (Only where its place in memory and in the file are as far into
+        // a page, as a linker puts them so a segment can be mapped.)
+        let shown = cached.filter(|_| start % PAGE_SIZE == segment.offset % PAGE_SIZE).and_then(|cached| {
+            let from = if first < previous_end { first + PAGE_SIZE } else { first };
+            let to = (start + segment.file_size) / PAGE_SIZE * PAGE_SIZE;
+            (from < to).then(|| (from, to, cached.clone(), (segment.offset + from).wrapping_sub(start)))
+        });
         let mut flags = 0;
         if segment.flags & PF_WRITE != 0 {
             flags |= WRITABLE;
@@ -465,34 +1082,34 @@ fn load(file: &[u8]) -> Result<(AddressSpace, u64, u64), &'static str> {
         if segment.flags & PF_EXECUTE == 0 {
             flags |= memory::no_execute();
         }
-        for page in (start / PAGE_SIZE * PAGE_SIZE..end).step_by(PAGE_SIZE as usize) {
-            space.page(page, flags).ok_or(OUT_OF_MEMORY)?;
+        let (from, to) = shown.as_ref().map_or((0, 0), |shown| (shown.0, shown.1));
+        for page in (first..end).step_by(PAGE_SIZE as usize) {
+            if !(from..to).contains(&page) {
+                space.page(page, flags).ok_or(OUT_OF_MEMORY)?;
+            }
         }
-        let data = elf.segment_data(&segment).ok_or("the program file is truncated")?;
-        space.write(start, data).ok_or("the program is malformed")?;
+        // What isn't shown is copied: before those pages, and after.
+        if shown.is_none() {
+            space.write_below(start, data, room.end).ok_or("the program is malformed")?;
+        } else {
+            let before = from.saturating_sub(start).min(data.len() as u64) as usize;
+            let after = (to - start).min(data.len() as u64) as usize;
+            space.write_below(start, &data[..before], room.end).ok_or("the program is malformed")?;
+            space.write_below(start + after as u64, &data[after..], room.end).ok_or("the program is malformed")?;
+        }
+        segments.push(Placed { start, end, flags: segment.flags, cached: shown });
+        previous_end = end.next_multiple_of(PAGE_SIZE);
     }
+    Ok(())
+}
 
-    let mut relocated = true;
-    elf.relocate(bias, |address, value| {
-        let inside = segments.iter().any(|&(start, end, _)| address >= start && address.checked_add(8).is_some_and(|last| last <= end));
-        relocated &= inside && space.write(address, &value.to_le_bytes()).is_some();
-    })?;
-    if !relocated {
-        return Err("the program has a relocation outside its memory");
+/// A program must start somewhere in its own code.
+fn starts_in_code(segments: &[Placed], entry: u64) -> Result<(), &'static str> {
+    if segments.iter().any(|placed| placed.flags & PF_EXECUTE != 0 && (placed.start..placed.end).contains(&entry)) {
+        Ok(())
+    } else {
+        Err("the program's starting point isn't in its code")
     }
-
-    // The stack, with an unmapped guard page below it.
-    for page in (STACK_TOP - STACK_SIZE..STACK_TOP).step_by(PAGE_SIZE as usize) {
-        space.page(page, WRITABLE | memory::no_execute()).ok_or(OUT_OF_MEMORY)?;
-    }
-    // It must start somewhere in its own code.
-    let entry = bias.checked_add(elf.entry()).ok_or("the program is malformed")?;
-    if !segments.iter().any(|&(start, end, code)| code && (start..end).contains(&entry)) {
-        return Err("the program's starting point isn't in its code");
-    }
-    // As if the entry point had been called: the ABI wants RSP + 8 to be
-    // 16-byte aligned at the start of a function.
-    Ok((space, entry, STACK_TOP - 8))
 }
 
 /// Where a program's thread starts, before it drops into user mode, and
@@ -503,33 +1120,294 @@ struct Launch {
     arg: u64,
 }
 
+/// A program's file, as far as a loader needs (see `read_program`), and
+/// the page cache's handle on it, if it could be cached: a Linux program's
+/// pages are then the cache's, shared with every process running it.
+pub struct Program {
+    pub bytes: Vec<u8>,
+    pub cached: Option<Arc<Mapped>>,
+}
+
+/// Reads a program file only as far as a loader needs: its headers and
+/// segments, not the debug information that may follow (most of a
+/// development build). Through the page cache, if it can be: read once
+/// for every process that runs it.
+pub fn read_program(path: &str) -> Result<Program, &'static str> {
+    const FIRST: u64 = 64 * 1024;
+    let Some(cached) = crate::files::cached(path)? else {
+        let mut bytes = crate::files::read_start(path, FIRST)?;
+        let needed = Elf::parse(&bytes)?.loaded_size()?;
+        if needed <= bytes.len() as u64 {
+            bytes.truncate(needed as usize);
+        } else {
+            bytes = crate::files::read_start(path, needed)?;
+        }
+        return Ok(Program { bytes, cached: None });
+    };
+    let read = |most: u64| -> Result<Vec<u8>, &'static str> {
+        let wanted = usize::try_from(cached.size().min(most)).map_err(|_| "the program is too big")?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(wanted).map_err(|_| "there isn't enough memory to open that file")?;
+        bytes.resize(wanted, 0);
+        if cached.read_at(0, &mut bytes)? != wanted {
+            return Err("the filesystem is damaged (a file is shorter than it says)");
+        }
+        Ok(bytes)
+    };
+    let mut bytes = read(FIRST)?;
+    let needed = Elf::parse(&bytes)?.loaded_size()?;
+    if needed <= bytes.len() as u64 {
+        bytes.truncate(needed as usize);
+    } else {
+        bytes = read(needed)?;
+    }
+    Ok(Program { bytes, cached: Some(cached) })
+}
+
 /// Starts the program in `file` as a new process, with command-line
 /// arguments `args`, in the folder `cwd`. Returns its thread.
 pub fn spawn(name: &str, file: &[u8], args: &str, cwd: &str) -> Result<ThreadId, &'static str> {
-    let (memory, entry, stack) = load(file)?;
-    let (tables, pages) = (memory.tables, memory.pages);
-    let process = Arc::new(Process {
-        name: String::from(name),
-        memory: Mutex::new(memory),
-        cwd: String::from(cwd),
-        args: String::from(args),
-        files: Mutex::new(FileTable::new()),
-        windows: Mutex::new(Vec::new()),
-        killed: AtomicBool::new(false),
-        heap_end: Mutex::new(HEAP_AREA),
-        last_error: Mutex::new(String::new()),
-        own_pages: AtomicU64::new(pages),
-        window_pages: AtomicU64::new(0),
-        thread_stacks: Mutex::new([None; MAX_STARTED_THREADS]),
-        ended_ticks: AtomicU64::new(0),
-        streams: Mutex::new(crate::net::stream::Streams::default()),
-    });
-    let launch = Box::into_raw(Box::new(Launch { entry, stack, arg: 0 })) as usize;
-    scheduler::spawn_in(name, enter_user_mode, launch, tables, Some(process)).ok_or_else(|| {
-        drop(unsafe { Box::from_raw(launch as *mut Launch) });
+    spawn_with(name, file, args, cwd, FileTable::new())
+}
+
+/// The same, with `files` as its open files (for a program in a pipe: see
+/// `FileTable::piped`).
+pub fn spawn_with(name: &str, file: &[u8], args: &str, cwd: &str, files: FileTable) -> Result<ThreadId, &'static str> {
+    spawn_program(name, name, file, None, args, cwd, files, false)
+}
+
+/// The same, for a program the terminal runs, from the file at `path`.
+///
+/// A program without Genesis's note (see user/src/lib.rs) is a Linux
+/// program: it makes Linux's system calls, and starts as Linux starts one.
+/// It's a process of its own, in a group and session of its own, and if
+/// it's run in the terminal (`terminal`), the terminal is its: Ctrl+C
+/// interrupts it, and it may set how the terminal behaves (see
+/// linux/terminal.rs). `cached` is the page cache's handle on the file, if
+/// it could be cached (see `read_program`).
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_program(name: &str, path: &str, file: &[u8], cached: Option<Arc<Mapped>>, args: &str, cwd: &str, files: FileTable, terminal: bool) -> Result<ThreadId, &'static str> {
+    let linux = !Elf::parse(file)?.has_note(b"Genesis");
+    if !linux {
+        let Loaded { space, entry, stack, .. } = load(file, None)?;
+        let tables = space.tables;
+        let process = Arc::new(Process::new(name, space, cwd, None, args, files));
+        return start(name, tables, process, enter_user_mode, Box::new(Launch { entry, stack, arg: 0 }));
+    }
+    let argv: Vec<String> = core::iter::once(String::from(name)).chain(crate::linux::split_arguments(args)).collect();
+    let env = crate::linux::environment();
+    let Loaded { space, entry, stack, areas } = load(file, Some(&LinuxStart { argv: &argv, env: &env, path, file: cached }))?;
+    let tables = space.tables;
+    let state = crate::linux::State::first(name, path, &areas, terminal)?;
+    let slot = state.slot();
+    let process = Arc::new(Process::new(name, space, cwd, Some(state), args, files));
+    let started = start(name, tables, process, enter_user_mode, Box::new(Launch { entry, stack, arg: 0 }));
+    crate::linux::started(slot, started.ok());
+    started
+}
+
+impl Process {
+    fn new(name: &str, memory: AddressSpace, cwd: &str, linux: Option<crate::linux::State>, args: &str, files: FileTable) -> Process {
+        Process {
+            name: String::from(name),
+            own_pages: AtomicU64::new(memory.pages),
+            memory: Mutex::new(memory),
+            cwd: Mutex::new(String::from(cwd)),
+            linux,
+            args: String::from(args),
+            files: Mutex::new(files),
+            windows: Mutex::new(Vec::new()),
+            killed: AtomicBool::new(false),
+            heap_end: Mutex::new(HEAP_AREA),
+            blocks: Mutex::new(BTreeMap::new()),
+            last_error: Mutex::new(String::new()),
+            window_pages: AtomicU64::new(0),
+            thread_stacks: Mutex::new([None; MAX_STARTED_THREADS]),
+            ended_ticks: AtomicU64::new(0),
+            streams: Mutex::new(crate::net::stream::Streams::default()),
+        }
+    }
+}
+
+/// Starts `process`'s first thread, named `name`, in the address space whose
+/// page tables are at `tables`: `entry(launch)` drops into the program.
+fn start<T>(name: &str, tables: u64, process: Arc<Process>, entry: fn(usize), launch: Box<T>) -> Result<ThreadId, &'static str> {
+    let launch = Box::into_raw(launch) as usize;
+    scheduler::spawn_in(name, entry, launch, tables, Some(process)).ok_or_else(|| {
+        drop(unsafe { Box::from_raw(launch as *mut T) });
         "no room for another thread"
     })
 }
+
+/// Starts a copy of the running Linux program (its `fork`): a process with
+/// a copy of its memory (shared until written: see `linux_fork_memory`),
+/// `files` (the program's, shared) and `state`, whose thread goes on from
+/// where the program's did, with `registers`, the same vector registers and
+/// FS base `fs_base` (and its number put where `child_tid` says, if it
+/// does). Nobody waits for the thread: the Linux program's parent hears
+/// when it ends (see linux/processes.rs). Returns the thread.
+pub fn fork_linux(parent: &Process, state: crate::linux::State, files: FileTable, registers: Registers, fs_base: u64, child_tid: Option<(u64, u32)>, thread: crate::linux::NewThread) -> Result<ThreadId, &'static str> {
+    let memory = parent.linux_fork_memory()?;
+    let tables = memory.tables;
+    let vectors = VectorState::new().ok_or(OUT_OF_MEMORY)?;
+    // (The program's own, still in this core's registers: the kernel uses
+    // none of them.)
+    unsafe { crate::vectors::save(vectors.as_ptr()) };
+    let process = Arc::new(Process::new(&parent.name, memory, &parent.cwd(), Some(state), &parent.args, files));
+    start_linux(process, tables, false, Resume { registers, fs_base, gs_base: scheduler::gs_base(), tls: scheduler::tls(), data_selectors: crate::cpu::read_data_selectors(), vectors: Some(vectors), child_tid }, thread)
+}
+
+/// Starts another thread in the running Linux program (`clone` with
+/// CLONE_THREAD): in the same process, its memory and everything else
+/// shared, going on from `registers` (its own stack among them), the same
+/// vector registers, FS base `fs_base` (its thread-local storage), and
+/// `thread` as its Linux self. Nobody joins it: it says when it ends (see
+/// linux/threads.rs). Returns it.
+pub fn start_linux_thread(process: &Arc<Process>, registers: Registers, fs_base: u64, thread: crate::linux::NewThread) -> Result<ThreadId, &'static str> {
+    if process.killed() {
+        return Err("the program is ending");
+    }
+    let tables = process.memory.lock().tables;
+    let vectors = VectorState::new().ok_or(OUT_OF_MEMORY)?;
+    unsafe { crate::vectors::save(vectors.as_ptr()) };
+    start_linux(process.clone(), tables, true, Resume { registers, fs_base, gs_base: scheduler::gs_base(), tls: scheduler::tls(), data_selectors: crate::cpu::read_data_selectors(), vectors: Some(vectors), child_tid: None }, thread)
+}
+
+/// Starts a Linux thread of `process`, going on from `resume`: its first,
+/// or another (`worker`). Nobody joins it.
+fn start_linux(process: Arc<Process>, tables: u64, worker: bool, resume: Resume, thread: crate::linux::NewThread) -> Result<ThreadId, &'static str> {
+    let resume = Box::into_raw(Box::new(resume)) as usize;
+    let id = scheduler::spawn_linux(process, tables, worker, resume_user_mode, resume, |id| crate::linux::thread_starts(id, &thread)).ok_or_else(|| {
+        drop(unsafe { Box::from_raw(resume as *mut Resume) });
+        "no room for another thread"
+    })?;
+    scheduler::detach(id);
+    Ok(id)
+}
+
+/// A Linux program's next program (`execve`), loaded and ready: see
+/// `prepare_exec`.
+pub struct Exec {
+    pub process: Arc<Process>,
+    tables: u64,
+    pub entry: u64,
+    pub stack: u64,
+}
+
+/// Loads `file` to replace the running Linux program `old` (its
+/// `execve`), started with `start`, its state made by `state` from its
+/// areas of memory. It keeps `old`'s open files (but those marked to close
+/// on exec) and folder. Nothing changes yet: `finish_exec` switches to it,
+/// once the system call has let go of the old program.
+pub fn prepare_exec(old: &Process, name: &str, file: &[u8], start: &LinuxStart, state: impl FnOnce(&[InitialArea]) -> crate::linux::State) -> Result<Exec, &'static str> {
+    if Elf::parse(file)?.has_note(b"Genesis") {
+        return Err("that's one of Genesis's own programs, which a Linux program can't run");
+    }
+    let Loaded { space, entry, stack, areas } = load(file, Some(start))?;
+    let tables = space.tables;
+    let state = state(&areas);
+    let mut files = core::mem::replace(&mut *old.files.lock(), FileTable::empty());
+    crate::linux::files_closed(files.close_on_exec());
+    let args = start.argv.get(1..).unwrap_or_default().join(" ");
+    let process = Arc::new(Process::new(name, space, &old.cwd(), Some(state), &args, files));
+    Ok(Exec { process, tables, entry, stack })
+}
+
+/// Switches the running thread to the program `prepare_exec` loaded, and
+/// lets go of the old one (its memory, once this core no longer uses it).
+/// The thread's registers start afresh: the vector registers as a new
+/// thread's, no FS base. Returns where the program starts and its stack.
+pub fn finish_exec(exec: Exec) -> (u64, u64) {
+    let Exec { process, tables, entry, stack } = exec;
+    let name = process.name.clone();
+    let old = scheduler::replace_process(process, tables, &name);
+    drop(old);
+    scheduler::set_fs_base(0);
+    scheduler::set_gs_base(0);
+    scheduler::set_all_tls([0; crate::gdt::TLS_ENTRIES]);
+    scheduler::set_data_selectors([0; 2]);
+    if let Some(fresh) = VectorState::new() {
+        crate::cpu::without_interrupts(|| unsafe { crate::vectors::restore(fresh.as_ptr()) });
+    }
+    (entry, stack)
+}
+
+/// Where a copy of a Linux program (`fork_linux`) goes on: its registers as
+/// the original's were, but RAX (0: it's the copy), its FS base and vector
+/// registers.
+struct Resume {
+    registers: Registers,
+    fs_base: u64,
+    /// Its GS base: the creator's (as Linux's clone and fork keep it).
+    gs_base: u64,
+    /// Its thread-local segments, DS and ES: the creator's, as on Linux.
+    tls: [u64; crate::gdt::TLS_ENTRIES],
+    data_selectors: [u16; 2],
+    vectors: Option<VectorState>,
+    child_tid: Option<(u64, u32)>,
+}
+
+/// Drops into a copy of a Linux program where the original was, every
+/// register as it was (`iretq` restores them all, RCX and R11 too).
+fn resume_user_mode(resume: usize) {
+    let Resume { registers: r, fs_base, gs_base, tls, data_selectors, vectors, child_tid } = *unsafe { Box::from_raw(resume as *mut Resume) };
+    if let Some(vectors) = vectors {
+        crate::cpu::without_interrupts(|| unsafe { crate::vectors::restore(vectors.as_ptr()) });
+    }
+    scheduler::set_fs_base(fs_base);
+    scheduler::set_gs_base(gs_base);
+    scheduler::set_all_tls(tls);
+    scheduler::set_data_selectors(data_selectors);
+    if let Some((address, pid)) = child_tid {
+        let _ = crate::usercopy::write(address, &pid.to_le_bytes());
+    }
+    // What `iretq` and the pops below take, in order.
+    let mut frame: [u64; 20] = [
+        r.r15, r.r14, r.r13, r.r12, r.rbp, r.rbx, r.r11, r.r10, r.r9, r.r8, r.rax, r.rcx, r.rdx, r.rsi, r.rdi,
+        r.rcx, USER_CODE as u64, (r.r11 & USER_FLAGS_KEPT) | USER_FLAGS, r.rsp, USER_DATA as u64,
+    ];
+    // One sent a signal before it ever ran handles it first.
+    crate::linux::signal_at_start(&mut frame);
+    drop_to_user(&frame)
+}
+
+/// Goes to user mode with every register as `frame` says (R15, R14, R13,
+/// R12, RBP, RBX, R11, R10, R9, R8, RAX, RCX, RDX, RSI, RDI, then RIP, CS,
+/// RFLAGS, RSP and SS, as `iretq` takes them). Never returns; the kernel
+/// stack starts again at the next way in.
+pub fn drop_to_user(frame: &[u64; 20]) -> ! {
+    unsafe {
+        asm!(
+            // Interrupts off from here: one arriving after `swapgs` would
+            // find the program's GS base.
+            "cli",
+            "mov rsp, {frame}",
+            "pop r15",
+            "pop r14",
+            "pop r13",
+            "pop r12",
+            "pop rbp",
+            "pop rbx",
+            "pop r11",
+            "pop r10",
+            "pop r9",
+            "pop r8",
+            "pop rax",
+            "pop rcx",
+            "pop rdx",
+            "pop rsi",
+            "pop rdi",
+            "swapgs",
+            "iretq",
+            frame = in(reg) frame.as_ptr(),
+            options(noreturn),
+        )
+    }
+}
+
+/// The flags a program may set itself (carry, parity, adjust, zero, sign,
+/// direction, overflow): the rest are the kernel's.
+pub const USER_FLAGS_KEPT: u64 = 0x0CD5;
 
 /// Switches to user mode at the program's entry point, by faking the stack
 /// frame an interrupt from user mode would have left and "returning" to it.
@@ -559,6 +1437,9 @@ fn enter_user_mode(launch: usize) {
             "xor r15d, r15d",
             // Programs run with a zero GS base; this core's `Cpu` waits in
             // the other slot until the next `swapgs` on the way back in.
+            // (Interrupts off first: one arriving after `swapgs` would find
+            // the program's.)
+            "cli",
             "swapgs",
             "iretq",
             ss = in(reg) USER_DATA as u64,
