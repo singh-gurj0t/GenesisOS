@@ -99,7 +99,7 @@ struct Reading {
 impl Reading {
     fn now() -> Reading {
         let cores = smp::cpus().map(|core| (core.ticks.load(Relaxed), core.busy_ticks.load(Relaxed))).collect();
-        let threads = scheduler::snapshot().into_iter().flatten().map(|t| ((t.id, t.started), t.cpu_ticks)).collect();
+        let threads = scheduler::snapshot().into_iter().map(|t| ((t.id, t.started), t.cpu_ticks)).collect();
         Reading {
             at: interrupts::ticks(),
             cores,
@@ -428,7 +428,7 @@ impl TaskManager {
     /// One line for each app (its first thread, which stands for all its
     /// threads: see `scheduler::snapshot`) and each of Genesis's threads.
     fn threads() -> Vec<ThreadInfo> {
-        scheduler::snapshot().into_iter().flatten().filter(|t| !t.worker && !matches!(t.state, State::Exited { .. })).collect()
+        scheduler::snapshot().into_iter().filter(|t| !t.worker && !matches!(t.state, State::Exited { .. })).collect()
     }
 
     /// Every thread there is, apps' threads included.
