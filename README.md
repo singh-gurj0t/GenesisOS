@@ -355,6 +355,16 @@ Genesis mark is a disc cut by a horizon: something rising.
     mouse or the keyboard (digits, `+ - * / %`, Enter for the answer,
     Backspace, Esc to clear). Pressing **=** again repeats the last step,
     and `200 + 10%` means 200 plus 10% of 200.
+  - **Video:** plays VP9 video with Opus sound from WebM (and IVF) files,
+    fitted to the window: `video clip.webm` in the terminal, or a file
+    from the web (`video http://host/clip.webm`, up to 8 MB for now).
+    Space plays and pauses, **←** and **→** jump 5 seconds, **Home** goes
+    back to the start, and a click on the bar under the picture jumps
+    there; the sound card keeps time and the picture follows it. `video
+    --bench clip.webm` decodes as fast as it can and says how fast.
+    Double-clicking a `.webm` (or `.ivf`) file in Files opens it here.
+    YouTube itself is the goal: [docs/video.md](docs/video.md) says where
+    each stage stands.
   - **Paint:** pick a colour and a brush from the toolbar and drag to
     paint. **C** clears, **S** saves the picture as `painting.bmp` in
     `/data`, and **1** to **3** pick a brush.
@@ -641,6 +651,8 @@ tools fail on very long paths.
 | `firmware/` | Intel's Wi-Fi firmware for the AX211, from linux-firmware (`firmware/README.md` says where from, its hashes and its licence). The build copies it to `genesis\firmware` |
 | `hid/` | The touchpad driver's hardware-free half: HID report descriptors, touch gestures, and finding touchpads in the ACPI tables. Tested on the build machine with `cargo test -p genesis-hid` |
 | `image/` | Reading pictures, all our own: PNG (with DEFLATE), JPEG (baseline and progressive), GIF and BMP; and writing PNGs (DEFLATE with LZ77 and the fixed codes), for screenshots. Tested on the build machine with `cargo test -p genesis-image` against Pillow's decoding of the same files (`image/testdata/make.py` makes them), and the PNGs it writes read back exactly, by Pillow too |
+| `video/` | Video, all our own: a VP9 decoder (profile 0, 8-bit 4:2:0: every block size, intra and inter prediction, the transforms, the loop filter, tiles, scaled references) and the WebM and IVF containers. Its constant tables are generated from libvpx's source (`video/tools`). Tested on the build machine with `cargo test -p genesis-video --release` against all 341 of libvpx's VP9 test vectors (every frame's MD5 must match), and on 808 damaged packets it must refuse without crashing |
+| `audio/` | Sound formats, our own: an Opus decoder (RFC 6716 with RFC 8251's updates: SILK, CELT and hybrid, stereo, multistream), in fixed point. Tested on the build machine with `cargo test -p genesis-audio --release` against the official Opus test vectors, with the RFC's own quality measure |
 | `calc/` | Arithmetic for Search's answers: numbers, `+ - * / % ^`, brackets. Tested on the build machine with `cargo test -p genesis-calc` |
 | `web/` | The Browser's hardware-free half: addresses, HTTP responses, cookies (keeping them, and which to send where), reading HTML into a tree (a DOM, built the way browsers build it, with CSS selectors), style sheets and each element's style (the cascade, `@media`, `var()`), laying the page out as boxes (`boxes`: block and inline layout, flexbox, grid, tables), the tree into a reader view's document (forms included), running the page's scripts (`document`, elements, events, `window`, timers) and their requests (`fetch`, `XMLHttpRequest`, under CORS), laying it out in lines, what a form sends and where, a JSON reader (without recursion, so deep nesting can't overflow a stack), and reading YouTube's pages from their data. Tested on the build machine with `cargo test -p genesis-web` |
 | `tls/` | TLS 1.3 and 1.2 and their cryptography, all our own: SHA-2, HMAC, HKDF and the TLS 1.2 PRF, PBKDF2 (for Genesis's passwords, with the processor's SHA instructions where it has them), AES-GCM, ChaCha20-Poly1305, key exchange on X25519, P-256 and P-384, RSA and ECDSA (P-256, P-384) signature checks, X.509 certificates and chains, and the trusted roots (`tls/roots`, exported by `tools/export-roots.ps1`). Tested on the build machine with `cargo test -p genesis-tls` against published test vectors, signatures made by Windows, and values from OpenSSL (`tls/src/testdata/tls12.py`); `cargo run -p genesis-tls --example get -- xkcd.com` tries the client against a real server |

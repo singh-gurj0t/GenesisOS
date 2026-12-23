@@ -1,0 +1,19 @@
+[package]
+name = "genesis-video"
+version.workspace = true
+edition.workspace = true
+
+# Playing video: a VP9 decoder (profile 0, 8-bit 4:2:0) and the WebM
+# (Matroska) and IVF containers, all our own, for the Video app. Tested on
+# the build machine against libvpx's official VP9 test vectors (their frames
+# must match the published MD5s):
+#   cargo test -p genesis-video --release
+# The vectors live outside the repository; see tests/vp9_vectors.rs.
+
+[features]
+# Counts the processor cycles each decoding stage takes (see vp9::profile).
+profile = []
+
+[dependencies]
+
+[dev-dependencies]

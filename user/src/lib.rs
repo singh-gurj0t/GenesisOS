@@ -68,6 +68,8 @@ mod call {
     pub const VAULT_STATE: u64 = 34;
     pub const VAULT_ENABLE: u64 = 35;
     pub const CLOCK: u64 = 36;
+    pub const AUDIO_PENDING: u64 = 48;
+    pub const AUDIO_FLUSH: u64 = 49;
 }
 
 pub mod gui;
@@ -402,6 +404,22 @@ pub mod audio {
     pub fn play(samples: &[i16]) -> Result<()> {
         let call = unsafe { syscall(call::AUDIO_WRITE, samples.as_ptr() as u64, samples.len() as u64, 0, 0) };
         check(call).map(|_| ())
+    }
+
+    /// How many of the samples this thread queued haven't been heard yet
+    /// (still queued, or in the sound card's buffer). What a player has
+    /// queued minus this is what has played: its audio clock. Fails if
+    /// there's no sound card.
+    pub fn pending() -> Result<usize> {
+        let call = unsafe { syscall(call::AUDIO_PENDING, 0, 0, 0, 0) };
+        check(call).map(|n| n as usize)
+    }
+
+    /// Drops this thread's queued samples that the mixer hasn't taken yet
+    /// (when seeking); the few milliseconds already in the card still
+    /// play.
+    pub fn flush() {
+        unsafe { syscall(call::AUDIO_FLUSH, 0, 0, 0, 0) };
     }
 
     /// Genesis's chime (the startup sound), at the current volume.
