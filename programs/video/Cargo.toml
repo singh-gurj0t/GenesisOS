@@ -1,0 +1,9 @@
+[package]
+name = "video"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+genesis = { path = "../../user" }
+genesis-video = { path = "../../video" }
+genesis-audio = { path = "../../audio" }

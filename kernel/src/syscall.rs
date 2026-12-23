@@ -57,6 +57,8 @@ const NET_FETCH: u64 = 33;
 const VAULT_STATE: u64 = 34;
 const VAULT_ENABLE: u64 = 35;
 const CLOCK: u64 = 36;
+const AUDIO_PENDING: u64 = 48;
+const AUDIO_FLUSH: u64 = 49;
 
 /// Returned for calls that fail; LAST_ERROR then says why.
 const ERROR: u64 = u64::MAX;
@@ -296,6 +298,18 @@ fn process_call(process: &Process, number: u64, [a1, a2, a3, a4, a5]: [u64; 5]) 
         }
         AUDIO_CHIME => {
             audio::chime();
+            Ok(0)
+        }
+        // (): how many samples this thread queued haven't been heard yet
+        AUDIO_PENDING => {
+            if audio::description().is_none() {
+                return Err("there's no sound card");
+            }
+            Ok(audio::pending(scheduler::current() + 1) as u64)
+        }
+        // (): drops this thread's samples that haven't been mixed yet
+        AUDIO_FLUSH => {
+            audio::flush(scheduler::current() + 1);
             Ok(0)
         }
         // (url, length, buffer, capacity): the whole response's length;
