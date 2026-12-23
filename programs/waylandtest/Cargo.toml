@@ -1,0 +1,8 @@
+[package]
+name = "waylandtest"
+version.workspace = true
+edition.workspace = true
+
+# A Linux program, not a Genesis one: a Wayland client made with no
+# library, which makes Linux's system calls and speaks Wayland itself.
+[dependencies]

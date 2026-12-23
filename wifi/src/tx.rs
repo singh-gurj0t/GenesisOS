@@ -16,6 +16,8 @@
 
 use alloc::vec::Vec;
 
+use crate::ieee80211::{HtCapabilities, Vht};
+
 /// Commands (group, ID).
 pub const QUEUE_CONFIG: (u8, u8) = (5, 0x17);
 pub const TLC_CONFIG: (u8, u8) = (5, 0x0F);
@@ -172,13 +174,89 @@ pub fn legacy_rates(rates: &[u8]) -> u16 {
     bitmap
 }
 
-/// TLC_MNG_CONFIG_CMD version 4: rate control for station `station`,
-/// legacy rates (non-HT) at 20 MHz, with `antennas`.
-pub fn tlc_config(station: u8, rates: u16, antennas: u8) -> [u8; 28] {
+/// The rates control frames are answered with, for the link (Linux's
+/// `iwl_mvm_ack_rates`): the router's basic rates (marked in its rate
+/// elements, in 500 kb/s), as a CCK bitmap (1, 2, 5.5, 11 Mb/s) and an
+/// OFDM one (6 to 54), with the mandatory rates below the lowest basic one
+/// of each kind added (6 Mb/s and 1 Mb/s always).
+pub fn basic_rates(rates: &[u8]) -> (u32, u32) {
+    const CCK: [u8; 4] = [2, 4, 11, 22];
+    const OFDM: [u8; 8] = [12, 18, 24, 36, 48, 72, 96, 108];
+    let (mut cck, mut ofdm) = (0u32, 0u32);
+    for &rate in rates.iter().filter(|&&r| r & 0x80 != 0) {
+        if let Some(bit) = CCK.iter().position(|&r| r == rate & 0x7F) {
+            cck |= 1 << bit;
+        } else if let Some(bit) = OFDM.iter().position(|&r| r == rate & 0x7F) {
+            ofdm |= 1 << bit;
+        }
+    }
+    let lowest = |bits: u32| if bits == 0 { 100 } else { bits.trailing_zeros() };
+    let (low_cck, low_ofdm) = (lowest(cck), lowest(ofdm));
+    // 24 and 12 Mb/s (OFDM bits 4 and 2), then 6 (bit 0).
+    for bit in [4, 2] {
+        if bit < low_ofdm {
+            ofdm |= 1 << bit;
+        }
+    }
+    ofdm |= 1;
+    // 11, 5.5 and 2 Mb/s (CCK bits 3, 2, 1), then 1 (bit 0).
+    for bit in [3, 2, 1] {
+        if bit < low_cck {
+            cck |= 1 << bit;
+        }
+    }
+    cck |= 1;
+    (cck, ofdm)
+}
+
+/// TLC's channel widths.
+pub const TLC_20MHZ: u8 = 0;
+pub const TLC_40MHZ: u8 = 1;
+pub const TLC_80MHZ: u8 = 2;
+
+/// TLC_MNG_CONFIG_CMD version 4: rate control for station `station` with
+/// `antennas`, up to `width` (TLC's numbering: 20 MHz until the station's
+/// authorized, as Linux): its legacy rates, and with `ht` (the router's HT
+/// capabilities) HT's too, as iwlwifi's rs-fw.c sets them: the MCS it
+/// takes with one and two streams, short guard interval, STBC (it takes it,
+/// and we've two antennas) and LDPC; with `vht` (joined as Wi-Fi 5) VHT's
+/// MCS for each number of streams instead (to its highest, 0-9).
+pub fn tlc_config(station: u8, rates: u16, antennas: u8, ht: Option<HtCapabilities>, vht: Option<Vht>, width: u8) -> [u8; 28] {
     let mut bytes = [0u8; 28];
     bytes[0] = station;
+    bytes[4] = width;
     bytes[6] = antennas;
     put(&mut bytes, 10, &rates.to_le_bytes());
+    if let Some(ht) = ht {
+        const MODE_HT: u8 = 1;
+        const MODE_VHT: u8 = 2;
+        bytes[5] = if vht.is_some() { MODE_VHT } else { MODE_HT };
+        // Short guard interval: at 20 and 40 MHz from its HT capabilities,
+        // at 80 from its VHT ones.
+        let sgi_80 = vht.is_some_and(|v| v.info & (1 << 5) != 0);
+        bytes[7] = (ht.info & (1 << 5) != 0) as u8 | ((ht.info & (1 << 6) != 0) as u8) << 1 | (sgi_80 as u8) << 2;
+        let stbc = match vht {
+            Some(vht) => (vht.info >> 8) & 7 != 0,
+            None => (ht.info >> 8) & 3 != 0,
+        } && antennas.count_ones() > 1;
+        let ldpc = ht.info & 1 != 0 || vht.is_some_and(|v| v.info & (1 << 4) != 0);
+        put(&mut bytes, 8, &(stbc as u16 | (ldpc as u16) << 1).to_le_bytes());
+        match vht {
+            Some(vht) => {
+                let mimo = (ht.info >> 2) & 3 != 0;
+                for streams in 1..=2u8 {
+                    let Some(highest) = vht.highest_mcs(streams).filter(|_| streams == 1 || mimo) else { continue };
+                    let mask = (1u16 << (highest + 1)) - 1;
+                    put(&mut bytes, 12 + 6 * (streams as usize - 1), &mask.to_le_bytes());
+                }
+            }
+            None => {
+                put(&mut bytes, 12, &(ht.rx_mcs[0] as u16).to_le_bytes());
+                let two = if ht.two_streams() { ht.rx_mcs[1] } else { 0 };
+                put(&mut bytes, 18, &(two as u16).to_le_bytes());
+            }
+        }
+    }
     bytes
 }
 
@@ -239,7 +317,37 @@ mod tests {
         // b/g rates, the basic ones marked.
         assert_eq!(legacy_rates(&[0x82, 0x84, 0x8B, 0x96, 0x0C, 0x12, 0x18, 0x24, 0x30, 0x48, 0x60, 0x6C]), 0x0FFF);
         assert_eq!(legacy_rates(&[0x8C, 0x12, 0x98, 0x24, 0xB0, 0x48, 0x60, 0x6C]), 0x0FF0);
-        let tlc = tlc_config(0, 0x0FF0, 3);
+        let tlc = tlc_config(0, 0x0FF0, 3, None, None, TLC_20MHZ);
         assert_eq!((tlc[0], tlc[6], u16::from_le_bytes([tlc[10], tlc[11]])), (0, 3, 0x0FF0));
+        assert_eq!(&tlc[12..24], &[0; 12]);
+        // HT: MCS 0-15, short GI at 20 MHz, STBC and LDPC.
+        let ht = crate::ieee80211::HtCapabilities { info: 0x012D, ampdu: 0x17, rx_mcs: [0xFF, 0xFF] };
+        let tlc = tlc_config(0, 0x0FF0, 3, Some(ht), None, TLC_20MHZ);
+        assert_eq!((tlc[4], tlc[5], tlc[7], tlc[8], tlc[12], tlc[18]), (0, 1, 1, 3, 0xFF, 0xFF));
+        // One antenna: no STBC (LDPC still); SM power save static: one stream.
+        let tlc = tlc_config(0, 0x0FF0, 1, Some(crate::ieee80211::HtCapabilities { info: 0x0101, ..ht }), None, TLC_20MHZ);
+        assert_eq!((tlc[8], tlc[18]), (2, 0));
+        // HT at 40 MHz (short GI at 20 and 40), once authorized.
+        let wide = crate::ieee80211::HtCapabilities { info: 0x016F, ..ht };
+        let tlc = tlc_config(0, 0x0FF0, 3, Some(wide), None, TLC_40MHZ);
+        assert_eq!((tlc[4], tlc[5], tlc[7]), (1, 1, 3));
+        // Wi-Fi 5 at 80 MHz: MCS 0-9 for one and two streams, short GI at
+        // 20, 40 and 80, STBC and LDPC from its VHT capabilities.
+        let vht = crate::ieee80211::Vht { info: 0x0F8001B2, rx_mcs: 0xFFFA, width: 1 };
+        let tlc = tlc_config(0, 0x0FF0, 3, Some(wide), Some(vht), TLC_80MHZ);
+        assert_eq!((tlc[4], tlc[5], tlc[7], tlc[8]), (2, 2, 7, 3));
+        assert_eq!((u16::from_le_bytes([tlc[12], tlc[13]]), u16::from_le_bytes([tlc[18], tlc[19]])), (0x3FF, 0x3FF));
+        assert_eq!(&tlc[14..18], &[0; 4]);
+        // MCS 0-7 with one stream, 0-8 with two.
+        let tlc = tlc_config(0, 0x0FF0, 3, Some(wide), Some(crate::ieee80211::Vht { rx_mcs: 0xFFF4, ..vht }), TLC_80MHZ);
+        assert_eq!((u16::from_le_bytes([tlc[12], tlc[13]]), u16::from_le_bytes([tlc[18], tlc[19]])), (0xFF, 0x1FF));
+        // Basic rates as Linux works them out: a b/g router (1, 2, 5.5, 11
+        // basic); a g-only or 5 GHz one (6, 12, 24 basic); 1 and 2 only.
+        assert_eq!(basic_rates(&[0x82, 0x84, 0x8B, 0x96, 0x0C, 0x12, 0x18, 0x24]), (0x0F, 0x15));
+        assert_eq!(basic_rates(&[0x8C, 0x12, 0x98, 0x24, 0xB0, 0x48, 0x60, 0x6C]), (0x0F, 0x15));
+        assert_eq!(basic_rates(&[0x82, 0x84, 0x0B, 0x16]), (0x03, 0x15));
+        // 12 basic (and not 6): 6 added; 24 basic only: 6 and 12 added.
+        assert_eq!(basic_rates(&[0x0C, 0x98, 0x30]).1, 0x05);
+        assert_eq!(basic_rates(&[0xB0]).1, 0x15);
     }
 }
