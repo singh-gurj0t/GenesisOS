@@ -28,6 +28,7 @@ mod fat;
 mod files;
 mod fs;
 mod gdt;
+mod gpu;
 mod gui;
 mod hda;
 mod heap;
@@ -36,6 +37,7 @@ mod interrupts;
 mod keyboard;
 mod keychain;
 mod laptop;
+mod linux;
 // The same memcpy/memmove/memset every program gets: compiler_builtins'
 // cost tens of cycles per call even for a few bytes.
 #[path = "../../user/src/mem.rs"]
@@ -54,11 +56,13 @@ mod rtl8168;
 mod scheduler;
 mod serial;
 mod shell;
+mod sleep;
 mod smp;
 mod storage;
 mod syscall;
 mod touchpad;
 mod usb;
+mod usercopy;
 mod vault;
 mod vectors;
 mod wifi;
@@ -203,6 +207,12 @@ extern "sysv64" fn _start(raw: *const BootInfo) -> ! {
         "" => console::warn(format_args!("This processor has no SMEP or UMIP protections to turn on")),
         on => ok(format_args!("Processor protections on: {on}")),
     }
+    // The processor's speed, as the firmware left it. (Speed Shift,
+    // balanced, held the Victus's cores at 2.9 GHz; the firmware runs them
+    // at turbo, 4.6.)
+    if let Some(speed) = cpu::busy_speed_mhz(10) {
+        ok(format_args!("Processor speed: {} when busy", cpu::ghz_text(speed)));
+    }
     process::init(boot_info.modules());
     ok(format_args!(
         "User mode ready: {} programs found on the boot drive",
@@ -214,6 +224,14 @@ extern "sysv64" fn _start(raw: *const BootInfo) -> ! {
 
     let started = smp::start_other_cpus();
     ok(format_args!("{} CPU cores running", 1 + started));
+    if started > 0 {
+        let how = match cpu::idle_hint() {
+            Some(0x20) => "deeply (C6, with MWAIT)",
+            Some(_) => "in C1E (with MWAIT)",
+            None => "with HLT",
+        };
+        ok(format_args!("Idle cores but the first stop their tick and sleep {how}"));
+    }
     if started + 1 < madt.cpus.len() {
         console::warn(format_args!("{} CPU cores didn't start", madt.cpus.len() - 1 - started));
     }
@@ -254,6 +272,8 @@ extern "sysv64" fn _start(raw: *const BootInfo) -> ! {
     // The battery, the charger, the power button and the keys the firmware
     // looks after: found in the background, from the ACPI tables' AML.
     laptop::start();
+    // The heap gives long free stretches' pages back now and then.
+    heap::start_trimming();
     match audio::init(&devices) {
         Some(sound) => ok(format_args!("Sound: {sound}")),
         None => console::warn(format_args!("No sound card found (Genesis knows Intel HD Audio)")),
