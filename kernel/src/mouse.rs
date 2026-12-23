@@ -29,6 +29,7 @@ const Y_NEGATIVE: u8 = 1 << 5;
 const OVERFLOW: u8 = 0b1100_0000;
 pub const LEFT_BUTTON: u8 = 1 << 0;
 pub const RIGHT_BUTTON: u8 = 1 << 1;
+pub const MIDDLE_BUTTON: u8 = 1 << 2;
 
 /// A movement or button change.
 #[derive(Clone, Copy)]

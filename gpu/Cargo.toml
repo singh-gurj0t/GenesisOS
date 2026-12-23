@@ -1,0 +1,13 @@
+[package]
+name = "genesis-gpu"
+version.workspace = true
+edition.workspace = true
+
+# The hardware-free half of the driver for Intel's own graphics (Gen12,
+# Xe-LP: Tiger Lake to Raptor Lake): which chip it is, its registers,
+# forcewake, the GGTT and PPGTT, a context image and commands, and the
+# driver's steps, written against a `Hardware` trait so they run here
+# against a simulated GPU. Tested on the build machine:
+#   cargo test -p genesis-gpu
+
+[dependencies]

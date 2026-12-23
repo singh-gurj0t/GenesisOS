@@ -192,11 +192,75 @@ pub fn outline(font: &Font, glyph: u16, _coords: &Coords, sink: &mut dyn Sink) {
         private_subrs(cff, private)
     };
     let ctx = Context { global, local };
-    let mut m = Machine { sink, stack: [0; MAX_STACK], n: 0, x: 0, y: 0, stems: 0, open: false, width_done: false, done: false };
+    let mut m = Machine { sink: &mut *sink, stack: [0; MAX_STACK], n: 0, x: 0, y: 0, stems: 0, open: false, width_done: false, done: false, seac: None };
     m.run(&ctx, code, 0);
     if m.open {
         m.sink.close();
     }
+    // An accented character made of two others (endchar's old seac form):
+    // the base, and the accent moved by (adx, ady).
+    let Some([adx, ady, base, accent]) = m.seac else { return };
+    let mut charset = 0usize;
+    dict(top, |op, args| {
+        if op == 15 && !args.is_empty() {
+            charset = args[0] as usize;
+        }
+    });
+    for (code, x, y) in [(base, 0, 0), (accent, adx, ady)] {
+        let sid = STANDARD_SIDS[((code >> 16) & 255) as usize] as usize;
+        let Some(glyph) = glyph_for_sid(cff, charset, strings.count, sid) else { continue };
+        let mut m = Machine { sink: &mut *sink, stack: [0; MAX_STACK], n: 0, x, y, stems: 0, open: false, width_done: true, done: false, seac: None };
+        m.run(&ctx, strings.get(glyph), 0);
+        if m.open {
+            m.sink.close();
+        }
+    }
+}
+
+/// StandardEncoding's glyphs as CFF string IDs, by code (for seac).
+static STANDARD_SIDS: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+    23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71,
+    72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 0, 111, 112, 113, 114, 0, 115, 116, 117, 118, 119, 120, 121, 122, 0, 123, 0, 124, 125, 126, 127, 128, 129, 130, 131,
+    0, 132, 133, 0, 134, 135, 136, 137, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 138, 0, 139, 0, 0, 0, 0, 140, 141, 142, 143, 0, 0, 0, 0, 0, 144, 0, 0, 0, 145, 0, 0, 146, 147, 148, 149, 0,
+    0, 0, 0,
+];
+
+/// The glyph a string ID names, through the font's charset.
+fn glyph_for_sid(cff: Data, charset: usize, count: usize, sid: usize) -> Option<usize> {
+    if sid == 0 {
+        return None;
+    }
+    match charset {
+        0 => return (sid < count).then_some(sid),
+        1 | 2 => return None,
+        _ => {}
+    }
+    let format = cff.u8(charset);
+    let mut at = charset + 1;
+    let mut glyph = 1;
+    while glyph < count {
+        if format == 0 {
+            if cff.u16(at) as usize == sid {
+                return Some(glyph);
+            }
+            at += 2;
+            glyph += 1;
+        } else {
+            let first = cff.u16(at) as usize;
+            let left = if format == 1 { cff.u8(at + 2) as usize } else { cff.u16(at + 2) as usize };
+            at += if format == 1 { 3 } else { 4 };
+            if sid >= first && sid <= first + left {
+                return Some(glyph + sid - first);
+            }
+            glyph += left + 1;
+            if format > 2 {
+                return None;
+            }
+        }
+    }
+    None
 }
 
 fn fd_index(s: Data, glyph: u16, count: usize) -> u8 {
@@ -230,6 +294,8 @@ struct Machine<'s> {
     open: bool,
     width_done: bool,
     done: bool,
+    /// endchar's accented-character form: adx, ady, base and accent codes.
+    seac: Option<[i32; 4]>,
 }
 
 /// 16.16 to the outline's 1/64 font units.
@@ -451,9 +517,11 @@ impl Machine<'_> {
                 }
                 11 => return,
                 14 => {
-                    // endchar (the old accented-character form isn't read).
-                    if !self.width_done {
-                        self.width_done = true;
+                    // endchar, perhaps in its old accented-character form.
+                    self.take_width();
+                    if self.n == 4 {
+                        let s = self.stack;
+                        self.seac = Some([s[0], s[1], s[2], s[3]]);
                     }
                     self.n = 0;
                     self.done = true;

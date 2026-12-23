@@ -1,0 +1,8 @@
+# Programs are built for x86_64-unknown-linux-gnu, only for its hardware
+# floating point (SSE2) and its prebuilt core and alloc: they're no_std and
+# use no Linux code. They're linked by Rust's own lld, with no C library
+# and no dynamic loader, into the same position-independent ELF files the
+# kernel loads (see run.ps1).
+[target.x86_64-unknown-linux-gnu]
+linker = "rust-lld"
+rustflags = ["-C", "linker-flavor=ld.lld"]

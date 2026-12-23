@@ -15,6 +15,12 @@
 //! else is dropped without a word (not even "closed"), so to a port scan
 //! the computer isn't there; pings from other computers are ignored too,
 //! unless the user lets them through. What's turned away is counted.
+//!
+//! A Linux program may wait for connections (a server, see linux/sockets.rs):
+//! those from this computer itself (127.0.0.1, the "loopback") reach it,
+//! but from other computers only if the user opens its port in the
+//! firewall. Packets to this computer itself go round without reaching a
+//! card.
 
 pub mod dhcp;
 pub mod dns;
@@ -32,6 +38,7 @@ use spin::Mutex;
 
 use crate::e1000::{self, E1000};
 use crate::rtl8168::{self, Rtl8168};
+use crate::scheduler::ThreadId;
 use crate::{console, interrupts, pci, scheduler};
 
 pub type Ip = [u8; 4];
@@ -145,13 +152,38 @@ impl Card {
     }
 }
 
-/// A UDP port we're listening on, the one computer and port it takes
-/// datagrams from, and what's come in on it.
+/// A UDP port we're listening on, who it takes datagrams from, and what's
+/// come in on it.
 struct UdpSocket {
     port: u16,
-    peer: (Ip, u16),
+    /// The computers and ports it has sent to: their answers get in.
+    peers: Vec<(Ip, u16)>,
+    /// A Linux program's port, bound to wait for anyone: anything from this
+    /// computer gets in, and from others if the user opened the port.
+    anyone: bool,
     received: VecDeque<(Ip, u16, Vec<u8>)>,
+    /// Threads waiting for something to come in.
+    waiting: Vec<ThreadId>,
 }
+
+/// Wakes the threads in `waiting` (they look again at what they wait for).
+pub fn wake(waiting: &mut Vec<ThreadId>) {
+    for thread in waiting.drain(..) {
+        scheduler::wake(thread);
+    }
+}
+
+/// Notes `thread` as waiting, once.
+pub fn note(waiting: &mut Vec<ThreadId>, thread: ThreadId) {
+    if !waiting.contains(&thread) {
+        waiting.push(thread);
+    }
+}
+
+/// The most datagrams kept on a port until they're read.
+const UDP_QUEUE: usize = 64;
+/// The most packets going round to this computer itself at once.
+const LOOPBACK_QUEUE: usize = 1024;
 
 /// What the firewall has turned away since Genesis started.
 #[derive(Clone, Copy, Default)]
@@ -168,6 +200,9 @@ pub struct Firewall {
     /// Answer pings from other computers (normally they're ignored).
     pub answer_pings: bool,
     pub blocked: Blocked,
+    /// Ports the user opened for a Linux program's server (`firewall open`):
+    /// other computers may reach those (TCP and UDP).
+    pub open: Vec<u16>,
 }
 
 pub struct Net {
@@ -192,6 +227,11 @@ pub struct Net {
     pongs: Vec<(u16, u64)>,
     udp: Vec<UdpSocket>,
     pub tcp: Vec<tcp::Connection>,
+    /// Ports Linux programs wait for connections on.
+    pub listeners: Vec<tcp::Listener>,
+    /// IP packets sent to this computer itself, to be handled as if they'd
+    /// come in.
+    loopback: VecDeque<Vec<u8>>,
     pub dhcp: dhcp::Client,
     pub firewall: Firewall,
     ip_id: u16,
@@ -289,8 +329,10 @@ impl Net {
             pongs: Vec::new(),
             udp: Vec::new(),
             tcp: Vec::new(),
+            listeners: Vec::new(),
+            loopback: VecDeque::new(),
             dhcp: dhcp::Client::new(),
-            firewall: Firewall { answer_pings: false, blocked: Blocked::default() },
+            firewall: Firewall { answer_pings: false, blocked: Blocked::default(), open: Vec::new() },
             ip_id: 1,
             received: 0,
             sent: 0,
@@ -354,6 +396,16 @@ pub fn with<R>(f: impl FnOnce(&mut Net) -> R) -> Option<R> {
     NET.lock().as_mut().map(f)
 }
 
+/// The same, then handles whatever `f` sent to this computer itself at
+/// once (rather than on the network thread's next round).
+pub fn with_now<R>(f: impl FnOnce(&mut Net) -> R) -> Option<R> {
+    with(|net| {
+        let result = f(net);
+        net.go_round();
+        result
+    })
+}
+
 /// Waits up to `ms` milliseconds for `done` to say yes (checking every few
 /// milliseconds while the network thread does the work).
 pub fn wait_for<R>(ms: u64, mut done: impl FnMut(&mut Net) -> Option<R>) -> Option<R> {
@@ -381,6 +433,7 @@ fn run(_: usize) {
                 net.received_bytes += frame.len() as u64;
                 net.handle(&frame);
             }
+            net.go_round();
             net.timers();
         });
         scheduler::sleep(2);
@@ -461,9 +514,29 @@ impl Net {
         let payload = &frame[14..];
         match be16(frame, 12) {
             ETHERNET_ARP => self.handle_arp(payload),
-            ETHERNET_IPV4 => self.handle_ipv4(payload),
+            ETHERNET_IPV4 => self.handle_ipv4(payload, false),
             _ => {}
         }
+    }
+
+    /// Handles the packets sent to this computer itself (each may send
+    /// more: an answer), a bounded number at a time.
+    fn go_round(&mut self) {
+        for _ in 0..LOOPBACK_QUEUE {
+            let Some(packet) = self.loopback.pop_front() else { break };
+            self.handle_ipv4(&packet, true);
+        }
+    }
+
+    /// Whether `ip` is this computer itself.
+    pub fn is_local(&self, ip: Ip) -> bool {
+        ip[0] == 127 || (self.config.is_some() && ip == self.ip())
+    }
+
+    /// The address packets to `destination` come from: 127.0.0.1 to this
+    /// computer itself by that address, else ours.
+    pub fn source_for(&self, destination: Ip) -> Ip {
+        if destination[0] == 127 { [127, 0, 0, 1] } else { self.ip() }
     }
 
     fn send_frame(&mut self, destination: Mac, kind: u16, payload: &[u8]) {
@@ -552,7 +625,9 @@ impl Net {
 
     // IPv4.
 
-    fn handle_ipv4(&mut self, packet: &[u8]) {
+    /// An IP packet: from a card, or (`local`) sent by this computer to
+    /// itself.
+    fn handle_ipv4(&mut self, packet: &[u8], local: bool) {
         if packet.len() < 20 || packet[0] >> 4 != 4 {
             return;
         }
@@ -567,6 +642,7 @@ impl Net {
         // just ours). Until DHCP has given us an address, only its offers
         // (UDP, checked again below) are let in.
         let ours = match self.config {
+            _ if local => true,
             None => packet[9] == UDP,
             Some(c) => {
                 let subnet_broadcast: Ip = core::array::from_fn(|i| c.ip[i] | !c.mask[i]);
@@ -579,12 +655,12 @@ impl Net {
         }
         // Sent to our address rather than broadcast to everyone: the only
         // way to reach a connection or ask us anything.
-        let to_us = self.config.is_some_and(|c| destination == c.ip);
+        let to_us = local || self.config.is_some_and(|c| destination == c.ip);
         let body = &packet[header..total];
         match packet[9] {
             ICMP if to_us => self.handle_icmp(source, body),
-            UDP => self.handle_udp(source, destination, to_us, body),
-            TCP if to_us => tcp::handle(self, source, destination, body),
+            UDP => self.handle_udp(source, destination, to_us, local, body),
+            TCP if to_us => tcp::handle(self, source, destination, local, body),
             TCP => self.firewall.blocked.tcp += 1,
             _ => self.firewall.blocked.other += 1,
         }
@@ -600,11 +676,19 @@ impl Net {
         packet.extend_from_slice(&total.to_be_bytes());
         packet.extend_from_slice(&self.ip_id.to_be_bytes());
         packet.extend_from_slice(&[0x40, 0, 64, protocol, 0, 0]); // don't fragment, TTL 64
-        packet.extend_from_slice(&self.ip());
+        packet.extend_from_slice(&self.source_for(destination));
         packet.extend_from_slice(&destination);
         let sum = checksum(&packet, 0);
         packet[10..12].copy_from_slice(&sum.to_be_bytes());
         packet.extend_from_slice(payload);
+
+        // To this computer itself: round again, as if it had come in.
+        if self.is_local(destination) {
+            if self.loopback.len() < LOOPBACK_QUEUE {
+                self.loopback.push_back(packet);
+            }
+            return;
+        }
 
         if destination == BROADCAST {
             return self.send_frame(BROADCAST_MAC, ETHERNET_IPV4, &packet);
@@ -689,7 +773,7 @@ impl Net {
 
     // UDP.
 
-    fn handle_udp(&mut self, source: Ip, destination: Ip, to_us: bool, datagram: &[u8]) {
+    fn handle_udp(&mut self, source: Ip, destination: Ip, to_us: bool, local: bool, datagram: &[u8]) {
         if datagram.len() < 8 {
             return;
         }
@@ -705,9 +789,16 @@ impl Net {
         if port == dhcp::CLIENT_PORT && source_port == dhcp::SERVER_PORT && self.dhcp.active() {
             return dhcp::handle(self, data);
         }
-        // Otherwise only answers from the computer and port a socket asked.
-        match self.udp.iter_mut().find(|s| s.port == port && s.peer == (source, source_port) && to_us) {
-            Some(socket) if socket.received.len() < 32 => socket.received.push_back((source, source_port, data.to_vec())),
+        // Otherwise only answers from a computer and port a socket sent to,
+        // or (to a port a Linux program waits on) from this computer, or
+        // any if the user opened the port.
+        let open = local || self.firewall.open.contains(&port);
+        let found = self.udp.iter_mut().find(|s| s.port == port && to_us && (s.peers.contains(&(source, source_port)) || (s.anyone && open)));
+        match found {
+            Some(socket) if socket.received.len() < UDP_QUEUE => {
+                socket.received.push_back((source, source_port, data.to_vec()));
+                wake(&mut socket.waiting);
+            }
             Some(_) => {}
             None => self.firewall.blocked.udp += 1,
         }
@@ -721,7 +812,7 @@ impl Net {
         datagram.extend_from_slice(&(length as u16).to_be_bytes());
         datagram.extend_from_slice(&[0, 0]);
         datagram.extend_from_slice(data);
-        let sum = checksum(&datagram, pseudo_header(self.ip(), destination, UDP, length));
+        let sum = checksum(&datagram, pseudo_header(self.source_for(destination), destination, UDP, length));
         datagram[6..8].copy_from_slice(&(if sum == 0 { 0xFFFF } else { sum }).to_be_bytes());
         self.send_ip(destination, UDP, &datagram);
     }
@@ -730,8 +821,49 @@ impl Net {
     /// for talking to `peer` (an address and port): nothing else gets in.
     pub fn open_udp(&mut self, peer: (Ip, u16)) -> u16 {
         let port = self.free_port();
-        self.udp.push(UdpSocket { port, peer, received: VecDeque::new() });
+        self.udp.push(UdpSocket { port, peers: alloc::vec![peer], anyone: false, received: VecDeque::new(), waiting: Vec::new() });
         port
+    }
+
+    /// Opens UDP port `port` (or, if none, one picked at random) for a
+    /// Linux program: answers from whoever it sends to get in, and if it
+    /// waits for `anyone` (it bound the port), anything from this computer
+    /// (and from others, if the user opened the port). `None` if the port's
+    /// in use.
+    pub fn open_udp_port(&mut self, port: Option<u16>, anyone: bool) -> Option<u16> {
+        let port = match port {
+            Some(port) if self.udp.iter().any(|s| s.port == port) => return None,
+            Some(port) => port,
+            None => self.free_port(),
+        };
+        self.udp.push(UdpSocket { port, peers: Vec::new(), anyone, received: VecDeque::new(), waiting: Vec::new() });
+        Some(port)
+    }
+
+    /// Sends a datagram from our port `port` to `destination`'s `to`,
+    /// whose answers may then come in.
+    pub fn send_udp_from(&mut self, port: u16, destination: Ip, to: u16, data: &[u8]) {
+        if let Some(socket) = self.udp.iter_mut().find(|s| s.port == port)
+            && !socket.peers.contains(&(destination, to))
+        {
+            if socket.peers.len() >= 64 {
+                socket.peers.remove(0);
+            }
+            socket.peers.push((destination, to));
+        }
+        self.send_udp(destination, port, to, data);
+    }
+
+    /// Whether a datagram waits on port `port` (and its size).
+    pub fn udp_waiting(&self, port: u16) -> Option<usize> {
+        self.udp.iter().find(|s| s.port == port)?.received.front().map(|(_, _, data)| data.len())
+    }
+
+    /// Notes `thread` as waiting for a datagram on port `port`.
+    pub fn watch_udp(&mut self, port: u16, thread: ThreadId) {
+        if let Some(socket) = self.udp.iter_mut().find(|s| s.port == port) {
+            note(&mut socket.waiting, thread);
+        }
     }
 
     pub fn close_udp(&mut self, port: u16) {
@@ -742,12 +874,17 @@ impl Net {
         self.udp.iter_mut().find(|s| s.port == port)?.received.pop_front()
     }
 
+    /// The next datagram on `port`, left there.
+    pub fn peek_udp(&self, port: u16) -> Option<(Ip, u16, Vec<u8>)> {
+        self.udp.iter().find(|s| s.port == port)?.received.front().cloned()
+    }
+
     /// A port for a new connection, picked at random from 49152-65535 (so
     /// someone forging answers can't guess it) among those not in use.
     pub fn free_port(&mut self) -> u16 {
         loop {
             let port = 49152 + (crate::random::secure_u64() % 16384) as u16;
-            if !self.udp.iter().any(|s| s.port == port) && !self.tcp.iter().any(|c| c.local_port() == port) {
+            if !self.udp.iter().any(|s| s.port == port) && !self.tcp.iter().any(|c| c.local_port() == port) && !self.listeners.iter().any(|l| l.port == port) {
                 return port;
             }
         }
@@ -761,7 +898,16 @@ impl Net {
             ports.push(format!("UDP {}  DHCP: offers from a DHCP server's port {}", dhcp::CLIENT_PORT, dhcp::SERVER_PORT));
         }
         for socket in &self.udp {
-            ports.push(format!("UDP {}  answers from {}:{} only", socket.port, ip_text(&socket.peer.0), socket.peer.1));
+            match (socket.anyone, socket.peers.as_slice()) {
+                (true, _) if self.firewall.open.contains(&socket.port) => ports.push(format!("UDP {}  a Linux program's, open to other computers", socket.port)),
+                (true, _) => ports.push(format!("UDP {}  a Linux program's, for this computer only", socket.port)),
+                (false, [(ip, port)]) => ports.push(format!("UDP {}  answers from {}:{port} only", socket.port, ip_text(ip))),
+                (false, peers) => ports.push(format!("UDP {}  answers from the {} it sent to only", socket.port, peers.len())),
+            }
+        }
+        for listener in &self.listeners {
+            let reach = if self.firewall.open.contains(&listener.port) { "open to other computers" } else { "for this computer only" };
+            ports.push(format!("TCP {}  a Linux program waits for connections, {reach}", listener.port));
         }
         for connection in &self.tcp {
             ports.push(connection.describe());
