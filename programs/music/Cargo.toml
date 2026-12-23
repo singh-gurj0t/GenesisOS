@@ -1,0 +1,8 @@
+[package]
+name = "music"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+genesis = { path = "../../user" }
+genesis-audio = { path = "../../audio" }
