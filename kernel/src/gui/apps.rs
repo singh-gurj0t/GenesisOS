@@ -277,11 +277,19 @@ impl App for FilesWindow {
 }
 
 /// Opens the file at `path` as Files would: a program runs, pictures open
-/// in Photos and text in Notes, and other text in a viewer (returned, for
-/// the desktop to show). Says what happened.
+/// in Photos, videos in Video and text in Notes, and other text in a viewer
+/// (returned, for the desktop to show). Says what happened.
 pub fn open_path(path: &str) -> Result<(String, Option<NewWindow>), String> {
     let name = path.rsplit('/').next().unwrap_or(path);
     let folder = path.rsplit_once('/').map_or("/", |(folder, _)| if folder.is_empty() { "/" } else { folder });
+    // Videos can be big: Video reads them itself.
+    if is_video(name)
+        && let Some(module) = process::find("video")
+    {
+        let id = process::spawn("video", process::module_file(module), path, folder).map_err(|problem| format!("Couldn't start Video: {problem}"))?;
+        scheduler::detach(id);
+        return Ok((format!("Opening {name} in Video"), None));
+    }
     let contents = fs::read(path).map_err(|problem| format!("Can't open {name}: {problem}"))?;
     if let Some(program) = name.strip_suffix(".elf") {
         let id = process::spawn(program, &contents, "", folder).map_err(|problem| format!("Couldn't start {program}: {problem}"))?;
@@ -698,6 +706,19 @@ impl Files {
             self.path = path;
             self.status = None;
             self.load();
+            return Action::Repaint;
+        }
+        // Videos can be big: Video reads them itself.
+        if is_video(&entry.name)
+            && let Some(module) = process::find("video")
+        {
+            self.status = Some(match process::spawn("video", process::module_file(module), &path, &self.path) {
+                Ok(id) => {
+                    scheduler::detach(id);
+                    format!("Opened {} in Video.", entry.name)
+                }
+                Err(problem) => format!("Couldn't start Video: {problem}"),
+            });
             return Action::Repaint;
         }
         let contents = match fs::read(&path) {
@@ -1124,4 +1145,10 @@ impl App for About {
 pub fn is_picture(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     [".bmp", ".png", ".jpg", ".jpeg", ".gif"].iter().any(|extension| name.ends_with(extension))
+}
+
+/// Videos the Video app plays: WebM (and IVF, libvpx's test files).
+pub fn is_video(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    [".webm", ".ivf"].iter().any(|extension| name.ends_with(extension))
 }

@@ -193,8 +193,10 @@ try {
         # (-Tether: none, the connection comes over USB instead.)
         '-nic', $(if ($Tether -and -not $Cable) { 'none' } else { 'user,model=e1000' }),
         # Sound: an Intel HD Audio controller with a speaker codec. Played
-        # through Windows, or recorded to audio.wav in headless runs.
-        '-audiodev', $(if ($Headless) { 'wav,id=snd0,path=audio.wav' } else { 'dsound,id=snd0' }),
+        # through Windows, or recorded to audio.wav in headless runs (at
+        # 48 kHz, the card's own rate, so the recording holds exactly what
+        # Genesis played rather than QEMU's resampling of it).
+        '-audiodev', $(if ($Headless) { 'wav,id=snd0,path=audio.wav,out.frequency=48000' } else { 'dsound,id=snd0' }),
         '-device', 'ich9-intel-hda', '-device', $(if ($Headless) { 'hda-output,audiodev=snd0' } else { 'hda-micro,audiodev=snd0' }),
         '-drive', 'if=pflash,format=raw,readonly=on,file=firmware/code.fd',
         '-drive', "if=pflash,format=raw,file=firmware/$varsName"

@@ -1,0 +1,15 @@
+[package]
+name = "genesis-audio"
+version.workspace = true
+edition.workspace = true
+
+# Sound formats, our own: an Opus decoder (RFC 6716 with the RFC 8251
+# updates), in fixed point, since Genesis programs run without the FPU's
+# vector registers. Tested on the build machine against the official Opus
+# test vectors with the RFC's own quality measure (opus_compare):
+#   cargo test -p genesis-audio --release
+# The vectors live outside the repository; see tests/opus_vectors.rs.
+
+[dependencies]
+
+[dev-dependencies]
