@@ -1,25 +1,48 @@
 //! DEFLATE (RFC 1951), the compression in PNG, ZIP and gzip, and the zlib
-//! wrapper PNG puts round it (RFC 1950). Huffman codes are read a bit at a
-//! time, the way zlib's "puff" does: simple, and quick enough for pictures.
+//! wrapper PNG puts round it (RFC 1950). Bits come 64 at a time, and
+//! Huffman codes up to 10 bits long are found with one table lookup (the
+//! longer, rarer ones a bit at a time, the way zlib's "puff" does).
 
 use alloc::vec::Vec;
 
 use crate::Result;
 
+const DAMAGED: &str = "the compressed data is damaged";
+
 struct Bits<'a> {
     data: &'a [u8],
     at: usize,
+    /// Bits not yet used, the next lowest. Above `count` it may hold copies
+    /// of the next bytes (refills OR them in again, unchanged).
     buffer: u64,
     count: u32,
 }
 
 impl Bits<'_> {
+    /// Fills the buffer to at least 56 bits, or as far as the data goes.
+    #[inline]
+    fn refill(&mut self) {
+        if let Some(word) = self.data.get(self.at..self.at + 8) {
+            self.buffer |= u64::from_le_bytes([word[0], word[1], word[2], word[3], word[4], word[5], word[6], word[7]]) << self.count;
+            let bytes = (63 - self.count) / 8;
+            self.at += bytes as usize;
+            self.count += bytes * 8;
+        } else {
+            while self.count <= 56 && self.at < self.data.len() {
+                self.buffer |= (self.data[self.at] as u64) << self.count;
+                self.at += 1;
+                self.count += 8;
+            }
+        }
+    }
+
+    #[inline]
     fn bits(&mut self, n: u32) -> Result<u32> {
-        while self.count < n {
-            let byte = *self.data.get(self.at).ok_or("the compressed data ends early")?;
-            self.at += 1;
-            self.buffer |= (byte as u64) << self.count;
-            self.count += 8;
+        if self.count < n {
+            self.refill();
+            if self.count < n {
+                return Err("the compressed data ends early");
+            }
         }
         let value = (self.buffer & ((1u64 << n) - 1)) as u32;
         self.buffer >>= n;
@@ -35,11 +58,16 @@ impl Bits<'_> {
     }
 }
 
-/// A canonical Huffman code: how many codes of each length, and the symbols
-/// in code order.
+/// Code lengths up to this many bits are looked up in one go.
+const FAST: u32 = 10;
+
+/// A canonical Huffman code: how many codes of each length, the symbols in
+/// code order, and a table from the next FAST bits to the symbol and its
+/// length (0 where the code is longer, or isn't used).
 struct Huffman {
     counts: [u16; 16],
     symbols: Vec<u16>,
+    table: Vec<u16>,
 }
 
 impl Huffman {
@@ -60,22 +88,55 @@ impl Huffman {
                 offsets[length as usize] += 1;
             }
         }
-        Huffman { counts, symbols }
+        // Codes are sent first bit first, so the table is indexed by the
+        // code reversed.
+        let mut table = alloc::vec![0u16; 1 << FAST];
+        let (mut code, mut index) = (0u32, 0usize);
+        for length in 1..=FAST {
+            for _ in 0..counts[length as usize] {
+                let Some(&symbol) = symbols.get(index) else { break };
+                let mut i = (code.reverse_bits() >> (32 - length)) as usize;
+                while i < 1 << FAST {
+                    table[i] = symbol << 4 | length as u16;
+                    i += 1 << length;
+                }
+                code += 1;
+                index += 1;
+            }
+            code <<= 1;
+        }
+        Huffman { counts, symbols, table }
     }
 
+    #[inline]
     fn decode(&self, bits: &mut Bits) -> Result<u16> {
+        if bits.count < 15 {
+            bits.refill();
+        }
+        let entry = self.table[(bits.buffer & ((1 << FAST) - 1)) as usize];
+        let length = (entry & 15) as u32;
+        if length != 0 && length <= bits.count {
+            bits.buffer >>= length;
+            bits.count -= length;
+            return Ok(entry >> 4);
+        }
+        self.decode_slowly(bits)
+    }
+
+    /// A bit at a time: for codes longer than FAST bits, and damage.
+    fn decode_slowly(&self, bits: &mut Bits) -> Result<u16> {
         let (mut code, mut first, mut index) = (0i32, 0i32, 0i32);
         for length in 1..16 {
             code |= bits.bits(1)? as i32;
             let count = self.counts[length] as i32;
             if code - first < count {
-                return self.symbols.get((index + code - first) as usize).copied().ok_or("the compressed data is damaged");
+                return self.symbols.get((index + code - first) as usize).copied().ok_or(DAMAGED);
             }
             index += count;
             first = (first + count) << 1;
             code <<= 1;
         }
-        Err("the compressed data is damaged")
+        Err(DAMAGED)
     }
 }
 
@@ -90,7 +151,8 @@ const ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 
 /// Decompresses raw DEFLATE data, giving up past `limit` bytes.
 pub fn inflate(data: &[u8], limit: usize) -> Result<Vec<u8>> {
     let mut bits = Bits { data, at: 0, buffer: 0, count: 0 };
-    let mut out = Vec::new();
+    // Most data packs to a third or a quarter of its size.
+    let mut out = Vec::with_capacity(data.len().saturating_mul(4).min(limit).min(64 << 20));
     loop {
         let last = bits.bits(1)? == 1;
         match bits.bits(2)? {
@@ -99,10 +161,23 @@ pub fn inflate(data: &[u8], limit: usize) -> Result<Vec<u8>> {
                 let length = bits.bits(16)?;
                 let inverse = bits.bits(16)?;
                 if length != !inverse & 0xFFFF {
-                    return Err("the compressed data is damaged");
+                    return Err(DAMAGED);
                 }
-                for _ in 0..length {
+                // Whole bytes still in the buffer, then straight from the
+                // data.
+                let mut left = length as usize;
+                while left > 0 && bits.count >= 8 {
                     out.push(bits.bits(8)? as u8);
+                    left -= 1;
+                }
+                if left > 0 {
+                    bits.buffer = 0;
+                    let bytes = data.get(bits.at..bits.at + left).ok_or("the compressed data ends early")?;
+                    out.extend_from_slice(bytes);
+                    bits.at += left;
+                }
+                if out.len() > limit {
+                    return Err("the picture is bigger than it says");
                 }
             }
             1 => {
@@ -128,19 +203,19 @@ pub fn inflate(data: &[u8], limit: usize) -> Result<Vec<u8>> {
                     let symbol = codes.decode(&mut bits)?;
                     let (value, repeat) = match symbol {
                         0..=15 => (symbol as u8, 1),
-                        16 => (*lengths.get(i.wrapping_sub(1)).ok_or("the compressed data is damaged")?, 3 + bits.bits(2)? as usize),
+                        16 => (*lengths.get(i.wrapping_sub(1)).ok_or(DAMAGED)?, 3 + bits.bits(2)? as usize),
                         17 => (0, 3 + bits.bits(3)? as usize),
                         _ => (0, 11 + bits.bits(7)? as usize),
                     };
                     if i + repeat > lengths.len() {
-                        return Err("the compressed data is damaged");
+                        return Err(DAMAGED);
                     }
                     lengths[i..i + repeat].fill(value);
                     i += repeat;
                 }
                 block(&mut bits, &mut out, &Huffman::new(&lengths[..literals]), &Huffman::new(&lengths[literals..]), limit)?;
             }
-            _ => return Err("the compressed data is damaged"),
+            _ => return Err(DAMAGED),
         }
         if last {
             return Ok(out);
@@ -152,25 +227,39 @@ pub fn inflate(data: &[u8], limit: usize) -> Result<Vec<u8>> {
 fn block(bits: &mut Bits, out: &mut Vec<u8>, literals: &Huffman, distances: &Huffman, limit: usize) -> Result<()> {
     loop {
         let symbol = literals.decode(bits)? as usize;
-        match symbol {
-            0..=255 => out.push(symbol as u8),
-            256 => return Ok(()),
-            _ => {
-                let index = symbol - 257;
-                let length = *LENGTH_BASE.get(index).ok_or("the compressed data is damaged")? as usize + bits.bits(*LENGTH_EXTRA.get(index).unwrap_or(&0) as u32)? as usize;
-                let code = distances.decode(bits)? as usize;
-                let distance = *DISTANCE_BASE.get(code).ok_or("the compressed data is damaged")? as usize + bits.bits(DISTANCE_EXTRA[code] as u32)? as usize;
-                if distance > out.len() {
-                    return Err("the compressed data is damaged");
-                }
-                let start = out.len() - distance;
-                for i in 0..length {
-                    out.push(out[start + i]);
-                }
+        if symbol < 256 {
+            if out.len() >= limit {
+                return Err("the picture is bigger than it says");
             }
+            out.push(symbol as u8);
+            continue;
         }
-        if out.len() > limit {
+        if symbol == 256 {
+            return Ok(());
+        }
+        let index = symbol - 257;
+        let length = *LENGTH_BASE.get(index).ok_or(DAMAGED)? as usize + bits.bits(*LENGTH_EXTRA.get(index).unwrap_or(&0) as u32)? as usize;
+        let code = distances.decode(bits)? as usize;
+        let distance = *DISTANCE_BASE.get(code).ok_or(DAMAGED)? as usize + bits.bits(*DISTANCE_EXTRA.get(code).unwrap_or(&0) as u32)? as usize;
+        if distance > out.len() {
+            return Err(DAMAGED);
+        }
+        if out.len() + length > limit {
             return Err("the picture is bigger than it says");
+        }
+        let start = out.len() - distance;
+        if distance == 1 {
+            let byte = out[start];
+            out.resize(out.len() + length, byte);
+        } else {
+            // A copy that overlaps what it makes repeats `distance` bytes:
+            // copied in whole repeats, which double each time.
+            let mut done = 0;
+            while done < length {
+                let n = (distance + done).min(length - done);
+                out.extend_from_within(start..start + n);
+                done += n;
+            }
         }
     }
 }

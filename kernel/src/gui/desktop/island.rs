@@ -1,11 +1,10 @@
 //! The Dynamic Island: a black pill at the top in the middle, between the
 //! capsules, showing the time, that grows on a spring into whatever it has
 //! to say:
-//! - pointed at (or clicked), a glance at the time, the date, the network,
-//!   the volume and the open windows;
+//! - pointed at (or clicked), a glance at the time, the date, the battery
+//!   (or, on a PC without one, Focus), the volume and the open windows;
 //! - while something happens, a notice: an app opening (with a spinner
-//!   until its window appears), the network connecting, a drive plugged
-//!   in, the volume changing;
+//!   until its window appears), a drive plugged in, the volume changing;
 //! - while the computer restarts or shuts down, what it's waiting for, with
 //!   buttons to cancel or go ahead anyway;
 //! - and the launcher (see `start`), which it grows into and draws itself.
@@ -17,7 +16,7 @@ use super::{CAPSULE_HEIGHT, CAPSULE_TOP, Desktop, Power, Rect, grow, inside, uni
 use crate::gui::anim::{self, Spring};
 use crate::gui::icons::{self, Icon, Symbol};
 use crate::gui::surface::{BLACK, CAPTION, Color, Surface, TITLE, UI, WHITE, corners, shape};
-use crate::{interrupts, mouse, net};
+use crate::{interrupts, mouse};
 
 /// Its size at rest, and how far down from the top of the screen it is:
 /// level with the capsules either side.
@@ -296,9 +295,47 @@ impl Desktop {
             } else if inside(grow(slider, 10), x, y) {
                 self.dragging = Some(super::Drag::Volume);
                 self.volume_drag(x);
+            } else if self.battery.is_none() && inside(self.island_first_row(rect), x, y) {
+                self.do_not_disturb = !self.do_not_disturb;
+                self.damage(self.island_reach());
             }
         }
         true
+    }
+
+    /// The glance's first row: the battery, its level and how long it
+    /// lasts (or that it's charging), on a PC with one; else Focus, which a
+    /// click turns on and off.
+    fn glance_first_row(&self) -> (Symbol, &'static str, String, Color) {
+        let Some(battery) = self.battery else {
+            let (value, tint) = if self.do_not_disturb { ("On · notices wait", Color(94, 92, 230)) } else { ("Off", DIM) };
+            return (Symbol::Bell, "Focus", String::from(value), tint);
+        };
+        let percent = battery.percent;
+        let time = battery.minutes.filter(|&m| m > 0 && m < 24 * 60).map(super::duration);
+        // The longest that fits beside the symbol (the row has no label).
+        let room = (GLANCE.0 - 214 - 36 - 20) as usize;
+        let choices: [Option<String>; 3] = match (battery.charging, battery.plugged_in, time) {
+            (true, _, Some(time)) => [Some(format!("{percent}% · full in {time}")), Some(format!("{percent}% · charging")), None],
+            (true, _, None) => [Some(format!("{percent}% · charging")), None, None],
+            (false, true, _) => [Some(format!("{percent}% · plugged in")), None, None],
+            (false, false, Some(time)) => [Some(format!("{percent}% · {time} left")), Some(format!("{percent}% · {time}")), None],
+            (false, false, None) => [None, None, None],
+        };
+        let value = choices.into_iter().flatten().find(|text| UI.width(text) <= room).unwrap_or_else(|| format!("{percent}%"));
+        let tint = match () {
+            _ if battery.charging || battery.plugged_in => Color(52, 199, 89),
+            _ if percent <= 10 => Color(255, 69, 58),
+            _ if percent <= 20 => Color(255, 159, 10),
+            _ => Color(52, 199, 89),
+        };
+        (Symbol::Battery { percent, charging: battery.charging }, "", value, tint)
+    }
+
+    /// In the glance: the first row (Focus, which a click turns on and off,
+    /// when there's no battery).
+    fn island_first_row(&self, (x, y, _, _): Rect) -> Rect {
+        (x + 214, y + 20 + 2, GLANCE.0 - 214 - 20, 26)
     }
 
     /// In the glance: the speaker (which mutes) and the volume slider.
@@ -476,15 +513,10 @@ impl Desktop {
 
         let column = x + 214;
         let (_, slider) = self.island_volume_parts((x, y, 0, 0));
-        let network = match net::with(|net| (net.link_up(), net.ip())) {
-            None => (String::from("No network card"), false),
-            Some((_, ip)) if ip != [0; 4] => (format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]), true),
-            Some((true, _)) => (String::from("Connecting…"), false),
-            Some((false, _)) => (String::from("No cable"), false),
-        };
+        let (first_symbol, first_label, first_value, first_tint) = self.glance_first_row();
         let volume = self.settings.volume;
         let rows: [(Symbol, &str, String); 3] = [
-            (Symbol::Network, "Network", network.0),
+            (first_symbol, first_label, first_value),
             (volume_symbol(volume), "", format!("{volume}%")),
             (Symbol::Windows, "Apps", format!("{apps} open")),
         ];
@@ -493,7 +525,7 @@ impl Desktop {
             let frame = &mut self.frame;
             frame.fill_round_rect(column, row_y, 26, 26, 13, Color(44, 44, 50));
             let tint = match i {
-                0 if network.1 => Color(52, 199, 89),
+                0 => first_tint,
                 1 => Color(255, 159, 10),
                 2 => Color(10, 132, 255),
                 _ => DIM,
