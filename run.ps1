@@ -18,6 +18,7 @@
 #   .\run.ps1 -Hub         plug the USB keyboard and mouse (and, with -Laptop,
 #                          the stick) into a USB hub instead of the PC
 #   .\run.ps1 -Cpus 16     give the virtual PC 16 processor cores (4 normally)
+#   .\run.ps1 -Memory 2G   give it 2 GiB of memory (512 MiB normally; Wine wants more)
 #   .\run.ps1 -CpuFeatures '+sha-ni,+ssse3,+sse4.1'
 #                          give its processor more features than the plain
 #                          64-bit one (here, SHA instructions, which password
@@ -55,6 +56,7 @@ param(
     # Changes one program after signing, to see the bootloader notice.
     [switch]$TamperTest,
     [int]$Cpus = 4,
+    [ValidatePattern('^[0-9]+[MG]$')][string]$Memory = '512M',
     [string]$CpuFeatures = '',
     [string]$Stick = ''
 )
@@ -93,8 +95,15 @@ Push-Location $PSScriptRoot
 try {
     cargo build -p genesis-boot --target x86_64-unknown-uefi @profileArgs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    # The kernel and every program in programs\ run on bare metal.
-    cargo build --workspace --exclude genesis-boot --target x86_64-unknown-none @profileArgs
+    # The kernel runs on bare metal without SSE, so it never has vector
+    # registers of its own to save.
+    cargo build -p genesis-kernel --target x86_64-unknown-none @profileArgs
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    # Programs (everything in programs\) use the processor's floating point
+    # and vector registers, which the kernel keeps for each thread: they're
+    # built for a target that has them (see .cargo\config.toml).
+    $programs = Get-ChildItem "$PSScriptRoot\programs" -Directory | ForEach-Object { '-p'; $_.Name }
+    cargo build @programs --target x86_64-unknown-linux-gnu @profileArgs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 } finally {
     Pop-Location
@@ -123,7 +132,7 @@ function Copy-Elf($from, $to) {
 }
 Copy-Elf "$targetDir\x86_64-unknown-none\$profileDir\genesis-kernel" "$esp\genesis\kernel.elf"
 foreach ($program in Get-ChildItem "$PSScriptRoot\programs" -Directory) {
-    Copy-Elf "$targetDir\x86_64-unknown-none\$profileDir\$($program.Name)" "$esp\genesis\programs\$($program.Name).elf"
+    Copy-Elf "$targetDir\x86_64-unknown-linux-gnu\$profileDir\$($program.Name)" "$esp\genesis\programs\$($program.Name).elf"
 }
 # Pictures for the desktop: the wallpapers and app icons (see assets\README.md).
 # (Their contents go into the folder, so a folder left over can't end up
@@ -192,7 +201,8 @@ $dataName = if ($Headless) { 'test-data.img' } else { 'data.img' }
 $dataDisk = "$targetDir\$dataName"
 if ($FreshDisk -or -not (Test-Path $dataDisk)) {
     $file = [System.IO.File]::Create($dataDisk)
-    $file.SetLength(128MB)
+    # (The test disk is bigger: Linux programs as big as Wine go on it.)
+    $file.SetLength($(if ($Headless) { 4GB } else { 128MB }))
     $file.Close()
 }
 
@@ -205,7 +215,7 @@ try {
     $accelerators = if ($Software) { @('-accel', 'tcg') } else { @('-accel', 'whpx,kernel-irqchip=off', '-accel', 'tcg') }
     $cpu = if ($CpuFeatures) { "qemu64,-svm,$CpuFeatures" } else { 'qemu64,-svm' }
     $qemuArgs = $accelerators + @(
-        '-machine', 'q35', '-cpu', $cpu, '-m', '512M', '-smp', "$Cpus", '-rtc', 'base=localtime',
+        '-machine', 'q35', '-cpu', $cpu, '-m', $Memory, '-smp', "$Cpus", '-rtc', 'base=localtime',
         # Networking: an Intel e1000 card behind QEMU's built-in router
         # (10.0.2.2), which shares your PC's connection.
         # (-Tether: none, the connection comes over USB instead.)
@@ -306,8 +316,8 @@ try {
         try {
         foreach ($command in $Type) {
             # Special steps: @move dx dy, @wheel n, @click, @rightclick, @down, @up,
-            # @key name (as QEMU names keys, e.g. pgup, alt-tab), @shot name,
-            # @wait seconds
+            # @key name (as QEMU names keys, e.g. pgup, alt-tab), @hold name ms
+            # (the key held down that long), @shot name, @wait seconds
             if ($command.StartsWith('@')) {
                 switch -Regex ($command) {
                     '^@move (-?\d+) (-?\d+)$' {
@@ -326,6 +336,7 @@ try {
                     }
                     '^@wheel (.+)$' { $writer.WriteLine("mouse_move 0 0 $($Matches[1])") }
                     '^@key (.+)$' { $writer.WriteLine("sendkey $($Matches[1])") }
+                    '^@hold (\S+) (\d+)$' { $writer.WriteLine("sendkey $($Matches[1]) $($Matches[2])"); Start-Sleep -Milliseconds ([int]$Matches[2]) }
                     '^@click$' { $writer.WriteLine('mouse_button 1'); Start-Sleep -Milliseconds 200; $writer.WriteLine('mouse_button 0') }
                     '^@rightclick$' { $writer.WriteLine('mouse_button 2'); Start-Sleep -Milliseconds 200; $writer.WriteLine('mouse_button 0') }
                     '^@doubleclick$' {

@@ -55,14 +55,23 @@ picture.
   (whose driver hasn't met a real chip yet: QEMU has no such card; `net`
   shows what it says), and phones' USB tethering (tested with QEMU's RNDIS
   device; not yet with a real phone).
-- **Wi-Fi is new**: on the Victus's AX211 the firmware starts, is set up,
-  scans, and joins a WPA2-Personal network, handshake and all (tried
-  there on 2 Dec), but no traffic came through after joining, so no
-  address yet. Received frames are now accepted as Linux's iwlwifi
-  decides, and routers that keep TKIP for group frames ("WPA/WPA2" mixed
-  mode) are handled; the hardware report says what arrives after joining.
-  Associations are the plain (non-HT) kind for now, so Wi-Fi is slower than
-  it could be; WPA3-only networks will need SAE.
+- **Wi-Fi is new**: on the Victus's AX211 it scans, joins a WPA2-Personal
+  network and carries traffic (tried there on 2 Dec, on 2.4 GHz). Routers
+  that keep TKIP for group frames ("WPA/WPA2" mixed mode) should work but
+  haven't been tried. With a router that does Wi-Fi 4 (HT) and WMM, Genesis
+  joins as HT at 20 MHz on 2.4 GHz (two streams, up to 144 Mb/s),
+  unpacking A-MSDUs. On 5 GHz it joins as HT at 40 MHz or as Wi-Fi 5 (VHT,
+  MCS 0-9, two streams) at 80 MHz where the router and the country's rules
+  allow, which hasn't been tried on a real router yet; not yet aggregation
+  (A-MPDU block acks), 160 MHz, beamforming, Wi-Fi 6 rates or 6 GHz. A
+  router that refuses a wider channel is joined at 20 MHz, one that refuses
+  HT the older way (up to 54 Mb/s); a 5 GHz router that refuses us, or
+  gives no address within 30 seconds, is left for the same network's 2.4
+  GHz one. Genesis follows the rules the firmware gives for the country
+  (first the world's, then the country it learns from what it hears): it
+  probes only where they allow, listens elsewhere, and joins a radar (DFS)
+  channel only to a router heard there, leaving at once when the router
+  announces a channel switch. WPA3-only networks will need SAE.
 - **TCP is a simple client**: what arrives after a lost packet is kept until
   the gap is filled, but what we send that's lost is resent from the first
   byte not acknowledged, its window stops at 64 KB (no window scaling or
@@ -88,9 +97,14 @@ picture.
 - Pages' scripts run on Genesis's own bytecode engine, which has no JIT and
   still misses some of the language (it passes 91% of test262), so sites
   built as big JavaScript apps (most big ones) are slow or don't work yet.
+  ES modules run (`<script type="module">`, `import`, `import()`: a React
+  site built with Vite does), each file fetched as it's imported, so a
+  site of many modules starts slowly; `crypto` has random values and
+  UUIDs but no `crypto.subtle`, and observers (`MutationObserver`,
+  `PerformanceObserver`) exist but never call back.
 - Requests' bodies can only be text, and `FormData` is sent as a plain
-  form (not multipart, so no file uploads). Downloads can be up to 64 MiB,
-  as Genesis's files can.
+  form (not multipart, so no file uploads). Downloads can be up to 4 GiB,
+  as FAT's files can.
 - Layout doesn't draw `rotate()`, box shadows, outlines or background
   images; gradients are drawn as a mix of their end colours, partial
   opacity blends only backgrounds and borders, transitions and animations
@@ -131,6 +145,32 @@ picture.
 
 - **Photos reads only EXIF's orientation**, to show a phone photo the
   right way up; the date, place and camera aren't shown yet.
+- **Hindi and Punjabi go only into apps' text boxes.** The desktop's own
+  drawing (window titles, the top bar, Files' names, the terminal, Start)
+  still has Latin letters only, so a Hindi page's title shows as "?" there.
+  InScript is the only layout (no phonetic typing, no AltGr characters
+  such as ॐ yet), the choice isn't remembered after a restart, and the
+  arrow keys step over a joined letter one character at a time.
+- **Music plays MP3, FLAC, WAV and Ogg Opus.** AAC (`.m4a`), Ogg Vorbis
+  and the lower-rate MP3s (MPEG-2 and 2.5: 24 kHz and under) aren't
+  decoded yet; Music says so when asked to play one. A song
+  is read whole into memory (so up to 64 MB), there's no shuffle, repeat
+  or playlist, and album covers aren't shown.
+- **The PDF viewer is a first version.** Type3 fonts aren't drawn from
+  the file yet (their text shows in Noto, by its characters), and fonts a
+  PDF names but doesn't embed (Times, say) show in Noto Sans. Encrypted
+  PDFs open only when they need no password to read (Genesis can't ask for
+  one yet). Tiling patterns, most shading kinds (only axial and radial),
+  soft masks in graphics states, blend modes, JPEG 2000, JBIG2 and fax
+  images (shown grey), and annotations and form fields aren't drawn. Text can't be selected or searched yet, and
+  links and bookmarks don't work.
+- **Drag and drop carries one thing at a time** (Files selects only one),
+  and only files: not text between apps. Browser doesn't open dropped
+  files yet; Notes, Code, Photos and Video do. A big copy happens while you
+  wait, with no progress shown.
+- **Zip archives only unpack**: Files can't make one yet, and encrypted
+  archives, ones over 4 GB (ZIP64) and compression other than DEFLATE
+  (bzip2, LZMA) aren't read.
 - **Paint's window stays one size**, since its picture lives in the
   window's pixels. Resizing would need a canvas of its own.
 - **An app can have at most 16 windows open at once.** A closed window's
@@ -142,28 +182,195 @@ picture.
 - **Notes is a first version.** Find ignores case for English letters
   only, and a very long note gets slow to edit, because it's laid out
   again after every change. (**Ctrl+F** finds, **Ctrl+H** replaces.)
+- **Code is a first version.** It opens one file per window, doesn't wrap
+  long lines, and has no completion, error checking or running of what
+  you write. Find ignores case for English letters only and doesn't take
+  patterns. Its font has Latin letters and common symbols: others (CJK,
+  emoji) show as "?". Files up to 32 MB open.
 - **Start shows as many programs as fit.** Past that it says how many more
   there are, and typing finds them; it will need to scroll.
-- **There are no pipes yet.** An app's output can't be sent into another
-  app or a file.
+- **Pipes are simple.** The commands in a pipe run one after another, not
+  at once, so each one's output is held (up to 16 MiB) until the next
+  starts. Only the filters (`grep`, `head`, `tail`, `sort`, `wc`) and
+  programs read a pipe. Errors still show on the screen instead of going
+  down the pipe, there's no `<` to read a file as input, and with no
+  quoting, `|` and `>` always mean a pipe or a file.
 - **Only one app at a time can wait for the keyboard.**
+- **Keys held, with gaps.** A window that follows keys held
+  (`track_keys`, as a game would) hears each key go down and come up,
+  but not of keys already down when it came to the front. Genesis
+  repeats a USB keyboard's key 30 times a second after half a second; a
+  PS/2 keyboard (QEMU's, most laptops') repeats at whatever rate it was
+  left at, while Wayland programs repeat at Genesis's.
 - **Debug builds of apps are large (about 775 KiB)** because they carry debug
   info. Release builds are much smaller.
 
 ## Kernel
 
-- **A sleeping core can be slow to wake.** When a thread becomes ready, an
-  idle core only notices at its next timer tick, up to 1 ms later. A
-  wake-up interrupt would fix that.
+- **A sleeping core can be slow to wake.** When a thread becomes ready and
+  the first core is busy, it wakes a sleeping core at its next tick, up to
+  1 ms later.
+- **The first core always ticks** (1,000 times a second): it keeps the
+  time and wakes sleeping threads. The others stop their tick when idle
+  and sleep (in C6 where the processor has it), but with the first one
+  awake the package as a whole can't reach its deepest states.
 - **One lock for all scheduling.** That's fine for a handful of cores; many
   cores would want a run queue per core.
-- **Open files live in memory.** A file is read whole when opened and
-  written back when closed, which suits small files only (up to 64 MiB).
-- **Apps never give memory back while they run.** Their heap only grows;
-  it all returns when the app ends.
-- **The kernel heap grows but never shrinks.** The pages it maps for small
-  allocations stay with it; only big allocations (128 KiB and up) get pages
-  of their own, which go straight back when freed.
+- **Files are read and written a piece at a time, but simply.** A file
+  being written goes into new clusters that become its contents when it's
+  closed; if the computer stops first, the file is as it was, but the
+  clusters written are lost to every file until the disk is checked (on
+  Windows), as Genesis has no disk check of its own. A file open in a
+  program can't be deleted, replaced or moved by another until it's closed,
+  as on Windows. There's no cache of what was read: reading a file twice
+  reads the disk twice. Adding to the end of an encrypted file writes it
+  all again (a piece at a time), so no nonce is used twice. Files sealed
+  whole by part 68 and before are still opened whole, up to 128 MiB.
+- **Apps give back only their big blocks.** Blocks of 256 KiB and up go
+  back to the computer when freed; small ones are kept for the app's next
+  small blocks, so an app that once had many small ones keeps that memory
+  until it ends.
+- **The kernel heap gives back long free stretches only.** Every few
+  seconds, free stretches of 256 KiB and up give their pages back; the
+  heap's addresses stay its own, and memory broken up by small blocks
+  stays as it is.
+
+## Linux programs
+
+- **Threads, with a few gaps.** Linux programs start threads (`clone`)
+  and other programs, but only a program's first thread can run another
+  program while others are running (`execve` from another says EAGAIN),
+  a thread's name (`prctl`) isn't kept, and mutexes can't pass a
+  waiting thread's priority on (priority-inheriting futexes say they're
+  not supported). Up to 128 threads run at once
+  on Genesis, its own among them.
+- **The network is IPv4, TCP and UDP.** IPv6 isn't there (programs fall
+  back to IPv4), nor raw sockets (so a Linux program's `ping` doesn't
+  work; Genesis's own `ping` does), or Linux's own (netlink: `ip` and
+  `ifconfig` don't work). A port opened in the firewall for a server stays
+  open until Genesis restarts.
+- **Sockets between programs, with two gaps.** Linux programs talk
+  through sockets named by files or abstract names (AF_UNIX) and pass
+  open files over them, but a message can't carry who sent it
+  (SCM_CREDENTIALS; SO_PEERCRED says who's at the other end), and a
+  socket sent over itself (or over one it holds) is let go of only when
+  Genesis restarts: Linux finds and frees those.
+- **Linux programs' windows, with gaps.** A Wayland program's window is
+  on the desktop: the user can resize and close it, type in it, use the
+  mouse there, and copy and paste text with Genesis's clipboard; but
+  the keymap is the US one, without the keypad's keys but Enter and *
+  (typing in Hindi or Punjabi doesn't reach it), the clipboard holds
+  text only (no pictures, no files), and nothing is dragged between
+  windows. A program can maximize its window but not make it fill the
+  whole screen (fullscreen). Its menus (popups) open, but within its
+  window: one that doesn't fit there is flipped or slid inside it (or
+  cut shorter), never drawn past the window's edge. The window itself
+  is drawn without transparency (its own alpha is ignored; its
+  subsurfaces' counts), and there's no scaling of the screen (HiDPI);
+  a buffer shown bigger or smaller (a viewport) takes the nearest pixel,
+  not a smooth blend. Programs made only for X11 don't run
+  (there's no Xwayland), nor, yet, GTK 4 or Qt ones that want a graphics
+  card (the GPU driver only reads the chip and tries its blitter so far);
+  GTK 3 ones do (`galculator`). Holes can't
+  be punched in shared memory (`fallocate`), which `foot` notes and does
+  without.
+- **Windows programs, 64-bit ones.** Wine runs 64-bit Windows programs
+  (`cmd`, Notepad, 7-Zip and the rest: see
+  [Using Genesis](using-genesis.md)), but:
+  - 32-bit ones don't run (nor most installers made with NSIS, which
+    are): Wine runs their code in a 32-bit code segment it expects at
+    Linux's place (selector 0x23, which is Genesis's 64-bit one), and
+    Genesis has neither `set_thread_area` nor `modify_ldt`;
+  - making a new Wine folder takes minutes, not seconds (five in QEMU),
+    and every Windows program takes seconds to start; a program's first
+    window can fail when the computer is busy, as Wine gives its desktop
+    process ten seconds to start (run it again);
+  - the pointer shows no resize arrows over their windows' edges
+    (Genesis draws its own pointer, not the program's);
+  - PuTTY sends what's typed as UTF-16 (each letter, then a zero byte),
+    for a reason not found yet (Notepad++ gets the same keys right);
+  - there's no GPU, so no Direct3D or Vulkan; Wine Mono (for .NET
+    programs) and Gecko (its HTML engine) aren't installed;
+  - Wine says RpcSs, Windows' COM service, didn't start, so programs
+    that use COM between processes may fail; and its list of network
+    adapters is empty (there's no netlink), so programs that look for one
+    find none;
+  - a file one program is writing can't be opened by another meanwhile
+    (Genesis says it's busy), and `fcntl` locks are only pretended: so
+    `wineserver -k` and `wineserver -w` fail (they open the lock file the
+    running wineserver holds), and a log being written can't be read
+    until its writers close it (Wine's background processes keep files
+    they were started with: start Wine first with its output going to
+    `/dev/null`).
+- **Linux programs' sound plays, and that's all.** They play through
+  ALSA's devices (alsa-lib, and through it `aplay`, `speaker-test`,
+  Wine), but can't record (there's no capture stream: microphones wait
+  for Genesis's own), pause a stream (PAUSE says it isn't there, so
+  programs stop and start again), or change the volume through ALSA's
+  mixer (there are no controls: the volume is Genesis's, in Settings).
+  A stream's buffer is at least twice what Genesis's mixer writes ahead
+  of the card and 20 ms more (about 120 ms on the laptop, more in QEMU),
+  so sound starts that much later than a program asking for less would
+  like; REWIND takes back only what the mixer hasn't mixed yet. alsa-lib
+  has no settings for Genesis's card (`/usr/share/alsa/cards`), so
+  `default` is the card through `plug`, and `dmix` isn't used (or
+  needed: Genesis mixes).
+- **No sandboxes for Linux programs.** Genesis has no namespaces, no
+  seccomp filters and no capabilities, so a sandbox (`bwrap`) can't be
+  made: asked for one, Genesis says so, as a Linux built without them
+  does. GTK's image loaders (glycin) then decode pictures in a program of
+  their own, unsandboxed (they print a warning that says so).
+- **Pseudo-terminals, mostly.** Terminal apps (`foot`) run shells on
+  them, with Linux's line editing and Ctrl+C; but `/proc/self/fd` isn't
+  there, so `ttyname` and `tty` can't say which terminal is theirs, and
+  Ctrl+Z stops nothing (no process can be stopped yet).
+- **No hard links.** FAT has none, so `link` says EPERM (fontconfig's
+  cache isn't written, and fonts are looked at afresh each time).
+- **Signals come at system calls.** A program's handler for a signal runs
+  when it next makes a system call (most do, all the time); a signal that
+  ends it (Ctrl+C) ends a busy one at once. A program can't be stopped
+  and carried on later (Ctrl+Z, `kill -STOP`): those signals do nothing,
+  so a shell's `fg` and `bg` have nothing to move. A signal sent to a program
+  as a whole goes to whichever of its threads notices first, where Linux
+  prefers the first thread: with a handler that doesn't ask for calls to
+  be restarted (SA_RESTART), another thread's wait may be cut short.
+- **One terminal, which knows what terminals have long known**: moving
+  the cursor, clearing, colours (the 16, the 256 and any), scrolling part
+  of the screen, a second screen for full-screen programs. Not the mouse,
+  pasting, or characters two columns wide; Page Up and Page Down scroll
+  Genesis's terminal rather than reaching the program.
+- **Files are Genesis's.** A file opened for reading and writing at once
+  (or to write into as it is) is read whole when it's opened, so at most
+  128 MiB, and written back whole when it's closed, if it was changed;
+  until then other programs see it as it was, and only one program at a
+  time may have it open so. A file written from its start is written as
+  it goes, until a program goes back into it (then it's handled as one
+  opened to change). FAT has no owners or permissions: every file is the
+  user's, and `chmod` changes nothing. Symbolic links are kept as small
+  marked files (Linux programs follow them; to Genesis's own apps they're
+  files), and hard links (`ln` without `-s`) fail. A file deleted while
+  it's open goes once it's closed, its name staying until then. Times are
+  the PC's clock, taken as UTC.
+- **A file's memory is mostly a copy.** A file mapped into memory to
+  read (`mmap`, as loaders do with libraries) is read in whole when it's
+  mapped, not a page at a time, and each program has its own copy (Wine
+  reads every Windows DLL so). One mapped shared and writable is memory
+  that every program mapping it shared gets, one with the file for
+  whoever has that open to change, and written back to the drive when the
+  file's closed and the last has let go of it: a power cut before then
+  loses it.
+- **Memory taken away during a call, mostly as Linux.** If a thread
+  unmaps (or protects) memory another thread's system call is using, the
+  call fails with EFAULT, as on Linux, but: a write to a file, a socket
+  or a terminal copies its bytes in before it waits, so it writes them
+  all; a read from a socket or a terminal loses what it read; and a copy
+  already under way can still read memory made `PROT_NONE`. See [An app's
+  memory in a system call](architecture.md#an-apps-memory-in-a-system-call).
+- **Only some of /proc**: a folder for each process (`stat`, `status`,
+  `cmdline`, `comm`, `exe`), `self`, `stat`, `mounts`, `meminfo`,
+  `uptime`, `version`, `loadavg` and `cpuinfo`: enough for `ps`, `top`,
+  `df`, `free` and `uptime`. Of /sys, only which processors there are
+  (`devices/system/cpu/online`), as Wine and glibc count them.
 
 ## Security
 

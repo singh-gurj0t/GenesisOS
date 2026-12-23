@@ -9,6 +9,7 @@ genesis-aml = { path = "../aml" }
 genesis-calc = { path = "../calc" }
 genesis-fonts = { path = "../fonts" }
 genesis-gfx = { path = "../gfx" }
+genesis-gpu = { path = "../gpu" }
 genesis-hid = { path = "../hid" }
 genesis-http = { path = "../http" }
 genesis-image = { path = "../image" }

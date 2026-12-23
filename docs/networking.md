@@ -58,7 +58,11 @@ Wi-Fi on and opens the Wi-Fi panel: a switch, the network Wi-Fi is in, and
 the networks around (strongest first, each with its signal and a lock if it
 has a password), and Scan. Click one and it opens in place: what it is, the
 password (8 to 63 characters, shown as dots and wiped from memory once
-used) and Connect; the network Wi-Fi is in opens to Disconnect. Joining
+used) and Connect; the network Wi-Fi is in opens to Disconnect. A
+network with routers on both bands is joined on 5 GHz when that's heard
+well (-70 dBm or better), as Wi-Fi 5 at 80 MHz where the router and the
+country's rules allow; if that fails, or gives no address within 30
+seconds, Wi-Fi goes to its 2.4 GHz router instead. Joining
 says how it went in the island. Networks joined are remembered (**Saved**):
 their passwords go in Genesis's keychain, sealed with a key made from your
 password, and after a scan Wi-Fi joins the strongest one it knows by
@@ -71,9 +75,12 @@ off. A saved network opens to Connect (no password) and **Forget**.
 whether that's on the boot drive, and what it and its radio settings hold.
 On an AX211, `wifi start` (or a click on Control Center's Wi-Fi tile)
 starts the card with its firmware and radio settings, sets the firmware up
-as a station, scans the 2.4 and 5 GHz channels, lists the networks it heard
-(name, channel, security, signal), writes down each step (in the hardware
-report too), and stops the card again. [Genesis on a real
+as a station, scans the 2.4 and 5 GHz channels the country's rules allow
+(probing where they let it, listening elsewhere), lists the networks it
+heard (name, channel, security, Wi-Fi 4 or 5 and how wide, signal), writes
+down each step (in the hardware report too, with the rules: which channels
+are allowed, need radar detection or are listened on only), and stops the
+card again. [Genesis on a real
 PC](real-hardware.md#trying-wifi-start) has more on trying it.
 
 ### How it's built
@@ -83,8 +90,10 @@ PC](real-hardware.md#trying-wifi-start) has more on trying it.
   chip runs, reading such a file and its radio settings (`.pnvm`), the
   memory layouts for starting an AX210-family card, commands to its
   firmware and what it sends back (`transport`), setting it up and scanning
-  (`setup`, `scan`), sending frames (`tx`), joining a network and what the
-  firmware is told along the way (`join`, `station`), 802.11 frames
+  (`setup`, `scan`), the country's rules the firmware gives: which channels
+  may be used, probed on, and how wide (`regulatory`), sending frames and
+  rate control (`tx`), joining a network and what the firmware is told
+  along the way (`join`, `station`), 802.11 frames, with HT and VHT
   (`ieee80211`), and WPA2-Personal: SHA-1, the passphrase into keys, AES
   key wrap and the 4-way handshake (`sha1`, `wpa`).
 - **The kernel's `wifi/`** runs the card on a thread of its own (see
