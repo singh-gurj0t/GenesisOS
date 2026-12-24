@@ -323,6 +323,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "simdtest"
+version = "0.3.0"
+dependencies = [
+ "genesis",
+]
+
+[[package]]
 name = "spin"
 version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

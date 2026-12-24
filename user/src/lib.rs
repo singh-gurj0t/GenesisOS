@@ -1,7 +1,8 @@
 //! The library every Genesis OS program uses: system calls, printing,
 //! files, command-line arguments, memory (programs can use `alloc`'s `Box`,
 //! `Vec` and `String`), the clipboard, windows (in `gui`), the app toolkit
-//! (in `ui`) and the entry point.
+//! (in `ui`), threads (in `thread`) and locks (in `sync`), what the
+//! processor can do (in `cpu`) and the entry point.
 //!
 //! A program looks like this:
 //!
@@ -27,7 +28,7 @@ use core::arch::asm;
 use core::cell::UnsafeCell;
 use core::fmt::{self, Write};
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use core::sync::atomic::{AtomicUsize, Ordering::{Acquire, Release}};
 
 /// System call numbers; they must match kernel/src/syscall.rs.
 mod call {
@@ -68,12 +69,21 @@ mod call {
     pub const VAULT_STATE: u64 = 34;
     pub const VAULT_ENABLE: u64 = 35;
     pub const CLOCK: u64 = 36;
+    pub const THREAD_START: u64 = 37;
+    pub const THREAD_EXIT: u64 = 38;
+    pub const THREAD_JOIN: u64 = 39;
+    pub const THREAD_DETACH: u64 = 40;
+    pub const FUTEX_WAIT: u64 = 41;
+    pub const FUTEX_WAKE: u64 = 42;
     pub const AUDIO_PENDING: u64 = 48;
     pub const AUDIO_FLUSH: u64 = 49;
 }
 
+pub mod cpu;
 pub mod gui;
 mod heap;
+pub mod sync;
+pub mod thread;
 pub mod ui;
 pub use gui::{Color, Event, Key, Window};
 
@@ -160,7 +170,7 @@ fn check(result: u64) -> Result<u64> {
     if result == FAILED { Err(Error::last()) } else { Ok(result) }
 }
 
-/// Ends the program.
+/// Ends the program, every thread of it.
 pub fn exit(code: i64) -> ! {
     unsafe { syscall(call::EXIT, code as u64, 0, 0, 0) };
     unreachable!("the kernel returned from exit");
@@ -193,8 +203,9 @@ pub fn uptime_ms() -> u64 {
 }
 
 /// The processor's cycle counter, for timing things finely: it counts
-/// steadily (at the processor's base speed on modern PCs), so cycles over
-/// milliseconds from `uptime_ms` across a while gives its speed.
+/// steadily (at a fixed rate, near the processor's base speed on modern
+/// PCs), so cycles over milliseconds from `uptime_ms` across a while gives
+/// its rate.
 pub fn cycles() -> u64 {
     let (low, high): (u32, u32);
     unsafe { asm!("rdtsc", out("eax") low, out("edx") high, options(nomem, nostack)) };
@@ -210,22 +221,28 @@ const MAX_ARGS: usize = 256;
 
 struct ArgsBuffer(UnsafeCell<[u8; MAX_ARGS]>);
 
-// SAFETY: programs have a single thread.
+// SAFETY: written once, under `ARGS_LOCK`, before `ARGS_LEN` says it's
+// there; only read after that.
 unsafe impl Sync for ArgsBuffer {}
 
 static ARGS: ArgsBuffer = ArgsBuffer(UnsafeCell::new([0; MAX_ARGS]));
 static ARGS_LEN: AtomicUsize = AtomicUsize::new(usize::MAX);
+static ARGS_LOCK: sync::RawMutex = sync::RawMutex::new();
 
 /// Everything typed after the program's name.
 pub fn args() -> &'static str {
-    if ARGS_LEN.load(Relaxed) == usize::MAX {
-        // SAFETY: filled once, before anything has borrowed it.
-        let buffer = unsafe { &mut *ARGS.0.get() };
-        let total = unsafe { syscall(call::ARGS, buffer.as_mut_ptr() as u64, MAX_ARGS as u64, 0, 0) };
-        ARGS_LEN.store((total as usize).min(MAX_ARGS), Relaxed);
+    if ARGS_LEN.load(Acquire) == usize::MAX {
+        ARGS_LOCK.lock();
+        if ARGS_LEN.load(Acquire) == usize::MAX {
+            // SAFETY: nothing has borrowed it yet (see `ArgsBuffer`).
+            let buffer = unsafe { &mut *ARGS.0.get() };
+            let total = unsafe { syscall(call::ARGS, buffer.as_mut_ptr() as u64, MAX_ARGS as u64, 0, 0) };
+            ARGS_LEN.store((total as usize).min(MAX_ARGS), Release);
+        }
+        ARGS_LOCK.unlock();
     }
     let buffer = unsafe { &*ARGS.0.get() };
-    core::str::from_utf8(&buffer[..ARGS_LEN.load(Relaxed)]).unwrap_or("")
+    core::str::from_utf8(&buffer[..ARGS_LEN.load(Acquire)]).unwrap_or("")
 }
 
 /// A file on disk. Paths may be absolute ("/data/notes.txt") or relative

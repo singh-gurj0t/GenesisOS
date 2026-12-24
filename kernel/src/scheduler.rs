@@ -4,6 +4,12 @@
 //! machine. All cores share one list of threads; each also has an idle
 //! thread of its own for when nothing else is ready.
 //!
+//! A program starts with one thread and may start more (`spawn_worker`),
+//! which share its memory. They can wait for each other with `join` and
+//! on words in their memory with `futex_wait` and `futex_wake`. Each
+//! program thread has its own vector registers, which a core saves and
+//! loads when it switches threads (see `vectors`).
+//!
 //! Rules that keep this safe:
 //! - The scheduler lock is only taken with interrupts off, so whoever holds
 //!   it can't be interrupted, and interrupt handlers can always take it.
@@ -26,6 +32,7 @@ use spin::Mutex;
 use crate::memory::{self, KernelStack};
 use crate::process::{self, Process};
 use crate::smp::{self, Cpu};
+use crate::vectors::{self, VectorState};
 use crate::{cpu, gdt, interrupts, syscall};
 
 pub type ThreadId = usize;
@@ -75,6 +82,14 @@ pub struct Thread {
     cpu_ticks: u64,
     /// When it started, in ticks.
     started: u64,
+    /// A program thread's vector registers, while another thread runs on
+    /// its core (`None` for the kernel's threads, which keep nothing there).
+    vectors: Option<VectorState>,
+    /// A thread a program started for itself, besides its first.
+    worker: bool,
+    /// The word it waits on in `futex_wait`: its address space and address.
+    /// Cleared by `futex_wake`, which is how the thread knows it was woken.
+    futex: Option<(u64, u64)>,
 }
 
 impl Thread {
@@ -102,6 +117,18 @@ pub struct ThreadInfo {
     pub memory: u64,
     /// It's a core's idle thread (which runs when nothing else needs to).
     pub idle: bool,
+    /// A thread a program started for itself, besides its first. Its first
+    /// stands for the whole program in `snapshot`: its `cpu_ticks` include
+    /// those of the others (and of those that have ended), and `threads`
+    /// counts them.
+    pub worker: bool,
+    /// For a program's first thread, in `snapshot`: how many threads the
+    /// program has, and how many of them are running or ready to.
+    pub threads: usize,
+    pub busy_threads: usize,
+    /// Which program it belongs to (the same for all of a program's
+    /// threads), or 0 for the kernel's threads.
+    pub program_id: usize,
 }
 
 impl ThreadInfo {
@@ -121,6 +148,10 @@ struct Switch {
     to: u64,
     address_space: u64,
     kernel_stack_top: u64,
+    /// Where to save the old thread's vector registers, and to load the new
+    /// one's from (null for none).
+    save_vectors: *mut u8,
+    load_vectors: *mut u8,
 }
 
 static SCHEDULER: Mutex<Scheduler> = Mutex::new(Scheduler { threads: [const { None }; MAX_THREADS] });
@@ -142,6 +173,10 @@ impl Scheduler {
             // (Only counters are read: nothing here takes another lock.)
             memory: t.process.as_ref().map_or(0, |p| p.memory()),
             idle: t.idle_for.is_some(),
+            worker: t.worker,
+            threads: 1,
+            busy_threads: matches!(t.state, State::Running | State::Ready) as usize,
+            program_id: program_of(t),
         })
     }
 
@@ -168,6 +203,11 @@ impl Scheduler {
             old.state = State::Ready;
         }
         let from = &raw mut old.saved_rsp;
+        // (A thread that has exited won't need its registers again.)
+        let save_vectors = match (&old.vectors, old.state) {
+            (Some(vectors), state) if !matches!(state, State::Exited { .. }) => vectors.as_ptr(),
+            _ => null_mut(),
+        };
         cpu.previous.store(&raw const old.on_cpu as *mut AtomicBool, Relaxed);
         cpu.current.store(next, Relaxed);
         let new = self.thread(next);
@@ -179,6 +219,8 @@ impl Scheduler {
             to: new.saved_rsp,
             address_space: new.address_space,
             kernel_stack_top: new.kernel_stack_top,
+            save_vectors,
+            load_vectors: new.vectors.as_ref().map_or(null_mut(), VectorState::as_ptr),
         })
     }
 
@@ -191,6 +233,11 @@ impl Scheduler {
             None => Err(thread),
         }
     }
+}
+
+/// Which program a thread belongs to, as a number (0 for none).
+fn program_of(thread: &Thread) -> usize {
+    thread.process.as_ref().map_or(0, |process| Arc::as_ptr(process) as usize)
 }
 
 fn name_bytes(name: &str) -> [u8; NAME_LEN] {
@@ -230,6 +277,9 @@ pub fn init() {
         idle_for: None,
         cpu_ticks: 0,
         started: 0,
+        vectors: None,
+        worker: false,
+        futex: None,
     });
     let idle = add(idle).expect("no slot for the idle thread");
     let shell = add(shell).expect("no slot for the shell thread");
@@ -261,6 +311,9 @@ pub fn add_idle(cpu_index: usize, stack: KernelStack) -> Option<ThreadId> {
         idle_for: Some(cpu_index),
         cpu_ticks: 0,
         started: interrupts::ticks(),
+        vectors: None,
+        worker: false,
+        futex: None,
     }))
 }
 
@@ -270,7 +323,8 @@ pub fn forget(id: ThreadId) {
     core::mem::forget(thread);
 }
 
-/// Creates a thread that will run `entry(arg)` in the kernel.
+/// Creates a thread that will run `entry(arg)` in the kernel. A program's
+/// thread gets vector registers of its own.
 fn new_thread(
     name: &str,
     entry: fn(usize),
@@ -278,6 +332,10 @@ fn new_thread(
     address_space: u64,
     process: Option<Arc<Process>>,
 ) -> Option<Box<Thread>> {
+    let vectors = match process {
+        Some(_) => Some(VectorState::new()?),
+        None => None,
+    };
     let stack = KernelStack::new()?;
     let top = stack.top();
     // The registers `switch_context` pops when it first switches here:
@@ -302,6 +360,9 @@ fn new_thread(
         idle_for: None,
         cpu_ticks: 0,
         started: interrupts::ticks(),
+        vectors,
+        worker: false,
+        futex: None,
     }))
 }
 
@@ -321,6 +382,16 @@ pub fn spawn_in(
     process: Option<Arc<Process>>,
 ) -> Option<ThreadId> {
     add(new_thread(name, entry, arg, address_space, process)?)
+}
+
+/// Starts another thread for a program, running `entry(arg)` in the kernel
+/// (which then drops into the program) in the program's address space,
+/// `address_space`. The program may `join` it or `detach_worker` it.
+pub fn spawn_worker(process: Arc<Process>, address_space: u64, entry: fn(usize), arg: usize) -> Option<ThreadId> {
+    let name = process.name.clone();
+    let mut thread = new_thread(&name, entry, arg, address_space, Some(process))?;
+    thread.worker = true;
+    add(thread)
 }
 
 /// Lets thread `id` be cleaned up by an idle thread when it exits, as
@@ -367,6 +438,16 @@ fn reschedule() {
 unsafe fn perform(switch: Switch) {
     gdt::set_kernel_stack(switch.kernel_stack_top);
     syscall::set_kernel_stack(switch.kernel_stack_top);
+    // Nothing else can use either save area now: the old thread stays
+    // `on_cpu` (so no other core takes it) until `finish_switch`, and the
+    // new one's last core finished saving into it before letting it go.
+    if !switch.save_vectors.is_null() {
+        unsafe { vectors::save(switch.save_vectors) };
+    }
+    if !switch.load_vectors.is_null() {
+        unsafe { vectors::restore(switch.load_vectors) };
+    }
+    smp::current().vector_state.store(switch.load_vectors, Relaxed);
     if cpu::read_cr3() != switch.address_space {
         unsafe { cpu::write_cr3(switch.address_space) };
     }
@@ -446,17 +527,73 @@ pub fn sleep(milliseconds: u64) {
     switch_away(State::Sleeping { until });
 }
 
-/// Ends the program that thread `id` belongs to ("End task"). Returns its
-/// name. Kernel threads, such as the desktop's, can't be ended.
+/// Ends the program that thread `id` belongs to ("End task"), every
+/// thread of it. Returns its name. Kernel threads, such as the desktop's,
+/// can't be ended.
 pub fn kill(id: ThreadId) -> Result<String, &'static str> {
     let process = cpu::without_interrupts(|| {
         SCHEDULER.lock().threads.get(id).and_then(|t| t.as_deref()).and_then(|t| t.process.clone())
     })
     .ok_or("that isn't a running program")?;
     process.kill();
-    // It may be waiting for something: let it run, and stop.
-    wake(id);
+    stop_program(&process);
     Ok(process.name.clone())
+}
+
+/// Makes every thread of `process`, which has been marked ended, stop at
+/// its next chance: those waiting for something are woken to notice, and
+/// the threads it started are left for an idle thread to clean up.
+fn stop_program(process: &Arc<Process>) {
+    let program = Arc::as_ptr(process) as usize;
+    cpu::without_interrupts(|| {
+        let mut scheduler = SCHEDULER.lock();
+        let mut woke = false;
+        for thread in scheduler.threads.iter_mut().flatten().filter(|t| program_of(t) == program) {
+            if thread.worker {
+                thread.detached = true;
+            }
+            match thread.state {
+                State::Exited { .. } => {}
+                // (Sleeps run out by themselves; a futex wait may not.)
+                State::Blocked => {
+                    thread.state = State::Ready;
+                    woke = true;
+                }
+                State::Sleeping { .. } if thread.futex.is_some() => {
+                    thread.state = State::Ready;
+                    woke = true;
+                }
+                // Not waiting yet: its next wait returns at once.
+                _ => thread.wake_pending = true,
+            }
+        }
+        if woke {
+            smp::current().reschedule.store(true, Relaxed);
+        }
+    });
+}
+
+/// Ends the current thread's whole program with `code`: its other threads
+/// stop at their next chance, and this one now. (With no other threads,
+/// just `exit`.)
+pub fn exit_program(code: i64) -> ! {
+    if let Some(process) = current_process() {
+        let program = Arc::as_ptr(&process) as usize;
+        let others = cpu::without_interrupts(|| {
+            let scheduler = SCHEDULER.lock();
+            let current = smp::current().current.load(Relaxed);
+            scheduler.threads.iter().enumerate().any(|(id, t)| {
+                id != current && t.as_ref().is_some_and(|t| program_of(t) == program && !matches!(t.state, State::Exited { .. }))
+            })
+        });
+        if others {
+            process.kill();
+            stop_program(&process);
+        }
+        // (Dropped before exiting, or the program would never be freed.)
+        drop(process);
+    }
+    exit(code)
 }
 
 /// Whether the current thread's program was ended and should stop now.
@@ -472,6 +609,17 @@ pub fn exit(code: i64) -> ! {
         let current = smp::current().current.load(Relaxed);
         let thread = scheduler.thread(current);
         thread.state = State::Exited { code };
+        thread.futex = None;
+        if thread.worker
+            && let Some(process) = &thread.process
+        {
+            // Its share of the processor stays counted for its program.
+            process.add_ended_ticks(core::mem::take(&mut thread.cpu_ticks));
+            // Its program is ending, so nobody will join it.
+            if process.killed() {
+                thread.detached = true;
+            }
+        }
         if let Some(waiter) = thread.waiter
             && let Some(waiter) = scheduler.threads[waiter].as_deref_mut()
             && waiter.state == State::Blocked
@@ -526,11 +674,180 @@ pub fn wait(id: ThreadId) -> Option<i64> {
     }
 }
 
-/// Copies out every thread's name and state.
+const NOT_YOURS: &str = "there's no such thread in this program";
+
+/// Checks thread `id` is one the current thread's program started (and
+/// isn't the current thread), and returns it with the current thread's id.
+fn own_worker(scheduler: &mut Scheduler, id: ThreadId) -> Result<(&mut Thread, ThreadId), &'static str> {
+    let current = smp::current().current.load(Relaxed);
+    let program = program_of(scheduler.thread(current));
+    let thread = scheduler.threads.get_mut(id).and_then(|t| t.as_deref_mut()).ok_or(NOT_YOURS)?;
+    if id == current || program == 0 || program_of(thread) != program || !thread.worker || thread.detached {
+        return Err(NOT_YOURS);
+    }
+    Ok((thread, current))
+}
+
+/// Waits for thread `id`, one the current thread's program started, to
+/// exit, cleans it up and returns its exit code. Gives up if the program
+/// is ended meanwhile.
+pub fn join(id: ThreadId) -> Result<i64, &'static str> {
+    enum Step {
+        Finished(Option<Box<Thread>>, i64),
+        TryAgain,
+    }
+    loop {
+        let step = cpu::without_interrupts(|| {
+            let switch = {
+                let mut scheduler = SCHEDULER.lock();
+                let (thread, current) = own_worker(&mut scheduler, id)?;
+                match thread.state {
+                    // Another core may still be saving its registers.
+                    State::Exited { .. } if thread.on_cpu.load(Acquire) => return Ok(Step::TryAgain),
+                    State::Exited { code } => return Ok(Step::Finished(scheduler.threads[id].take(), code)),
+                    _ => {
+                        thread.waiter = Some(current);
+                        scheduler.thread(current).state = State::Blocked;
+                        scheduler.pick_next(smp::current())
+                    }
+                }
+            };
+            if let Some(switch) = switch {
+                unsafe { perform(switch) };
+            }
+            Ok(Step::TryAgain)
+        })?;
+        match step {
+            // The thread is dropped here, with interrupts back on.
+            Step::Finished(_thread, code) => return Ok(code),
+            Step::TryAgain if should_stop() => return Err("the program is ending"),
+            Step::TryAgain => core::hint::spin_loop(),
+        }
+    }
+}
+
+/// Lets thread `id`, one the current thread's program started, be cleaned
+/// up when it exits, as the program won't `join` it.
+pub fn detach_worker(id: ThreadId) -> Result<(), &'static str> {
+    cpu::without_interrupts(|| {
+        let mut scheduler = SCHEDULER.lock();
+        own_worker(&mut scheduler, id)?.0.detached = true;
+        Ok(())
+    })
+}
+
+/// How a `futex_wait` ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FutexWait {
+    /// `futex_wake` woke it.
+    Woken,
+    /// The word didn't hold the expected value, so it didn't wait.
+    Changed,
+    /// The time ran out, or something else woke it (its program being
+    /// ended, say).
+    TimedOut,
+}
+
+/// Waits while the 32-bit word at `address` in the current program's
+/// memory holds `expected`, until `futex_wake` for that address wakes it,
+/// `timeout` milliseconds pass (if given), or the program is ended. The
+/// word is checked, and the wait begins, under the scheduler's lock, which
+/// `futex_wake` takes too, so a wake can't slip in between and be lost.
+/// The word is read through the direct map (`read_word`), so another
+/// thread unmapping it meanwhile can't fault the kernel.
+pub fn futex_wait(address: u64, expected: u32, timeout: Option<u64>) -> Result<FutexWait, &'static str> {
+    let until = timeout.map(|ms| {
+        interrupts::ticks().saturating_add(ms.saturating_mul(interrupts::TIMER_HZ).div_ceil(1000))
+    });
+    let early = cpu::without_interrupts(|| {
+        let switch = {
+            let mut scheduler = SCHEDULER.lock();
+            let cpu = smp::current();
+            let thread = scheduler.thread(cpu.current.load(Relaxed));
+            let space = thread.address_space;
+            let value = crate::process::read_word(space, address).ok_or("the program passed a bad futex address")?;
+            if value != expected {
+                return Ok(Some(FutexWait::Changed));
+            }
+            let ending = thread.process.as_ref().is_some_and(|p| p.killed());
+            if core::mem::take(&mut thread.wake_pending) || ending || until.is_some_and(|until| until <= interrupts::ticks()) {
+                return Ok(Some(FutexWait::TimedOut));
+            }
+            thread.futex = Some((space, address));
+            thread.state = match until {
+                Some(until) => State::Sleeping { until },
+                None => State::Blocked,
+            };
+            scheduler.pick_next(cpu)
+        };
+        if let Some(switch) = switch {
+            unsafe { perform(switch) };
+        }
+        Ok(None)
+    })?;
+    if let Some(early) = early {
+        return Ok(early);
+    }
+    // Running again: `futex_wake` cleared the word it waited on, or not.
+    let waiting = cpu::without_interrupts(|| {
+        let mut scheduler = SCHEDULER.lock();
+        let current = smp::current().current.load(Relaxed);
+        scheduler.thread(current).futex.take().is_some()
+    });
+    Ok(if waiting { FutexWait::TimedOut } else { FutexWait::Woken })
+}
+
+/// Wakes up to `count` threads of the current program waiting on the word
+/// at `address` (`futex_wait`), and returns how many it woke.
+pub fn futex_wake(address: u64, count: u64) -> u64 {
+    cpu::without_interrupts(|| {
+        let mut scheduler = SCHEDULER.lock();
+        let cpu = smp::current();
+        let key = Some((scheduler.thread(cpu.current.load(Relaxed)).address_space, address));
+        let mut woken = 0;
+        for thread in scheduler.threads.iter_mut().flatten() {
+            if woken == count {
+                break;
+            }
+            if thread.futex == key && matches!(thread.state, State::Blocked | State::Sleeping { .. }) {
+                thread.futex = None;
+                thread.state = State::Ready;
+                woken += 1;
+            }
+        }
+        if woken > 0 {
+            cpu.reschedule.store(true, Relaxed);
+        }
+        woken
+    })
+}
+
+/// Copies out every thread's name and state. A program's first thread
+/// stands for the whole program: its processor time includes its other
+/// threads' (and theirs that have ended), and it counts them.
 pub fn snapshot() -> [Option<ThreadInfo>; MAX_THREADS] {
     cpu::without_interrupts(|| {
         let scheduler = SCHEDULER.lock();
-        core::array::from_fn(|id| scheduler.info(id))
+        let mut infos: [Option<ThreadInfo>; MAX_THREADS] = core::array::from_fn(|id| scheduler.info(id));
+        for (id, thread) in scheduler.threads.iter().enumerate() {
+            if let Some(thread) = thread
+                && !thread.worker
+                && let Some(process) = &thread.process
+                && let Some(info) = &mut infos[id]
+            {
+                info.cpu_ticks += process.ended_ticks();
+            }
+        }
+        for worker in 0..MAX_THREADS {
+            let Some(info) = infos[worker].filter(|info| info.worker) else { continue };
+            let first = infos.iter_mut().flatten().find(|i| !i.worker && i.program_id == info.program_id);
+            if let Some(first) = first {
+                first.cpu_ticks += info.cpu_ticks;
+                first.threads += 1;
+                first.busy_threads += info.busy_threads;
+            }
+        }
+        infos
     })
 }
 
@@ -632,11 +949,8 @@ extern "sysv64" fn thread_start(entry: usize, arg: usize) -> ! {
 
 /// Saves the callee-saved registers and flags on the current stack, stores
 /// the stack pointer in `*from`, then does the reverse with `to`: the
-/// "return" lands in the other thread.
-///
-/// The vector (SSE) registers aren't saved: nothing keeps anything in them
-/// across a switch (see `cpu::enable_sse`). They're zeroed, so no thread
-/// sees what another left there.
+/// "return" lands in the other thread. (`perform` saves and loads program
+/// threads' vector registers.)
 #[unsafe(naked)]
 unsafe extern "sysv64" fn switch_context(from: *mut u64, to: u64) {
     naked_asm!(
@@ -649,22 +963,6 @@ unsafe extern "sysv64" fn switch_context(from: *mut u64, to: u64) {
         "pushfq",
         "mov [rdi], rsp",
         "mov rsp, rsi",
-        "pxor xmm0, xmm0",
-        "pxor xmm1, xmm1",
-        "pxor xmm2, xmm2",
-        "pxor xmm3, xmm3",
-        "pxor xmm4, xmm4",
-        "pxor xmm5, xmm5",
-        "pxor xmm6, xmm6",
-        "pxor xmm7, xmm7",
-        "pxor xmm8, xmm8",
-        "pxor xmm9, xmm9",
-        "pxor xmm10, xmm10",
-        "pxor xmm11, xmm11",
-        "pxor xmm12, xmm12",
-        "pxor xmm13, xmm13",
-        "pxor xmm14, xmm14",
-        "pxor xmm15, xmm15",
         "popfq",
         "pop r15",
         "pop r14",

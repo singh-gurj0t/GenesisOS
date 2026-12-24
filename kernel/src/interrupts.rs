@@ -246,7 +246,8 @@ fn exception(frame: &InterruptFrame) -> ! {
     cpu::halt_forever()
 }
 
-/// A program in user mode faulted: stop that program, and only that one.
+/// A program in user mode faulted: stop that program (every thread of it),
+/// and only that one.
 fn program_crashed(frame: &InterruptFrame, name: &str) -> ! {
     // The fault came from user mode, so this thread holds no kernel locks
     // and can safely run with interrupts on while it reports and exits.
@@ -263,7 +264,7 @@ fn program_crashed(frame: &InterruptFrame, name: &str) -> ! {
     } else {
         console::notice(console::RED, format_args!("Program '{program}' crashed: {name} at {rip:#x}. {message}\n"));
     }
-    scheduler::exit(-1)
+    scheduler::exit_program(-1)
 }
 
 // One 16-byte stub per vector, so stub N lives at isr_stubs + 16 * N. The
