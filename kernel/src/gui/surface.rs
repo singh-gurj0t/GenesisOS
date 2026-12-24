@@ -1118,11 +1118,11 @@ pub mod fast {
             pub fn $name($($arg: $type),*) {
                 if ENABLED.load(Relaxed) && $pixels >= FEW {
                     // SAFETY: every core turns SSE on before it runs any
-                    // threads (`cpu::enable_sse`); with interrupts off,
-                    // nothing else runs on this core (or uses the vector
-                    // registers) until the routine is done, and it leaves
-                    // them zeroed.
-                    crate::cpu::without_interrupts(|| unsafe { sse::$name($($arg),*) })
+                    // threads (`vectors::enable_this_cpu`); with interrupts
+                    // off, nothing else runs on this core (or uses the
+                    // vector registers) until the routine is done, and a
+                    // program thread's own registers are saved around it.
+                    crate::vectors::with_registers(|| unsafe { sse::$name($($arg),*) })
                 } else {
                     scalar::$name($($arg),*)
                 }

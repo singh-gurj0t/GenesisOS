@@ -52,6 +52,9 @@ pub struct Cpu {
     /// running its idle thread): together, how busy it is.
     pub ticks: AtomicU64,
     pub busy_ticks: AtomicU64,
+    /// Where the program thread this core runs keeps its vector registers
+    /// while it isn't running, or null for a kernel thread (see `vectors`).
+    pub vector_state: AtomicPtr<u8>,
 }
 
 impl Cpu {
@@ -71,6 +74,7 @@ impl Cpu {
             previous: AtomicPtr::new(null_mut()),
             ticks: AtomicU64::new(0),
             busy_ticks: AtomicU64::new(0),
+            vector_state: AtomicPtr::new(null_mut()),
         }
     }
 }
@@ -78,6 +82,14 @@ impl Cpu {
 static BOOT_CPU: Cpu = Cpu::new(0);
 static CPUS: [AtomicPtr<Cpu>; MAX_CPUS] = [const { AtomicPtr::new(null_mut()) }; MAX_CPUS];
 static CPU_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Whether `current` works yet: the boot core has its `Cpu` (the screen is
+/// drawn on before that).
+static READY: AtomicBool = AtomicBool::new(false);
+
+/// Whether `current` may be called yet.
+pub fn ready() -> bool {
+    READY.load(Relaxed)
+}
 
 /// The core this code is running on. With interrupts on, the thread may
 /// move to another core straight afterwards.
@@ -113,6 +125,7 @@ pub fn init_boot_cpu(tables: *mut CpuTables) {
     unsafe { adopt(&BOOT_CPU) };
     CPUS[0].store(&raw const BOOT_CPU as *mut Cpu, Release);
     CPU_COUNT.store(1, Release);
+    READY.store(true, Relaxed);
 }
 
 /// Starts every other core the ACPI tables list, one at a time, and
@@ -182,7 +195,7 @@ extern "sysv64" fn ap_entry(cpu: &'static Cpu) -> ! {
     // page tables (which use them).
     cpu::set_page_attributes();
     cpu::enable_protections();
-    cpu::enable_sse();
+    crate::vectors::enable_this_cpu();
     unsafe { cpu::write_cr3(memory::kernel_tables()) };
     cpu.tables.store(gdt::init_ap(), Relaxed);
     unsafe { adopt(cpu) };

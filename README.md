@@ -234,7 +234,8 @@ Genesis mark is a disc cut by a horizon: something rising.
     and its figures (speed, up time, threads, memory in use and free, disk
     and network speeds, the address and router), and the processor a bar
     for each core.
-  - **Details**: every thread, with its number, state, core, share of the
+  - **Details**: each app (with how many threads it has) and each of
+    Genesis's threads, with its number, state, core, share of the
     processor and processor time.
   - **System**: the processor and its speed, memory, display, graphics,
     sound, network card, USB and drives, and Genesis's version, up time
@@ -541,8 +542,9 @@ commands:
 - `run hello` runs an app in user mode.
 - `run counter &` runs an app in the background while you keep typing.
 - `run crash` runs an app that misbehaves. The OS stops it and carries on.
-- `ps` lists running threads and the core each is running on; `kill 6`
-  ends the program running as thread 6.
+- `ps` lists running threads and the core each is running on (threads an
+  app started for itself are marked `+`); `kill 6` ends the program
+  running as thread 6, every thread of it.
 - `cpus` lists the CPU cores and what each one is running.
 - `mem` shows memory use.
 - `spin 5` keeps every core busy for 5 seconds while the shell stays
@@ -656,7 +658,7 @@ tools fail on very long paths.
 | `calc/` | Arithmetic for Search's answers: numbers, `+ - * / % ^`, brackets. Tested on the build machine with `cargo test -p genesis-calc` |
 | `web/` | The Browser's hardware-free half: addresses, HTTP responses, cookies (keeping them, and which to send where), reading HTML into a tree (a DOM, built the way browsers build it, with CSS selectors), style sheets and each element's style (the cascade, `@media`, `var()`), laying the page out as boxes (`boxes`: block and inline layout, flexbox, grid, tables), the tree into a reader view's document (forms included), running the page's scripts (`document`, elements, events, `window`, timers) and their requests (`fetch`, `XMLHttpRequest`, under CORS), laying it out in lines, what a form sends and where, a JSON reader (without recursion, so deep nesting can't overflow a stack), and reading YouTube's pages from their data. Tested on the build machine with `cargo test -p genesis-web` |
 | `tls/` | TLS 1.3 and 1.2 and their cryptography, all our own: SHA-2, HMAC, HKDF and the TLS 1.2 PRF, PBKDF2 (for Genesis's passwords, with the processor's SHA instructions where it has them), AES-GCM, ChaCha20-Poly1305, key exchange on X25519, P-256 and P-384, RSA and ECDSA (P-256, P-384) signature checks, X.509 certificates and chains, and the trusted roots (`tls/roots`, exported by `tools/export-roots.ps1`). Tested on the build machine with `cargo test -p genesis-tls` against published test vectors, signatures made by Windows, and values from OpenSSL (`tls/src/testdata/tls12.py`); `cargo run -p genesis-tls --example get -- xkcd.com` tries the client against a real server |
-| `user/` | `genesis`, the library every app uses: system calls, `println!`, files, memory, the clipboard, windows, the app toolkit, entry point |
+| `user/` | `genesis`, the library every app uses: system calls, `println!`, files, memory, the clipboard, windows, the app toolkit, threads (`thread`), locks (`sync`: futexes, `Mutex`, `Condvar`), what the processor can do (`cpu`), entry point |
 | `js/` | Genesis's JavaScript engine: reading scripts (tokens, then a syntax tree), running them (scopes, closures, classes, exceptions), and the built-in objects. A tree-walking interpreter: each call is a step down the program's stack, so calls may nest 150 deep and a script may run 50 million statements. Tested on the build machine with `cargo test -p genesis-js` |
 | `programs/` | Apps. Every folder here is built and put on the boot drive |
 
@@ -715,7 +717,8 @@ Inside `kernel/src/`:
 | `files.rs` | Each app's open files: keyboard, screen and files on disk |
 | `memory.rs` | Physical memory manager, kernel page tables, kernel stacks |
 | `heap.rs` | Kernel heap, so kernel code can use `Box`, `Vec` and `String`. Big allocations (128 KiB and up: whole-screen pictures, photos, window snapshots) get pages of their own, which go straight back when freed, so the heap doesn't stay grown |
-| `scheduler.rs` | Threads and preemptive multitasking |
+| `scheduler.rs` | Threads and preemptive multitasking; apps' own threads (joining, futexes) |
+| `vectors.rs` | Each app thread's vector registers (x87, SSE, AVX), saved and loaded on every switch with XSAVE (or FXSAVE) |
 | `process.rs` | Apps: address spaces, the program loader, entering user mode |
 | `syscall.rs` | System calls, the only way apps can reach the kernel |
 | `shell.rs` | The `genesis>` command line |
@@ -892,6 +895,41 @@ Each control takes a number of its own (its id), so the toolkit can tell
 them apart. `programs/notes` is a fuller example: a toolbar, a text area, a
 status bar, a list of files and a dialog.
 
+### Threads and SIMD
+
+An app can run code on several cores at once. Its threads share its
+memory; each has its own stack (with unmapped memory below it, so an
+overflow crashes the app instead of corrupting it) and its own registers,
+vector ones included. A panic or `genesis::exit` in any thread ends the
+whole app.
+
+```rust
+use genesis::sync::Mutex;
+use genesis::thread;
+
+static TOTAL: Mutex<u64> = Mutex::new(0);
+
+let workers: Vec<_> = (0..thread::cores())
+    .map(|i| thread::spawn(move || {
+        *TOTAL.lock() += i as u64;
+        i * 2
+    }))
+    .collect();
+let doubled: Vec<usize> = workers.into_iter().map(|w| w.join()).collect();
+```
+
+`genesis::sync` also has `Condvar`, and the futexes they're built on
+(`futex_wait`, `futex_wake`). An app may start 32 threads of its own.
+
+Vector code (SSE, AVX2) has to be assembly: apps are built for
+`x86_64-unknown-none`, where the compiler has no vector registers, so
+`core::arch` intrinsics compile into plain scalar code. Write it as an
+`extern "sysv64"` function with `#[unsafe(naked)]` and `naked_asm!`
+(which may use every vector register freely), and call it only when
+`genesis::cpu::has_avx2()` (or `has_sse41()`...) says so. `programs/simdtest`
+does both: AVX2 on several threads, checked against plain code, and every
+YMM register checked to survive the thread being switched away.
+
 ## Roadmap
 
 | Phase | Goal | Contents |
@@ -1022,8 +1060,8 @@ Known limits to fix next:
 - **The mouse must be captured in QEMU.** The PS/2 mouse reports movement,
   not position, so QEMU has to take over the host mouse. A USB tablet
   driver would let it move freely in and out of the window.
-- **Each app has one thread, and there are no pipes yet.** An app's output
-  can't be sent into another app or a file.
+- **There are no pipes yet.** An app's output can't be sent into another
+  app or a file.
 - **The disk drivers wait by polling.** It holds the disk's lock for the
   whole transfer instead of sleeping until the disk interrupts.
 

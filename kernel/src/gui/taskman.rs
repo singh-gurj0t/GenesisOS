@@ -286,7 +286,8 @@ fn friendly(thread: &ThreadInfo) -> String {
     friendly
 }
 
-/// A shorter name, for the Details table.
+/// A shorter name, for the Details table, with how many threads an app
+/// has if it has more than one.
 fn short_name(thread: &ThreadInfo) -> String {
     let name = thread.name();
     match name {
@@ -297,12 +298,19 @@ fn short_name(thread: &ThreadInfo) -> String {
             if let Some(first) = short.get_mut(..1) {
                 first.make_ascii_uppercase();
             }
+            if thread.threads > 1 {
+                short.push_str(&format!(" ({} threads)", thread.threads));
+            }
             short
         }
     }
 }
 
 fn status(thread: &ThreadInfo) -> &'static str {
+    // An app is running while any of its threads is.
+    if thread.busy_threads > 0 && !matches!(thread.state, State::Exited { .. }) {
+        return "Running";
+    }
     match thread.state {
         State::Running | State::Ready => "Running",
         State::Blocked => "Waiting",
@@ -417,8 +425,15 @@ impl TaskManager {
         self.figures.threads.iter().find(|(w, _)| *w == who).map_or(0, |&(_, share)| share)
     }
 
+    /// One line for each app (its first thread, which stands for all its
+    /// threads: see `scheduler::snapshot`) and each of Genesis's threads.
     fn threads() -> Vec<ThreadInfo> {
-        scheduler::snapshot().into_iter().flatten().filter(|t| !matches!(t.state, State::Exited { .. })).collect()
+        scheduler::snapshot().into_iter().flatten().filter(|t| !t.worker && !matches!(t.state, State::Exited { .. })).collect()
+    }
+
+    /// Every thread there is, apps' threads included.
+    fn all_threads(lines: &[ThreadInfo]) -> usize {
+        lines.iter().map(|t| t.threads).sum()
     }
 
     fn sorted(&self, mut threads: Vec<ThreadInfo>) -> Vec<ThreadInfo> {
@@ -597,7 +612,7 @@ impl TaskManager {
             self.rows.push((row, who));
         }
         self.scrollbar(surface, top, bottom - top);
-        let total = TaskManager::threads().len();
+        let total = TaskManager::all_threads(&TaskManager::threads());
         let apps = if app_count == 1 { String::from("1 app") } else { format!("{app_count} apps") };
         let summary = format!("{apps} and {genesis_count} parts of Genesis running, {total} threads in all");
         let footer = self.status.clone().unwrap_or(summary);
@@ -653,7 +668,8 @@ impl TaskManager {
             self.rows.push((row, who));
         }
         self.scrollbar(surface, top, bottom - top);
-        let footer = self.status.clone().unwrap_or_else(|| format!("{} threads: each app has one, and Genesis has its own", threads.len()));
+        let total = TaskManager::all_threads(&threads);
+        let footer = self.status.clone().unwrap_or_else(|| format!("{total} threads: each app has one or more, and Genesis has its own"));
         self.footer(surface, &footer);
     }
 

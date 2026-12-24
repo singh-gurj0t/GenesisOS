@@ -139,29 +139,6 @@ pub fn enable_protections() -> &'static str {
     }
 }
 
-/// Lets this core run SSE instructions, which the desktop's pixel routines
-/// use (`genesis_gfx::sse`). The kernel itself is built without SSE and
-/// never saves the vector registers: whatever uses them runs with
-/// interrupts off and zeroes them before it's done, and switching threads
-/// zeroes them too (`scheduler::switch_context`). Every core calls this
-/// before it runs any threads.
-pub fn enable_sse() {
-    let (mut cr0, mut cr4): (u64, u64);
-    unsafe {
-        asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
-        asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
-    }
-    // CR0: no emulating the maths unit (EM), and don't fault on its first
-    // use (TS); monitor it (MP), as SSE wants.
-    cr0 = (cr0 & !(1 << 2) & !(1 << 3)) | 1 << 1;
-    // CR4: the OS knows SSE (OSFXSR) and its exceptions (OSXMMEXCPT).
-    cr4 |= 1 << 9 | 1 << 10;
-    unsafe {
-        asm!("mov cr0, {}", in(reg) cr0, options(nostack, preserves_flags));
-        asm!("mov cr4, {}", in(reg) cr4, options(nostack, preserves_flags));
-    }
-}
-
 /// The processor's cycle counter (its time-stamp counter).
 pub fn cycles() -> u64 {
     let (low, high): (u32, u32);
@@ -169,15 +146,23 @@ pub fn cycles() -> u64 {
     (high as u64) << 32 | low as u64
 }
 
-/// How fast `cycles` counts, in MHz (worked out once): the processor's
-/// base speed if it says (Intel's from 2015 on do, and count at that
-/// speed), else measured for a twentieth of a second against the ACPI
-/// power-management timer (which keeps real time even in a virtual
-/// machine), or failing that the timer.
+/// How fast `cycles` counts, in MHz (worked out once): the rate the
+/// processor gives for it (CPUID leaf 0x15: its crystal's frequency times
+/// a ratio; on the i7-12650H, 38.4 MHz x 140 / 2 = 2688 MHz, above its
+/// 2300 MHz base speed), else its base speed if it says (Intel's from 2015
+/// on do, and older ones count at that speed), else measured for a
+/// twentieth of a second against the ACPI power-management timer (which
+/// keeps real time even in a virtual machine), or failing that the timer.
 pub fn cycle_counter_mhz() -> u64 {
     static MHZ: spin::Once<u64> = spin::Once::new();
     *MHZ.call_once(|| {
         let leaf0 = cpuid(0).0;
+        if leaf0 >= 0x15 {
+            let (denominator, numerator, crystal_hz, _) = cpuid(0x15);
+            if denominator > 0 && numerator > 0 && crystal_hz > 0 {
+                return (crystal_hz as u64 * numerator as u64 / denominator as u64 / 1_000_000).max(1);
+            }
+        }
         if leaf0 >= 0x16 {
             let mhz = cpuid(0x16).0 & 0xFFFF;
             if mhz > 0 {
@@ -205,9 +190,14 @@ pub fn cycle_counter_mhz() -> u64 {
 
 /// Asks the processor about itself: eax, ebx, ecx and edx for `leaf`.
 pub fn cpuid(leaf: u32) -> (u32, u32, u32, u32) {
+    cpuid_count(leaf, 0)
+}
+
+/// The same, for a leaf with sub-leaves (in ECX).
+pub fn cpuid_count(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
     let (eax, ebx, ecx, edx): (u32, u32, u32, u32);
     // (rbx is saved around it: the compiler may be using it.)
-    unsafe { asm!("push rbx", "cpuid", "mov {b:e}, ebx", "pop rbx", b = out(reg) ebx, inout("eax") leaf => eax, inout("ecx") 0u32 => ecx, out("edx") edx) };
+    unsafe { asm!("push rbx", "cpuid", "mov {b:e}, ebx", "pop rbx", b = out(reg) ebx, inout("eax") leaf => eax, inout("ecx") subleaf => ecx, out("edx") edx) };
     (eax, ebx, ecx, edx)
 }
 

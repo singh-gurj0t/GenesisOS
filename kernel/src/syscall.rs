@@ -9,6 +9,7 @@ use core::sync::atomic::Ordering::Relaxed;
 
 use alloc::format;
 use alloc::string::String;
+use alloc::sync::Arc;
 
 use common::layout::USER_END;
 use common::paging::{PRESENT, USER, WRITABLE};
@@ -57,6 +58,12 @@ const NET_FETCH: u64 = 33;
 const VAULT_STATE: u64 = 34;
 const VAULT_ENABLE: u64 = 35;
 const CLOCK: u64 = 36;
+const THREAD_START: u64 = 37;
+const THREAD_EXIT: u64 = 38;
+const THREAD_JOIN: u64 = 39;
+const THREAD_DETACH: u64 = 40;
+const FUTEX_WAIT: u64 = 41;
+const FUTEX_WAKE: u64 = 42;
 const AUDIO_PENDING: u64 = 48;
 const AUDIO_FLUSH: u64 = 49;
 
@@ -148,7 +155,20 @@ extern "sysv64" fn dispatch(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
 
 fn call(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {
     match number {
-        EXIT => scheduler::exit(a1 as i64),
+        // (code): ends the whole program, every thread of it.
+        EXIT => scheduler::exit_program(a1 as i64),
+        // (code): ends the calling thread, one the program started; from
+        // the program's first thread, the same as EXIT.
+        THREAD_EXIT => {
+            let current = scheduler::current_info();
+            if !current.worker {
+                scheduler::exit_program(a1 as i64);
+            }
+            if let Some(process) = scheduler::current_process() {
+                process.release_stack(current.id);
+            }
+            scheduler::exit(a1 as i64)
+        }
         READ_KEY => keyboard::read_key() as u64,
         SLEEP => {
             scheduler::sleep(a1);
@@ -162,6 +182,22 @@ fn call(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {
             scheduler::yield_now();
             0
         }
+        // (address, expected value, timeout in milliseconds or u64::MAX for
+        // none): waits while the 32-bit word at the address holds the
+        // value. 0 when woken by FUTEX_WAKE, 1 if the word held something
+        // else, 2 when the time ran out (or the wait was interrupted).
+        FUTEX_WAIT => {
+            let timeout = (a3 != u64::MAX).then_some(a3);
+            match scheduler::futex_wait(a1, a2 as u32, timeout) {
+                Ok(scheduler::FutexWait::Woken) => 0,
+                Ok(scheduler::FutexWait::Changed) => 1,
+                Ok(scheduler::FutexWait::TimedOut) => 2,
+                Err(problem) => fail(problem),
+            }
+        }
+        // (address, how many): wakes up to that many threads waiting on the
+        // word at the address; returns how many it woke.
+        FUTEX_WAKE => scheduler::futex_wake(a1, a2),
         _ => {
             let Some(process) = scheduler::current_process() else {
                 return ERROR;
@@ -174,9 +210,14 @@ fn call(number: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {
     }
 }
 
+/// Records why a call failed, for the program's LAST_ERROR.
+fn fail(problem: &str) -> u64 {
+    scheduler::current_process().map_or(ERROR, |process| process.fail(problem))
+}
+
 /// The calls that work with a process's files, arguments, folders and
 /// windows.
-fn process_call(process: &Process, number: u64, [a1, a2, a3, a4, a5]: [u64; 5]) -> Result<u64> {
+fn process_call(process: &Arc<Process>, number: u64, [a1, a2, a3, a4, a5]: [u64; 5]) -> Result<u64> {
     // Programs can't reach Genesis's own folder on a data drive (the
     // account and settings).
     let path = |address, len| -> Result<String> {
@@ -242,6 +283,21 @@ fn process_call(process: &Process, number: u64, [a1, a2, a3, a4, a5]: [u64; 5]) 
             }
         }
         WINDOW_CLOSE => process.close_window(a1).map(|()| 0),
+        // (entry point, argument, stack size in bytes): starts another
+        // thread in the program, at the entry point with the argument in
+        // RDI, on a stack of its own; returns the thread's id. The entry
+        // point must end the thread with THREAD_EXIT, never return.
+        THREAD_START => process.start_thread(a1, a2, a3).map(|id| id as u64),
+        // (thread, where to put its exit code): waits for a thread the
+        // program started to end, and cleans it up.
+        THREAD_JOIN => {
+            user_bytes_mut(a2, 8)?;
+            let code = scheduler::join(a1 as usize)?;
+            user_bytes_mut(a2, 8)?.copy_from_slice(&code.to_le_bytes());
+            Ok(0)
+        }
+        // (thread): the program won't join it; it's cleaned up once it ends.
+        THREAD_DETACH => scheduler::detach_worker(a1 as usize).map(|()| 0),
         // (bytes): where the new memory starts
         MEMORY_GROW => process.grow_heap(a1),
         // (window, title, title length)
@@ -318,7 +374,7 @@ fn process_call(process: &Process, number: u64, [a1, a2, a3, a4, a5]: [u64; 5]) 
             // (A form's answer and the cookies may follow the address, each
             // after a line break.)
             let url = long_text_arg(a1, a2, MAX_REQUEST)?;
-            let owner = process as *const Process as usize;
+            let owner = Arc::as_ptr(process) as usize;
             let kept = {
                 let mut oversized = OVERSIZED.lock();
                 match oversized.take() {

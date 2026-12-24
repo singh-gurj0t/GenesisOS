@@ -11,7 +11,7 @@ decoder and WebM, verified) took one long Claude Code session.
 | Stage | What | State |
 |---|---|---|
 | 1 | VP9 decoder (profile 0, 8-bit 4:2:0), WebM and IVF demuxers | **Done, verified** against all official conformance vectors |
-| 2 | Video app; fast (threads, SIMD) | **App plays local and HTTP WebM files**; threads and SIMD need kernel work first |
+| 2 | Video app; fast (threads, SIMD) | **App plays local and HTTP WebM files**; the kernel side of threads and SIMD is done, the decoder's isn't yet |
 | 3 | Opus audio, synchronized with the picture | **Done, verified**: the decoder passes all official test vectors; the Video app plays sound in sync (checked in QEMU, sample by sample) |
 | 4 | YouTube access | Not started; route recommended below |
 | 5 | AV1, 4K performance | Not started |
@@ -110,12 +110,11 @@ What's left, in order:
    SSE registers on every thread switch instead of saving them, so
    programs couldn't use SIMD at all. Needed: XSAVE/XRSTOR of each
    thread's state, with AVX and AVX2 turned on in XCR0 (and `-CpuFeatures`
-   with AVX2 for QEMU tests). **Built** (1 Dec, not yet committed: the
-   "Kernel: save SIMD state and let programs use threads" session's
-   worktree), checked headless by `programs/simdtest`.
+   with AVX2 for QEMU tests). **Done**, checked headless by
+   `programs/simdtest`.
 2. **Kernel: threads in programs.** A call to start a thread in the same
    address space (with its own stack), a futex-style wait/wake, and exit
-   and join. **Built** in the same session, same test.
+   and join. **Done**, same test.
 
    The catch it found: programs are built for `x86_64-unknown-none`, a
    soft-float target with no vector registers, so
