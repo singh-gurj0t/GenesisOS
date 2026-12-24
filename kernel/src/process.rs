@@ -3,18 +3,19 @@
 //!
 //! A program file is copied into a fresh address space, and a thread drops
 //! into user mode at its entry point. The process also has its own open
-//! files, command-line arguments and current folder.
+//! files, command-line arguments and current folder. It may start more
+//! threads (`start_thread`), each with a stack of its own.
 
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::arch::asm;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Relaxed, SeqCst}};
 
 use common::boot_info::Module;
 use common::elf::{Elf, PF_EXECUTE, PF_WRITE};
-use common::layout::PAGE_SIZE;
+use common::layout::{PAGE_SIZE, USER_END};
 use common::paging::{self, ADDRESS, BORROWED, NO_EXECUTE, PRESENT, USER, WRITABLE};
 use spin::{Mutex, Once};
 
@@ -49,6 +50,13 @@ pub struct Process {
     /// pages of its windows' pixels: counted for Task Manager.
     own_pages: AtomicU64,
     window_pages: AtomicU64,
+    /// The stacks of threads the program started, a slot each: the thread
+    /// using it, or `None` once free. A slot's pages stay mapped for the
+    /// next thread (until the program ends), so another thread can't pull
+    /// memory out from under a system call.
+    thread_stacks: Mutex<[Option<ThreadId>; MAX_STARTED_THREADS]>,
+    /// Timer ticks its threads that have ended had on a processor.
+    ended_ticks: AtomicU64,
 }
 
 impl Process {
@@ -162,6 +170,59 @@ impl Process {
     pub fn killed(&self) -> bool {
         self.killed.load(Relaxed)
     }
+
+    /// Counts processor time (in ticks) of a thread of the program that has
+    /// ended. (Only a counter: safe under the scheduler's lock.)
+    pub fn add_ended_ticks(&self, ticks: u64) {
+        self.ended_ticks.fetch_add(ticks, Relaxed);
+    }
+
+    pub fn ended_ticks(&self) -> u64 {
+        self.ended_ticks.load(Relaxed)
+    }
+
+    /// Starts another thread in the program, at `entry` with `arg` in its
+    /// first argument register (RDI), on a stack of its own `stack_size`
+    /// bytes (rounded up to whole pages, 16 KiB to 8 MiB), below which at
+    /// least 8 MiB is left unmapped to catch it overflowing. `entry` must
+    /// never return (there's nothing to return to): the thread ends with
+    /// THREAD_EXIT. Returns the thread.
+    pub fn start_thread(self: &Arc<Process>, entry: u64, arg: u64, stack_size: u64) -> Result<ThreadId, &'static str> {
+        if !(PAGE_SIZE..USER_END).contains(&entry) {
+            return Err("a thread can't start there");
+        }
+        if self.killed() {
+            return Err("the program is ending");
+        }
+        let size = stack_size.clamp(MIN_THREAD_STACK, MAX_THREAD_STACK).next_multiple_of(PAGE_SIZE);
+        // The slot stays locked until the thread's id is in it, so the
+        // thread can't exit (and free a slot it isn't in yet) before then.
+        let mut stacks = self.thread_stacks.lock();
+        let slot = stacks.iter().position(Option::is_none).ok_or("a program can start at most 32 threads of its own")?;
+        let top = THREAD_STACK_AREA + (slot as u64 + 1) * THREAD_STACK_SLOT;
+        let tables = {
+            let mut memory = self.memory.lock();
+            let mapped = (top - size..top).step_by(PAGE_SIZE as usize).try_for_each(|page| memory.page(page, WRITABLE | memory::no_execute()).map(drop));
+            self.own_pages.store(memory.pages, Relaxed);
+            mapped.ok_or(OUT_OF_MEMORY)?;
+            memory.tables
+        };
+        // As if `entry` had been called (with nowhere to return to).
+        let launch = Box::into_raw(Box::new(Launch { entry, stack: top - 8, arg })) as usize;
+        let id = scheduler::spawn_worker(self.clone(), tables, enter_user_mode, launch).ok_or_else(|| {
+            drop(unsafe { Box::from_raw(launch as *mut Launch) });
+            "no room for another thread"
+        })?;
+        stacks[slot] = Some(id);
+        Ok(id)
+    }
+
+    /// Frees the stack of thread `id`, which is exiting, for another thread.
+    pub fn release_stack(&self, id: ThreadId) {
+        if let Some(slot) = self.thread_stacks.lock().iter_mut().find(|slot| **slot == Some(id)) {
+            *slot = None;
+        }
+    }
 }
 
 /// How many processes were ended but haven't stopped yet; while it's zero,
@@ -223,6 +284,15 @@ const WINDOW_SLOT: u64 = 32 * 1024 * 1024;
 const MAX_WINDOWS: usize = 16;
 /// Each program's stack ends here, just below the top of the lower half.
 const STACK_TOP: u64 = 0x7FFF_FFFF_0000;
+/// The stacks of threads a program starts: slot `n` ends at the top of
+/// the `n`th piece of this size from `THREAD_STACK_AREA` up, and what's
+/// below its stack in the piece stays unmapped.
+const THREAD_STACK_AREA: u64 = 0x6000_0000_0000;
+const THREAD_STACK_SLOT: u64 = 16 << 20;
+const MIN_THREAD_STACK: u64 = 16 * 1024;
+const MAX_THREAD_STACK: u64 = 8 << 20;
+/// The most threads a program may start, besides its first.
+const MAX_STARTED_THREADS: usize = 32;
 /// 1 MiB: room for deep calls (the JavaScript engine runs a script's
 /// calls on it, one Rust call nested in another).
 const STACK_SIZE: u64 = 1024 * 1024;
@@ -422,10 +492,12 @@ fn load(file: &[u8]) -> Result<(AddressSpace, u64, u64), &'static str> {
     Ok((space, entry, STACK_TOP - 8))
 }
 
-/// Where a program's thread starts, before it drops into user mode.
+/// Where a program's thread starts, before it drops into user mode, and
+/// the value it gets in RDI.
 struct Launch {
     entry: u64,
     stack: u64,
+    arg: u64,
 }
 
 /// Starts the program in `file` as a new process, with command-line
@@ -445,8 +517,10 @@ pub fn spawn(name: &str, file: &[u8], args: &str, cwd: &str) -> Result<ThreadId,
         last_error: Mutex::new(String::new()),
         own_pages: AtomicU64::new(pages),
         window_pages: AtomicU64::new(0),
+        thread_stacks: Mutex::new([None; MAX_STARTED_THREADS]),
+        ended_ticks: AtomicU64::new(0),
     });
-    let launch = Box::into_raw(Box::new(Launch { entry, stack })) as usize;
+    let launch = Box::into_raw(Box::new(Launch { entry, stack, arg: 0 })) as usize;
     scheduler::spawn_in(name, enter_user_mode, launch, tables, Some(process)).ok_or_else(|| {
         drop(unsafe { Box::from_raw(launch as *mut Launch) });
         "no room for another thread"
@@ -456,7 +530,7 @@ pub fn spawn(name: &str, file: &[u8], args: &str, cwd: &str) -> Result<ThreadId,
 /// Switches to user mode at the program's entry point, by faking the stack
 /// frame an interrupt from user mode would have left and "returning" to it.
 fn enter_user_mode(launch: usize) {
-    let Launch { entry, stack } = *unsafe { Box::from_raw(launch as *mut Launch) };
+    let Launch { entry, stack, arg } = *unsafe { Box::from_raw(launch as *mut Launch) };
     unsafe {
         asm!(
             "push {ss}",
@@ -470,7 +544,6 @@ fn enter_user_mode(launch: usize) {
             "xor ecx, ecx",
             "xor edx, edx",
             "xor esi, esi",
-            "xor edi, edi",
             "xor ebp, ebp",
             "xor r8d, r8d",
             "xor r9d, r9d",
@@ -489,7 +562,27 @@ fn enter_user_mode(launch: usize) {
             flags = in(reg) USER_FLAGS,
             cs = in(reg) USER_CODE as u64,
             rip = in(reg) entry,
+            // (RDI isn't cleared: it carries the thread's argument.)
+            in("rdi") arg,
             options(noreturn),
         )
     }
+}
+
+/// The 32-bit word at `address` in a program's memory (the address space
+/// whose page tables are at `tables`), if it's there and the program may
+/// read it. It's read through the kernel's direct map of all memory, so it
+/// can't fault even if another of the program's threads unmaps it at the
+/// same moment (it may then read what was there). Needs no locks.
+pub fn read_word(tables: u64, address: u64) -> Option<u32> {
+    if !address.is_multiple_of(4) || address >= USER_END {
+        return None;
+    }
+    let (phys, flags) = paging::lookup(&KernelFrames, tables, address)?;
+    if flags & USER == 0 {
+        return None;
+    }
+    // (Aligned, so it doesn't cross into another page.)
+    let word = memory::phys_to_virt(phys) as *const AtomicU32;
+    Some(unsafe { (*word).load(SeqCst) })
 }

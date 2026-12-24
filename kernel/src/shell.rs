@@ -528,9 +528,11 @@ fn ps() {
             State::Sleeping { .. } => "sleeping",
             State::Exited { .. } => "exited",
         };
+        // (A thread a program started for itself is marked with a +.)
+        let name = format!("{}{}", thread.name(), if thread.worker { " +" } else { "" });
         match thread.cpu {
-            Some(cpu) => println!("  {:<3} {:<16}  {state} on CPU {cpu}", thread.id, thread.name()),
-            None => println!("  {:<3} {:<16}  {state}", thread.id, thread.name()),
+            Some(cpu) => println!("  {:<3} {:<16}  {state} on CPU {cpu}", thread.id, name),
+            None => println!("  {:<3} {:<16}  {state}", thread.id, name),
         }
     }
 }

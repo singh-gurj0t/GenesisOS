@@ -53,6 +53,7 @@ mod syscall;
 mod touchpad;
 mod usb;
 mod vault;
+mod vectors;
 mod wifi;
 
 use core::panic::PanicInfo;
@@ -73,7 +74,7 @@ extern "sysv64" fn _start(boot_info: &'static BootInfo) -> ! {
     // The firmware's interrupt handlers are gone; interrupts stay off until
     // we install our own.
     cpu::disable_interrupts();
-    cpu::enable_sse();
+    vectors::enable_this_cpu();
 
     serial::init();
     let screen = &boot_info.framebuffer;
@@ -148,6 +149,7 @@ extern "sysv64" fn _start(boot_info: &'static BootInfo) -> ! {
     }
     scheduler::init();
     ok(format_args!("Scheduler running: threads take turns every 20 ms"));
+    ok(format_args!("Programs' threads keep their own vector registers: {}", vectors::description()));
     syscall::init_this_cpu();
     match cpu::enable_protections() {
         "" => console::warn(format_args!("This processor has no SMEP or UMIP protections to turn on")),

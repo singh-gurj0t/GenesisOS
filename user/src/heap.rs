@@ -3,13 +3,14 @@
 //! Every block is a power of two in size, from 16 bytes up. A freed block
 //! goes on a list for its size and is handed out again for the next
 //! request of that size; new blocks come from the end of the heap, which
-//! grows by asking the kernel for more memory. Programs have one thread,
-//! so there's no locking.
+//! grows by asking the kernel for more memory. A lock keeps the program's
+//! threads from using it at the same moment.
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 use core::ptr::null_mut;
 
+use crate::sync::RawMutex;
 use crate::{FAILED, call, syscall};
 
 const SMALLEST_SHIFT: u32 = 4; // 16 bytes
@@ -28,14 +29,26 @@ struct Heap {
     end: usize,
 }
 
-pub struct Allocator(UnsafeCell<Heap>);
+pub struct Allocator {
+    lock: RawMutex,
+    heap: UnsafeCell<Heap>,
+}
 
-// SAFETY: programs have a single thread.
+// SAFETY: the heap is only touched with `lock` held.
 unsafe impl Sync for Allocator {}
 
 impl Allocator {
     pub const fn new() -> Allocator {
-        Allocator(UnsafeCell::new(Heap { free: [0; SIZES], top: 0, end: 0 }))
+        Allocator { lock: RawMutex::new(), heap: UnsafeCell::new(Heap { free: [0; SIZES], top: 0, end: 0 }) }
+    }
+
+    /// Runs `f` on the heap, with the lock held.
+    fn with<R>(&self, f: impl FnOnce(&mut Heap) -> R) -> R {
+        self.lock.lock();
+        // SAFETY: the lock is held, so no other thread is in here.
+        let result = f(unsafe { &mut *self.heap.get() });
+        self.lock.unlock();
+        result
     }
 }
 
@@ -83,14 +96,12 @@ impl Heap {
 
 unsafe impl GlobalAlloc for Allocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let heap = unsafe { &mut *self.0.get() };
-        size_index(layout).map_or(null_mut(), |index| heap.allocate(index))
+        size_index(layout).map_or(null_mut(), |index| self.with(|heap| heap.allocate(index)))
     }
 
     unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
-        let heap = unsafe { &mut *self.0.get() };
         if let Some(index) = size_index(layout) {
-            heap.free(block, index);
+            self.with(|heap| heap.free(block, index));
         }
     }
 

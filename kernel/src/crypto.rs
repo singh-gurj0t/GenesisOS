@@ -167,11 +167,13 @@ fn pbkdf2_with(password: &[u8], salt: &[u8], rounds: u32, sha_instructions: bool
     let mut work = Pbkdf2::new(password, salt, rounds);
     if sha_instructions {
         // SAFETY: the processor has them (`has_sha_instructions`), and every
-        // core turns SSE on before it runs any threads (`cpu::enable_sse`).
-        // This kernel doesn't keep threads' vector registers, so each step
-        // runs with interrupts off: nothing else runs on this core until
-        // it's done, and it leaves them zeroed.
-        while !cpu::without_interrupts(|| unsafe { work.run_ni(STEP) }) {}
+        // core turns SSE on before it runs any threads
+        // (`vectors::enable_this_cpu`). The kernel itself keeps nothing in
+        // the vector registers, so each step runs with interrupts off:
+        // nothing else runs on this core until it's done, a program
+        // thread's own registers (in a system call) are saved around it,
+        // and it leaves them zeroed.
+        while !crate::vectors::with_registers(|| unsafe { work.run_ni(STEP) }) {}
     } else {
         work.run(u32::MAX);
     }
