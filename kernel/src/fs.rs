@@ -204,15 +204,17 @@ pub fn seal_in_place(path: &str) -> Result<bool> {
     Ok(true)
 }
 
-/// The account file and the key to the files (`genesis/account.txt` and
-/// `genesis/vault.txt` on a drive): changed only by the accounts and vault
-/// modules (with `write_guarded`), never by programs, the shell or Files.
+/// The account file, the key to the files and the keychain
+/// (`genesis/account.txt`, `vault.txt` and `keychain.txt` on a drive):
+/// changed only by their own modules (with `write_guarded`), never by
+/// programs, the shell or Files.
 fn is_guarded(inner: &str) -> bool {
     let inner = inner.trim_matches('/');
-    inner.eq_ignore_ascii_case("genesis/account.txt") || inner.eq_ignore_ascii_case("genesis/vault.txt")
+    ["genesis/account.txt", "genesis/vault.txt", "genesis/keychain.txt"].iter().any(|g| inner.eq_ignore_ascii_case(g))
 }
 
-/// Writes the account file or the key file; for those modules only.
+/// Writes the account file, the key file or the keychain; for their
+/// modules only.
 pub fn write_guarded(path: &str, contents: &[u8]) -> Result<()> {
     let (mount, inner) = resolve(path)?;
     if mount.read_only {

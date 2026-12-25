@@ -105,6 +105,17 @@ impl Desktop {
         union((x, y, w, h + 14), grow(self.island_idle_rect(), 30))
     }
 
+    /// The power button waiting for a second click, if one is.
+    pub(super) fn start_armed(&self) -> Option<Power> {
+        self.start.armed
+    }
+
+    /// Makes a power button ask to be clicked again, as a first click does.
+    pub(super) fn arm_power(&mut self, power: Power) {
+        self.start.armed = Some(power);
+        self.damage(self.start_reach());
+    }
+
     pub(super) fn open_start(&mut self, open: bool) {
         if open && self.popup_open() {
             self.close_popup();

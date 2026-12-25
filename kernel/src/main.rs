@@ -22,6 +22,7 @@ mod block;
 mod clipboard;
 mod cpu;
 mod e1000;
+mod ec;
 mod crypto;
 mod fat;
 mod files;
@@ -33,6 +34,8 @@ mod heap;
 mod i2c;
 mod interrupts;
 mod keyboard;
+mod keychain;
+mod laptop;
 mod memory;
 mod mouse;
 mod net;
@@ -201,6 +204,9 @@ extern "sysv64" fn _start(boot_info: &'static BootInfo) -> ! {
     if let Some(backlight) = backlight::init(&devices) {
         ok(format_args!("Screen brightness: {backlight}"));
     }
+    // The battery, the charger, the power button and the keys the firmware
+    // looks after: found in the background, from the ACPI tables' AML.
+    laptop::start();
     match audio::init(&devices) {
         Some(sound) => ok(format_args!("Sound: {sound}")),
         None => console::warn(format_args!("No sound card found (Genesis knows Intel HD Audio)")),

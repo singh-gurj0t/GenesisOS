@@ -94,7 +94,14 @@ pub enum Symbol {
     Chip,
     /// A dot with two arcs spreading up from it: Wi-Fi.
     Wifi,
+    /// A battery on its side, filled as far as it's charged: green with a
+    /// bolt while charging, red when nearly empty.
+    Battery { percent: u8, charging: bool },
 }
+
+/// A battery's charge while charging, and nearly empty.
+const CHARGING: Color = Color(52, 199, 89);
+const NEARLY_EMPTY: Color = Color(255, 69, 58);
 
 /// The dark centre of a program's icon, and the off-white of glyphs.
 const TILE: Color = Color(52, 52, 58);
@@ -664,6 +671,31 @@ pub fn symbol(surface: &mut Surface, symbol: Symbol, x: i32, y: i32, size: i32, 
                     .unwrap_or(i32::MAX);
                 arcs.min(shape::circle(px, py, cx, cy, dot))
             });
+        }
+        Symbol::Battery { percent, charging } => {
+            let (bx, by, bw, bh) = g.rect(2, 26, 84, 48);
+            let radius = (size / 7).max(2);
+            surface.round_outline(bx, by, bw, bh, radius, color, 255);
+            surface.round_outline(bx + 1, by + 1, bw - 2, bh - 2, radius - 1, color, 110);
+            let (nx, ny, nw, nh) = g.rect(89, 39, 8, 22);
+            surface.fill_round_rect(nx, ny, nw, nh, (size / 24).max(1), color);
+            // The charge, with a gap all round inside the outline.
+            let inset = (size / 10).max(2);
+            let (ix, iy, iw, ih) = (bx + inset, by + inset, bw - 2 * inset, bh - 2 * inset);
+            let filled = (iw * percent.min(100) as i32 + 50) / 100;
+            let fill = match () {
+                _ if charging => CHARGING,
+                _ if percent <= 10 => NEARLY_EMPTY,
+                _ => color,
+            };
+            if filled > 0 {
+                surface.fill_round_rect(ix, iy, filled.max(2), ih, (radius - inset / 2).max(1), fill);
+            }
+            if charging {
+                // A bolt: white over the charge, else the outline's colour.
+                let bolt = if percent >= 60 { GLYPH } else { color };
+                g.polyline(surface, &[(54, 30), (38, 52), (54, 50), (40, 72)], 8, bolt);
+            }
         }
         Symbol::Chip => {
             let (x0, y0, w, h) = g.rect(22, 22, 56, 56);

@@ -529,6 +529,13 @@ pub struct Desktop {
     /// they change.
     network: Option<(bool, net::Ip)>,
     drives: Option<Vec<String>>,
+    /// Someone has signed in since Genesis started.
+    signed_in: bool,
+    /// On a laptop, the battery as last read.
+    battery: Option<crate::laptop::Battery>,
+    /// How low the battery was when last warned of (a percentage; 0 for
+    /// not since it was last plugged in).
+    battery_warned: u8,
     /// The popup open (Control Center, notifications, search, a menu or
     /// snap layouts), if any, and Task View.
     popup: Option<popup::Popup>,
@@ -617,6 +624,9 @@ impl Desktop {
             lock,
             network: None,
             drives: None,
+            signed_in: false,
+            battery: None,
+            battery_warned: 0,
             popup: None,
             overview: None,
             shelf: Shelf::new(),
@@ -1120,6 +1130,12 @@ impl Desktop {
         if self.user.is_empty() {
             self.user = accounts::load().map_or(String::new(), |account| account.name);
         }
+        // Signed in: Wi-Fi turns on to join a network it knows (once; then
+        // it's left as it's set).
+        if !self.signed_in {
+            self.signed_in = true;
+            crate::wifi::signed_in();
+        }
         self.welcome();
         self.damage_all();
     }
@@ -1147,6 +1163,23 @@ impl Desktop {
 
     fn handle_keys(&mut self) {
         while let Some(key) = keyboard::next_desktop_key() {
+            // The volume, brightness and power keys work whatever's in front,
+            // even locked.
+            match key {
+                keyboard::VOLUME_UP | keyboard::VOLUME_DOWN | keyboard::MUTE => {
+                    self.volume_key(key);
+                    continue;
+                }
+                keyboard::BRIGHTNESS_UP | keyboard::BRIGHTNESS_DOWN => {
+                    self.brightness_key(key == keyboard::BRIGHTNESS_UP);
+                    continue;
+                }
+                keyboard::POWER_BUTTON => {
+                    self.power_button();
+                    continue;
+                }
+                _ => {}
+            }
             // Locked: every key goes to the lock screen.
             if let Some(lock) = &mut self.lock {
                 if lock.key(key) {
@@ -1765,6 +1798,76 @@ impl Desktop {
             }
         }
         self.drives = Some(drives);
+        self.watch_battery();
+    }
+
+    /// The battery: shown along the top, and, getting low, the island says
+    /// so at 20%, 10% and 5%.
+    fn watch_battery(&mut self) {
+        if !crate::laptop::take_news() {
+            return;
+        }
+        let battery = crate::laptop::battery();
+        self.battery = battery;
+        self.damage(self.bar_reach());
+        let Some(battery) = battery else { return };
+        if battery.plugged_in {
+            self.battery_warned = 0;
+            return;
+        }
+        let warning = [(5, "Battery almost empty", "Save your work and plug in"), (10, "Battery very low", "Plug in now"), (20, "Battery low", "Plug in soon")]
+            .into_iter()
+            .find(|&(level, _, _)| battery.percent <= level);
+        if let Some((level, title, advice)) = warning
+            && (self.battery_warned == 0 || level < self.battery_warned)
+        {
+            self.battery_warned = level;
+            let left = battery.minutes.map(|m| format!(" · about {} left", duration(m))).unwrap_or_default();
+            let badge = island::Badge::Symbol(Symbol::Battery { percent: battery.percent, charging: false });
+            let notice = Notice::new(badge, String::from(title), format!("{}%{left} · {advice}", battery.percent));
+            self.notify(notice, 8000);
+        }
+    }
+
+    /// The battery's state in the island (a click on it along the top).
+    fn show_battery(&mut self) {
+        let Some(battery) = self.battery else { return };
+        let time = battery.minutes.filter(|&m| m > 0 && m < 24 * 60).map(duration);
+        let detail = match (battery.charging, battery.plugged_in, time) {
+            (true, _, Some(time)) => format!("Charging · full in about {time}"),
+            (true, _, None) => String::from("Charging"),
+            (false, true, _) => String::from("Plugged in · not charging"),
+            (false, false, Some(time)) => format!("On battery · about {time} left"),
+            (false, false, None) => String::from("On battery"),
+        };
+        let badge = island::Badge::Symbol(Symbol::Battery { percent: battery.percent, charging: battery.charging });
+        self.notify(Notice::new(badge, format!("Battery {}%", battery.percent), detail), 4000);
+    }
+
+    /// The power button: the launcher opens with Shut down ready to
+    /// confirm, and a second press shuts down. Locked (or at the sign-in
+    /// screen), it shuts down at once if no program's window is open; with
+    /// one open, it does nothing (it may hold unsaved work, which nobody's
+    /// there to save).
+    fn power_button(&mut self) {
+        if self.lock.is_some() {
+            if !self.windows.iter().any(|w| w.app.is_program()) {
+                self.power_now(Power::ShutDown);
+            }
+            return;
+        }
+        if self.powering.is_some() {
+            return;
+        }
+        if self.start.open && self.start_armed() == Some(Power::ShutDown) {
+            self.start_power(Power::ShutDown);
+            return;
+        }
+        if self.overview_open() {
+            self.close_overview(None);
+        }
+        self.open_start(true);
+        self.arm_power(Power::ShutDown);
     }
 
     /// Moves everything that's moving on to now, and marks where it was and
@@ -2343,6 +2446,15 @@ fn add_damage(areas: &mut Vec<Rect>, mut rect: Rect) {
 fn controls_at((x, y): (i32, i32), width: i32) -> Rect {
     let w = 3 * CONTROL_W;
     (x + width - CONTROL_RIGHT - w, y + (TITLE_HEIGHT - CONTROL_H) / 2, w, CONTROL_H)
+}
+
+/// "45 min", "2 h 5 min".
+fn duration(minutes: u64) -> String {
+    match minutes {
+        0..=59 => format!("{minutes} min"),
+        _ if minutes % 60 == 0 => format!("{} h", minutes / 60),
+        _ => format!("{} h {} min", minutes / 60, minutes % 60),
+    }
 }
 
 /// The symbol for the volume: muted, or with one to three waves.

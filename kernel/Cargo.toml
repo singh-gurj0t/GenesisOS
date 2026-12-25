@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 common = { path = "../common" }
+genesis-aml = { path = "../aml" }
 genesis-calc = { path = "../calc" }
 genesis-fonts = { path = "../fonts" }
 genesis-gfx = { path = "../gfx" }
