@@ -18,7 +18,7 @@ use alloc::string::{String, ToString};
 
 use spin::Mutex;
 
-use crate::{crypto, fs, interrupts, random, vault};
+use crate::{crypto, fs, interrupts, keychain, random, vault};
 
 const FOLDER: &str = "/data/genesis";
 const FILE: &str = "/data/genesis/account.txt";
@@ -126,6 +126,9 @@ pub fn create(name: &str, password: &str) -> Result<(), &'static str> {
         }
         return Err(problem);
     }
+    // So are the keychain's secrets (Wi-Fi passwords): losing them would
+    // only mean typing them again, so this doesn't stop the change.
+    let _ = keychain::rekey(&stretched);
     Ok(())
 }
 
@@ -187,6 +190,7 @@ fn verify(password: &str) -> Result<(Account, [u8; 32]), Check> {
     }
     *FAILURES.lock() = (0, 0);
     let _ = vault::unlock(password, &stretched, &account.salt, account.rounds);
+    keychain::unlock(&stretched);
     if account.rounds < ROUNDS {
         // Made with fewer rounds than Genesis uses now: strengthen it.
         if create(&account.name, password).is_ok()

@@ -134,7 +134,9 @@ Genesis mark is a disc cut by a horizon: something rising.
   either side of the Dynamic Island, with the wallpaper between them. The
   left one has the Genesis mark (which opens the launcher) and the name of
   the app in front (click it for its window's menu: minimize, maximize,
-  snap, close); the right one has the network, the volume and the date.
+  snap, close); the right one has the battery on a laptop (how full,
+  green with a bolt while charging, red when nearly empty; click it for
+  the time left), the network, the volume and the date.
 - **Control Center** (click the network or volume icon, or press
   **Win+A**): four tiles: the network (on PCs with an AX211, Wi-Fi: it
   turns Wi-Fi on and opens the **Wi-Fi panel**, and says when the cable's
@@ -148,7 +150,12 @@ Genesis mark is a disc cut by a horizon: something rising.
   signal and a lock if it has a password), and Scan. Click one and it opens
   in place: what it is, the password (8 to 63 characters, shown as dots and
   wiped from memory once used) and Connect; the network Wi-Fi is in opens
-  to Disconnect. Joining says how it went in the island.
+  to Disconnect. Joining says how it went in the island. Networks joined
+  are remembered (**Saved**): their passwords go in Genesis's keychain,
+  sealed with a key made from your password, and after a scan Wi-Fi joins
+  the strongest one it knows by itself. At sign-in it turns itself on to
+  do that, unless you last turned it off. A saved network opens to
+  Connect (no password) and **Forget**.
 - **The notification center** (click the date, or press **Win+N**): this
   month's calendar, and everything the island has told you, with the time.
 - **Search** (**Ctrl+Space** or **Win+S**): a box in the middle of the
@@ -158,6 +165,16 @@ Genesis mark is a disc cut by a horizon: something rising.
 - **Screenshots**: **Print Screen** saves the whole screen, **Alt+Print
   Screen** the window in front, as a PNG in `/data/Pictures` (named for
   when it was taken); the island says when it's saved.
+- **A laptop's keys and battery.** The volume keys (and mute) and the
+  brightness keys work wherever you are, even locked, and the island shows
+  the level. The battery shows along the top, and the island warns at 20%,
+  10% and 5%. The power button opens the launcher with **Shut down** ready
+  to confirm; press it again to shut down. Locked, or at the sign-in
+  screen, it shuts down at once, unless a program's window is open (it may
+  hold unsaved work): then it does nothing. The battery, the charger, the
+  brightness keys and the power button come through the firmware's ACPI
+  tables, which Genesis runs with an AML interpreter of its own; `battery`
+  in the terminal shows what it found and did.
 - **Task View** (**Genesis key+Tab**, or right-click the mark on the shelf):
   every window glides into a grid over the blurred wallpaper. Click one to
   bring it forward, or press **Esc** to put everything back.
@@ -576,6 +593,9 @@ commands:
   networks it heard (name, channel, security, signal), writes down each
   step (in the hardware report too), and stops the card again.
   `fetch https://example.com/cat.jpg cat.jpg` saves what it downloads.
+- `battery` shows the battery and charger, and what the firmware's AML
+  did: whether ACPI mode was on, the embedded controller, each event
+  (`_Q11`, say) and what it told which device.
 - `report` saves the hardware report (also saved by itself at every start)
   to `/data/genesis/hardware-report.txt`: the boot log, every device, the
   disks, the network and the touchpad search, for reading on another PC.
@@ -648,6 +668,7 @@ tools fail on very long paths.
 | `common/` | Code the bootloader and kernel share: boot info, ELF reader, page tables, address layout |
 | `fonts/` | Noto Sans, turned into glyph bitmaps at build time, for the desktop and apps |
 | `tools/secureboot/` | `genesis-sign`, Genesis's own signing tool (for the build machine): Authenticode signatures for EFI programs, and the signed list of the kernel's and programs' hashes; `make-key.ps1` makes the key. `secureboot/` holds the key's certificate |
+| `aml/` | An interpreter for AML, the bytecode in a PC's ACPI tables: loads the DSDT and SSDTs into a namespace (devices, methods, names, operation regions and their fields) and runs methods, reaching the hardware through a handler (memory, I/O ports, PCI configuration space, the embedded controller). Also what a battery's `_BIX`, `_BIF` and `_BST` mean (`battery`). Code outside methods that fails while loading is skipped term by term, and it measures its own stack (about 700 bytes a level of nesting). Tested on the build machine with `cargo test -p genesis-aml`, on AML put together by hand; `cargo run -p genesis-aml --example battery -- dsdt.aml` runs a PC's own tables (on Windows the DSDT is in the registry) with a pretend embedded controller. On the Victus's 480 KB DSDT: 6,612 objects in 15 ms, nothing skipped |
 | `gfx/` | The desktop's pixel maths on whole rows (mixing, tinting, stretching, shrinking, blurring), in plain Rust and in SSE2 assembly that zeroes the vector registers when done. Tested on the build machine with `cargo test -p genesis-gfx`, which checks the two give exactly the same pixels |
 | `wifi/` | Wi-Fi's hardware-free half: which Intel Wi-Fi card a PC has (from its PCI ID and its own registers), which firmware file that chip runs, reading such a file and its radio settings (`.pnvm`), the memory layouts for starting an AX210-family card, commands to its firmware and what it sends back (`transport`), setting it up and scanning (`setup`, `scan`), sending frames (`tx`), joining a network and what the firmware is told along the way (`join`, `station`), 802.11 frames (`ieee80211`), and WPA2-Personal: SHA-1, the passphrase into keys, AES key wrap and the 4-way handshake (`sha1`, `wpa`). Tested on the build machine with `cargo test -p genesis-wifi`, against Python's crypto libraries, RFC 3394 and IEEE 802.11's examples, and on the AX211's real files when they're in `firmware\iwlwifi` |
 | `firmware/` | Intel's Wi-Fi firmware for the AX211, from linux-firmware (`firmware/README.md` says where from, its hashes and its licence). The build copies it to `genesis\firmware` |
@@ -673,13 +694,16 @@ Inside `kernel/src/`:
 | `gdt.rs` | Each core's segment table and task state: kernel and user segments, emergency stack |
 | `smp.rs` | Multi-core: each core's own state, and starting the other cores |
 | `interrupts.rs` | Interrupt table, crash screen, stopping crashed apps |
-| `acpi.rs` | Reads the firmware's ACPI tables to find CPU cores and interrupt controllers |
+| `acpi.rs` | Reads the firmware's ACPI tables to find CPU cores and interrupt controllers, how to turn the PC off, and where its events are (the AML in them runs in `laptop.rs`) |
 | `apic.rs` | The APIC interrupt controllers and their timer |
 | `keyboard.rs` | PS/2 keyboard driver, and the controller it shares with the mouse |
 | `mouse.rs` | PS/2 mouse driver |
 | `i2c.rs` | I2C through the DesignWare controllers in Intel chipsets (waking them, and giving them a register address if the firmware left them without) |
 | `touchpad.rs` | Touchpads on I2C (HID over I2C): finding one (three tries, a stuck bus started again at standard speed), switching it to report fingers, and reading it |
 | `wifi/` | Wi-Fi cards: which one, which firmware it runs, and whether that's on the boot drive (reading its registers only). Turned on, a thread of its own runs the card: `card.rs` starts an AX211 with its firmware and radio settings, sends its firmware commands (reading its error log if it stops) and send queues, sets it up as a station and scans; `card/join.rs` joins a network (the channel, the router as a station, authentication, association, WPA2's keys), moves frames between the card and the network stack, and leaves. Starting and scanning work on the Victus; joining is waiting to be tried there; `memtest` checks its memory layout |
+| `laptop.rs` | A laptop's own hardware, through its firmware's AML: loads the tables, turns ACPI mode on, tells the firmware the embedded controller is ready (`_REG`) and runs its start-up as Windows would; then, every 50 ms, runs the `_Qxx` method the embedded controller asks for and acts on what it tells devices (brightness keys, the battery, the charger), watches the power button, and reads the battery every 15 s |
+| `ec.rs` | The embedded controller: reading and writing its 256 bytes, and asking what happened, through its two I/O ports |
+| `keychain.rs` | Secrets kept for you (Wi-Fi passwords), sealed on the drive with ChaCha20-Poly1305 under a key from your password's PBKDF2, opened at sign-in, sealed again when the password changes |
 | `rtc.rs` | The real-time clock: the date and time |
 | `gui/surface.rs` | Off-screen pictures: smooth rounded shapes, lines, shadows, text, copying, frosted glass; whole rows go through `gfx/` with SSE (interrupts off while it runs) |
 | `gui/theme.rs` | "Glass": the colours (dark or light, one accent of four) and the tints of frosted glass, looked up as the desktop draws |
@@ -957,6 +981,13 @@ Known limits to fix next:
 - **USB drives are read 4 KiB at a time**, with the controller polled, so
   big copies are slow. Drives with 4 KiB sectors, and USB card readers with
   several slots, aren't supported yet.
+- **The battery and the firmware's keys are new**, and so far tried in
+  QEMU (which has no battery: its tables load, and the power button
+  works) and against the Victus's own tables on the build machine, not on
+  the laptop itself. Genesis looks for the firmware's events every 50 ms
+  rather than taking its interrupt, and its AML interpreter doesn't load
+  further tables (`Load`) or wait on mutexes (nothing else runs AML). No
+  sleep or hibernation yet, and closing the lid does nothing.
 - **One account, and encryption hides contents, not names.** With
   **Encrypt my files** on, someone with the drive can't read your files,
   but can see their names, folders and sizes. It's off until you turn it on.
@@ -969,8 +1000,8 @@ Known limits to fix next:
   are written, from Linux's iwlwifi for this firmware's command versions,
   and the 802.11 and WPA2 sides are tested on the build machine, but
   joining hasn't been tried on the laptop yet. Associations are the plain
-  (non-HT) kind for now, so Wi-Fi is slower than it could be; networks
-  aren't remembered; WPA3-only networks will need SAE.
+  (non-HT) kind for now, so Wi-Fi is slower than it could be; WPA3-only
+  networks will need SAE.
   TCP is a simple client: data that
   arrives out of order is dropped and sent again, and the DHCP lease isn't
   renewed (QEMU's lasts a day).

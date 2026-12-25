@@ -58,6 +58,42 @@ fn write(bus: u8, slot: u8, function: u8, offset: u8, value: u32) {
     }
 }
 
+/// Reads `width` bytes (1, 2 or 4) of any function's configuration space,
+/// for the firmware's AML. Only the first 256 bytes are reachable this way.
+pub fn config_read(bus: u8, slot: u8, function: u8, offset: u16, width: u8) -> Option<u32> {
+    if offset as usize + width as usize > 256 || slot > 31 || function > 7 {
+        return None;
+    }
+    let dword = read(bus, slot, function, offset as u8);
+    let shift = (offset % 4) * 8;
+    Some(match width {
+        1 => (dword >> shift) & 0xFF,
+        2 if offset % 2 == 0 => (dword >> shift) & 0xFFFF,
+        4 if offset % 4 == 0 => dword,
+        _ => return None,
+    })
+}
+
+pub fn config_write(bus: u8, slot: u8, function: u8, offset: u16, width: u8, value: u32) -> Option<()> {
+    if offset as usize + width as usize > 256 || slot > 31 || function > 7 {
+        return None;
+    }
+    let shift = (offset % 4) * 8;
+    let mask: u32 = match width {
+        1 => 0xFF,
+        2 if offset % 2 == 0 => 0xFFFF,
+        4 if offset % 4 == 0 => u32::MAX,
+        _ => return None,
+    };
+    let _lock = CONFIG_LOCK.lock();
+    unsafe {
+        outl(CONFIG_ADDRESS, config_address(bus, slot, function, offset as u8));
+        let old = if width == 4 { 0 } else { inl(CONFIG_DATA) };
+        outl(CONFIG_DATA, (old & !(mask << shift)) | (value & mask) << shift);
+    }
+    Some(())
+}
+
 impl Device {
     pub fn read(&self, offset: u8) -> u32 {
         read(self.bus, self.slot, self.function, offset)

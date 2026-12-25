@@ -45,6 +45,9 @@ pub struct Settings {
     pub sounds: bool,
     /// The firewall answers pings from other computers.
     pub answer_pings: bool,
+    /// Wi-Fi turns on at sign-in to join a network it knows (it's off if
+    /// it was last turned off).
+    pub wifi: bool,
 }
 
 impl Settings {
@@ -57,6 +60,7 @@ impl Settings {
         volume: 70,
         sounds: true,
         answer_pings: false,
+        wifi: true,
     };
 
     /// Applies the "name=value" lines in `text`; anything it doesn't
@@ -92,6 +96,8 @@ impl Settings {
                 ("sounds", "off") => self.sounds = false,
                 ("pings", "on") => self.answer_pings = true,
                 ("pings", "off") => self.answer_pings = false,
+                ("wifi", "on") => self.wifi = true,
+                ("wifi", "off") => self.wifi = false,
                 _ => {}
             }
         }
@@ -124,8 +130,9 @@ impl Settings {
         let clock = if self.clock_24 { 24 } else { 12 };
         let sounds = if self.sounds { "on" } else { "off" };
         let pings = if self.answer_pings { "on" } else { "off" };
+        let wifi = if self.wifi { "on" } else { "off" };
         format!(
-            "appearance={appearance}\naccent={accent}\nwallpaper={wallpaper}\npointer={pointer}\nclock={clock}\nvolume={}\nsounds={sounds}\npings={pings}\n",
+            "appearance={appearance}\naccent={accent}\nwallpaper={wallpaper}\npointer={pointer}\nclock={clock}\nvolume={}\nsounds={sounds}\npings={pings}\nwifi={wifi}\n",
             self.volume
         )
     }

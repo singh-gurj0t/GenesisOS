@@ -405,6 +405,10 @@ impl App for ProcessWindow {
         self.window.push(Event::new(SETTINGS_CHANGED, 0, 0, 0));
     }
 
+    fn is_program(&self) -> bool {
+        true
+    }
+
     /// The user clicked the close button: the window goes at once, unless
     /// the program asked to decide. Either way, the program hears about it.
     /// Clicking again when the program still hasn't picked up the request

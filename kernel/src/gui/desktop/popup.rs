@@ -64,9 +64,12 @@ impl WifiPanel {
         WifiPanel { selected: None }
     }
 
-    /// Whether the password field is showing (and takes typing).
+    /// Whether the password field is showing (and takes typing): not for
+    /// a network it's in, or one it remembers.
     fn asking(&self) -> bool {
-        self.selected.as_ref().is_some_and(|(network, _)| network.security != crate::wifi::Security::Open && !is_joined(network))
+        self.selected
+            .as_ref()
+            .is_some_and(|(network, _)| network.security != crate::wifi::Security::Open && !is_joined(network) && !crate::wifi::remembered(network))
     }
 }
 
@@ -555,10 +558,13 @@ impl Desktop {
                 let layout = wifi_layout(panel, rect);
                 let opened = layout.opened.as_ref();
                 if inside(layout.toggle, x, y) {
+                    // (Remembered: off stays off at the next sign-in.)
                     if wifi_on(&crate::wifi::state()) {
                         crate::wifi::request(crate::wifi::Request::Off);
+                        let _ = crate::gui::settings::change("wifi=off");
                     } else {
                         crate::wifi::turn_on();
+                        let _ = crate::gui::settings::change("wifi=on");
                     }
                     panel.selected = None;
                 } else if layout.scan.is_some_and(|scan| inside(scan, x, y)) {
@@ -568,12 +574,22 @@ impl Desktop {
                         if is_joined(network) {
                             crate::wifi::request(crate::wifi::Request::Leave);
                             panel.selected = None;
+                        } else if crate::wifi::remembered(network) {
+                            crate::wifi::request(crate::wifi::Request::JoinSaved(network.clone()));
+                            panel.selected = None;
                         } else if network.security == crate::wifi::Security::Open || password.len() >= 8 {
                             let password = core::mem::take(password);
                             crate::wifi::request(crate::wifi::Request::Join(network.clone(), password));
                             panel.selected = None;
                         }
                     } else if inside(opened.cancel, x, y) {
+                        // For a network it remembers, this is Forget.
+                        if crate::wifi::remembered(network) {
+                            if is_joined(network) {
+                                crate::wifi::request(crate::wifi::Request::Leave);
+                            }
+                            crate::wifi::forget(network);
+                        }
                         panel.selected = None;
                     } else if let Some((_, found)) = layout.rows.iter().find(|(r, _)| inside(*r, x, y))
                         && found.network.ssid != network.ssid
@@ -1143,13 +1159,20 @@ impl Desktop {
                 let detail = match &state {
                     crate::wifi::State::Joining(_) if joined => String::from("Connecting…"),
                     _ if joined => String::from("Connected"),
+                    _ if crate::wifi::remembered(network) => String::from("Saved · joined by itself when it's here"),
                     _ if secured => format!("Secured ({})", network.security.name()),
                     _ => String::from("Open"),
                 };
                 frame.draw_text(rx + 44, ry + 25, &detail, CAPTION, p.text_secondary, None);
             } else {
                 let font = if joined { BODY_STRONG } else { UI };
+                let saved = !joined && crate::wifi::remembered(network);
+                let room = if saved { room.saturating_sub(CAPTION.width("Saved") + 10) } else { room };
                 frame.draw_text(rx + 44, font.centered_top(*ry, WIFI_ROW), &font.ellipsize(&name, room), font, p.text, None);
+                if saved {
+                    let at = rx + rw - 34 - CAPTION.width("Saved") as i32;
+                    frame.draw_text(at, CAPTION.centered_top(*ry, WIFI_ROW), "Saved", CAPTION, p.text_secondary, None);
+                }
             }
             if secured {
                 icons::symbol(frame, Symbol::Lock, rx + rw - 26, ry + WIFI_ROW / 2 - 7, 14, p.text_secondary);
@@ -1173,7 +1196,8 @@ impl Desktop {
                 }
             }
             let joined = is_joined(network);
-            let ready = joined || network.security == crate::wifi::Security::Open || password.len() >= 8;
+            let saved = crate::wifi::remembered(network);
+            let ready = joined || saved || network.security == crate::wifi::Security::Open || password.len() >= 8;
             let label = if joined { "Disconnect" } else { "Connect" };
             let (bx, by, bw, bh) = opened.main;
             let fill = if hover == 4050 && ready { p.accent.mix(p.text, 40) } else { p.accent };
@@ -1181,7 +1205,8 @@ impl Desktop {
             frame.draw_text(bx + (bw - UI.width(label) as i32) / 2, UI.centered_top(by, bh), label, UI, WHITE, None);
             let (cx, cy, cw, ch) = opened.cancel;
             button_fill(frame, (cx, cy, cw, ch), 8, hover == 4051);
-            frame.draw_text(cx + (cw - UI.width("Cancel") as i32) / 2, UI.centered_top(cy, ch), "Cancel", UI, p.text, None);
+            let second = if saved { "Forget" } else { "Cancel" };
+            frame.draw_text(cx + (cw - UI.width(second) as i32) / 2, UI.centered_top(cy, ch), second, UI, p.text, None);
         }
     }
 
