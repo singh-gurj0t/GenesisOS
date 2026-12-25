@@ -92,6 +92,12 @@ pub trait App: Send {
     fn close(&mut self) -> bool {
         true
     }
+
+    /// Whether it's a program's window, which may hold unsaved work (the
+    /// built-in ones never do).
+    fn is_program(&self) -> bool {
+        false
+    }
 }
 
 /// A card with a thin border, for grouping things.

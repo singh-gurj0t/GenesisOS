@@ -2,8 +2,10 @@
 //! side of the island, with the wallpaper between them. The one on the left
 //! has the Genesis mark (which opens the launcher) and the name of the app
 //! in front (which opens a menu for its window); the one on the right has
-//! the network, the volume and the date. The time is in the island.
+//! the battery (on a laptop), the network, the volume and the date. The
+//! time is in the island.
 
+use alloc::format;
 use alloc::string::String;
 
 use super::{BAR_HEIGHT, CAPSULE_HEIGHT, CAPSULE_TOP, Desktop, Rect, inside, volume_symbol};
@@ -16,6 +18,7 @@ use crate::net;
 const EDGE: i32 = 10;
 const MARK: i32 = 18;
 const STATUS_ICON: i32 = 16;
+const BATTERY_ICON: i32 = 24;
 const NAME_WIDTH: usize = 300;
 
 /// Where the parts of the capsule on the left are.
@@ -28,6 +31,8 @@ struct Title {
 /// Where the parts of the capsule on the right are.
 struct Status {
     capsule: Rect,
+    /// On a laptop: the battery and how full it is.
+    battery: Option<Rect>,
     network: Rect,
     volume: Rect,
     date: Rect,
@@ -68,12 +73,14 @@ impl Desktop {
     fn bar_status(&self) -> Status {
         let (y, h) = (CAPSULE_TOP + 3, CAPSULE_HEIGHT - 6);
         let date_w = UI.width(&self.date) as i32 + 20;
-        let width = 3 + 30 + 2 + 30 + 9 + date_w + 3;
+        let battery_w = self.battery.map(|b| 7 + BATTERY_ICON + 5 + UI.width(&format!("{}%", b.percent)) as i32 + 9);
+        let width = 3 + battery_w.map_or(0, |w| w + 2) + 30 + 2 + 30 + 9 + date_w + 3;
         let left = self.width - EDGE - width;
-        let network = (left + 3, y, 30, h);
+        let battery = battery_w.map(|w| (left + 3, y, w, h));
+        let network = (battery.map_or(left + 3, |b| b.0 + b.2 + 2), y, 30, h);
         let volume = (network.0 + 32, y, 30, h);
         let date = (volume.0 + 30 + 9, y, date_w, h);
-        Status { capsule: (left, CAPSULE_TOP, width, CAPSULE_HEIGHT), network, volume, date }
+        Status { capsule: (left, CAPSULE_TOP, width, CAPSULE_HEIGHT), battery, network, volume, date }
     }
 
     /// Everything drawing along the top touches: the band, and the
@@ -93,11 +100,12 @@ impl Desktop {
     }
 
     /// The mark is 951, the status icons and date 952 to 954, the app's
-    /// name 955.
+    /// name 955, the battery 956.
     pub(super) fn bar_hover_key(&self, x: i32, y: i32) -> u64 {
         let (title, status) = (self.bar_title(), self.bar_status());
         match () {
             _ if inside(title.mark, x, y) => 951,
+            _ if status.battery.is_some_and(|b| inside(b, x, y)) => 956,
             _ if inside(status.network, x, y) => 952,
             _ if inside(status.volume, x, y) => 953,
             _ if inside(status.date, x, y) => 954,
@@ -121,6 +129,8 @@ impl Desktop {
             let items = self.window_menu(id);
             let at = (title.name.0, CAPSULE_TOP + CAPSULE_HEIGHT + 6);
             self.open_popup(super::popup::Kind2::Menu(super::popup::Menu { at, items }));
+        } else if status.battery.is_some_and(|b| inside(b, x, y)) {
+            self.show_battery();
         } else if inside(status.network, x, y) || inside(status.volume, x, y) {
             self.open_popup(super::popup::Kind2::Control);
         } else if inside(status.date, x, y) {
@@ -137,6 +147,7 @@ impl Desktop {
         let name = self.bar_name();
         let connected = net::with(|net| net.ip() != [0; 4]).unwrap_or(false);
         let volume = volume_symbol(self.settings.volume);
+        let battery = self.battery;
         let frame = &mut self.frame;
         let highlight = |frame: &mut Surface, (x, y, w, h): Rect| {
             frame.round_rect(x, y, w, h, h / 2, p.hover, if p.dark { 34 } else { 22 }, corners::ALL);
@@ -160,6 +171,15 @@ impl Desktop {
                 if hover == key {
                     highlight(frame, rect);
                 }
+            }
+            if let (Some(rect), Some(battery)) = (status.battery, battery) {
+                if hover == 956 {
+                    highlight(frame, rect);
+                }
+                let symbol = Symbol::Battery { percent: battery.percent, charging: battery.charging };
+                icons::symbol(frame, symbol, rect.0 + 7, CAPSULE_TOP + (CAPSULE_HEIGHT - BATTERY_ICON) / 2, BATTERY_ICON, p.text);
+                let text = format!("{}%", battery.percent);
+                frame.draw_text(rect.0 + 7 + BATTERY_ICON + 5, UI.centered_top(CAPSULE_TOP, CAPSULE_HEIGHT), &text, UI, p.text, None);
             }
             let icon_y = CAPSULE_TOP + (CAPSULE_HEIGHT - STATUS_ICON) / 2;
             let network_color = if connected { p.text } else { p.text_tertiary };

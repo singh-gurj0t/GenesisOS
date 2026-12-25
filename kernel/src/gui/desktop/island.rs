@@ -332,6 +332,42 @@ impl Desktop {
         self.damage(self.bar_reach());
     }
 
+    /// The volume keys: 5% a press, and mute (which unmutes back to where
+    /// it was). The island shows the level, even when it doesn't change.
+    pub(super) fn volume_key(&mut self, key: u8) {
+        let volume = self.settings.volume;
+        let new = match key {
+            crate::keyboard::MUTE if volume > 0 => {
+                self.island.unmuted = Some(volume);
+                0
+            }
+            crate::keyboard::MUTE => self.island.unmuted.take().unwrap_or(50).max(5),
+            crate::keyboard::VOLUME_UP => volume.saturating_add(5).min(100),
+            _ => volume.saturating_sub(5),
+        };
+        if new == volume {
+            let notice = Notice::new(Badge::Symbol(volume_symbol(volume)), String::from("Volume"), format!("{volume}%"));
+            self.notify(notice.with_meter(volume), 1600);
+        } else {
+            self.set_volume(new, true);
+        }
+    }
+
+    /// The brightness keys: a tenth at a time (never quite off), shown in
+    /// the island.
+    pub(super) fn brightness_key(&mut self, up: bool) {
+        let Some(level) = crate::backlight::level() else { return };
+        let step = (level + 5) / 10 * 10;
+        let new = if up { step.saturating_add(10).min(100) } else { step.saturating_sub(10) };
+        crate::backlight::set(new);
+        let level = crate::backlight::level().unwrap_or(new);
+        let notice = Notice::new(Badge::Symbol(Symbol::Sun), String::from("Display"), format!("{level}%"));
+        self.notify(notice.with_meter(level), 1600);
+        if self.popup.as_ref().is_some_and(|p| matches!(p.kind, super::popup::Kind2::Control)) {
+            self.damage(self.popup_reach());
+        }
+    }
+
     /// The mouse wheel over the island or the menu bar's speaker turns the
     /// volume up or down. Returns whether it did.
     pub(super) fn wheel_volume(&mut self, x: i32, y: i32, wheel: i32) -> bool {

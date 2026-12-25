@@ -21,6 +21,29 @@ struct PowerOff {
 }
 
 static POWER_OFF: Once<PowerOff> = Once::new();
+
+/// Where the firmware's events are, from the FADT: the switch into ACPI
+/// mode, and the power button's status bit.
+#[derive(Clone, Copy)]
+pub struct Events {
+    /// Writing `acpi_enable` here asks the firmware to hand events over.
+    pub smi_command: u16,
+    pub acpi_enable: u8,
+    /// PM1's event block: status (the power button's is bit 8), then enables.
+    pub pm1_events: u16,
+    /// How long that block is (the enables are its second half).
+    pub pm1_length: u8,
+    /// PM1's control register: bit 0 says ACPI mode is on.
+    pub pm1_control: u16,
+    /// The power button is a device of its own (else the fixed bit above).
+    pub power_button_device: bool,
+}
+
+static EVENTS: Once<Events> = Once::new();
+
+pub fn events() -> Option<Events> {
+    EVENTS.get().copied()
+}
 /// The ACPI power-management timer: its I/O port, and whether it counts
 /// 32 bits (otherwise 24). It ticks 3,579,545 times a second on every PC.
 static PM_TIMER: Once<(u16, bool)> = Once::new();
@@ -146,6 +169,15 @@ pub fn init(rsdp: u64) -> Result<&'static Madt, &'static str> {
                     if let Some(power_off) = parse_fadt(table) {
                         POWER_OFF.call_once(|| power_off);
                     }
+                    let flags = if length >= 116 { read::<u32>(table, 112) } else { 0 };
+                    EVENTS.call_once(|| Events {
+                        smi_command: read::<u32>(table, 48) as u16,
+                        acpi_enable: read::<u8>(table, 52),
+                        pm1_events: read::<u32>(table, 56) as u16,
+                        pm1_length: read::<u8>(table, 88),
+                        pm1_control: read::<u32>(table, 64) as u16,
+                        power_button_device: flags & (1 << 4) != 0,
+                    });
                     let port = read::<u32>(table, 76) as u16;
                     let wide = read::<u32>(table, 4) >= 116 && read::<u32>(table, 112) & (1 << 8) != 0;
                     if port != 0 {

@@ -15,7 +15,7 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 
 use crate::block::SECTOR_SIZE;
-use crate::{acpi, console, fs, interrupts, memory, net, pci, rtc, scheduler, storage, touchpad, usb, wifi};
+use crate::{acpi, console, fs, interrupts, keyboard, laptop, memory, net, pci, rtc, scheduler, storage, touchpad, usb, wifi};
 
 pub const PATH: &str = "/data/genesis/hardware-report.txt";
 
@@ -138,6 +138,20 @@ pub fn text() -> String {
         out.push_str("Not looked for: no Intel serial (I2C) controllers.\n");
     }
     lines.iter().for_each(|line| out.push_str(&format!("{line}\n")));
+
+    section(&mut out, "Battery, charger and keys (through the firmware's AML)");
+    let lines = laptop::report();
+    if lines.is_empty() {
+        out.push_str("Not looked at yet.
+");
+    }
+    lines.iter().for_each(|line| out.push_str(&format!("{line}
+")));
+    let unknown = keyboard::unknown_keys();
+    if !unknown.is_empty() {
+        let codes: Vec<String> = unknown.iter().map(|code| format!("E0 {code:02X}")).collect();
+        let _ = writeln!(out, "Keys pressed that Genesis doesn't know: {}", codes.join(", "));
+    }
 
     section(&mut out, "ACPI tables");
     acpi::tables().iter().for_each(|table| out.push_str(&format!("{table}\n")));
