@@ -14,6 +14,11 @@
 //! firmware and radio settings, sets it up as a station and scans for
 //! networks ([`card`]), then does what it's asked: scan again, join a
 //! network, leave it, or turn off.
+//!
+//! Networks joined are remembered, their passwords in the keychain (sealed
+//! with a key from the account's password): after a scan, Wi-Fi joins the
+//! strongest one it knows, and at sign-in it turns itself on to (unless it
+//! was last turned off).
 
 mod card;
 
@@ -87,8 +92,45 @@ pub enum Request {
     Scan,
     /// Join `network` (with its password, if it has one).
     Join(Network, String),
+    /// Join a network it remembers, with the password it kept.
+    JoinSaved(Network),
     Leave,
     Off,
+}
+
+/// What a network's password is kept as in the keychain.
+fn saved_name(ssid: &[u8]) -> String {
+    format!("wifi:{}", crate::crypto::to_hex(ssid))
+}
+
+/// Whether the network has been joined before (and its password kept).
+pub fn remembered(network: &Network) -> bool {
+    crate::keychain::has(&saved_name(&network.ssid))
+}
+
+/// Forgets a network: it's no longer joined by itself.
+pub fn forget(network: &Network) {
+    let _ = crate::keychain::remove(&saved_name(&network.ssid));
+}
+
+/// Signed in: if Wi-Fi knows networks and wasn't last turned off, it turns
+/// on, and joins the strongest of them it finds.
+pub fn signed_in() {
+    let known = !crate::keychain::names("wifi:").is_empty();
+    if known && present() && crate::gui::settings::current().wifi {
+        turn_on();
+    }
+}
+
+/// The network to join by itself after a scan: the strongest one it
+/// remembers, unless it was left by hand since.
+fn to_rejoin(found: &[Found], left: &[Vec<u8>]) -> Option<Network> {
+    found
+        .iter()
+        .filter(|f| !f.network.ssid.is_empty() && f.network.security.joinable() && !left.contains(&f.network.ssid))
+        .filter(|f| remembered(&f.network))
+        .max_by_key(|f| f.signal)
+        .map(|f| f.network.clone())
 }
 
 static REQUESTS: Mutex<VecDeque<Request>> = Mutex::new(VecDeque::new());
@@ -265,12 +307,27 @@ fn run(_: usize) {
     };
     let found = running.scan(&mut log);
     tell("Wi-Fi is on", names(&found));
+    // Networks left by hand aren't joined again by themselves (until Wi-Fi
+    // is next turned on).
+    let mut left: Vec<Vec<u8>> = Vec::new();
+    if let Some(network) = to_rejoin(&found, &left) {
+        REQUESTS.lock().push_front(Request::JoinSaved(network));
+    }
     *NETWORKS.lock() = found;
     keep(&log);
     set_state(State::On);
     let mut joined: Option<card::Joined> = None;
     loop {
-        let request = REQUESTS.lock().pop_front();
+        let mut request = REQUESTS.lock().pop_front();
+        if let Some(Request::JoinSaved(network)) = request {
+            match crate::keychain::get(&saved_name(&network.ssid)) {
+                Some(password) => request = Some(Request::Join(network, password)),
+                None => {
+                    tell(&format!("Couldn't join {}", network.name()), String::from("its password isn't kept any more"));
+                    request = None;
+                }
+            }
+        }
         match request {
             // (Scanning while in a network would take the card off its
             // channel: the list stays as it was.)
@@ -278,6 +335,9 @@ fn run(_: usize) {
                 *LAST_FAILURE.lock() = None;
                 set_state(State::Scanning);
                 let found = running.scan(&mut log);
+                if let Some(network) = to_rejoin(&found, &left) {
+                    REQUESTS.lock().push_front(Request::JoinSaved(network));
+                }
                 *NETWORKS.lock() = found;
                 set_state(State::On);
                 keep(&log);
@@ -291,6 +351,13 @@ fn run(_: usize) {
                 *LAST_FAILURE.lock() = None;
                 set_state(State::Joining(name.clone()));
                 let result = running.join(&network, &password, &mut log);
+                if result.is_ok() {
+                    // Remembered, to be joined by itself from now on.
+                    if let Err(why) = crate::keychain::set(&saved_name(&network.ssid), &password) {
+                        log.push(format!("   Not remembered: {why}."));
+                    }
+                    left.retain(|ssid| *ssid != network.ssid);
+                }
                 wipe(&mut password);
                 match result {
                     Ok(now) => {
@@ -309,6 +376,7 @@ fn run(_: usize) {
             }
             Some(Request::Leave) => {
                 if let Some(old) = joined.take() {
+                    left.push(old.network.ssid.clone());
                     running.leave(old, true, &mut log);
                     keep(&log);
                 }
@@ -325,7 +393,7 @@ fn run(_: usize) {
                 RUNNING.store(false, SeqCst);
                 return;
             }
-            None => {}
+            Some(Request::JoinSaved(_)) | None => {}
         }
         // In a network: frames both ways, every millisecond or so.
         if let Some(now) = joined.as_mut() {

@@ -51,6 +51,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("usb", "List what's plugged into the USB ports"),
     ("touchpad", "Say how the touchpad was found (or why not)"),
     ("wifi", "Say which Wi-Fi card this PC has; 'wifi start' tries starting its firmware (AX211)"),
+    ("battery", "Show the battery and charger, and what the firmware's AML did (Fn keys, the power button)"),
     ("report", "Save the hardware report to the GENESIS drive"),
     ("net", "Show the network connection"),
     ("ping", "Check a computer answers, e.g. 'ping 10.0.2.2'"),
@@ -199,6 +200,21 @@ fn execute(line: &str, cwd: &mut String) {
             ),
             Err(why) => error(format_args!("Couldn't save the hardware report: {why}.")),
         },
+        "battery" => {
+            match crate::laptop::battery() {
+                Some(b) => {
+                    let how = match (b.charging, b.plugged_in) {
+                        (true, _) => "charging",
+                        (false, true) => "plugged in, not charging",
+                        (false, false) => "on battery",
+                    };
+                    let time = b.minutes.map(|m| format!(", {} h {:02} min {}", m / 60, m % 60, if b.charging { "to full" } else { "left" })).unwrap_or_default();
+                    println!("Battery {}%, {how}{time}.", b.percent);
+                }
+                None => println!("No battery read (not a laptop, or the firmware's AML couldn't read it)."),
+            }
+            crate::laptop::report().iter().for_each(|line| println!("  {line}"));
+        }
         "wifi" if rest.trim() == "start" => {
             println!("Starting the Wi-Fi card's firmware (a few seconds)...");
             crate::wifi::start().iter().for_each(|line| println!("  {line}"));

@@ -6,7 +6,7 @@
 //! until the shell reads them. Bytes from the mouse arrive through the same
 //! data port, marked as such in the status register, with IRQ 12.
 
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicUsize, Ordering::*};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicUsize, Ordering::*};
 
 use crate::cpu::{self, inb, outb};
 use crate::{mouse, scheduler};
@@ -67,6 +67,16 @@ pub const WIN_N: u8 = 0x97;
 /// Print Screen: a screenshot; with Alt, of the window in front.
 pub const PRINT_SCREEN: u8 = 0x98;
 pub const PRINT_WINDOW: u8 = 0x99;
+/// The volume keys (on laptops, Fn with an F key, or on their own).
+pub const VOLUME_UP: u8 = 0x9A;
+pub const VOLUME_DOWN: u8 = 0x9B;
+pub const MUTE: u8 = 0x9C;
+/// The brightness keys: on most laptops these come through the firmware
+/// (see `laptop`), not the keyboard.
+pub const BRIGHTNESS_UP: u8 = 0x9D;
+pub const BRIGHTNESS_DOWN: u8 = 0x9E;
+/// The power button, pressed briefly.
+pub const POWER_BUTTON: u8 = 0x9F;
 
 // Scancode set 1.
 const EXTENDED_PREFIX: u8 = 0xE0;
@@ -251,7 +261,9 @@ pub fn handle_interrupt() {
 /// Keys the desktop always handles, even when the terminal is in front:
 /// switching windows, the menu and scrolling.
 fn for_desktop_anyway(key: u8) -> bool {
-    matches!(key, ALT_TAB | ALT_F4 | START | PAGE_UP | PAGE_DOWN | WIN_L | WIN_TAB | SEARCH | WIN_A | WIN_N | PRINT_SCREEN | PRINT_WINDOW) || (WIN_LEFT..=WIN_E).contains(&key)
+    matches!(key, ALT_TAB | ALT_F4 | START | PAGE_UP | PAGE_DOWN | WIN_L | WIN_TAB | SEARCH | WIN_A | WIN_N | PRINT_SCREEN | PRINT_WINDOW)
+        || (WIN_LEFT..=WIN_E).contains(&key)
+        || (VOLUME_UP..=POWER_BUTTON).contains(&key)
 }
 
 /// Whether Ctrl+`letter`'s code is also another key's (Backspace, Tab or
@@ -365,12 +377,47 @@ fn decode(scancode: u8) -> Option<u8> {
         // 0x54, instead).
         (0x37, true) if pressed => return Some(if ALT_HELD.load(Relaxed) { PRINT_WINDOW } else { PRINT_SCREEN }),
         (0x54, false) if pressed => return Some(PRINT_WINDOW),
+        (0x30, true) if pressed => return Some(VOLUME_UP),
+        (0x2E, true) if pressed => return Some(VOLUME_DOWN),
+        (0x20, true) if pressed => return Some(MUTE),
+        // The "fake shifts" some keys send alongside: nothing to note.
+        (LEFT_SHIFT | RIGHT_SHIFT, true) => {}
+        (_, true) if pressed && !EXTENDED_KEYS.iter().any(|&(scancode, _)| scancode == code) => {
+            note_unknown(code);
+            return None;
+        }
         (F2_KEY, false) if pressed => return Some(F2),
         (_, true) if pressed => return EXTENDED_KEYS.iter().find(|&&(scancode, _)| scancode == code).map(|&(_, key)| key),
         (_, false) if pressed => return character(code),
         _ => {}
     }
     None
+}
+
+/// The last few extended keys that meant nothing to Genesis (their codes
+/// after 0xE0), for the hardware report: what a laptop's special keys send.
+static UNKNOWN: [AtomicU8; 8] = [const { AtomicU8::new(0) }; 8];
+static UNKNOWN_NEXT: AtomicUsize = AtomicUsize::new(0);
+
+fn note_unknown(code: u8) {
+    let at = UNKNOWN_NEXT.fetch_add(1, Relaxed) % UNKNOWN.len();
+    UNKNOWN[at].store(code, Relaxed);
+}
+
+/// Those keys' codes, oldest first.
+pub fn unknown_keys() -> alloc::vec::Vec<u8> {
+    let next = UNKNOWN_NEXT.load(Relaxed);
+    let count = next.min(UNKNOWN.len());
+    (next - count..next).map(|i| UNKNOWN[i % UNKNOWN.len()].load(Relaxed)).collect()
+}
+
+/// A key that came another way than from a keyboard: the brightness keys
+/// through the firmware, or the power button.
+pub fn press(key: u8) {
+    cpu::without_interrupts(|| {
+        let _input = INPUT.lock();
+        deliver(key);
+    });
 }
 
 fn character(code: u8) -> Option<u8> {

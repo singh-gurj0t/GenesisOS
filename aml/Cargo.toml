@@ -1,0 +1,13 @@
+[package]
+name = "genesis-aml"
+version.workspace = true
+edition.workspace = true
+
+# An interpreter for AML, the bytecode in the firmware's ACPI tables, and
+# what the battery's methods return. Tested on the build machine:
+#   cargo test -p genesis-aml
+# and, on a PC's own tables (on Windows, the DSDT is in the registry, under
+# HKEY_LOCAL_MACHINE\HARDWARE\ACPI\DSDT):
+#   cargo run -p genesis-aml --example battery -- dsdt.aml
+
+[dependencies]
