@@ -10,10 +10,9 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use spin::Mutex;
-
 use crate::block::{self, BlockDevice, Result, SECTOR_SIZE};
 use crate::memory::{self, PAGE_SIZE, phys_to_virt};
+use crate::sync::Mutex;
 use crate::{interrupts, pci};
 
 // Controller registers.
@@ -91,13 +90,18 @@ struct Port {
     buffer_pages: u64,
 }
 
+/// How long a command may take: a drive writing out its cache may need
+/// seconds (Linux waits as long).
+const COMMAND_MS: u64 = 30_000;
+
 /// Waits until `done()` or `milliseconds` pass. Commands finish quickly, so
 /// polling is good enough for now.
 fn wait(milliseconds: u64, done: impl Fn() -> bool) -> bool {
     let deadline = interrupts::ticks() + (milliseconds * interrupts::TIMER_HZ).div_ceil(1000) + 1;
     while !done() {
         if interrupts::ticks() > deadline {
-            return false;
+            // (This core may not have run for a while, in a virtual machine.)
+            return done();
         }
         core::hint::spin_loop();
     }
@@ -203,7 +207,7 @@ impl Port {
 
         self.write(INTERRUPT_STATUS, u32::MAX);
         self.write(COMMAND_ISSUE, 1);
-        let finished = wait(5000, || {
+        let finished = wait(COMMAND_MS, || {
             self.read(COMMAND_ISSUE) & 1 == 0 || self.read(INTERRUPT_STATUS) & TASK_FILE_ERROR != 0
         });
         if !finished {
