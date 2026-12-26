@@ -12,7 +12,7 @@ use super::{BAR_HEIGHT, CAPSULE_HEIGHT, CAPSULE_TOP, Desktop, Rect, inside, volu
 use crate::gui::icons::{self, Icon, Symbol};
 use crate::gui::surface::{BLACK, BODY_STRONG, Surface, UI, corners};
 use crate::gui::theme::{Palette, palette};
-use crate::net;
+use crate::{keyboard, net};
 
 /// How far the capsules are from the sides of the screen.
 const EDGE: i32 = 10;
@@ -36,6 +36,8 @@ struct Status {
     network: Rect,
     volume: Rect,
     date: Rect,
+    /// The keyboard layout, when it isn't English: "HI" or "PA".
+    layout: Option<Rect>,
 }
 
 /// A pane of frosted glass with round ends, floating: a soft shadow, the
@@ -74,13 +76,17 @@ impl Desktop {
         let (y, h) = (CAPSULE_TOP + 3, CAPSULE_HEIGHT - 6);
         let date_w = UI.width(&self.date) as i32 + 20;
         let battery_w = self.battery.map(|b| 7 + BATTERY_ICON + 5 + UI.width(&format!("{}%", b.percent)) as i32 + 9);
-        let width = 3 + battery_w.map_or(0, |w| w + 2) + 30 + 2 + 30 + 9 + date_w + 3;
+        let layout = keyboard::layout();
+        let layout_w = (layout != keyboard::Layout::English).then(|| UI.width(layout.short()) as i32 + 18);
+        let width = 3 + layout_w.map_or(0, |w| w + 2) + battery_w.map_or(0, |w| w + 2) + 30 + 2 + 30 + 9 + date_w + 3;
         let left = self.width - EDGE - width;
-        let battery = battery_w.map(|w| (left + 3, y, w, h));
-        let network = (battery.map_or(left + 3, |b| b.0 + b.2 + 2), y, 30, h);
+        let layout = layout_w.map(|w| (left + 3, y, w, h));
+        let after_layout = layout.map_or(left + 3, |l| l.0 + l.2 + 2);
+        let battery = battery_w.map(|w| (after_layout, y, w, h));
+        let network = (battery.map_or(after_layout, |b| b.0 + b.2 + 2), y, 30, h);
         let volume = (network.0 + 32, y, 30, h);
         let date = (volume.0 + 30 + 9, y, date_w, h);
-        Status { capsule: (left, CAPSULE_TOP, width, CAPSULE_HEIGHT), battery, network, volume, date }
+        Status { capsule: (left, CAPSULE_TOP, width, CAPSULE_HEIGHT), battery, network, volume, date, layout }
     }
 
     /// Everything drawing along the top touches: the band, and the
@@ -106,6 +112,7 @@ impl Desktop {
         match () {
             _ if inside(title.mark, x, y) => 951,
             _ if status.battery.is_some_and(|b| inside(b, x, y)) => 956,
+            _ if status.layout.is_some_and(|l| inside(l, x, y)) => 957,
             _ if inside(status.network, x, y) => 952,
             _ if inside(status.volume, x, y) => 953,
             _ if inside(status.date, x, y) => 954,
@@ -131,6 +138,8 @@ impl Desktop {
             self.open_popup(super::popup::Kind2::Menu(super::popup::Menu { at, items }));
         } else if status.battery.is_some_and(|b| inside(b, x, y)) {
             self.show_battery();
+        } else if status.layout.is_some_and(|l| inside(l, x, y)) {
+            self.switch_layout();
         } else if inside(status.network, x, y) || inside(status.volume, x, y) {
             self.open_popup(super::popup::Kind2::Control);
         } else if inside(status.date, x, y) {
@@ -180,6 +189,12 @@ impl Desktop {
                 icons::symbol(frame, symbol, rect.0 + 7, CAPSULE_TOP + (CAPSULE_HEIGHT - BATTERY_ICON) / 2, BATTERY_ICON, p.text);
                 let text = format!("{}%", battery.percent);
                 frame.draw_text(rect.0 + 7 + BATTERY_ICON + 5, UI.centered_top(CAPSULE_TOP, CAPSULE_HEIGHT), &text, UI, p.text, None);
+            }
+            if let Some(rect) = status.layout {
+                if hover == 957 {
+                    highlight(frame, rect);
+                }
+                frame.draw_text(rect.0 + 9, UI.centered_top(CAPSULE_TOP, CAPSULE_HEIGHT), keyboard::layout().short(), UI, p.text, None);
             }
             let icon_y = CAPSULE_TOP + (CAPSULE_HEIGHT - STATUS_ICON) / 2;
             let network_color = if connected { p.text } else { p.text_tertiary };

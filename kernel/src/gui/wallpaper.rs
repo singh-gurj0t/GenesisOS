@@ -27,8 +27,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use spin::Mutex;
-
+use crate::sync::Mutex;
 use super::surface::{Color, Surface, WHITE};
 use super::theme::{Accent, Appearance, Palette};
 use crate::scheduler;
@@ -144,6 +143,7 @@ fn work(_: usize) {
             Some((scene, appearance, accent, width, height)) => {
                 let scenery = Scenery::render(scene, appearance, accent, width, height);
                 *MADE.lock() = Some(scenery);
+                super::desktop::stir();
             }
             None => {
                 WORKING.store(false, Ordering::Release);

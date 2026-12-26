@@ -29,6 +29,7 @@ const Y_NEGATIVE: u8 = 1 << 5;
 const OVERFLOW: u8 = 0b1100_0000;
 pub const LEFT_BUTTON: u8 = 1 << 0;
 pub const RIGHT_BUTTON: u8 = 1 << 1;
+pub const MIDDLE_BUTTON: u8 = 1 << 2;
 
 /// A movement or button change.
 #[derive(Clone, Copy)]
@@ -119,7 +120,7 @@ pub fn handle_byte(byte: u8) {
 
 /// Held while queuing an event: the PS/2 interrupt handler and the USB
 /// mouse driver both add to the queue.
-static PUSHING: spin::Mutex<()> = spin::Mutex::new(());
+static PUSHING: crate::sync::Mutex<()> = crate::sync::Mutex::new(());
 
 /// Rows a mouse wheel's notch scrolls. Scrolling is counted in rows, so a
 /// touchpad can scroll a row at a time while a wheel moves three.
@@ -144,6 +145,7 @@ fn push(event: Event) {
         | (event.wheel.clamp(-127, 127) as i8 as u8 as u64) << 40;
     QUEUE[head].store(packed, Relaxed);
     QUEUE_HEAD.store(next, Release);
+    crate::gui::desktop::stir();
 }
 
 /// The next mouse event, if there is one.
