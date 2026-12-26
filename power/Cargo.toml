@@ -1,0 +1,10 @@
+[package]
+name = "genesis-power"
+version.workspace = true
+edition.workspace = true
+
+# Power management's hardware-free half: what Genesis tells devices so they
+# use less power. Tested on the build machine:
+#   cargo test -p genesis-power
+
+[dependencies]

@@ -12,19 +12,19 @@
 use alloc::boxed::Box;
 use core::arch::{asm, global_asm};
 use core::ptr::null_mut;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 
 use common::layout::PAGE_SIZE;
 use common::paging::{self, WRITABLE};
 
 use crate::gdt::{self, CpuTables};
 use crate::memory::{self, KernelFrames, KernelStack};
-use crate::{acpi, apic, cpu, interrupts, scheduler, syscall};
+use crate::{acpi, apic, cpu, interrupts, scheduler, syscall, time};
 
 pub const MAX_CPUS: usize = 16;
 
 const GS_BASE: u32 = 0xC000_0101;
-const KERNEL_GS_BASE: u32 = 0xC000_0102;
+pub const KERNEL_GS_BASE: u32 = 0xC000_0102;
 
 /// One core's state. The first three fields are read from assembly by
 /// offset, so they must stay where they are.
@@ -45,16 +45,49 @@ pub struct Cpu {
     pub idle: AtomicUsize,
     pub slice_left: AtomicU64,
     pub reschedule: AtomicBool,
+    /// Not zero while the running thread mustn't lose its turn (see
+    /// `scheduler::stay`), which is then taken as soon as it may.
+    pub staying: AtomicU32,
+    /// Tickless idle: asleep with its tick stopped; `sleeping` until someone
+    /// wakes it, `tick_stopped` until it starts its tick again; what its
+    /// MWAIT watches.
+    pub sleeping: AtomicBool,
+    pub tick_stopped: AtomicBool,
+    pub wake_word: AtomicU64,
+    /// How many times it has gone to sleep for want of work.
+    pub sleeps: AtomicU64,
+    /// When it last did, and how long it usually sleeps then, lately, in
+    /// microseconds.
+    pub asleep_from: AtomicU64,
+    pub usual_sleep: AtomicU64,
     /// The thread this core is switching away from, whose `on_cpu` flag is
     /// cleared once its registers are safely saved.
     pub previous: AtomicPtr<AtomicBool>,
-    /// Timer ticks this core has had, and how many found it busy (not
-    /// running its idle thread): together, how busy it is.
-    pub ticks: AtomicU64,
-    pub busy_ticks: AtomicU64,
+    /// How long this core has been busy (not running its idle thread), and
+    /// idle, in nanoseconds, up to when that was last counted
+    /// (`time::nanoseconds`); and how many ticks found it busy, in a
+    /// program's own code and in the kernel. (See `scheduler::Ran`.)
+    pub busy_time: AtomicU64,
+    pub idle_time: AtomicU64,
+    pub counted: AtomicU64,
+    pub program_ticks: AtomicU64,
+    pub kernel_ticks: AtomicU64,
     /// Where the program thread this core runs keeps its vector registers
     /// while it isn't running, or null for a kernel thread (see `vectors`).
     pub vector_state: AtomicPtr<u8>,
+    /// The page tables this core has loaded (set before loading them), so
+    /// memory a program gives back is forgotten only by the cores that may
+    /// remember it: loading other tables forgets a program's pages.
+    pub address_space: AtomicU64,
+    /// The running thread's FS base (as last loaded), its GS base (as
+    /// last loaded into KERNEL_GS_BASE, where a program's is while the
+    /// kernel runs), and whether it runs a Linux program.
+    pub fs_base: AtomicU64,
+    pub gs_base: AtomicU64,
+    pub linux: AtomicBool,
+    /// How far its cycle counter is ahead of the first core's, if they
+    /// don't agree (see `time::meet`).
+    pub cycles_ahead: AtomicI64,
 }
 
 impl Cpu {
@@ -71,10 +104,25 @@ impl Cpu {
             idle: AtomicUsize::new(0),
             slice_left: AtomicU64::new(0),
             reschedule: AtomicBool::new(false),
+            staying: AtomicU32::new(0),
+            sleeping: AtomicBool::new(false),
+            tick_stopped: AtomicBool::new(false),
+            wake_word: AtomicU64::new(0),
+            sleeps: AtomicU64::new(0),
+            asleep_from: AtomicU64::new(0),
+            usual_sleep: AtomicU64::new(0),
             previous: AtomicPtr::new(null_mut()),
-            ticks: AtomicU64::new(0),
-            busy_ticks: AtomicU64::new(0),
+            busy_time: AtomicU64::new(0),
+            idle_time: AtomicU64::new(0),
+            counted: AtomicU64::new(0),
+            program_ticks: AtomicU64::new(0),
+            kernel_ticks: AtomicU64::new(0),
             vector_state: AtomicPtr::new(null_mut()),
+            address_space: AtomicU64::new(0),
+            fs_base: AtomicU64::new(0),
+            gs_base: AtomicU64::new(0),
+            linux: AtomicBool::new(false),
+            cycles_ahead: AtomicI64::new(0),
         }
     }
 }
@@ -97,6 +145,11 @@ pub fn current() -> &'static Cpu {
     let cpu: u64;
     unsafe { asm!("mov {}, gs:[0]", out(reg) cpu, options(nostack, readonly, preserves_flags)) };
     unsafe { &*(cpu as *const Cpu) }
+}
+
+/// Core `index`, if it's there.
+pub fn cpu(index: usize) -> Option<&'static Cpu> {
+    unsafe { CPUS.get(index)?.load(Acquire).as_ref() }
 }
 
 /// Every core that is running.
@@ -167,14 +220,21 @@ fn start_cpu(index: usize, apic_id: u32, trampoline: u64) -> bool {
     cpu.current.store(idle, Relaxed);
     CPUS[index].store(cpu as *const Cpu as *mut Cpu, Release);
     set_launch(trampoline, stack_top, cpu);
+    time::expect();
 
-    // Intel's start-up sequence: INIT, a pause, then STARTUP (twice if needed).
+    // Intel's start-up sequence: INIT, a pause, then STARTUP (twice if
+    // needed). A virtual machine's processor may take its time, on a busy
+    // or a slow computer, and mustn't turn up once it's been given up on.
     apic::send_init(apic_id);
     scheduler::sleep(10);
-    for _ in 0..2 {
+    for tries in [20, 500] {
         apic::send_startup(apic_id, (trampoline / PAGE_SIZE) as u8);
-        for _ in 0..10 {
+        for _ in 0..tries {
             scheduler::sleep(10);
+            if time::meet(cpu) {
+                // (It's about to say so.)
+                scheduler::sleep(1);
+            }
             if cpu.online.load(Acquire) {
                 CPU_COUNT.store(index + 1, Release);
                 return true;
@@ -197,11 +257,15 @@ extern "sysv64" fn ap_entry(cpu: &'static Cpu) -> ! {
     cpu::enable_protections();
     crate::vectors::enable_this_cpu();
     unsafe { cpu::write_cr3(memory::kernel_tables()) };
+    // (Before its own tables too, which come from the heap: whose lock needs
+    // to know the core. Loading them clears GS again.)
+    unsafe { adopt(cpu) };
     cpu.tables.store(gdt::init_ap(), Relaxed);
     unsafe { adopt(cpu) };
     interrupts::load();
     syscall::init_this_cpu();
     apic::init_this_cpu();
+    time::answer();
     cpu.online.store(true, Release);
     scheduler::run_idle()
 }
@@ -342,3 +406,49 @@ global_asm!(
     entry = const ENTRY,
     options(att_syntax),
 );
+
+/// What `on_every_core` asked every other core to run, and how many
+/// haven't yet.
+static EVERY_FUNCTION: AtomicUsize = AtomicUsize::new(0);
+static EVERY_WAITING: AtomicUsize = AtomicUsize::new(0);
+static EVERY_LOCK: crate::sync::Mutex<()> = crate::sync::Mutex::new(());
+
+/// Runs `f` on every core that's online, this one too (with interrupts
+/// off), and returns once all have: for what each core keeps for itself,
+/// such as its model-specific registers. `f` mustn't lock or allocate (it
+/// runs in an interrupt). Must be called with interrupts on and no locks
+/// held, so the other cores can be waited for; one caller at a time, each
+/// spinning with interrupts on for its turn, as `memory::flush_everywhere`
+/// does, so two callers (or a flush) can't wait for each other. A core
+/// asleep in MWAIT wakes for it and goes back to sleep.
+pub fn on_every_core(f: fn()) {
+    let others = cpus().filter(|cpu| cpu.online.load(Relaxed)).count().saturating_sub(1);
+    let _only_one_at_a_time = loop {
+        match EVERY_LOCK.try_lock() {
+            Some(guard) => break guard,
+            None => core::hint::spin_loop(),
+        }
+    };
+    EVERY_FUNCTION.store(f as usize, SeqCst);
+    if others > 0 {
+        EVERY_WAITING.store(others, SeqCst);
+        apic::interrupt_others(interrupts::EVERY_CORE_VECTOR);
+    }
+    cpu::without_interrupts(f);
+    while EVERY_WAITING.load(SeqCst) != 0 {
+        core::hint::spin_loop();
+    }
+}
+
+/// Called on each other core by `on_every_core`'s interrupt.
+pub fn every_core_requested() {
+    let address = EVERY_FUNCTION.load(SeqCst);
+    if address != 0 {
+        // (Only ever a `fn()` stored by `on_every_core`.)
+        let f: fn() = unsafe { core::mem::transmute::<usize, fn()>(address) };
+        f();
+    }
+    // (Never below 0: a core that came online after the caller counted
+    // them mustn't leave it waiting for ever.)
+    let _ = EVERY_WAITING.try_update(SeqCst, SeqCst, |n| n.checked_sub(1));
+}

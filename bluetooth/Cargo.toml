@@ -1,0 +1,15 @@
+[package]
+name = "genesis-bluetooth"
+version.workspace = true
+edition.workspace = true
+
+# Bluetooth's hardware-free half: HCI commands and events, and how Intel's
+# controllers (the AX211's, on USB) take their firmware. Tested on the
+# build machine:
+#   cargo test -p genesis-bluetooth
+
+[dependencies]
+# AES and P-256, for pairing's keys.
+genesis-tls = { path = "../tls" }
+# Report descriptors, for keyboards and mice.
+genesis-hid = { path = "../hid" }

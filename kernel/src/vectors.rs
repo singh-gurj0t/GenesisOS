@@ -68,8 +68,11 @@ pub fn enable_this_cpu() {
         asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
     }
     // CR0: no emulating the maths unit (EM), and don't fault on its first
-    // use (TS); monitor it (MP), as SSE wants.
-    cr0 = (cr0 & !(1 << 2) & !(1 << 3)) | 1 << 1;
+    // use (TS); monitor it (MP), as SSE wants. And write-protect (WP): the
+    // kernel faults too writing a read-only page, so a page a program made
+    // read-only or shares after `fork` is never written behind its back
+    // (see `usercopy`). A core starts without it (the boot core may not).
+    cr0 = (cr0 & !(1 << 2) & !(1 << 3)) | 1 << 1 | 1 << 16;
     cr4 |= CR4_OSFXSR | CR4_OSXMMEXCPT;
     let xsave = cpu::cpuid(1).2 & CPUID_XSAVE != 0;
     if xsave {
@@ -134,6 +137,13 @@ pub fn description() -> alloc::string::String {
     alloc::format!("{parts} ({how}, {} bytes a thread)", support.size)
 }
 
+/// The parts of the state XSAVE keeps here (XCR0), and the bytes an area
+/// of it takes; `None` on processors without XSAVE.
+pub fn xsave_parts() -> Option<(u64, usize)> {
+    let support = support();
+    support.xsave.then_some((support.parts, support.size))
+}
+
 /// One program thread's vector registers, kept while it isn't running.
 pub struct VectorState {
     area: NonNull<u8>,
@@ -164,6 +174,11 @@ impl VectorState {
 
     pub fn as_ptr(&self) -> *mut u8 {
         self.area.as_ptr()
+    }
+
+    /// The area's bytes, as FXSAVE or XSAVE lays them out.
+    pub fn bytes(&mut self) -> &mut [u8] {
+        unsafe { core::slice::from_raw_parts_mut(self.area.as_ptr(), support().size) }
     }
 }
 
