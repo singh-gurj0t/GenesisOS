@@ -11,7 +11,8 @@ use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::cpu::{self, DescriptorTablePointer};
-use crate::{apic, console, gdt, keyboard, memory, scheduler, smp};
+use crate::linux::Filled;
+use crate::{apic, console, gdt, keyboard, memory, scheduler, smp, time};
 
 /// A thousand ticks a second: sleeps and the desktop's frames can be timed
 /// to the millisecond, fast enough for a 144 Hz display.
@@ -20,18 +21,33 @@ pub const TIMER_HZ: u64 = 1000;
 pub const TIMER_VECTOR: u8 = 32;
 pub const KEYBOARD_VECTOR: u8 = 33;
 pub const MOUSE_VECTOR: u8 = 34;
+/// Intel's graphics, while they show the desktop (see `gpu::interrupted`).
+pub const GPU_VECTOR: u8 = 35;
+/// A USB controller's (see `usb::interrupted`).
+pub const USB_VECTOR: u8 = 36;
 pub const SPURIOUS_VECTOR: u8 = 0xFF;
 /// Another core unmapped memory: forget the old translations.
 pub const FLUSH_VECTOR: u8 = 0xFD;
+/// Wakes a core sleeping in tickless idle: there's work for it.
+pub const WAKE_VECTOR: u8 = 0xFC;
+/// The thread a core runs was sent a signal, or is to end: it sees to it
+/// now, though it may make no system call for a long time.
+pub const NUDGE_VECTOR: u8 = 0xFB;
 
 const NON_MASKABLE: u64 = 2;
 const BREAKPOINT: u64 = 3;
 const DOUBLE_FAULT: usize = 8;
 const PAGE_FAULT: u64 = 14;
+/// `int 0x80`: Linux's 32-bit system calls (see `linux::call_32bit`).
+const LINUX_32BIT_CALL: u64 = 0x80;
 const TIMER: u64 = TIMER_VECTOR as u64;
 const KEYBOARD: u64 = KEYBOARD_VECTOR as u64;
 const MOUSE: u64 = MOUSE_VECTOR as u64;
+const GPU: u64 = GPU_VECTOR as u64;
+const USB: u64 = USB_VECTOR as u64;
 const FLUSH: u64 = FLUSH_VECTOR as u64;
+const WAKE: u64 = WAKE_VECTOR as u64;
+const NUDGE: u64 = NUDGE_VECTOR as u64;
 
 const EXCEPTION_NAMES: [&str; 22] = [
     "Divide Error",
@@ -70,8 +86,15 @@ pub fn stop_other_cores() {
 }
 static BREAKPOINTS: AtomicU64 = AtomicU64::new(0);
 
-/// Timer ticks since interrupts were turned on (`TIMER_HZ` per second).
+/// The time since startup in ticks, `TIMER_HZ` a second: by the cycle
+/// counter, whether or not a core took its timer's interrupts (see `time`).
 pub fn ticks() -> u64 {
+    if time::is_steady() { time::nanoseconds() / (time::SECOND / TIMER_HZ) } else { interrupts_counted() }
+}
+
+/// How many timer interrupts the first core has taken: the time, where the
+/// cycle counter can't tell it.
+pub fn interrupts_counted() -> u64 {
     TICKS.load(Ordering::Relaxed)
 }
 
@@ -162,6 +185,11 @@ pub fn init() {
             let ist = if vector == DOUBLE_FAULT { gdt::DOUBLE_FAULT_IST } else { 0 };
             (*idt)[vector] = IdtEntry::new(stubs + 16 * vector as u64, ist);
         }
+        // int3 and into may be used by programs (ring 3), as on Linux:
+        // else they'd be general protection faults. So may `int 0x80`.
+        for vector in [BREAKPOINT as usize, 4, LINUX_32BIT_CALL as usize] {
+            (*idt)[vector].flags = 0xEE;
+        }
     }
     load();
 }
@@ -182,18 +210,57 @@ extern "sysv64" fn dispatch(frame: &mut InterruptFrame) {
     match frame.vector {
         // Another core crashed and is stopping this one.
         NON_MASKABLE if KERNEL_CRASHED.load(Ordering::SeqCst) => cpu::halt_forever(),
+        // A program's int3: for a Linux program SIGTRAP, to its handler if
+        // it has one; else it ends.
+        BREAKPOINT if frame.cs & 3 == 3 => {
+            if !(scheduler::is_linux() && linux_fault_handled(frame)) {
+                exception(frame);
+            }
+        }
         BREAKPOINT => {
             BREAKPOINTS.fetch_add(1, Ordering::Relaxed);
         }
+        // A Linux program's 32-bit system call (Wine makes some from 64-bit
+        // code too). Genesis's own programs have none: as before, it ends.
+        LINUX_32BIT_CALL if frame.cs & 3 == 3 => {
+            if !scheduler::is_linux() {
+                program_crashed(frame, "General Protection Fault");
+            }
+            // (From user mode: no kernel locks held.)
+            cpu::enable_interrupts();
+            let arguments = [frame.rbx, frame.rcx, frame.rdx, frame.rsi, frame.rdi, frame.rbp].map(|r| r as u32);
+            frame.rax = crate::linux::call_32bit(frame.rax as u32, arguments);
+            cpu::disable_interrupts();
+            stop_if_ended(frame);
+        }
+        // The kernel copying to or from a program's memory (see
+        // `usercopy`), which changed after the system call checked it:
+        // the copy stops there, and the call fails.
+        PAGE_FAULT if frame.cs & 3 == 0 && in_user_copy(frame) => user_copy_fault(frame),
+        // A Linux program touching memory it has but hadn't used yet: the
+        // page is given now (see linux/memory.rs), and it goes on; or, with
+        // no memory left, it's the one that was ended for it. A fault of its
+        // own is as any other, below.
+        PAGE_FAULT if frame.cs & 3 == 3 && scheduler::is_linux() => match linux_page_given(frame) {
+            Filled::Yes => {}
+            Filled::NoMemory => stop_if_ended(frame),
+            Filled::No => linux_fault(frame),
+        },
+        // A Linux program's own fault, which it handles (SIGSEGV and so
+        // on: Wine makes Windows' exceptions of them): its handler runs.
+        0..32 if frame.cs & 3 == 3 && scheduler::is_linux() => linux_fault(frame),
         0..32 => exception(frame),
         TIMER => {
-            // Every core has a timer; only the first one keeps the time.
+            // Every core has a timer; only the first one's are counted.
             if smp::current().index == 0 {
                 TICKS.fetch_add(1, Ordering::Relaxed);
             }
-            let now = TICKS.load(Ordering::Relaxed);
+            let now = ticks();
             apic::end_of_interrupt();
-            scheduler::tick(now);
+            // (Any core's does: they may all but one be asleep, and it needn't
+            // be the first.)
+            crate::linux::ring_alarms(now);
+            scheduler::tick(now, frame.cs & 3 == 3);
             scheduler::on_interrupt_exit();
             stop_if_ended(frame);
         }
@@ -201,9 +268,32 @@ extern "sysv64" fn dispatch(frame: &mut InterruptFrame) {
             memory::flush_requested();
             apic::end_of_interrupt();
         }
+        WAKE => {
+            apic::end_of_interrupt();
+            smp::current().reschedule.store(true, Ordering::Relaxed);
+            scheduler::on_interrupt_exit();
+            stop_if_ended(frame);
+        }
+        NUDGE => {
+            apic::end_of_interrupt();
+            scheduler::on_interrupt_exit();
+            stop_if_ended(frame);
+        }
         // The keyboard and mouse share one controller and one handler.
         KEYBOARD | MOUSE => {
             keyboard::handle_interrupt();
+            apic::end_of_interrupt();
+            scheduler::on_interrupt_exit();
+            stop_if_ended(frame);
+        }
+        GPU => {
+            crate::gpu::interrupted();
+            apic::end_of_interrupt();
+            scheduler::on_interrupt_exit();
+            stop_if_ended(frame);
+        }
+        USB => {
+            crate::usb::interrupted();
             apic::end_of_interrupt();
             scheduler::on_interrupt_exit();
             stop_if_ended(frame);
@@ -214,11 +304,121 @@ extern "sysv64" fn dispatch(frame: &mut InterruptFrame) {
     }
 }
 
-/// A program that was ended ("End task") stops when an interrupt catches it
-/// running in user mode, where it holds no kernel locks.
-fn stop_if_ended(frame: &InterruptFrame) {
-    if frame.cs & 3 == 3 && scheduler::should_stop() {
+/// Whether a page fault in the kernel was one of `usercopy`'s copies, at
+/// a program's address (any other is a fault in the kernel itself).
+fn in_user_copy(frame: &InterruptFrame) -> bool {
+    crate::usercopy::way_out(frame.rip).is_some() && cpu::read_cr2() < common::layout::USER_END
+}
+
+/// One of `usercopy`'s copies met a program's memory it may not use. A
+/// Linux program's page is first given as to the program, if it would be:
+/// one it has but hadn't used yet, or one shared after `fork` (another of
+/// its threads forked while this one waited: every page is shared then,
+/// until written). Then the copy goes on; otherwise it stops, short.
+fn user_copy_fault(frame: &mut InterruptFrame) {
+    if scheduler::is_linux() && linux_page_given_to_kernel(frame) {
+        return;
+    }
+    if let Some(way_out) = crate::usercopy::way_out(frame.rip) {
+        frame.rip = way_out;
+        crate::usercopy::STOPPED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// A Linux program's own fault: its handler runs, if it has one, else it
+/// ends.
+fn linux_fault(frame: &mut InterruptFrame) {
+    if !linux_fault_handled(frame) {
+        exception(frame);
+    }
+}
+
+/// Whether a Linux program's fault goes to its signal handler (made to run
+/// now, from `frame`): see `linux::fault_to_handler`.
+fn linux_fault_handled(frame: &mut InterruptFrame) -> bool {
+    let (vector, error, cr2) = (frame.vector, frame.error_code, cpu::read_cr2());
+    to_handler(frame, |registers| crate::linux::fault_to_handler(vector, error, cr2, registers))
+}
+
+/// Runs `deliver` with the registers of the Linux program `frame`
+/// interrupted, which makes them a signal handler's (and says so) if one
+/// is to run: the program then goes on there.
+fn to_handler(frame: &mut InterruptFrame, deliver: impl FnOnce(&mut crate::linux::UserRegisters) -> bool) -> bool {
+    // From user mode: no kernel locks held (see `linux_page_given`).
+    cpu::enable_interrupts();
+    let mut registers = crate::linux::UserRegisters([
+        frame.r8, frame.r9, frame.r10, frame.r11, frame.r12, frame.r13, frame.r14, frame.r15, frame.rdi, frame.rsi, frame.rbp, frame.rbx, frame.rdx, frame.rax,
+        frame.rcx, frame.rsp, frame.rip, frame.rflags,
+    ], frame.cs as u16);
+    let handled = deliver(&mut registers);
+    cpu::disable_interrupts();
+    if handled {
+        (frame.cs, frame.ss) = (registers.1 as u64, gdt::USER_DATA as u64);
+        let r = registers.0;
+        (frame.r8, frame.r9, frame.r10, frame.r11, frame.r12, frame.r13, frame.r14, frame.r15) = (r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+        (frame.rdi, frame.rsi, frame.rbp, frame.rbx, frame.rdx, frame.rax, frame.rcx) = (r[8], r[9], r[10], r[11], r[12], r[13], r[14]);
+        (frame.rsp, frame.rip) = (r[15], r[16]);
+        frame.rflags = (r[17] & crate::process::USER_FLAGS_KEPT) | 0x202;
+    }
+    handled
+}
+
+/// Whether a Linux program's page fault was at memory it has but hadn't
+/// used yet, now given a page (or there was none left, and it's to end).
+fn linux_page_given(frame: &InterruptFrame) -> Filled {
+    let address = cpu::read_cr2();
+    // From user mode, the thread holds no kernel locks: it may wait for the
+    // program's with interrupts on (another of its threads, interrupted,
+    // may hold them). Off again before going back, for `swapgs`.
+    cpu::enable_interrupts();
+    // (Or a page it shares with a copy of itself, written to: see
+    // `Process::linux_fill`.)
+    let given = crate::linux::fill_on_fault(address, frame.error_code);
+    cpu::disable_interrupts();
+    given
+}
+
+/// For `user_copy_fault`. Only if interrupts were on (no lock held with
+/// them off: giving the page may wait for the program's locks, which
+/// another of its threads, interrupted, may hold).
+fn linux_page_given_to_kernel(frame: &InterruptFrame) -> bool {
+    const INTERRUPTS_ON: u64 = 0x200;
+    let address = cpu::read_cr2();
+    if address >= common::layout::USER_END || frame.rflags & INTERRUPTS_ON == 0 {
+        return false;
+    }
+    cpu::enable_interrupts();
+    let given = crate::linux::fill_on_fault(address, frame.error_code);
+    cpu::disable_interrupts();
+    given == Filled::Yes
+}
+
+/// A program that was ended ("End task"), or a Linux program sent a signal
+/// that ends it (Ctrl+C, say, while it's busy and makes no system calls),
+/// stops when an interrupt catches it running in user mode, where it holds
+/// no kernel locks (so it may end with interrupts on). One sent a signal it
+/// catches runs its handler, from right where it was: a thread that only
+/// calculates may make no system call for a long time, and others wait for
+/// it to answer (Wine suspends Windows threads so, for .NET's garbage
+/// collector among others).
+fn stop_if_ended(frame: &mut InterruptFrame) {
+    if frame.cs & 3 != 3 {
+        return;
+    }
+    if scheduler::should_stop() {
+        cpu::enable_interrupts();
+        scheduler::exit(if scheduler::is_linux() { crate::linux::stop_code() } else { -9 });
+    }
+    if scheduler::is_linux() && crate::linux::thread_must_end() {
+        cpu::enable_interrupts();
         scheduler::exit(-9);
+    }
+    if scheduler::is_linux() && crate::linux::fatal_signal_pending() {
+        cpu::enable_interrupts();
+        crate::linux::die_of_signal();
+    }
+    if scheduler::is_linux() && crate::linux::signal_waiting() {
+        to_handler(frame, crate::linux::signal_to_handler);
     }
 }
 
@@ -256,6 +456,11 @@ fn program_crashed(frame: &InterruptFrame, name: &str) -> ! {
     let program = scheduler::current_info();
     let (program, rip) = (program.name(), frame.rip);
     let message = "The rest of the system is fine.";
+    // A Linux program's parent hears it ended by the signal Linux would
+    // send for this (SIGSEGV and so on).
+    if scheduler::is_linux() {
+        crate::linux::crashed(frame.vector);
+    }
     if frame.vector == PAGE_FAULT {
         console::notice(
             console::RED,
