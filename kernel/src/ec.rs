@@ -10,9 +10,8 @@
 
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
-use spin::Mutex;
-
 use crate::cpu;
+use crate::sync::Mutex;
 
 const OUTPUT_FULL: u8 = 1 << 0;
 const INPUT_FULL: u8 = 1 << 1;

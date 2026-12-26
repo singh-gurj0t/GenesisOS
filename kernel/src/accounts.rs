@@ -16,8 +16,7 @@
 use alloc::format;
 use alloc::string::{String, ToString};
 
-use spin::Mutex;
-
+use crate::sync::Mutex;
 use crate::{crypto, fs, interrupts, keychain, random, vault};
 
 const FOLDER: &str = "/data/genesis";

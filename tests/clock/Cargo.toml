@@ -1,0 +1,14 @@
+# Checks, on the build machine, the kernel's clock: that it finds its
+# cycle counter's rate on slow and held-up computers, and that the time
+# never goes back. Not part of Genesis, nor of its workspace: run it by
+# itself, with
+#   cargo run --release --manifest-path tests/clock/Cargo.toml
+[workspace]
+
+[package]
+name = "clock"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+spin = "0.12"

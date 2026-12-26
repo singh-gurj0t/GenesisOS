@@ -8,8 +8,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
-use spin::Mutex;
-
+use crate::sync::Mutex;
 use crate::{fs, rtc, scheduler};
 
 const FOLDER: &str = "/data/Pictures";
