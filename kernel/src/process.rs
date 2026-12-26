@@ -57,6 +57,9 @@ pub struct Process {
     thread_stacks: Mutex<[Option<ThreadId>; MAX_STARTED_THREADS]>,
     /// Timer ticks its threads that have ended had on a processor.
     ended_ticks: AtomicU64,
+    /// Its HTTP(S) streams, and connections kept open for its next
+    /// requests; closed when it ends.
+    pub streams: Mutex<crate::net::stream::Streams>,
 }
 
 impl Process {
@@ -519,6 +522,7 @@ pub fn spawn(name: &str, file: &[u8], args: &str, cwd: &str) -> Result<ThreadId,
         window_pages: AtomicU64::new(0),
         thread_stacks: Mutex::new([None; MAX_STARTED_THREADS]),
         ended_ticks: AtomicU64::new(0),
+        streams: Mutex::new(crate::net::stream::Streams::default()),
     });
     let launch = Box::into_raw(Box::new(Launch { entry, stack, arg: 0 })) as usize;
     scheduler::spawn_in(name, enter_user_mode, launch, tables, Some(process)).ok_or_else(|| {

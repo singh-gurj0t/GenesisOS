@@ -1,0 +1,11 @@
+[package]
+name = "genesis-http"
+version.workspace = true
+edition.workspace = true
+
+# HTTP/1.1 for streaming downloads, hardware-free: a program's request
+# checked and written out, and a response read as it arrives (its head,
+# then its body, a piece at a time). Tested on the build machine:
+#   cargo test -p genesis-http
+
+[dependencies]
