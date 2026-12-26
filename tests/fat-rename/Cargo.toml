@@ -1,0 +1,13 @@
+# Checks, on the build machine, that moving and replacing files on a FAT
+# drive never loses one, whatever goes wrong halfway. Not part of Genesis,
+# nor of its workspace: run it by itself, with
+#   cargo run --release --manifest-path tests/fat-rename/Cargo.toml
+[workspace]
+
+[package]
+name = "fat-rename"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+spin = "0.12"

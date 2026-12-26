@@ -9,7 +9,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use super::{DOCK_HEIGHT, DOCK_MARGIN, Desktop, Launch, Launcher, Power, Rect, grow, inside, launcher, lerp_rect, pinned, union};
+use super::{DOCK_HEIGHT, DOCK_MARGIN, Desktop, Launch, Launcher, Power, Rect, grow, inside, launcher, lerp_rect, other_apps, pinned, union};
 use crate::gui::anim::{self, Spring, lerp};
 use crate::gui::icons::{self, Icon, Symbol};
 use crate::gui::surface::{BLACK, BODY_STRONG, CAPTION, UI, WHITE, corners, shape};
@@ -172,11 +172,11 @@ impl Desktop {
         let programs: Vec<Launcher> =
             self.console_programs.iter().map(|name| launcher(name, program_icon(name), Launch::Console(name.clone()))).collect();
         if self.start.query.is_empty() {
-            section("Apps", pinned().into_iter().collect(), &mut top);
+            section("Apps", pinned().into_iter().chain(other_apps()).collect(), &mut top);
             section("Programs", programs, &mut top);
         } else {
             let query = self.start.query.to_ascii_lowercase();
-            let matches = pinned().into_iter().chain(programs).filter(|l| l.name.to_ascii_lowercase().contains(&query)).collect();
+            let matches = pinned().into_iter().chain(other_apps()).chain(programs).filter(|l| l.name.to_ascii_lowercase().contains(&query)).collect();
             section("Results", matches, &mut top);
         }
 
