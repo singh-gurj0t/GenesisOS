@@ -73,7 +73,7 @@ pub fn fill(polygons: &[Vec<Point>], rule: FillRule, width: usize, height: usize
     let lines = h as i64 * LINES;
 
     // The edges, in sample lines from the mask's top.
-    let mut edges: Vec<Edge> = Vec::new();
+    let mut edges: Vec<Edge> = Vec::with_capacity(polygons.iter().map(Vec::len).sum());
     // Limits that keep 16.16 arithmetic far from overflowing.
     let limit = 1.0e7f32;
     for polygon in polygons {

@@ -9,6 +9,9 @@ pub const PF_WRITE: u32 = 2;
 
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
+const PT_INTERP: u32 = 3;
+const PT_NOTE: u32 = 4;
+const PT_PHDR: u32 = 6;
 const ET_EXEC: u16 = 2;
 const ET_DYN: u16 = 3;
 const EM_X86_64: u16 = 62;
@@ -43,7 +46,8 @@ struct FileHeader {
 pub struct Segment {
     kind: u32,
     pub flags: u32,
-    offset: u64,
+    /// Where its bytes are in the file.
+    pub offset: u64,
     /// The address the segment was linked to run at.
     pub vaddr: u64,
     paddr: u64,
@@ -85,6 +89,50 @@ impl<'a> Elf<'a> {
         self.header.kind == ET_DYN
     }
 
+    /// The program that loads this one and the libraries it uses (a
+    /// dynamically linked Linux program's "/lib64/ld-linux-x86-64.so.2"),
+    /// if it names one.
+    pub fn interpreter(&self) -> Option<&'a [u8]> {
+        let segment = self.segments().find(|s| s.kind == PT_INTERP)?;
+        let path = self.segment_data(&segment)?;
+        Some(path.split(|&b| b == 0).next().unwrap_or(path))
+    }
+
+    /// Whether the program carries an ELF note from `owner` (Genesis's own
+    /// programs carry one named "Genesis").
+    pub fn has_note(&self, owner: &[u8]) -> bool {
+        self.segments().filter(|s| s.kind == PT_NOTE).filter_map(|s| self.segment_data(&s)).any(|mut notes| {
+            // Each note: name size, description size, type, then the name
+            // and the description, each padded to 4 bytes.
+            while let Some([name_size, desc_size, _]) = read::<[u32; 3]>(notes, 0) {
+                let name_end = 12 + name_size as usize;
+                let Some(name) = notes.get(12..name_end) else { return false };
+                if name.strip_suffix(&[0]).unwrap_or(name) == owner {
+                    return true;
+                }
+                let next = name_end.next_multiple_of(4) + (desc_size as usize).next_multiple_of(4);
+                let Some(rest) = notes.get(next..) else { return false };
+                notes = rest;
+            }
+            false
+        })
+    }
+
+    /// Where the program headers are once the program is in memory (before
+    /// any `bias`), and how many there are: a Linux program is told, to
+    /// find its thread-local storage.
+    pub fn program_headers_in_memory(&self) -> Option<(u64, u16)> {
+        let at = match self.segments().find(|s| s.kind == PT_PHDR) {
+            Some(phdr) => phdr.vaddr,
+            None => {
+                let offset = self.header.program_headers;
+                let segment = self.loadable().find(|s| (s.offset..s.offset.saturating_add(s.file_size)).contains(&offset))?;
+                segment.vaddr + (offset - segment.offset)
+            }
+        };
+        Some((at, self.header.program_header_count))
+    }
+
     fn segments(&self) -> impl Iterator<Item = Segment> + '_ {
         let start = self.header.program_headers as usize;
         (0..self.header.program_header_count as usize)
@@ -104,6 +152,15 @@ impl<'a> Elf<'a> {
         self.segments().try_fold(headers, |end, segment| Ok(end.max(segment.offset.checked_add(segment.file_size).ok_or("malformed program headers")?)))
     }
 
+    /// How much of the file, from its start, holds what says how it's to be
+    /// loaded: the headers, the loader's name and the notes. (The segments'
+    /// bytes may be after that.) `Err` as for `loaded_size`.
+    pub fn described_size(&self) -> Result<u64, &'static str> {
+        self.loaded_size()?;
+        let headers = self.header.program_headers + self.header.program_header_count as u64 * size_of::<Segment>() as u64;
+        Ok(self.segments().filter(|s| s.kind == PT_INTERP || s.kind == PT_NOTE).fold(headers, |end, s| end.max(s.offset + s.file_size)))
+    }
+
     /// The segments that must be loaded into memory.
     pub fn loadable(&self) -> impl Iterator<Item = Segment> + '_ {
         self.segments().filter(|s| s.kind == PT_LOAD)
@@ -111,8 +168,14 @@ impl<'a> Elf<'a> {
 
     /// The bytes of `segment` that come from the file.
     pub fn segment_data(&self, segment: &Segment) -> Option<&'a [u8]> {
-        let start = segment.offset as usize;
-        self.data.get(start..start.checked_add(segment.file_size as usize)?)
+        self.bytes(segment.offset, segment.file_size)
+    }
+
+    /// `count` bytes of the file from `offset` on, if they're in the bytes
+    /// given.
+    pub fn bytes(&self, offset: u64, count: u64) -> Option<&'a [u8]> {
+        let start = offset as usize;
+        self.data.get(start..start.checked_add(count as usize)?)
     }
 
     /// Fixes up absolute addresses for a program loaded `bias` bytes above

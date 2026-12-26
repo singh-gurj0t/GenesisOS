@@ -16,6 +16,8 @@
 //!   sends back.
 //! - [`tx`]: sending frames: queues, the TX command, rate control.
 //! - [`setup`], [`scan`]: setting the running firmware up, and scanning.
+//! - [`regulatory`]: the country's rules the firmware gives: which
+//!   channels may be used, probed on, and how wide.
 //! - [`join`], [`station`]: joining a network (authentication,
 //!   association, WPA2), and what the firmware is told along the way.
 //! - [`sha1`], [`wpa`]: WPA2-Personal: the passphrase into keys, and the
@@ -31,6 +33,7 @@ pub mod firmware;
 pub mod ieee80211;
 pub mod join;
 pub mod pnvm;
+pub mod regulatory;
 pub mod scan;
 pub mod setup;
 pub mod sha1;
