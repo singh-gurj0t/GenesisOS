@@ -5,9 +5,8 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use spin::Mutex;
-
 use crate::block::{BlockDevice, Counted, SECTOR_SIZE, Slice};
+use crate::sync::Mutex;
 use crate::{ahci, fat, nvme, pci};
 
 const MBR_SIGNATURE: [u8; 2] = [0x55, 0xAA];
@@ -43,12 +42,12 @@ pub fn init(devices: &[pci::Device]) {
         for disk in ahci::init(controller) {
             let name = format!("sata{}", disks.len());
             let model = disk.model.clone();
-            disks.push(Arc::new(Disk { name, model, device: Arc::new(Counted(disk)) }));
+            disks.push(Arc::new(Disk { name, model, device: Arc::new(Counted::new(disk)) }));
         }
     }
     for (i, drive) in nvme::init_all(devices).into_iter().enumerate() {
         let model = drive.model.clone();
-        disks.push(Arc::new(Disk { name: format!("nvme{i}"), model, device: Arc::new(Counted(drive)) }));
+        disks.push(Arc::new(Disk { name: format!("nvme{i}"), model, device: Arc::new(Counted::new(drive)) }));
     }
     *DISKS.lock() = disks;
 }
@@ -62,7 +61,7 @@ pub fn disks() -> Vec<Arc<Disk>> {
 pub fn add_disk(stem: &str, model: String, device: Arc<dyn BlockDevice>) -> Arc<Disk> {
     let mut disks = DISKS.lock();
     let name = (0..).map(|n| format!("{stem}{n}")).find(|name| !disks.iter().any(|d| &d.name == name)).unwrap();
-    let disk = Arc::new(Disk { name, model, device: Arc::new(Counted(device)) });
+    let disk = Arc::new(Disk { name, model, device: Arc::new(Counted::new(device)) });
     disks.push(disk.clone());
     disk
 }
@@ -73,11 +72,9 @@ pub fn remove_disk(name: &str) {
 }
 
 /// Makes sure everything written to the disks is stored permanently, not
-/// just in their caches: before the power goes.
-pub fn flush_all() {
-    for disk in disks() {
-        let _ = disk.device.flush();
-    }
+/// just in their caches: before the power goes. Whether all of them could.
+pub fn flush_all() -> bool {
+    disks().iter().fold(true, |all, disk| disk.device.flush().is_ok() && all)
 }
 
 /// The volumes on `disk`.

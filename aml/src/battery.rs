@@ -126,6 +126,19 @@ pub fn minutes_left(info: &Info, status: &Status) -> Option<u64> {
     }
 }
 
+/// How fast the battery is being drained or charged, in milliwatts, if the
+/// rate is known: as given (a battery that counts in mWh reports its rate
+/// in mW), or for one that counts in mAh its current times its voltage
+/// (mV).
+pub fn milliwatts(info: &Info, status: &Status) -> Option<u64> {
+    let rate = status.rate?;
+    if info.milliwatts {
+        Some(rate)
+    } else {
+        Some(rate * status.voltage.or(info.design_voltage)? / 1000)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,6 +184,13 @@ mod tests {
         assert_eq!(minutes_left(&info, &status), Some(150));
         let charging = Status { discharging: false, charging: true, ..status };
         assert_eq!(minutes_left(&info, &charging), Some(150));
+        // A battery counting in mWh gives its rate in mW; one counting in
+        // mAh, its current (10 A at 11.8 V is 118 W).
+        assert_eq!(milliwatts(&info, &status), Some(10_000));
+        let amps = Info { milliwatts: false, ..info.clone() };
+        assert_eq!(milliwatts(&amps, &status), Some(118_000));
+        // No voltage now: its design voltage (11.55 V) instead.
+        assert_eq!(milliwatts(&amps, &Status { voltage: None, ..status }), Some(115_500));
     }
 
     #[test]
