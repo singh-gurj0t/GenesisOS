@@ -340,6 +340,23 @@ impl Interp {
         Value::Object(new_buffer(self, bytes))
     }
 
+    /// Fills an integer typed array's bytes with `fill` (for hosts:
+    /// `crypto.getRandomValues`). Returns how many bytes, or None if
+    /// `value` isn't an integer typed array.
+    pub fn fill_typed(&self, value: &Value, fill: &mut dyn FnMut(&mut [u8])) -> Option<usize> {
+        let Value::Object(o) = value else { return None };
+        let object = o.borrow();
+        let Kind::Typed(t) = &object.kind else { return None };
+        if !t.is_array() || matches!(t.kind, TypedKind::Float32 | TypedKind::Float64) {
+            return None;
+        }
+        let len = t.len() * t.kind.size();
+        let mut data = t.data.borrow_mut();
+        let bytes = data.get_mut(t.offset..t.offset + len)?;
+        fill(bytes);
+        Some(len)
+    }
+
     /// The bytes of an ArrayBuffer, or of a typed array's or DataView's
     /// part of its buffer; None for anything else.
     pub fn bytes_of(&self, value: &Value) -> Option<Vec<u8>> {

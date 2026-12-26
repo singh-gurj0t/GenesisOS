@@ -4,9 +4,8 @@
 
 use alloc::vec::Vec;
 
-use spin::Mutex;
-
 use crate::cpu::{inl, outl};
+use crate::sync::Mutex;
 
 const CONFIG_ADDRESS: u16 = 0xCF8;
 const CONFIG_DATA: u16 = 0xCFC;

@@ -1,9 +1,11 @@
 //! The real-time clock: the battery-powered clock chip (CMOS RTC) that
 //! keeps the date and time while the computer is off.
 
-use spin::Mutex;
+use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use crate::cpu::{inb, outb};
+use crate::interrupts;
+use crate::sync::Mutex;
 
 const SELECT: u16 = 0x70;
 const DATA: u16 = 0x71;
@@ -94,4 +96,39 @@ pub fn now() -> DateTime {
         minute: decode(minute),
         second: decode(second),
     }
+}
+
+/// How often the time by Genesis's timer is compared with the clock's:
+/// once a second (in a virtual machine on a busy computer the timer can
+/// fall far behind in ten).
+const COMPARE_EVERY: u64 = interrupts::TIMER_HZ;
+
+/// Milliseconds since 1970 (taking the clock's date and time as UTC). The
+/// clock chip counts whole seconds and takes a while to read, so it's read
+/// once, and Genesis's timer counts on from there: the time never steps
+/// back (its seconds with the timer's milliseconds did, once a second, as
+/// the two don't change together). Now and then they're compared, and if
+/// they're far apart (the computer slept, or someone set the clock), the
+/// clock's right.
+pub fn milliseconds() -> u64 {
+    /// What to add to the timer's milliseconds, and when that was last
+    /// compared with the clock (in ticks; 0: never).
+    static ADD: AtomicU64 = AtomicU64::new(0);
+    static COMPARED: AtomicU64 = AtomicU64::new(0);
+    let timer = || interrupts::ticks() * 1000 / interrupts::TIMER_HZ;
+    let compared = COMPARED.load(Relaxed);
+    let ticks = interrupts::ticks().max(1);
+    if (compared == 0 || ticks >= compared + COMPARE_EVERY) && COMPARED.compare_exchange(compared, ticks, Relaxed, Relaxed).is_ok() {
+        let clock = now().seconds() * 1000;
+        let ours = ADD.load(Relaxed) + timer();
+        // (The clock may be up to a second on from the second it says.)
+        if ours < clock || ours > clock + 2000 {
+            ADD.store(clock.saturating_sub(timer()), Relaxed);
+        }
+    }
+    // (Another thread is reading the clock for the first time just now.)
+    while ADD.load(Relaxed) == 0 {
+        core::hint::spin_loop();
+    }
+    ADD.load(Relaxed) + timer()
 }
