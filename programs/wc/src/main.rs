@@ -1,5 +1,5 @@
 //! Counts the lines, words and bytes in a file, like Unix's `wc`.
-//! Usage: `wc notes.txt`
+//! Usage: `wc notes.txt`, or `... | run wc` for what's piped in.
 
 #![no_std]
 #![no_main]
@@ -10,23 +10,30 @@ genesis::entry!(main);
 
 fn main() {
     let path = genesis::args();
-    if path.is_empty() {
-        println!("usage: wc <file>");
+    // With no file, what's piped in (`... | run wc`).
+    let piped = path.is_empty() && genesis::input_is_piped();
+    if path.is_empty() && !piped {
+        println!("usage: wc <file>, or ... | run wc");
         genesis::exit(1);
     }
-    let mut file = File::open(path).unwrap_or_else(|problem| {
-        println!("wc: can't open {path}: {problem}");
-        genesis::exit(1)
+    let mut file = (!piped).then(|| {
+        File::open(path).unwrap_or_else(|problem| {
+            println!("wc: can't open {path}: {problem}");
+            genesis::exit(1)
+        })
     });
 
     let (mut lines, mut words, mut bytes) = (0, 0, 0);
     let mut in_word = false;
     let mut buffer = [0; 512];
     loop {
-        let count = file.read(&mut buffer).unwrap_or_else(|problem| {
-            println!("wc: can't read {path}: {problem}");
-            genesis::exit(1)
-        });
+        let count = match &mut file {
+            Some(file) => file.read(&mut buffer).unwrap_or_else(|problem| {
+                println!("wc: can't read {path}: {problem}");
+                genesis::exit(1)
+            }),
+            None => genesis::read_input(&mut buffer),
+        };
         if count == 0 {
             break;
         }
@@ -43,5 +50,6 @@ fn main() {
             }
         }
     }
-    println!("{lines} lines, {words} words, {bytes} bytes in {path}");
+    let source = if piped { "what was piped in" } else { path };
+    println!("{lines} lines, {words} words, {bytes} bytes in {source}");
 }

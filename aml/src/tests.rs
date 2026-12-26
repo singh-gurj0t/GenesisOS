@@ -372,3 +372,18 @@ fn stack_per_level() {
     let used = base.saturating_sub(crate::run::DEEPEST.load(core::sync::atomic::Ordering::Relaxed));
     std::println!("stack: {used} bytes for 20 levels, {} a level", used / 20);
 }
+
+#[test]
+fn what_names_are() {
+    // A root port with a power resource (system level 0, order 0) whose
+    // `_OFF` returns, a method listing it, and a value.
+    let resource = cat(&[&[0x5B, 0x84], &pkg(&cat(&[b"PXP_", &[0x00], &[0x00, 0x00], &method(b"_OFF", 0, &ret(&byte(1)))]))]);
+    let port = device(b"PEG1", &cat(&[&resource, &method(b"_PS3", 0, &ret(&byte(0))), &[0x08], b"_ADR", &dword(0x0001_0000)]));
+    let (mut aml, mut hw) = load(&port);
+    assert_eq!(aml.kind("\\PEG1"), Some("device"));
+    assert_eq!(aml.kind("\\PEG1.PXP_"), Some("power resource"));
+    assert_eq!(aml.kind("\\PEG1._PS3"), Some("method"));
+    assert_eq!(aml.kind("\\PEG1._ADR"), Some("value"));
+    assert_eq!(aml.kind("\\PEG1.NONE"), None);
+    assert_eq!(aml.evaluate("\\PEG1.PXP_._OFF", &[], &mut hw).unwrap(), Value::Integer(1));
+}

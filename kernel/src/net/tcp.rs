@@ -1,6 +1,8 @@
-//! TCP: reliable, ordered connections, as a client. Enough to talk to a
-//! web server: the three-way handshake, sending with retransmission when
-//! acknowledgements don't come, receiving in order, and closing.
+//! TCP: reliable, ordered connections. Enough to talk to a web server: the
+//! three-way handshake, sending with retransmission when acknowledgements
+//! don't come, receiving in order, and closing. Linux programs can also
+//! wait for connections (`Listener`): from this computer itself, or from
+//! others on a port the user opened in the firewall.
 //!
 //! It's kept simple: what we send that's lost is resent from the first
 //! unacknowledged byte on ("go back N"). What arrives after a gap (a lost
@@ -15,8 +17,9 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use super::{Ip, Net, TCP, checksum, pseudo_header, resolve, wait_for, with};
+use super::{Ip, Net, TCP, checksum, note, pseudo_header, resolve, wait_for, wake, with};
 use crate::interrupts;
+use crate::scheduler::ThreadId;
 
 const FIN: u8 = 0x01;
 const SYN: u8 = 0x02;
@@ -36,10 +39,18 @@ const WINDOW_UPDATE: usize = 8 * MSS;
 /// The most kept of what arrived after a gap.
 const AHEAD_LIMIT: usize = 256 * 1024;
 const MAX_RETRIES: u32 = 8;
+/// How much a Linux program may have waiting to be sent on a connection
+/// before its writes wait.
+const SEND_LIMIT: usize = 256 * 1024;
+/// How long a connection a program has closed may take to finish closing.
+const LINGER_SECONDS: u64 = 30;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum State {
     SynSent,
+    /// Asked for by the other end, answered, waiting for its
+    /// acknowledgement (to a `Listener`).
+    SynReceived,
     Established,
     Closed,
 }
@@ -72,6 +83,13 @@ pub struct Connection {
     /// Segments that came after a gap: (their first byte's sequence
     /// number, their bytes), kept until the gap fills.
     ahead: Vec<(u32, Vec<u8>)>,
+    /// Threads waiting for it to change (a Linux program's).
+    pub waiting: Vec<ThreadId>,
+    /// The program let go of it (when, in ticks): it goes once it has
+    /// finished closing, or after `LINGER_SECONDS`.
+    let_go: Option<u64>,
+    /// Another computer started it, to a `Listener`.
+    accepted: bool,
 }
 
 impl Connection {
@@ -87,12 +105,50 @@ impl Connection {
     /// One line for the `firewall` command.
     pub fn describe(&self) -> String {
         let state = match self.state {
-            State::SynSent => "connecting",
+            State::SynSent | State::SynReceived => "connecting",
             State::Established => "connected",
             State::Closed => "closed",
         };
-        format!("TCP {}  {state} to {}:{} (Genesis opened it)", self.local_port, super::ip_text(&self.remote), self.remote_port)
+        let who = if self.accepted { "it asked to connect" } else { "Genesis opened it" };
+        format!("TCP {}  {state} to {}:{} ({who})", self.local_port, super::ip_text(&self.remote), self.remote_port)
     }
+
+    fn new(id: u32, local_port: u16, remote: Ip, remote_port: u16, state: State, start: u32) -> Connection {
+        Connection {
+            id,
+            local_port,
+            remote,
+            remote_port,
+            state,
+            unacknowledged: start,
+            next: start.wrapping_add(1),
+            expected: 0,
+            outgoing: Vec::new(),
+            closing: false,
+            fin_sent: false,
+            received: VecDeque::new(),
+            peer_closed: false,
+            reset: false,
+            peer_window: MSS,
+            retransmit_at: Some(interrupts::ticks() + interrupts::TIMER_HZ),
+            retries: 0,
+            receive_limit: RECEIVE_LIMIT,
+            ahead: Vec::new(),
+            waiting: Vec::new(),
+            let_go: None,
+            accepted: false,
+        }
+    }
+}
+
+/// A port a Linux program waits for connections on: those made, waiting
+/// for it to take them (`accept`).
+pub struct Listener {
+    pub port: u16,
+    made: VecDeque<u32>,
+    /// The most waiting (made, or being made) at once.
+    backlog: usize,
+    pub waiting: Vec<ThreadId>,
 }
 
 fn be16(data: &[u8], at: usize) -> u16 {
@@ -121,7 +177,7 @@ fn send_segment(net: &mut Net, index: usize, flags: u8, sequence: u32, payload: 
     segment.extend_from_slice(payload);
     let remote = c.remote;
 
-    let sum = checksum(&segment, pseudo_header(net.ip(), remote, TCP, segment.len()));
+    let sum = checksum(&segment, pseudo_header(net.source_for(remote), remote, TCP, segment.len()));
     segment[16..18].copy_from_slice(&sum.to_be_bytes());
     net.send_ip(remote, TCP, &segment);
 }
@@ -160,8 +216,8 @@ fn push(net: &mut Net, index: usize) {
     }
 }
 
-/// A segment for us.
-pub fn handle(net: &mut Net, source: Ip, destination: Ip, segment: &[u8]) {
+/// A segment for us (`local`: sent by this computer to itself).
+pub fn handle(net: &mut Net, source: Ip, destination: Ip, local: bool, segment: &[u8]) {
     if segment.len() < 20 || checksum(segment, pseudo_header(source, destination, TCP, segment.len())) != 0 {
         return;
     }
@@ -175,10 +231,67 @@ pub fn handle(net: &mut Net, source: Ip, destination: Ip, segment: &[u8]) {
     let payload = &segment[offset..];
     // Only segments on connections Genesis opened get in (the firewall):
     // nothing can connect to it, and it doesn't answer, not even "closed".
+    // But a Linux program may wait for connections on a port: from this
+    // computer, or any if the user opened the port.
     let Some(index) = net.tcp.iter().position(|c| c.local_port == to_port && c.remote == source && c.remote_port == from_port) else {
+        if flags & (SYN | ACK | RST) == SYN && (local || net.firewall.open.contains(&to_port)) && answer_listener(net, to_port, source, from_port, sequence, window) {
+            return;
+        }
+        // From this computer itself, nothing's there is said at once (to
+        // others, the firewall says nothing).
+        if local && flags & RST == 0 {
+            refuse(net, source, from_port, to_port, sequence, acknowledged, flags, payload.len());
+            return;
+        }
         net.firewall.blocked.tcp += 1;
         return;
     };
+    handle_on(net, index, sequence, acknowledged, flags, window, payload);
+    wake(&mut net.tcp[index].waiting);
+}
+
+/// Refuses a segment to `port`, where nothing is (a reset), from this
+/// computer itself.
+#[allow(clippy::too_many_arguments)]
+fn refuse(net: &mut Net, remote: Ip, remote_port: u16, port: u16, sequence: u32, acknowledged: u32, flags: u8, length: usize) {
+    let (seq, ack, answer) = if flags & ACK != 0 {
+        (acknowledged, 0, RST)
+    } else {
+        (0, sequence.wrapping_add(length as u32).wrapping_add((flags & (SYN | FIN) != 0) as u32), RST | ACK)
+    };
+    let mut segment = Vec::with_capacity(20);
+    segment.extend_from_slice(&port.to_be_bytes());
+    segment.extend_from_slice(&remote_port.to_be_bytes());
+    segment.extend_from_slice(&seq.to_be_bytes());
+    segment.extend_from_slice(&ack.to_be_bytes());
+    segment.extend_from_slice(&[5 << 4, answer, 0, 0, 0, 0, 0, 0]);
+    let sum = checksum(&segment, pseudo_header(net.source_for(remote), remote, TCP, segment.len()));
+    segment[16..18].copy_from_slice(&sum.to_be_bytes());
+    net.send_ip(remote, TCP, &segment);
+}
+
+/// Answers a connection asked for on `port`, if a Linux program waits for
+/// them there and has room for another: SYN and ACK back, and it's made
+/// once the other end acknowledges. Returns whether it was.
+fn answer_listener(net: &mut Net, port: u16, source: Ip, from_port: u16, sequence: u32, window: usize) -> bool {
+    let Some(listener) = net.listeners.iter().find(|l| l.port == port) else { return false };
+    let underway = net.tcp.iter().filter(|c| c.local_port == port && c.state == State::SynReceived).count();
+    if listener.made.len() + underway >= listener.backlog {
+        return false;
+    }
+    let start = crate::random::secure_u64() as u32;
+    let mut connection = Connection::new(crate::random::next() as u32, port, source, from_port, State::SynReceived, start);
+    connection.expected = sequence.wrapping_add(1);
+    connection.peer_window = window.max(1);
+    connection.accepted = true;
+    net.tcp.push(connection);
+    let index = net.tcp.len() - 1;
+    send_segment(net, index, SYN | ACK, start, &[]);
+    true
+}
+
+/// A segment on connection `index`.
+fn handle_on(net: &mut Net, index: usize, sequence: u32, acknowledged: u32, flags: u8, window: usize, payload: &[u8]) {
     let c = &mut net.tcp[index];
     if flags & RST != 0 {
         // A reset counts only if it's exactly where the connection is, so
@@ -186,7 +299,7 @@ pub fn handle(net: &mut Net, source: Ip, destination: Ip, segment: &[u8]) {
         // with a forged one.
         let genuine = match c.state {
             State::SynSent => flags & ACK != 0 && acknowledged == c.next,
-            State::Established => sequence == c.expected,
+            State::SynReceived | State::Established => sequence == c.expected,
             State::Closed => false,
         };
         if genuine {
@@ -206,6 +319,25 @@ pub fn handle(net: &mut Net, source: Ip, destination: Ip, segment: &[u8]) {
                 let next = c.next;
                 send_segment(net, index, ACK, next, &[]);
                 push(net, index);
+            }
+        }
+        // The other end acknowledged our answer: the connection is made,
+        // for the program waiting for it to take.
+        State::SynReceived => {
+            if flags & ACK != 0 && acknowledged == c.next {
+                c.peer_window = window.max(1);
+                c.unacknowledged = acknowledged;
+                (c.state, c.retransmit_at, c.retries) = (State::Established, None, 0);
+                if !payload.is_empty() {
+                    take_in(c, sequence, payload);
+                    let next = c.next;
+                    send_segment(net, index, ACK, next, &[]);
+                }
+                let (id, port) = (net.tcp[index].id, net.tcp[index].local_port);
+                if let Some(listener) = net.listeners.iter_mut().find(|l| l.port == port) {
+                    listener.made.push_back(id);
+                    wake(&mut listener.waiting);
+                }
             }
         }
         State::Established => {
@@ -297,9 +429,20 @@ fn append(c: &mut Connection, skip: usize, payload: &[u8]) {
     c.expected = c.expected.wrapping_add(take as u32);
 }
 
-/// Resends what hasn't been acknowledged in time.
+/// Whether anything sent hasn't been acknowledged yet, and may need to be
+/// sent again.
+pub fn awaiting(net: &Net) -> bool {
+    net.tcp.iter().any(|c| c.state != State::Closed && c.retransmit_at.is_some())
+}
+
+/// Resends what hasn't been acknowledged in time, and forgets connections
+/// programs have let go of once they're closed.
 pub fn tick(net: &mut Net) {
     let now = interrupts::ticks();
+    net.tcp.retain(|c| {
+        let done = c.state == State::Closed || (c.fin_sent && c.peer_closed && c.unacknowledged == c.next);
+        c.let_go.is_none_or(|at| !done && now.saturating_sub(at) < LINGER_SECONDS * interrupts::TIMER_HZ)
+    });
     for index in 0..net.tcp.len() {
         let c = &mut net.tcp[index];
         if c.state == State::Closed || c.retransmit_at.is_none_or(|at| now < at) {
@@ -308,6 +451,7 @@ pub fn tick(net: &mut Net) {
         c.retries += 1;
         if c.retries > MAX_RETRIES {
             (c.state, c.reset) = (State::Closed, true);
+            wake(&mut c.waiting);
             continue;
         }
         // Wait twice as long each time.
@@ -316,6 +460,10 @@ pub fn tick(net: &mut Net) {
             State::SynSent => {
                 let sequence = c.unacknowledged;
                 send_segment(net, index, SYN, sequence, &[]);
+            }
+            State::SynReceived => {
+                let sequence = c.unacknowledged;
+                send_segment(net, index, SYN | ACK, sequence, &[]);
             }
             _ => {
                 // Go back to the first unacknowledged byte.
@@ -331,33 +479,8 @@ pub fn tick(net: &mut Net) {
 pub fn connect(remote: Ip, port: u16) -> Result<u32, &'static str> {
     super::wait_for_address(4000).ok_or("there's no network connection (no address from DHCP)")?;
     let id = with(|net| {
-        let id = crate::random::next() as u32;
-        let start = crate::random::secure_u64() as u32;
         let local_port = net.free_port();
-        net.tcp.push(Connection {
-            id,
-            local_port,
-            remote,
-            remote_port: port,
-            state: State::SynSent,
-            unacknowledged: start,
-            next: start.wrapping_add(1),
-            expected: 0,
-            outgoing: Vec::new(),
-            closing: false,
-            fin_sent: false,
-            received: VecDeque::new(),
-            peer_closed: false,
-            reset: false,
-            peer_window: MSS,
-            retransmit_at: Some(interrupts::ticks() + interrupts::TIMER_HZ),
-            retries: 0,
-            receive_limit: RECEIVE_LIMIT,
-            ahead: Vec::new(),
-        });
-        let index = net.tcp.len() - 1;
-        send_segment(net, index, SYN, start, &[]);
-        id
+        start_connection(net, remote, port, local_port)
     })
     .ok_or("there's no network card")?;
     let state = wait_for(8000, |net| {
@@ -371,6 +494,194 @@ pub fn connect(remote: Ip, port: u16) -> Result<u32, &'static str> {
             Err("the connection was refused or timed out")
         }
     }
+}
+
+/// Starts a connection from our `local_port` to `remote`'s `port` (the
+/// first segment of the handshake). Returns its id.
+fn start_connection(net: &mut Net, remote: Ip, port: u16, local_port: u16) -> u32 {
+    let id = crate::random::next() as u32;
+    let start = crate::random::secure_u64() as u32;
+    net.tcp.push(Connection::new(id, local_port, remote, port, State::SynSent, start));
+    let index = net.tcp.len() - 1;
+    send_segment(net, index, SYN, start, &[]);
+    id
+}
+
+// For Linux programs' sockets (see linux/sockets.rs): nothing here waits;
+// the program's thread notes itself as waiting (`watch`), and is woken when
+// the connection changes.
+
+/// Where a connection is, for a Linux program.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Connecting,
+    Connected,
+    /// It never connected: refused, or no answer.
+    Failed { refused: bool },
+    /// It's gone (the network was replaced, say).
+    Gone,
+}
+
+/// What can be done with a connection now.
+pub struct Ready {
+    pub status: Status,
+    /// Bytes waiting to be read.
+    pub available: usize,
+    /// The other end has finished sending (reading the rest, then the end).
+    pub peer_closed: bool,
+    /// It was cut off (reset, or retries ran out).
+    pub broken: bool,
+    /// Room to queue more to send.
+    pub room: usize,
+}
+
+/// Starts a connection to `remote`'s `port` from our `local_port` (or a
+/// free one), without waiting for it. Returns its id and local port.
+pub fn open(remote: Ip, port: u16, local_port: Option<u16>) -> Option<(u32, u16)> {
+    super::with_now(|net| {
+        let local_port = local_port.unwrap_or_else(|| net.free_port());
+        (start_connection(net, remote, port, local_port), local_port)
+    })
+}
+
+/// How connection `id` is.
+pub fn ready(id: u32) -> Ready {
+    with(|net| {
+        let c = net.tcp.iter().find(|c| c.id == id)?;
+        let status = match c.state {
+            State::SynSent | State::SynReceived => Status::Connecting,
+            State::Established => Status::Connected,
+            State::Closed if c.expected == 0 && !c.accepted => Status::Failed { refused: c.reset && c.retries <= MAX_RETRIES },
+            State::Closed => Status::Connected,
+        };
+        let broken = c.reset || (c.state == State::Closed && !c.peer_closed);
+        let room = if c.state == State::Established && !c.closing { SEND_LIMIT.saturating_sub(c.outgoing.len()) } else { 0 };
+        Some(Ready { status, available: c.received.len(), peer_closed: c.peer_closed, broken, room })
+    })
+    .flatten()
+    .unwrap_or(Ready { status: Status::Gone, available: 0, peer_closed: true, broken: true, room: 0 })
+}
+
+/// Notes `thread` as waiting for connection `id` to change.
+pub fn watch(id: u32, thread: ThreadId) {
+    with(|net| {
+        if let Some(c) = net.tcp.iter_mut().find(|c| c.id == id) {
+            note(&mut c.waiting, thread);
+        }
+    });
+}
+
+/// Takes up to `max` bytes of what's arrived on `id` (or, `peek`ing, copies
+/// them, leaving them there), without waiting. If the window had nearly
+/// closed, tells the other end there's room again.
+pub fn take(id: u32, max: usize, peek: bool) -> Vec<u8> {
+    super::with_now(|net| {
+        let Some(index) = net.tcp.iter().position(|c| c.id == id) else { return Vec::new() };
+        let c = &mut net.tcp[index];
+        let count = c.received.len().min(max);
+        if peek {
+            return c.received.iter().take(count).copied().collect();
+        }
+        let window_before = c.window();
+        let data: Vec<u8> = c.received.drain(..count).collect();
+        if count > 0 && window_before < WINDOW_UPDATE && c.state == State::Established {
+            let next = c.next;
+            send_segment(net, index, ACK, next, &[]);
+        }
+        data
+    })
+    .unwrap_or_default()
+}
+
+/// Queues as much of `data` as there's room for (up to `SEND_LIMIT`
+/// waiting) to send on `id`. Returns how much.
+pub fn queue(id: u32, data: &[u8]) -> usize {
+    super::with_now(|net| {
+        let Some(index) = net.tcp.iter().position(|c| c.id == id) else { return 0 };
+        let c = &mut net.tcp[index];
+        if c.state != State::Established || c.closing {
+            return 0;
+        }
+        let count = data.len().min(SEND_LIMIT.saturating_sub(c.outgoing.len()));
+        c.outgoing.extend_from_slice(&data[..count]);
+        push(net, index);
+        count
+    })
+    .unwrap_or(0)
+}
+
+/// The program has finished sending on `id` (a FIN follows what's queued).
+pub fn shut(id: u32) {
+    super::with_now(|net| {
+        if let Some(index) = net.tcp.iter().position(|c| c.id == id) {
+            net.tcp[index].closing = true;
+            push(net, index);
+        }
+    });
+}
+
+/// The program has let go of `id`: it finishes sending what's queued and
+/// closes, then goes (see `tick`).
+pub fn let_go(id: u32) {
+    super::with_now(|net| {
+        if let Some(index) = net.tcp.iter().position(|c| c.id == id) {
+            let c = &mut net.tcp[index];
+            c.closing = true;
+            c.let_go = Some(interrupts::ticks());
+            c.waiting.clear();
+            push(net, index);
+        }
+    });
+}
+
+/// Who's at the other end of `id`, and our port.
+pub fn ends(id: u32) -> Option<((Ip, u16), u16)> {
+    with(|net| net.tcp.iter().find(|c| c.id == id).map(|c| ((c.remote, c.remote_port), c.local_port))).flatten()
+}
+
+/// Starts waiting for connections on `port`, up to `backlog` at once. False
+/// if something waits there already.
+pub fn listen(port: u16, backlog: usize) -> bool {
+    with(|net| {
+        if net.listeners.iter().any(|l| l.port == port) {
+            return false;
+        }
+        net.listeners.push(Listener { port, made: VecDeque::new(), backlog: backlog.clamp(1, 128), waiting: Vec::new() });
+        true
+    })
+    .unwrap_or(false)
+}
+
+/// Stops waiting for connections on `port`: those made and not taken go.
+pub fn unlisten(port: u16) {
+    with(|net| {
+        let Some(at) = net.listeners.iter().position(|l| l.port == port) else { return };
+        let listener = net.listeners.remove(at);
+        let now = interrupts::ticks();
+        for c in net.tcp.iter_mut().filter(|c| c.accepted && c.local_port == port && (c.state == State::SynReceived || listener.made.contains(&c.id))) {
+            c.closing = true;
+            c.let_go = Some(now);
+        }
+    });
+}
+
+/// A connection made on `port`, taken (`accept`), if there is one.
+pub fn accept(port: u16) -> Option<u32> {
+    with(|net| net.listeners.iter_mut().find(|l| l.port == port)?.made.pop_front()).flatten()
+}
+
+/// How many connections wait to be taken on `port`.
+pub fn made(port: u16) -> usize {
+    with(|net| net.listeners.iter().find(|l| l.port == port).map_or(0, |l| l.made.len())).unwrap_or(0)
+}
+
+/// Notes `thread` as waiting for a connection on `port`.
+pub fn watch_listener(port: u16, thread: ThreadId) {
+    with(|net| {
+        if let Some(listener) = net.listeners.iter_mut().find(|l| l.port == port) {
+            note(&mut listener.waiting, thread);
+        }
+    });
 }
 
 /// Queues `data` to send.
