@@ -2,7 +2,9 @@
 //! disk or one partition of it.
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::{AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
+
+use crate::sync::Mutex;
 
 pub const SECTOR_SIZE: usize = 512;
 
@@ -69,27 +71,51 @@ pub static READ_BYTES: AtomicU64 = AtomicU64::new(0);
 pub static WRITTEN_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// A whole disk, counting what's read from and written to it (for Task
-/// Manager) into `READ_BYTES` and `WRITTEN_BYTES`.
-pub struct Counted(pub Arc<dyn BlockDevice>);
+/// Manager) into `READ_BYTES` and `WRITTEN_BYTES`, and flushed only if
+/// something was written to it since the last time.
+pub struct Counted {
+    disk: Arc<dyn BlockDevice>,
+    /// How many writes there were, and how many of them there had been when
+    /// it was last flushed.
+    writes: AtomicU64,
+    flushed: Mutex<u64>,
+}
+
+impl Counted {
+    pub fn new(disk: Arc<dyn BlockDevice>) -> Counted {
+        Counted { disk, writes: AtomicU64::new(0), flushed: Mutex::new(0) }
+    }
+}
 
 impl BlockDevice for Counted {
     fn sectors(&self) -> u64 {
-        self.0.sectors()
+        self.disk.sectors()
     }
 
     fn read(&self, lba: u64, buffer: &mut [u8]) -> Result<()> {
-        self.0.read(lba, buffer)?;
+        self.disk.read(lba, buffer)?;
         READ_BYTES.fetch_add(buffer.len() as u64, Relaxed);
         Ok(())
     }
 
     fn write(&self, lba: u64, buffer: &[u8]) -> Result<()> {
-        self.0.write(lba, buffer)?;
+        let written = self.disk.write(lba, buffer);
+        // (Some of it may be there, if it failed.)
+        self.writes.fetch_add(1, SeqCst);
+        written?;
         WRITTEN_BYTES.fetch_add(buffer.len() as u64, Relaxed);
         Ok(())
     }
 
     fn flush(&self) -> Result<()> {
-        self.0.flush()
+        // (One at a time: who finds another at it waits till it's done, as
+        // that may be storing what it wrote.)
+        let mut flushed = self.flushed.lock();
+        let writes = self.writes.load(SeqCst);
+        if *flushed != writes {
+            self.disk.flush()?;
+            *flushed = writes;
+        }
+        Ok(())
     }
 }

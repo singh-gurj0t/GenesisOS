@@ -33,13 +33,14 @@ pub const SCAN_ITERATION_COMPLETE: u8 = 0xB5;
 pub const BAND_5GHZ: u8 = 0;
 pub const BAND_24GHZ: u8 = 1;
 
-/// The channels scanned: 2.4 GHz's 1 to 13, and 5 GHz's (the firmware
-/// keeps to what the regulatory domain allows, listening only where it
-/// mustn't send).
-pub fn channels() -> Vec<(u8, u8)> {
-    let mut list: Vec<(u8, u8)> = (1..=13).map(|c| (c, BAND_24GHZ)).collect();
+/// The channels scanned when the firmware gave no country's rules (see
+/// `regulatory::Rules::scan_channels` for when it did): 2.4 GHz's 1 to 13,
+/// and 5 GHz's, each with whether to probe there. Only 1 to 11 are probed
+/// (they're allowed everywhere); the rest are listened on.
+pub fn channels() -> Vec<(u8, u8, bool)> {
+    let mut list: Vec<(u8, u8, bool)> = (1..=13).map(|c| (c, BAND_24GHZ, c <= 11)).collect();
     let five = [36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144, 149, 153, 157, 161, 165];
-    list.extend(five.iter().map(|&c| (c, BAND_5GHZ)));
+    list.extend(five.iter().map(|&c| (c, BAND_5GHZ, false)));
     list
 }
 
@@ -127,10 +128,12 @@ fn probe_request(own: &Address) -> (Vec<u8>, [(u16, u16); 4]) {
 /// The size of SCAN_REQ_UMAC version 17.
 pub const SCAN_REQUEST_SIZE: usize = 1940;
 
-/// SCAN_REQ_UMAC version 17: a scan of `channels` (channel, band), `uid`
-/// 0, active (with a wildcard probe request) or passive (listening only).
-pub fn scan_request(own: &Address, channels: &[(u8, u8)], active: bool) -> Vec<u8> {
+/// SCAN_REQ_UMAC version 17: a scan of `channels` (channel, band, and
+/// whether to probe there with a wildcard probe request, or only listen),
+/// `uid` 0; all of it passive if no channel is probed.
+pub fn scan_request(own: &Address, channels: &[(u8, u8, bool)]) -> Vec<u8> {
     let mut bytes = alloc::vec![0u8; SCAN_REQUEST_SIZE];
+    let active = channels.iter().any(|&(_, _, probe)| probe);
     // uid, priority.
     put(&mut bytes, 4, &6u32.to_le_bytes());
     // General parameters: pass all frames on, adaptive dwell; forced
@@ -153,11 +156,11 @@ pub fn scan_request(own: &Address, channels: &[(u8, u8)], active: bool) -> Vec<u
     bytes[45] = channels.len() as u8;
     bytes[46] = 10;
     bytes[47] = 2;
-    for (i, &(channel, band)) in channels.iter().enumerate() {
+    for (i, &(channel, band, probe)) in channels.iter().enumerate() {
         let at = 48 + 8 * i;
-        // Probe with SSID 0 (the wildcard) when active; the band in bits
+        // Probe with SSID 0 (the wildcard) where allowed; the band in bits
         // 30 and 31.
-        let flags = (band as u32) << 30 | if active { 1 } else { 0 };
+        let flags = (band as u32) << 30 | if probe { 1 } else { 0 };
         put(&mut bytes, at, &flags.to_le_bytes());
         bytes[at + 4] = channel;
         bytes[at + 6] = 1; // once
@@ -205,9 +208,9 @@ mod tests {
 
     #[test]
     fn the_scan_request() {
-        let list = channels();
+        let list: Vec<(u8, u8, bool)> = channels().iter().map(|&(c, b, _)| (c, b, true)).collect();
         assert_eq!(list.len(), 38);
-        let bytes = scan_request(&US, &list, true);
+        let bytes = scan_request(&US, &list);
         assert_eq!(bytes.len(), 1940);
         assert_eq!((u32_at(&bytes, 0), u32_at(&bytes, 4)), (0, 6));
         assert_eq!(u16_at(&bytes, 8), 0x0082);
@@ -233,9 +236,15 @@ mod tests {
         // Nothing after the frame: no directed SSIDs, short SSIDs or BSSIDs.
         assert!(bytes[616 + 64..].iter().all(|&b| b == 0));
         // Passive: forced passive, no probes.
-        let passive = scan_request(&US, &list, false);
+        let quiet: Vec<(u8, u8, bool)> = list.iter().map(|&(c, b, _)| (c, b, false)).collect();
+        let passive = scan_request(&US, &quiet);
         assert_eq!(u16_at(&passive, 8), 0x0882);
         assert_eq!(u32_at(&passive, 48), 0x4000_0000);
+        // Without the country's rules: probing on 1 to 11 only.
+        let fallback = scan_request(&US, &channels());
+        assert_eq!(u16_at(&fallback, 8), 0x0082);
+        assert_eq!((u32_at(&fallback, 48 + 8 * 10), u32_at(&fallback, 48 + 8 * 11)), (0x4000_0001, 0x4000_0000));
+        assert_eq!(u32_at(&fallback, 48 + 8 * 13), 0);
     }
 
     #[test]
