@@ -10,10 +10,9 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use spin::Mutex;
-
 use crate::block::{self, BlockDevice, Result, SECTOR_SIZE};
 use crate::memory::{self, PAGE_SIZE, phys_to_virt};
+use crate::sync::Mutex;
 use crate::{interrupts, pci};
 
 // Controller registers.
