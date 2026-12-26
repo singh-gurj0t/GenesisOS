@@ -8,8 +8,8 @@ use core::arch::asm;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use genesis_tls::rng::Rng;
-use spin::Mutex;
 
+use crate::sync::Mutex;
 use crate::{interrupts, rtc};
 
 static SECURE: Mutex<Option<Rng>> = Mutex::new(None);
