@@ -2,6 +2,8 @@
 
 Genesis has its own TCP/IP and its own TLS, and gets online through a
 network cable, a phone's USB tethering, or (new, on Intel's AX211) Wi-Fi.
+Bluetooth, on the same card, finds the devices around so far
+([Bluetooth](#bluetooth)).
 [Limits](limits.md#networking-and-tls) says what's basic about it so far,
 and [the firewall](security.md#the-firewall) what it lets in.
 
@@ -58,7 +60,11 @@ Wi-Fi on and opens the Wi-Fi panel: a switch, the network Wi-Fi is in, and
 the networks around (strongest first, each with its signal and a lock if it
 has a password), and Scan. Click one and it opens in place: what it is, the
 password (8 to 63 characters, shown as dots and wiped from memory once
-used) and Connect; the network Wi-Fi is in opens to Disconnect. Joining
+used) and Connect; the network Wi-Fi is in opens to Disconnect. A
+network with routers on both bands is joined on 5 GHz when that's heard
+well (-70 dBm or better), as Wi-Fi 5 at 80 MHz where the router and the
+country's rules allow; if that fails, or gives no address within 30
+seconds, Wi-Fi goes to its 2.4 GHz router instead. Joining
 says how it went in the island. Networks joined are remembered (**Saved**):
 their passwords go in Genesis's keychain, sealed with a key made from your
 password, and after a scan Wi-Fi joins the strongest one it knows by
@@ -71,9 +77,12 @@ off. A saved network opens to Connect (no password) and **Forget**.
 whether that's on the boot drive, and what it and its radio settings hold.
 On an AX211, `wifi start` (or a click on Control Center's Wi-Fi tile)
 starts the card with its firmware and radio settings, sets the firmware up
-as a station, scans the 2.4 and 5 GHz channels, lists the networks it heard
-(name, channel, security, signal), writes down each step (in the hardware
-report too), and stops the card again. [Genesis on a real
+as a station, scans the 2.4 and 5 GHz channels the country's rules allow
+(probing where they let it, listening elsewhere), lists the networks it
+heard (name, channel, security, Wi-Fi 4 or 5 and how wide, signal), writes
+down each step (in the hardware report too, with the rules: which channels
+are allowed, need radar detection or are listened on only), and stops the
+card again. [Genesis on a real
 PC](real-hardware.md#trying-wifi-start) has more on trying it.
 
 ### How it's built
@@ -83,8 +92,10 @@ PC](real-hardware.md#trying-wifi-start) has more on trying it.
   chip runs, reading such a file and its radio settings (`.pnvm`), the
   memory layouts for starting an AX210-family card, commands to its
   firmware and what it sends back (`transport`), setting it up and scanning
-  (`setup`, `scan`), sending frames (`tx`), joining a network and what the
-  firmware is told along the way (`join`, `station`), 802.11 frames
+  (`setup`, `scan`), the country's rules the firmware gives: which channels
+  may be used, probed on, and how wide (`regulatory`), sending frames and
+  rate control (`tx`), joining a network and what the firmware is told
+  along the way (`join`, `station`), 802.11 frames, with HT and VHT
   (`ieee80211`), and WPA2-Personal: SHA-1, the passphrase into keys, AES
   key wrap and the 4-way handshake (`sha1`, `wpa`).
 - **The kernel's `wifi/`** runs the card on a thread of its own (see
@@ -96,3 +107,105 @@ PC](real-hardware.md#trying-wifi-start) has more on trying it.
 
 The passwords for saved networks are kept by the kernel's keychain
 (`keychain.rs`); [Security](security.md) says how Genesis keeps secrets.
+
+## Bluetooth
+
+Bluetooth's controller is found and started, and devices around are
+found. On the HP Victus it's the AX211's, a USB device of Intel's
+(8087:0033) on the laptop's internal port 10. `usb` lists it, and
+`bluetooth` names it and says what it's doing. `bluetooth start` turns it
+on, saying each step (in the hardware report too):
+
+1. asks it what it is: Intel's controllers answer with records naming
+   their chip and radio, which give the firmware file it needs
+   (`ibt-0040-0041.sfi` and `.ddc` are expected on the AX211);
+2. sends it that firmware from `genesis\firmware` (Intel's signed headers,
+   then its commands, a fragment at a time), and waits for it to say it
+   checked and took it;
+3. starts the firmware (an Intel Reset at the address the file gives),
+   and waits for it to say it's up;
+4. gives it its device configuration (the `.ddc` file);
+5. reads its Bluetooth version and its address;
+6. resets it and sets it up: what it can do, which events to send, who
+   this PC is ("Genesis", a laptop). The PC is never discoverable.
+
+It hasn't met the real controller yet. Its firmware files are
+linux-firmware's ([`firmware/README.md`](../firmware/README.md) says where
+from, and their hashes); sending the firmware takes about 2,900 commands,
+some 15 seconds over USB.
+
+`bluetooth find` looks for devices for about ten seconds: a classic
+inquiry and a Low Energy scan at once, then the names of classic devices
+that didn't say theirs. Each has a name (cleaned: it's whatever the device
+says), a kind (from its class or appearance) and a signal. The scan asks
+from an address made up for it, so it doesn't give the PC's own away.
+
+`bluetooth pair NAME` pairs with one of them: it says the number to type on
+the device, or to compare with the one it shows (`bluetooth yes` or `no`).
+The key's kept in the keychain, and from then on the device comes back by
+itself: Genesis listens for paired Low Energy devices, and lets paired
+classic ones call. `bluetooth forget NAME` forgets one.
+[Security](security.md#bluetooth) says what's refused, and why.
+
+`bluetooth simulate` runs all of this on a simulated controller with
+simulated devices, for QEMU, which has no Bluetooth.
+
+### The plan
+
+Each stage needs the laptop to try it on, so each is a part of its own.
+
+1. **The controller started** (written): found on USB, its firmware
+   loaded, its version read.
+2. **Finding devices** (written): the controller reset and set up (its event mask,
+   its name), then scanning: classic inquiry and Bluetooth Low Energy
+   advertisements, listing what's around (name, kind, signal).
+3. **Connections and L2CAP** (written): ACL links, and L2CAP's channels
+   over them (its signalling, and putting packets back together).
+4. **Pairing** (written): classic Secure Simple Pairing and LE Secure
+   Connections (both ECDH on P-256, which `tls/` has), with the keys kept
+   in the keychain, so paired devices come back by themselves.
+5. **Keyboards and mice**: HID over L2CAP (classic) and HID over GATT
+   (LE: ATT and GATT first), into the same paths USB keyboards and mice
+   use.
+6. **Headphones**: A2DP (AVDTP over L2CAP, with an SBC encoder) from the
+   sound mixer; later the headset profile for microphones, and LE Audio.
+7. **The Bluetooth panel**: on and off in Control Center, devices around,
+   pairing, and the paired ones.
+
+Wi-Fi and Bluetooth share the AX211's antennas; their firmwares arrange
+that between them (Wi-Fi's is told Bluetooth is there, `BT_CONFIG`).
+
+### How Bluetooth is built
+
+- **`bluetooth/`** is Bluetooth's hardware-free half: HCI commands and
+  events, and putting them back together from USB's pieces (`hci`); how
+  Intel's controllers are started: their version records, the firmware
+  file's name and how it's sent, the reset into it, and the device
+  configuration (`intel`, from Linux's `btintel.c`); what devices say
+  about themselves (`devices`); one connection's channels (`l2cap`); and
+  everything above the controller as one state machine that does no I/O
+  (`host`).
+- **`bluetooth/src/sim.rs`** is a simulated controller, written from the
+  specification rather than from `host`: it checks each command's length
+  and values, that it comes when it's allowed, and notes what isn't. Its
+  devices have their own side of L2CAP, which checks what it's sent too.
+- **Connections** (`host/links.rs`, `l2cap.rs`): one is made at a time,
+  seven at most, and only by this PC. The controller has room for so many
+  data packets of so many bytes, and says when some are sent; no more are
+  given to it. Data can come before the news that its connection is made
+  (USB brings them on different endpoints): a few packets wait for that.
+  A device can have up to eight channels, up to 1024 bytes a packet
+  (600 on Low Energy), and only so many answers waiting; asking to open
+  one before it's paired gets "security block".
+- **Pairing** (`host/pairing.rs`): on classic the controllers do the
+  exchange and the host answers their questions; on Low Energy the host
+  does it (`smp.rs`), with the key functions in `crypto.rs` (AES-CMAC and
+  what's made of it, checked against the specification's sample data).
+  What's kept of a paired device is a `Bond` (`bond.rs`): its address, its
+  key, whether a number was checked, and for one that changes its address
+  the key those are made with.
+- **The kernel's `usb.rs`** finds Bluetooth controllers (class E0/01/01)
+  and carries their commands (class requests on endpoint 0), events (the
+  interrupt endpoint) and data (the bulk ones, which in Intel's
+  bootloader also take the firmware and bring events); **`bluetooth.rs`**
+  starts the controller and runs the host on a thread of its own.

@@ -24,8 +24,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use spin::Mutex;
-
+use crate::sync::Mutex;
 use super::apps::{Action, App, NewWindow};
 use super::icons::Icon;
 use super::surface::{self, Surface};
@@ -45,6 +44,20 @@ const CLOSE: u32 = 6;
 const SETTINGS_CHANGED: u32 = 7;
 /// The user resized the window: `x` and `y` hold its new width and height.
 const RESIZE: u32 = 8;
+/// A file was dropped on the window at (`x`, `y`); its path is read with
+/// `take_dropped`.
+const DROP: u32 = 9;
+/// A character typed in a layout like Hindi's: `key` holds it.
+const TEXT: u32 = 10;
+/// A key came up (for a program that follows keys: `track_keys`): `key`
+/// holds what it typed going down (0 if nothing), `x` the modifier keys
+/// held, `y` which key it is (its Linux key code).
+const KEY_UP: u32 = 11;
+/// In a KEY event's `y`, beside the key's Linux code: it's held, and this
+/// is Genesis repeating it.
+const REPEATED: i32 = 1 << 16;
+/// Dropped files' paths waiting for a program that isn't reading them.
+const MAX_DROPPED: usize = 16;
 
 /// Something that happened to a window, as the program receives it.
 #[repr(C)]
@@ -55,7 +68,8 @@ pub struct Event {
     pub key: u32,
     /// Where the mouse is, in the window's pixels; for SCROLL, `y` holds
     /// the rows to scroll (positive is down). For KEY, `x` holds the
-    /// modifier keys held (see `keyboard::modifiers`).
+    /// modifier keys held (see `keyboard::modifiers`) and `y` which key it
+    /// is (its Linux key code), and `REPEATED` if it's held.
     pub x: i32,
     pub y: i32,
 }
@@ -128,6 +142,13 @@ struct State {
     /// ticks), until the program picks up the request: one that hasn't
     /// after a few seconds is hung.
     close_asked: Option<u64>,
+    /// The program opens files dropped on its window.
+    takes_files: bool,
+    /// The paths of files dropped on it that it hasn't read yet.
+    dropped: VecDeque<String>,
+    /// The program follows keys held (a game): it hears of keys coming up,
+    /// and of those that type nothing going down.
+    tracks_keys: bool,
 }
 
 /// Windows programs created that the desktop hasn't put on screen yet.
@@ -156,10 +177,11 @@ pub fn create(process: &Process, title: &str, width: u64, height: u64) -> Result
     Ok((handle, pixels))
 }
 
-/// The windows programs created since the last call, ready for the desktop.
+/// The windows programs created since the last call (Wayland programs' too),
+/// ready for the desktop.
 pub fn take_new() -> Vec<NewWindow> {
     let windows = core::mem::take(&mut *NEW_WINDOWS.lock());
-    windows
+    let mut new: Vec<NewWindow> = windows
         .into_iter()
         .map(|window| {
             let (width, height) = window.size();
@@ -172,7 +194,9 @@ pub fn take_new() -> Vec<NewWindow> {
                 app: Box::new(ProcessWindow { window, blank: true }),
             }
         })
-        .collect()
+        .collect();
+    new.extend(super::wayland::take_new());
+    new
 }
 
 impl AppWindow {
@@ -227,6 +251,27 @@ impl AppWindow {
     /// to save, say).
     pub fn guard_close(&self, on: bool) {
         self.state.lock().guard_close = on;
+    }
+
+    /// The program opens files dropped on the window.
+    pub fn take_files(&self) {
+        self.state.lock().takes_files = true;
+    }
+
+    /// The program follows keys held: see `State::tracks_keys`.
+    pub fn track_keys(&self) {
+        self.state.lock().tracks_keys = true;
+    }
+
+    /// Runs `f` on the path of the file dropped on the window first, of
+    /// those not read yet; it's forgotten if `f` says so.
+    pub fn with_dropped<T>(&self, f: impl FnOnce(Option<&str>) -> (T, bool)) -> T {
+        let mut state = self.state.lock();
+        let (result, done) = f(state.dropped.front().map(String::as_str));
+        if done {
+            state.dropped.pop_front();
+        }
+        result
     }
 
     /// Closes the window from the program's side.
@@ -380,8 +425,24 @@ impl App for ProcessWindow {
     }
 
     fn key(&mut self, key: u8) -> Action {
-        self.window.push(Event::new(KEY, key as u32, keyboard::key_modifiers() as i32, 0));
+        let stroke = keyboard::taken();
+        let repeated = if stroke.change == keyboard::Change::Repeat { REPEATED } else { 0 };
+        self.window.push(Event::new(KEY, key as u32, keyboard::key_modifiers() as i32, stroke.code as i32 | repeated));
         Action::Nothing
+    }
+
+    /// For a program that follows keys: a key coming up, or one that types
+    /// nothing going down (as a KEY event with key 0).
+    fn stroke(&mut self, stroke: keyboard::Stroke) {
+        if !self.window.state.lock().tracks_keys {
+            return;
+        }
+        let modifiers = (stroke.modifiers & (keyboard::MOD_SHIFT | keyboard::MOD_CTRL | keyboard::MOD_ALT)) as i32;
+        match (stroke.change, stroke.key) {
+            (keyboard::Change::Release, key) => self.window.push(Event::new(KEY_UP, key.unwrap_or(0) as u32, modifiers, stroke.code as i32)),
+            (keyboard::Change::Press, None) => self.window.push(Event::new(KEY, 0, modifiers, stroke.code as i32)),
+            _ => {}
+        }
     }
 
     fn scroll(&mut self, rows: i32) -> Action {
@@ -407,6 +468,26 @@ impl App for ProcessWindow {
 
     fn is_program(&self) -> bool {
         true
+    }
+
+    fn takes_files(&self) -> bool {
+        self.window.state.lock().takes_files
+    }
+
+    fn text(&mut self, c: char) -> Action {
+        self.window.push(Event::new(TEXT, c as u32, 0, 0));
+        Action::Nothing
+    }
+
+    fn dropped(&mut self, path: &str, x: i32, y: i32) {
+        {
+            let mut state = self.window.state.lock();
+            if state.dropped.len() == MAX_DROPPED {
+                state.dropped.pop_front();
+            }
+            state.dropped.push_back(String::from(path));
+        }
+        self.window.push(Event::new(DROP, 0, x, y));
     }
 
     /// The user clicked the close button: the window goes at once, unless
