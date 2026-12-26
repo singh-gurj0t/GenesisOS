@@ -85,7 +85,11 @@ const BMCR_AUTONEG: u16 = 1 << 12;
 const BMCR_POWER_DOWN: u16 = 1 << 11;
 
 /// Descriptors in each ring, and the size of each buffer (two per page).
-const COUNT: usize = 32;
+/// More than a whole TCP window's worth of segments (64 KiB is 45), so a
+/// burst from the other end fits even if the network thread is slow to
+/// come round (TCP here keeps only what arrives in order, so one dropped
+/// frame stalls a download until it's sent again). A ring is one page.
+const COUNT: usize = 256;
 const BUFFER: usize = 2048;
 
 /// The Realtek chips this driver knows, by PCI device ID: the 8168 and

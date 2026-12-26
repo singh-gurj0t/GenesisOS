@@ -678,6 +678,7 @@ tools fail on very long paths.
 | `audio/` | Sound formats, our own: an Opus decoder (RFC 6716 with RFC 8251's updates: SILK, CELT and hybrid, stereo, multistream), in fixed point. Tested on the build machine with `cargo test -p genesis-audio --release` against the official Opus test vectors, with the RFC's own quality measure |
 | `calc/` | Arithmetic for Search's answers: numbers, `+ - * / % ^`, brackets. Tested on the build machine with `cargo test -p genesis-calc` |
 | `web/` | The Browser's hardware-free half: addresses, HTTP responses, cookies (keeping them, and which to send where), reading HTML into a tree (a DOM, built the way browsers build it, with CSS selectors), style sheets and each element's style (the cascade, `@media`, `var()`), laying the page out as boxes (`boxes`: block and inline layout, flexbox, grid, tables), the tree into a reader view's document (forms included), running the page's scripts (`document`, elements, events, `window`, timers) and their requests (`fetch`, `XMLHttpRequest`, under CORS), laying it out in lines, what a form sends and where, a JSON reader (without recursion, so deep nesting can't overflow a stack), and reading YouTube's pages from their data. Tested on the build machine with `cargo test -p genesis-web` |
+| `http/` | HTTP/1.1 for streaming downloads, hardware-free: a program's request checked (nothing in it can add headers) and written out, and an answer read as it arrives (its head, then its body framed by a length, by chunks or by the connection closing), and whether the connection may carry another request. Tested on the build machine with `cargo test -p genesis-http` |
 | `tls/` | TLS 1.3 and 1.2 and their cryptography, all our own: SHA-2, HMAC, HKDF and the TLS 1.2 PRF, PBKDF2 (for Genesis's passwords, with the processor's SHA instructions where it has them), AES-GCM, ChaCha20-Poly1305, key exchange on X25519, P-256 and P-384, RSA and ECDSA (P-256, P-384) signature checks, X.509 certificates and chains, and the trusted roots (`tls/roots`, exported by `tools/export-roots.ps1`). Tested on the build machine with `cargo test -p genesis-tls` against published test vectors, signatures made by Windows, and values from OpenSSL (`tls/src/testdata/tls12.py`); `cargo run -p genesis-tls --example get -- xkcd.com` tries the client against a real server |
 | `user/` | `genesis`, the library every app uses: system calls, `println!`, files, memory, the clipboard, windows, the app toolkit, threads (`thread`), locks (`sync`: futexes, `Mutex`, `Condvar`), what the processor can do (`cpu`), entry point |
 | `js/` | Genesis's JavaScript engine: reading scripts (tokens, then a syntax tree), running them (scopes, closures, classes, exceptions), and the built-in objects. A tree-walking interpreter: each call is a step down the program's stack, so calls may nest 150 deep and a script may run 50 million statements. Tested on the build machine with `cargo test -p genesis-js` |
@@ -736,7 +737,7 @@ Inside `kernel/src/`:
 | `e1000.rs` | Intel e1000 network card driver |
 | `rtl8168.rs` | Realtek RTL8111/8168 network card driver (the wired network in many laptops) |
 | `report.rs` | The hardware report saved to the GENESIS drive |
-| `net/` | TCP/IP: Ethernet, ARP, IPv4, ICMP, UDP (`mod.rs`, which also switches between a cable and a phone), DHCP, DNS and TCP with HTTP (GET and POST, and unpacking gzip) |
+| `net/` | TCP/IP: Ethernet, ARP, IPv4, ICMP, UDP (`mod.rs`, which also switches between a cable and a phone), DHCP, DNS and TCP with HTTP (GET and POST, and unpacking gzip); apps' streaming downloads and the connections kept open for them (`stream.rs`) |
 | `gui/lock.rs` | The lock screen (checking the password on a thread of its own), and making the account the first time |
 | `files.rs` | Each app's open files: keyboard, screen and files on disk |
 | `memory.rs` | Physical memory manager, kernel page tables, kernel stacks |
@@ -824,7 +825,18 @@ The `genesis` library offers:
   and right interleaved), mixed with whatever else is playing;
   `audio::chime()` plays Genesis's chime
 - `net::fetch("https://...")`: downloads a web page (headers and all), over
-  HTTPS or plain HTTP
+  HTTPS or plain HTTP, up to 8 MB
+- `net::Stream`: a download read as it arrives, for big files and video:
+  `Stream::open(url, headers)` or `Stream::range(url, start, end)` waits
+  for the status and headers (`status()`, `header("content-range")`,
+  `total_length()`), then `read(&mut buffer)` takes the body a piece at a
+  time (0 at the end), or `read_timeout(&mut buffer, ms)` gives `None` if
+  nothing came, so an app can go on drawing. Only what's read is
+  downloaded (the kernel holds up to 1 MiB ahead, and the server waits),
+  and the connection stays open for the app's next request to the same
+  server, so one range after another needs no new connection or TLS
+  handshake. `programs/streamtest` checks it against a server
+  (`tests/stream-server.py` serves files with ranges)
 - `account_info()`, `change_password(current, new)` and
   `rename_account(name)`: the user's account
 
