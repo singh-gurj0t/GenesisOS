@@ -6,6 +6,7 @@ use crate::{acpi, console, cpu, scheduler, storage};
 /// Turns the computer off.
 pub fn shut_down() -> ! {
     storage::flush_all();
+    crate::gpu::give_screen_back();
     acpi::power_off();
     // The firmware didn't say how, or it didn't work: the user has to.
     scheduler::sleep(500);
@@ -16,5 +17,6 @@ pub fn shut_down() -> ! {
 /// Restarts the computer.
 pub fn restart() -> ! {
     storage::flush_all();
+    crate::gpu::give_screen_back();
     cpu::reboot()
 }
