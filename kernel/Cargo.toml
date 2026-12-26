@@ -9,10 +9,12 @@ genesis-aml = { path = "../aml" }
 genesis-calc = { path = "../calc" }
 genesis-fonts = { path = "../fonts" }
 genesis-gfx = { path = "../gfx" }
+genesis-gpu = { path = "../gpu" }
 genesis-hid = { path = "../hid" }
 genesis-http = { path = "../http" }
 genesis-image = { path = "../image" }
 genesis-tls = { path = "../tls" }
 genesis-wifi = { path = "../wifi" }
+genesis-bluetooth = { path = "../bluetooth" }
 noto-sans-mono-bitmap = { version = "0.3", features = ["bold", "size_20", "size_32", "unicode-specials"] }
 spin = "0.12"

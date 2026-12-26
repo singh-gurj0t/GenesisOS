@@ -214,3 +214,35 @@ pub unsafe extern "C" fn memset(dst: *mut c_void, c: i32, n: usize) -> *mut c_vo
         "ret",
     );
 }
+
+/// # Safety
+/// As C's `memcmp`: `n` bytes valid at both. (The target programs are
+/// built for leaves these to a C library, so they're here.)
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn memcmp(a: *const c_void, b: *const c_void, n: usize) -> i32 {
+    let (a, b) = (a.cast::<u8>(), b.cast::<u8>());
+    let mut i = 0;
+    // Eight bytes at a time while they're equal, then byte by byte.
+    while i + 8 <= n {
+        let (x, y) = unsafe { (a.add(i).cast::<u64>().read_unaligned(), b.add(i).cast::<u64>().read_unaligned()) };
+        if x != y {
+            break;
+        }
+        i += 8;
+    }
+    while i < n {
+        let (x, y) = unsafe { (*a.add(i), *b.add(i)) };
+        if x != y {
+            return x as i32 - y as i32;
+        }
+        i += 1;
+    }
+    0
+}
+
+/// # Safety
+/// As `memcmp`, but only says whether they differ.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bcmp(a: *const c_void, b: *const c_void, n: usize) -> i32 {
+    unsafe { memcmp(a, b, n) }
+}

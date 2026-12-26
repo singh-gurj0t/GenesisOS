@@ -10,16 +10,20 @@
 //! controller whether anything happened, running the `_Qxx` method it
 //! names; what those tell devices (`Notify`) becomes keys for the desktop or
 //! a fresh look at the battery. The battery is read every 15 s besides.
+//!
+//! It watches the lid too (its device's `_LID`, when the firmware notifies
+//! it), and does the sleeping (see `sleep`): when the lid closes, if
+//! Settings says to, or when `standby` asks.
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use genesis_aml::{Handler, Interpreter, Space, Value, battery};
-use spin::Mutex;
+use genesis_aml::{Handler, Interpreter, Space, Value, battery, lps0};
 
-use crate::{acpi, console, cpu, ec, interrupts, keyboard, memory, pci, scheduler};
+use crate::sync::Mutex;
+use crate::{acpi, backlight, console, cpu, ec, interrupts, keyboard, memory, pci, scheduler, sleep, storage, time};
 
 /// How the battery is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -181,7 +185,8 @@ impl Handler for Machine {
     }
 
     fn timer(&mut self) -> u64 {
-        interrupts::ticks() * (10_000_000 / interrupts::TIMER_HZ)
+        // (In tenths of a microsecond.)
+        time::nanoseconds() / 100
     }
 }
 
@@ -224,7 +229,22 @@ struct Laptop {
     power_buttons: Vec<String>,
     /// The embedded controller's device, if there's one.
     ec: Option<String>,
+    /// Whether ACPI mode is on (the firmware's events are Genesis's).
+    acpi_on: bool,
+    /// The power button's own status register, if it has a fixed bit.
+    power_button: Option<u16>,
+    /// The lid's device, and the low-power S0 idle device with its `_DSM`
+    /// function masks (Intel's UUID, Microsoft's).
+    lid: Option<String>,
+    lps0: Option<(String, u32, u32)>,
+    /// What the AML said since last looked: the lid changed, the power
+    /// button was pressed (while asleep: it wakes).
+    lid_changed: bool,
+    power_pressed: bool,
 }
+
+/// How often the embedded controller is asked for events while asleep.
+const ASLEEP_POLL_MS: u64 = 200;
 
 impl Laptop {
     fn evaluate(&mut self, path: &str, args: &[Value]) -> Result<Value, genesis_aml::Error> {
@@ -322,12 +342,15 @@ impl Laptop {
             match value {
                 0x86 => keyboard::press(keyboard::BRIGHTNESS_UP),
                 0x87 => keyboard::press(keyboard::BRIGHTNESS_DOWN),
+                0x80 if self.power_buttons.contains(&path) && sleep::asleep() => self.power_pressed = true,
                 0x80 if self.power_buttons.contains(&path) => keyboard::press(keyboard::POWER_BUTTON),
+                0x80 if self.lid.as_ref() == Some(&path) => self.lid_changed = true,
                 0x80 if self.battery.as_ref() == Some(&path) || self.adapters.contains(&path) => battery = true,
                 0x81 if self.battery.as_ref() == Some(&path) => info = true,
                 _ => {}
             }
-            note(format!("{why}: Notify ({path}, {value:#x})"));
+            let at = interrupts::ticks();
+            note(format!("{why}: Notify ({path}, {value:#x}) at {}.{:02} s", at / 1000, at % 1000 / 10));
         }
         if info {
             self.info = None;
@@ -335,6 +358,161 @@ impl Laptop {
         if battery || info {
             self.read_battery();
         }
+    }
+
+    /// The embedded controller's events (a few at most, in case one keeps
+    /// coming): each one's `_Qxx` run and what it told acted on.
+    fn events(&mut self) {
+        let Some(controller) = self.ec.clone().filter(|_| self.acpi_on) else { return };
+        for _ in 0..8 {
+            if !ec::has_event() {
+                break;
+            }
+            let Some(query) = ec::query().filter(|&q| q != 0) else { break };
+            let method = format!("{controller}._Q{query:02X}");
+            if self.aml.exists(&method) {
+                if let Err(e) = self.evaluate(&method, &[]) {
+                    note(format!("{method}: {e}"));
+                }
+                self.act(&format!("_Q{query:02X}"));
+            } else {
+                note(format!("The embedded controller asked for _Q{query:02X}, which isn't there"));
+            }
+        }
+    }
+
+    /// Whether the power button's fixed bit says it was pressed (clearing
+    /// it).
+    fn power_button_pressed(&mut self) -> bool {
+        let Some(port) = self.power_button else { return false };
+        let pressed = unsafe { cpu::inw(port) } & POWER_BUTTON_PRESSED != 0;
+        if pressed {
+            unsafe { cpu::outw(port, POWER_BUTTON_PRESSED) };
+        }
+        pressed
+    }
+
+    /// Whether the lid is open, as its `_LID` says.
+    fn lid_open(&mut self) -> Option<bool> {
+        let lid = self.lid.clone()?;
+        self.integer(&format!("{lid}._LID")).map(|v| v != 0)
+    }
+
+    /// The low-power S0 idle device's `_DSM` functions `calls`, each made
+    /// if its UUID's mask has it (with revision 1, as Linux on Intel).
+    /// Returns the functions made.
+    fn lps0_calls(&mut self, calls: &[(&[u8; 16], u64)]) -> Vec<u64> {
+        let Some((device, intel, microsoft)) = self.lps0.clone() else { return Vec::new() };
+        let mut made = Vec::new();
+        for &(uuid, function) in calls {
+            let mask = if *uuid == lps0::INTEL { intel } else { microsoft };
+            if mask & (1 << function) == 0 {
+                continue;
+            }
+            match self.evaluate(&format!("{device}._DSM"), &lps0::arguments(uuid, 1, function)) {
+                Ok(_) => made.push(function),
+                Err(e) => note(format!("{device}._DSM function {function}: {e}")),
+            }
+        }
+        self.act("LPS0");
+        made
+    }
+
+    /// Sleeps until the lid opens, the power button is pressed, or
+    /// `seconds` pass (see `sleep`), then wakes everything. `why` is what
+    /// started it.
+    fn sleep(&mut self, why: &str, seconds: Option<u64>) {
+        let at = interrupts::ticks();
+        note(format!("Going to sleep ({why}) at {}.{:02} s", at / 1000, at % 1000 / 10));
+        // The screen locks first (the desktop draws it before it stops), so
+        // waking shows it.
+        sleep::ask_to_lock();
+        scheduler::sleep(500);
+        // Wi-Fi off; on again after, when it joins its network again.
+        let wifi_on = !matches!(crate::wifi::state(), crate::wifi::State::Off | crate::wifi::State::Failed(_));
+        if wifi_on {
+            crate::wifi::request(crate::wifi::Request::Off);
+            for _ in 0..100 {
+                if crate::wifi::state() == crate::wifi::State::Off {
+                    break;
+                }
+                scheduler::sleep(50);
+            }
+        }
+        // Bluetooth too: its devices come back by themselves.
+        let bluetooth_on = crate::bluetooth::on();
+        if bluetooth_on {
+            crate::bluetooth::turn_off();
+            for _ in 0..40 {
+                if !crate::bluetooth::on() {
+                    break;
+                }
+                scheduler::sleep(50);
+            }
+        }
+        // The report (with what the firmware said about sleeping) is on the
+        // drive before sleeping, in case it never wakes.
+        let _ = crate::report::save();
+        storage::flush_all();
+        let brightness = backlight::level();
+        backlight::off();
+        sleep::set_asleep(true);
+        let entered = self.lps0_calls(&lps0::ENTERING);
+        let lid_closed = self.lid_open() == Some(false);
+        let before = sleep::counters();
+        let from = time::nanoseconds();
+        let elapsed_ms = || time::nanoseconds().saturating_sub(from) / time::MILLISECOND;
+        let asleep = time::falling_asleep();
+        self.lid_changed = false;
+        self.power_pressed = false;
+        let mut round = 0u64;
+        let woke = loop {
+            scheduler::sleep(ASLEEP_POLL_MS);
+            round += 1;
+            if self.power_button_pressed() {
+                break "the power button";
+            }
+            self.events();
+            if core::mem::take(&mut self.power_pressed) {
+                break "the power button";
+            }
+            // The lid opening: its event, or (in case that went unseen) its
+            // state every two seconds.
+            let look = core::mem::take(&mut self.lid_changed) || (lid_closed && round % 10 == 0);
+            if look && self.lid_open() == Some(true) {
+                break "the lid opened";
+            }
+            if seconds.is_some_and(|s| elapsed_ms() >= s * 1000) {
+                break "its time was up";
+            }
+            if round % BATTERY_EVERY == 0 {
+                self.read_battery();
+            }
+        };
+        // (With what the cycle counter missed, if it stopped too.)
+        let missed = time::woke(asleep);
+        let ms = elapsed_ms() + missed;
+        let after = sleep::counters();
+        let left = self.lps0_calls(&lps0::LEAVING);
+        sleep::set_asleep(false);
+        if let Some(level) = brightness {
+            backlight::set(level);
+        }
+        if wifi_on {
+            crate::wifi::turn_on();
+        }
+        if bluetooth_on {
+            crate::bluetooth::turn_on();
+        }
+        let told = if self.lps0.is_none() {
+            String::from("no LPS0 device to tell")
+        } else {
+            let list = |functions: &[u64]| functions.iter().map(|f| format!("{f}")).collect::<Vec<_>>().join(" ");
+            format!("LPS0 functions {} going to sleep, {} waking", list(&entered), list(&left))
+        };
+        let stopped = if missed > 0 { format!(" (the cycle counter stood still for {missed} ms of it)") } else { String::new() };
+        note(format!("Woke ({woke}) after {}.{} s{stopped}; {told}; {}", ms / 1000, ms % 1000 / 100, sleep::residency(&before, &after, ms)));
+        let _ = crate::report::save();
     }
 }
 
@@ -374,7 +552,21 @@ fn run(_: usize) {
         None => false,
     };
 
-    let mut laptop = Laptop { aml, machine, battery: None, info: None, adapters: Vec::new(), power_buttons: Vec::new(), ec: None };
+    let mut laptop = Laptop {
+        aml,
+        machine,
+        battery: None,
+        info: None,
+        adapters: Vec::new(),
+        power_buttons: Vec::new(),
+        ec: None,
+        acpi_on,
+        power_button: None,
+        lid: None,
+        lps0: None,
+        lid_changed: false,
+        power_pressed: false,
+    };
 
     // The embedded controller: its ports (from _CRS), then _REG says the
     // AML may use it.
@@ -441,42 +633,79 @@ fn run(_: usize) {
             }
         }
     }
-    let power_button = power_button.map(|(port, _)| port);
+    laptop.power_button = power_button.map(|(port, _)| port);
+    find_sleep(&mut laptop);
     note(format!("Ready, {} ms after starting", interrupts::ticks() - started));
 
     let mut round = 0u64;
     loop {
         scheduler::sleep(POLL_MS);
         round += 1;
-        if let Some(port) = power_button
-            && unsafe { cpu::inw(port) } & POWER_BUTTON_PRESSED != 0
-        {
-            unsafe { cpu::outw(port, POWER_BUTTON_PRESSED) };
+        if laptop.power_button_pressed() {
             note(String::from("Power button pressed"));
             keyboard::press(keyboard::POWER_BUTTON);
         }
-        if controller.is_some() && acpi_on {
-            // Up to a few events a round, in case one keeps coming.
-            for _ in 0..8 {
-                if !ec::has_event() {
-                    break;
-                }
-                let Some(query) = ec::query().filter(|&q| q != 0) else { break };
-                let method = format!("{}._Q{query:02X}", controller.as_deref().unwrap_or(""));
-                if laptop.aml.exists(&method) {
-                    if let Err(e) = laptop.evaluate(&method, &[]) {
-                        note(format!("{method}: {e}"));
-                    }
-                    laptop.act(&format!("_Q{query:02X}"));
-                } else {
-                    note(format!("The embedded controller asked for _Q{query:02X}, which isn't there"));
-                }
+        laptop.events();
+        if core::mem::take(&mut laptop.lid_changed)
+            && let Some(open) = laptop.lid_open()
+        {
+            let sleeps = crate::gui::settings::current().lid_sleep;
+            note(format!("The lid {}{}", if open { "opened" } else { "closed" }, if !open && !sleeps { " (Settings says to stay awake)" } else { "" }));
+            if !open && sleeps {
+                laptop.sleep("the lid closed", None);
             }
+        }
+        if let Some(seconds) = sleep::take_request() {
+            laptop.sleep("standby", seconds);
         }
         if round % BATTERY_EVERY == 0 {
             laptop.read_battery();
         }
     }
+}
+
+/// What the firmware says about sleeping: its sleep states, the lid, and
+/// the low-power S0 idle device (its `_DSM` functions, and the devices it
+/// waits for), for the report.
+fn find_sleep(laptop: &mut Laptop) {
+    let states: Vec<&str> = ["_S0_", "_S3_", "_S4_", "_S5_"].into_iter().filter(|s| laptop.aml.exists(&format!("\\{s}"))).collect();
+    laptop.lid = laptop.aml.devices_with_id("PNP0C0D", &mut laptop.machine).into_iter().next();
+    let lps0 = laptop.aml.devices_with_id(lps0::ID, &mut laptop.machine).into_iter().next();
+    if let Some(device) = lps0 {
+        let mut mask = |uuid: &[u8; 16], revision: u64| {
+            laptop.evaluate(&format!("{device}._DSM"), &lps0::arguments(uuid, revision, 0)).ok().and_then(|v| lps0::function_mask(&v)).unwrap_or(0)
+        };
+        let (intel, microsoft) = (mask(&lps0::INTEL, 1), mask(&lps0::MICROSOFT, 0));
+        if intel | microsoft != 0 {
+            laptop.lps0 = Some((device, intel, microsoft));
+        }
+    }
+    let lid = match (laptop.lid.clone(), laptop.lid_open()) {
+        (Some(path), Some(open)) => format!("{path} ({})", if open { "open" } else { "closed" }),
+        (Some(path), None) => format!("{path} (its _LID couldn't be read)"),
+        (None, _) => String::from("none"),
+    };
+    let device = match &laptop.lps0 {
+        Some((path, intel, microsoft)) => format!("{path} (Intel's functions {intel:#x}, Microsoft's {microsoft:#x})"),
+        None => String::from("none"),
+    };
+    sleep::found(laptop.lid.is_some(), laptop.lps0.is_some());
+    note(format!(
+        "Sleep: {}; states {}; low-power S0 idle {}; lid {lid}; LPS0 device {device}; LPIT {}",
+        sleep::how(),
+        states.join(" "),
+        if acpi::low_power_s0() { "yes" } else { "no" },
+        if acpi::lpit().is_some() { "yes" } else { "no" }
+    ));
+    // The devices the platform waits for before it reaches S0ix.
+    if let Some((device, intel, _)) = laptop.lps0.clone()
+        && intel & (1 << lps0::CONSTRAINTS) != 0
+        && let Ok(answer) = laptop.evaluate(&format!("{device}._DSM"), &lps0::arguments(&lps0::INTEL, 1, lps0::CONSTRAINTS))
+    {
+        let list: Vec<String> = lps0::constraints(&answer).into_iter().map(|(path, state)| format!("{path} D{state}")).collect();
+        note(format!("  S0ix waits for ({}): {}", list.len(), if list.is_empty() { String::from("nothing listed") } else { list.join(", ") }));
+    }
+    laptop.machine.notified.clear();
 }
 
 /// The I/O ports a resource template lists, in order.

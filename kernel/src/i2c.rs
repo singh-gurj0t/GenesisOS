@@ -163,7 +163,7 @@ pub fn find(devices: &[pci::Device], note: &mut dyn FnMut(String)) -> Vec<Contro
 
 /// Places Genesis gave a controller's registers where they didn't show up
 /// (so they aren't tried again on the next look).
-static FAILED_PLACES: spin::Mutex<Vec<u64>> = spin::Mutex::new(Vec::new());
+static FAILED_PLACES: crate::sync::Mutex<Vec<u64>> = crate::sync::Mutex::new(Vec::new());
 
 impl Controller {
     fn open(device: &pci::Device, name: String, note: &mut dyn FnMut(String)) -> Result<Controller, String> {
