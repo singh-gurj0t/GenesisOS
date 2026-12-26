@@ -6,18 +6,26 @@
 //!
 //! Besides drawing, the console remembers the last lines it printed, so the
 //! terminal can scroll back and redraw itself at any size.
+//!
+//! While a Linux program has the terminal, the screen is a grid of rows
+//! and columns that it can write anywhere in, with the codes terminals
+//! understand (see `grid`); once the program is done, what it left on the
+//! screen joins the history.
+
+mod grid;
 
 use alloc::collections::VecDeque;
 use alloc::vec;
 use alloc::vec::Vec;
+use alloc::string::String;
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use common::boot_info;
 use common::layout::DIRECT_MAP;
-use spin::Mutex;
 
 use crate::gui::surface::{self, Color, Surface};
+use crate::sync::Mutex;
 
 // Warm graphite, like the desktop, with muted colours for status.
 pub const BACKGROUND: Color = Color(24, 23, 21);
@@ -44,6 +52,8 @@ type Line = Vec<(char, Color)>;
 #[derive(Clone, Copy)]
 struct Screen {
     base: u64,
+    /// Its physical address.
+    phys: u64,
     width: usize,
     height: usize,
     stride: usize,
@@ -60,7 +70,7 @@ pub fn use_write_combining() -> bool {
     let mut screen = SCREEN.lock();
     let Some(current) = screen.as_mut() else { return false };
     let size = (current.stride * current.height * 4) as u64;
-    let Some(base) = crate::memory::map_write_combining(common::layout::SCREEN_START, current.base - DIRECT_MAP, size) else { return false };
+    let Some(base) = crate::memory::map_write_combining(common::layout::SCREEN_START, current.phys, size) else { return false };
     current.base = base;
     drop(screen);
     // Nothing of the screen may linger in the caches from the old mapping.
@@ -71,6 +81,12 @@ pub fn use_write_combining() -> bool {
         }
     });
     true
+}
+
+/// Where the screen is in memory (the firmware's framebuffer): its
+/// physical address, width, height, and pixels a row.
+pub fn screen_memory() -> Option<(u64, usize, usize, usize)> {
+    SCREEN.lock().as_ref().map(|screen| (screen.phys, screen.width, screen.height, screen.stride))
 }
 
 /// A surface that draws on the screen itself.
@@ -98,6 +114,11 @@ pub struct Console {
     record: bool,
     /// Writing without drawing: at boot, behind the boot animation.
     hidden: bool,
+    /// The screen as a grid, while a Linux program has the terminal.
+    grid: Option<grid::Grid>,
+    /// The history's last line goes on in the next row the grid retires
+    /// (it was too long for one row).
+    open_line: bool,
 }
 
 impl Console {
@@ -115,9 +136,117 @@ impl Console {
             scrolled: 0,
             record: true,
             hidden: false,
+            grid: None,
+            open_line: false,
         };
         console.fit();
         console
+    }
+
+    fn columns(&self) -> usize {
+        ((self.surface.width - 2 * self.margin) / CHAR_WIDTH).max(1)
+    }
+
+    /// Runs `f` on the grid, with where it draws, then takes the rows that
+    /// scrolled off it into the history. Nothing if there's no grid.
+    fn on_grid<R>(&mut self, f: impl FnOnce(&mut grid::Grid, &mut grid::Canvas) -> R) -> Option<R> {
+        let grid = self.grid.as_mut()?;
+        let mut canvas = grid::Canvas { surface: &mut self.surface, left: self.margin, top: self.top, hidden: self.hidden };
+        let result = f(grid, &mut canvas);
+        let retired = core::mem::take(&mut grid.retired);
+        self.retire(&retired);
+        Some(result)
+    }
+
+    /// Adds rows that left the grid to the history, as lines.
+    fn retire(&mut self, rows: &[grid::Row]) {
+        for row in rows {
+            let text = row.text().iter().map(|cell| (cell.c, cell.fg));
+            match self.history.back_mut() {
+                Some(line) if self.open_line => line.extend(text),
+                _ => self.history.push_back(text.collect()),
+            }
+            self.open_line = row.wrapped;
+            if self.history.len() > MAX_HISTORY {
+                self.history.pop_front();
+            }
+        }
+    }
+
+    /// Turns the screen into a grid, as it is now: the last lines of the
+    /// history move into it (one that began above the screen stays in the
+    /// history, its rows on screen borrowed), the cursor after them.
+    fn enter_grid(&mut self) {
+        if self.grid.is_some() || !self.record {
+            return;
+        }
+        let (columns, visible) = (self.columns(), self.visible_rows());
+        let mut grid = grid::Grid::new(visible, columns);
+        // The rows on screen, newest first, and how many lines they take.
+        let mut rows: Vec<grid::Row> = Vec::new();
+        let (mut lines, mut borrowed) = (0, 0);
+        for line in self.history.iter().rev() {
+            let pieces: Vec<&[(char, Color)]> = if line.is_empty() { vec![&line[..]] } else { line.chunks(columns).collect() };
+            let room = visible - rows.len();
+            let whole = pieces.len() <= room;
+            let count = pieces.len().min(room);
+            for (i, piece) in pieces.iter().enumerate().rev().take(count) {
+                let mut row = grid::Row { cells: vec![grid::Cell { c: ' ', fg: TEXT, bg: BACKGROUND, underline: false }; columns], wrapped: i + 1 < pieces.len() };
+                for (cell, &(c, fg)) in row.cells.iter_mut().zip(piece.iter()) {
+                    cell.c = c;
+                    cell.fg = fg;
+                }
+                rows.push(row);
+            }
+            if whole {
+                lines += 1;
+            } else {
+                borrowed = count;
+            }
+            if rows.len() == visible {
+                break;
+            }
+        }
+        let last_len = self.history.back().map_or(0, |line| match line.len() % columns {
+            0 if !line.is_empty() => columns,
+            n => n,
+        });
+        for _ in 0..lines {
+            self.history.pop_back();
+        }
+        rows.reverse();
+        let cursor_row = rows.len().saturating_sub(1);
+        for (slot, row) in grid.rows.iter_mut().zip(rows) {
+            *slot = row;
+        }
+        grid.borrowed = borrowed;
+        grid.place_cursor(cursor_row, last_len);
+        self.open_line = false;
+        self.grid = Some(grid);
+        self.scrolled = 0;
+        self.render();
+    }
+
+    /// Back from the grid to lines: what's on the main screen, down to the
+    /// cursor (or the last row written), joins the history, the cursor's
+    /// line last, which the next text goes on.
+    fn leave_grid(&mut self) {
+        let Some(mut grid) = self.grid.take() else { return };
+        let mut canvas = grid::Canvas { surface: &mut self.surface, left: self.margin, top: self.top, hidden: true };
+        grid.reset_modes(&mut canvas);
+        let (rows, cursor) = grid.main_screen();
+        let last = rows.iter().rposition(|row| !row.text().is_empty()).map_or(cursor, |written| written.max(cursor));
+        let kept: Vec<grid::Row> = rows.iter().take(last + 1).skip(grid.borrowed).cloned().collect();
+        let retired = core::mem::take(&mut grid.retired);
+        self.retire(&retired);
+        if kept.is_empty() {
+            self.history.push_back(Vec::new());
+        }
+        self.open_line = false;
+        self.retire(&kept);
+        self.open_line = false;
+        self.scrolled = 0;
+        self.render();
     }
 
     /// Fits whole lines between `top` and the bottom margin.
@@ -130,11 +259,38 @@ impl Console {
         (self.bottom - self.top) / LINE_HEIGHT
     }
 
+    /// A Linux program's text with no grid to go on: its codes left out,
+    /// lines kept.
+    fn write_plain(&mut self, bytes: &[u8]) {
+        let text = alloc::string::String::from_utf8_lossy(bytes);
+        let mut escape = 0u8;
+        for c in text.chars() {
+            match (escape, c) {
+                (0, '\x1b') => escape = 1,
+                (1, '[') => escape = 2,
+                (1, ']') => escape = 3,
+                (1, _) => escape = 0,
+                (2, '\x40'..='\x7e') => escape = 0,
+                (3, '\x07') => escape = 0,
+                (2 | 3, _) => {}
+                (_, '\r') => {}
+                (_, '\x08') => self.backspace(),
+                (_, c) if c == '\n' || c == '\t' || !c.is_control() => self.write_char(c),
+                _ => {}
+            }
+        }
+    }
+
     fn write_char(&mut self, c: char) {
         // New text brings the view back to the end.
         if self.scrolled > 0 {
             self.scrolled = 0;
             self.render();
+        }
+        if self.record && self.grid.is_some() {
+            let color = self.color;
+            self.on_grid(|grid, canvas| grid.put_text(c, color, canvas));
+            return;
         }
         match c {
             '\n' => {
@@ -189,18 +345,38 @@ impl Console {
         if self.hidden {
             return;
         }
+        if self.grid.is_some() && (self.scrolled == 0 || self.grid.as_ref().is_some_and(grid::Grid::on_second_screen)) {
+            self.scrolled = 0;
+            let (width, height) = (self.surface.width as i32, (self.surface.height - self.top) as i32);
+            self.surface.fill_rect(0, self.top as i32, width, height, BACKGROUND);
+            self.on_grid(|grid, canvas| grid.draw_all(canvas));
+            return;
+        }
         let columns = ((self.surface.width - 2 * self.margin) / CHAR_WIDTH).max(1);
         let visible = self.visible_rows();
         // Cut the newest lines into screen rows, newest row first, until
         // there are enough to fill the view at this scroll position.
         let wanted = visible + self.scrolled;
         let mut rows: Vec<&[(char, Color)]> = Vec::new();
+        // Scrolled back from the grid: its rows are the newest (and those
+        // it borrowed from the history's last line aren't shown twice).
+        let grid_rows: Vec<Vec<(char, Color)>> = self.grid.as_ref().map_or(Vec::new(), |grid| {
+            grid.rows.iter().map(|row| row.text().iter().map(|cell| (cell.c, cell.fg)).collect()).collect()
+        });
+        let mut skip_borrowed = self.grid.as_ref().map_or(0, |grid| grid.borrowed);
+        for row in grid_rows.iter().rev() {
+            rows.push(row);
+        }
         'lines: for line in self.history.iter().rev() {
             let pieces: Vec<&[(char, Color)]> =
                 if line.is_empty() { vec![&line[..]] } else { line.chunks(columns).collect() };
             for piece in pieces.into_iter().rev() {
+                if skip_borrowed > 0 {
+                    skip_borrowed -= 1;
+                    continue;
+                }
                 rows.push(piece);
-                if rows.len() == wanted {
+                if rows.len() >= wanted {
                     break 'lines;
                 }
             }
@@ -229,6 +405,9 @@ impl Console {
 
     /// Erases the character before the cursor, within the current line.
     fn backspace(&mut self) {
+        if self.on_grid(|grid, canvas| grid.write(b"\x08 \x08", canvas)).is_some() {
+            return;
+        }
         if self.x >= self.margin + CHAR_WIDTH && !self.hidden {
             self.x -= CHAR_WIDTH;
             self.surface.fill_rect(self.x as i32, self.y as i32, CHAR_WIDTH as i32, LINE_HEIGHT as i32, BACKGROUND);
@@ -243,11 +422,19 @@ impl Console {
         self.history.clear();
         self.history.push_back(Vec::new());
         self.scrolled = 0;
+        self.open_line = false;
+        if let Some(grid) = &mut self.grid {
+            grid.borrowed = 0;
+            self.on_grid(|grid, canvas| grid.write(b"\x1b[H\x1b[2J", canvas));
+        }
         self.render();
     }
 
     fn draw_cursor(&mut self, visible: bool) {
         if self.hidden {
+            return;
+        }
+        if self.scrolled == 0 && self.on_grid(|grid, canvas| grid.draw_cursor(canvas, visible)).is_some() {
             return;
         }
         let color = if visible { TEXT } else { BACKGROUND };
@@ -303,6 +490,7 @@ pub fn init(screen: &boot_info::Framebuffer, title: &'static str, version: &'sta
     // The bootloader maps the screen into the direct map.
     *SCREEN.lock() = Some(Screen {
         base: DIRECT_MAP + screen.phys_base,
+        phys: screen.phys_base,
         width: screen.width,
         height: screen.height,
         stride: screen.stride,
@@ -375,6 +563,12 @@ pub fn move_to_window(width: usize, height: usize) {
     let mut console = CONSOLE.lock();
     let history = console.as_mut().map(|c| core::mem::take(&mut c.history)).unwrap_or_default();
     let mut moved = Console::new(Surface::new(width, height), false, WINDOW_MARGIN, WINDOW_MARGIN, history);
+    if let Some(old) = console.as_mut() {
+        moved.grid = old.grid.take();
+        moved.open_line = old.open_line;
+        let (rows, columns) = (moved.visible_rows(), moved.columns());
+        moved.on_grid(|grid, canvas| grid.resize(rows, columns, canvas));
+    }
     moved.render();
     *console = Some(moved);
     CHANGED.store(true, Relaxed);
@@ -382,11 +576,63 @@ pub fn move_to_window(width: usize, height: usize) {
 
 /// Gives the console a new picture size, and redraws it there.
 pub fn resize(width: usize, height: usize) {
+    let mut grid = false;
     with_console(|console| {
         console.surface = Surface::new(width, height);
         console.fit();
+        let (rows, columns) = (console.visible_rows(), console.columns());
+        grid = console.on_grid(|grid, canvas| grid.resize(rows, columns, canvas)).is_some();
         console.render();
     });
+    // A Linux program with the terminal hears its size changed.
+    if grid {
+        crate::linux::terminal_resized();
+    }
+}
+
+/// What a Linux program writes to the terminal: text, and the codes that
+/// move the cursor, clear, colour and so on (see `grid`). Returns what the
+/// terminal answers, for the program to read as if typed.
+pub fn write_terminal(bytes: &[u8]) -> Vec<u8> {
+    let mut replies = Vec::new();
+    with_console(|console| {
+        if console.scrolled > 0 {
+            console.scrolled = 0;
+            console.render();
+        }
+        let written = console.on_grid(|grid, canvas| {
+            grid.write(bytes, canvas);
+            core::mem::take(&mut grid.replies)
+        });
+        match written {
+            Some(answer) => replies = answer,
+            // No grid (a program in the background, once the terminal is
+            // the shell's again): the text, without the codes.
+            None => console.write_plain(bytes),
+        }
+        // (The serial port makes its own line ends.)
+        let text = alloc::string::String::from_utf8_lossy(bytes).replace("\r\n", "\n");
+        crate::serial::write_fmt(format_args!("{text}"));
+    });
+    replies
+}
+
+/// The screen becomes a grid a Linux program can write anywhere in (it has
+/// the terminal now).
+pub fn enter_terminal() {
+    with_console(Console::enter_grid);
+}
+
+/// The screen is lines again, the grid's text added to them (the terminal
+/// is the shell's again).
+pub fn leave_terminal() {
+    with_console(Console::leave_grid);
+}
+
+/// Whether the arrow keys should send what an "application" asked for
+/// (ESC O A rather than ESC [ A).
+pub fn application_cursor() -> bool {
+    CONSOLE.lock().as_ref().and_then(|console| console.grid.as_ref()).is_some_and(|grid| grid.application_cursor)
 }
 
 /// Scrolls the view by `rows`: negative goes back through the history,
@@ -401,6 +647,11 @@ pub fn scroll(rows: isize) {
 /// How many rows the view shows, for scrolling a page at a time.
 pub fn visible_rows() -> usize {
     CONSOLE.lock().as_ref().map_or(1, Console::visible_rows)
+}
+
+/// How many characters fit across a row.
+pub fn columns() -> usize {
+    CONSOLE.lock().as_ref().map_or(80, |console| ((console.surface.width - 2 * console.margin) / CHAR_WIDTH).max(1))
 }
 
 /// Copies the console's picture onto `target`.
@@ -464,16 +715,19 @@ fn tagged_line(color: Color, tag: &str, message: fmt::Arguments) {
 /// When the kernel started, by the processor's cycle counter.
 static STARTED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// Milliseconds since the kernel started: by the cycle counter where the
-/// processor says how fast it counts (Intel's from 2015 on), else by the
-/// timer once it's running (0 before).
+/// Milliseconds since the kernel started: by the cycle counter, once it's
+/// known how fast that counts (see `time`) or where the processor says about
+/// how fast (Intel's from 2015 on), else by the timer once it's running (0
+/// before).
 fn since_start_ms() -> u64 {
-    let (max_leaf, ..) = crate::cpu::cpuid(0);
-    let mhz = if max_leaf >= 0x16 { (crate::cpu::cpuid(0x16).0 & 0xFFFF) as u64 } else { 0 };
-    if mhz > 0 {
-        return crate::cpu::cycles().saturating_sub(STARTED.load(Relaxed)) / mhz / 1000;
+    let says = || {
+        let base_mhz = if crate::cpu::cpuid(0).0 >= 0x16 { crate::cpu::cpuid(0x16).0 & 0xFFFF } else { 0 };
+        (base_mhz > 0).then_some(base_mhz as u64 * 1_000_000)
+    };
+    match crate::time::rate().or_else(says) {
+        Some(rate) => crate::cpu::cycles().saturating_sub(STARTED.load(Relaxed)) / (rate / 1000),
+        None => crate::interrupts::ticks() * 1000 / crate::interrupts::TIMER_HZ,
     }
-    crate::interrupts::ticks() * 1000 / crate::interrupts::TIMER_HZ
 }
 
 /// Prints a notice from the system in `color`, keeping it for the hardware
@@ -498,6 +752,8 @@ pub fn print_in(color: Color, args: fmt::Arguments) {
 /// Only for use right before the kernel halts.
 pub fn emergency(args: fmt::Arguments) {
     crate::serial::write_fmt(args);
+    // The display shows this screen, if the GPU had it show another.
+    crate::gpu::give_screen_back();
     if CONSOLE.is_locked() {
         // Whoever held the lock will never run again.
         unsafe { CONSOLE.force_unlock() };
@@ -524,7 +780,33 @@ pub fn emergency(args: fmt::Arguments) {
 }
 
 #[doc(hidden)]
+/// While the terminal runs a stage of a pipe: what its thread prints,
+/// caught instead of shown (anyone else's printing, and errors in red,
+/// still show).
+static CAUGHT: crate::sync::Mutex<Option<(usize, String)>> = crate::sync::Mutex::new(None);
+
+/// Starts catching what this thread prints.
+pub fn catch_start() {
+    *CAUGHT.lock() = Some((crate::scheduler::current(), String::new()));
+}
+
+/// Stops catching; returns what was caught.
+pub fn catch_end() -> String {
+    CAUGHT.lock().take().map(|(_, text)| text).unwrap_or_default()
+}
+
 pub fn _print(args: fmt::Arguments) {
+    // (try_lock: an interrupt printing while this core holds it mustn't
+    // wait for itself.)
+    if let Some(mut caught) = CAUGHT.try_lock()
+        && let Some((thread, text)) = caught.as_mut()
+        && *thread == crate::scheduler::current()
+    {
+        if text.len() < 16 << 20 {
+            let _ = text.write_fmt(args);
+        }
+        return;
+    }
     // The serial port is written under the console lock too, so text from
     // different cores comes out whole on both.
     with_console(|console| {
