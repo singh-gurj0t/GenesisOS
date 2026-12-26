@@ -1,0 +1,13 @@
+# Checks, on the build machine, that the kernel's FAT name lookup answers as
+# it did before it compared names in place. Not part of Genesis, nor of its
+# workspace: run it by itself, with
+#   cargo run --release --manifest-path tests/fat-lookup/Cargo.toml
+[workspace]
+
+[package]
+name = "fat-lookup"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+spin = "0.12"

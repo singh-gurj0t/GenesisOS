@@ -58,6 +58,14 @@ pub fn level() -> Option<u8> {
     Some((read(base, DUTY) as u64 * 100 / period).min(100) as u8)
 }
 
+/// Turns the backlight's LEDs off (going to sleep): `set` brings them back.
+pub fn off() {
+    let base = REGISTERS.load(Relaxed);
+    if base != 0 {
+        write(base, DUTY, 0);
+    }
+}
+
 /// Sets the screen's brightness, from 0 to 100 (never below `DIMMEST`).
 pub fn set(level: u8) {
     let base = REGISTERS.load(Relaxed);

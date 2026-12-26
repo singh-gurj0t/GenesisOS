@@ -11,35 +11,41 @@
 //! memory is switched off.
 //!
 //! The steps are those of Linux's iwlwifi (`iwl_trans_pcie_gen2_start_fw`
-//! and what it calls); `genesis_wifi::boot` has the memory layouts. There
-//! are no interrupts: this reads the card's registers, and the memory it
-//! writes to, until things happen. Its interrupt line is switched off.
+//! and what it calls); `genesis_wifi::boot` has the memory layouts. While
+//! it starts, this reads the card's registers, and the memory it writes
+//! to, until things happen. Once it's running it interrupts by a message
+//! (MSI), the plain way (not MSI-X), as iwlwifi's non-MSI-X path has it;
+//! but Wi-Fi's thread goes on looking by the clock until those interrupts
+//! have proved themselves (see `Running::listened`).
 
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{Ordering::SeqCst, fence};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst, fence};
 
 use genesis_wifi::boot::{self, Layout};
 use genesis_wifi::firmware::{FRAGMENTED_PNVM, Firmware, Image, Part};
 use genesis_wifi::pnvm;
 use genesis_wifi::ieee80211::{self, Address, Cipher, Network, Security};
+use genesis_wifi::regulatory::{self, Rules};
 use genesis_wifi::{scan, setup, tx};
 use genesis_wifi::transport::{self, NOTIFICATION, Received};
-use spin::Mutex;
 
 use crate::memory::{self, PAGE_SIZE};
+use crate::sync::Mutex;
 
 mod join;
 pub use join::Joined;
-use crate::{interrupts, pci, scheduler};
+use crate::{apic, interrupts, pci, scheduler};
 
 // Registers (offsets in the card's first memory area).
 const HW_IF_CONFIG: u64 = 0x000;
 /// The same register: one of its bits starts the boot from the context info.
 const CTXT_INFO_BOOT_CTRL: u64 = 0x000;
 const INT_COALESCING: u64 = 0x004;
+/// The second byte of INT_COALESCING: the periodic interrupt.
+const INT_PERIODIC: u64 = 0x005;
 const INT: u64 = 0x008;
 const INT_MASK: u64 = 0x00C;
 const FH_INT_STATUS: u64 = 0x010;
@@ -97,9 +103,27 @@ const HPET_VALUE: u32 = 0xFFFF_0000;
 const SW_BIT_RFKILL: u32 = 1 << 1;
 const CMD_BLOCKED: u32 = 1 << 2;
 const INT_ALIVE: u32 = 1 << 0;
+const INT_WAKEUP: u32 = 1 << 1;
+const INT_RESET_DONE: u32 = 1 << 2;
+const INT_SW_RX: u32 = 1 << 3;
+const INT_RF_KILL: u32 = 1 << 7;
 const INT_SW_ERR: u32 = 1 << 25;
+const INT_FH_TX: u32 = 1 << 27;
+const INT_RX_PERIODIC: u32 = 1 << 28;
 const INT_HW_ERR: u32 = 1 << 29;
 const INT_FH_RX: u32 = 1 << 31;
+/// What it may interrupt for while running: iwlwifi's CSR_INI_SET_MASK.
+const RUNNING_CAUSES: u32 =
+    INT_FH_RX | INT_HW_ERR | INT_FH_TX | INT_SW_ERR | INT_RF_KILL | INT_SW_RX | INT_WAKEUP | INT_RESET_DONE | INT_ALIVE | INT_RX_PERIODIC;
+/// Its errors: never acknowledged here, as `Driver::failed` reads them.
+const INT_ERRORS: u32 = INT_SW_ERR | INT_HW_ERR;
+/// FH_INT_STATUS's receive bits (high priority, channels 1 and 0) and send
+/// bits (channels 1 and 0), which INT's FH_RX and FH_TX gather.
+const FH_RX_CAUSES: u32 = 1 << 30 | 1 << 17 | 1 << 16;
+const FH_TX_CAUSES: u32 = 1 << 1 | 1 << 0;
+/// The periodic interrupt off, and on at 255 x 32 us (about 8 ms).
+const PERIODIC_OFF: u8 = 0x00;
+const PERIODIC_8MS: u8 = 0xFF;
 const CAUSE_IML: u32 = 1 << 1;
 const SHADOW_ALL: u32 = 0x800F_FFFF;
 const COALESCING_DEFAULT: u8 = 0x40;
@@ -132,6 +156,62 @@ const RX_MPDU: (u8, u8) = (0, 0xC1);
 /// its body from `BODY_AT`.
 const SLOT: usize = 2048;
 const BODY_AT: usize = 128;
+
+/// While the card interrupts: its registers' address, for the interrupt
+/// handler (0 while it doesn't).
+static REGISTERS: AtomicU64 = AtomicU64::new(0);
+/// How many times it has interrupted (since Genesis started).
+static HEARD: AtomicU32 = AtomicU32::new(0);
+/// Of the looks that found frames since it last started, how many came
+/// with an interrupt (for `wifi`); and whether it's interrupting now.
+static ANNOUNCED: AtomicU32 = AtomicU32::new(0);
+static INTERRUPTING: AtomicBool = AtomicBool::new(false);
+/// Why it doesn't interrupt, if it tried and couldn't (for `wifi`).
+static NOT_INTERRUPTING: crate::sync::Mutex<Option<&'static str>> = crate::sync::Mutex::new(None);
+/// Frames once came that no interrupt announced: from then on the card is
+/// looked at by the clock, until Genesis is started again.
+static GAVE_UP: AtomicBool = AtomicBool::new(false);
+/// Looks that found frames, each announced by an interrupt, before the
+/// card is trusted to say when it has some.
+pub const TRUST_AFTER: u32 = 20;
+/// How long a frame's interrupt may come after the frame is seen, in
+/// milliseconds: the card gathers them for 2 ms (INT_COALESCING), and one
+/// can come before the card says the frame's written, which the periodic
+/// interrupt 8 ms later then announces (as iwlwifi's comment has it).
+const ANNOUNCED_WITHIN: u64 = 10;
+
+/// The card interrupted (called with interrupts off): its interrupts off,
+/// as iwlwifi's `iwl_pcie_isr` turns them off, until the thread has seen to
+/// what it raised (`Running::heard`, `Running::listened`).
+pub fn interrupted() {
+    HEARD.fetch_add(1, SeqCst);
+    let base = REGISTERS.load(SeqCst);
+    if base != 0 {
+        unsafe { ((base + INT_MASK) as *mut u32).write_volatile(0) };
+    }
+}
+
+/// How the card tells Wi-Fi's thread it has something, for `wifi`.
+pub fn hearing() -> Option<String> {
+    let heard = HEARD.load(SeqCst);
+    if GAVE_UP.load(SeqCst) {
+        return Some(format!(
+            "Interrupts: not trusted any more: frames came that no interrupt announced, so the card is looked at by the clock, as before (until Genesis restarts; {heard} interrupts heard)."
+        ));
+    }
+    if let Some(why) = *NOT_INTERRUPTING.lock() {
+        return Some(format!("Interrupts: none ({why}), so the card is looked at by the clock, as before."));
+    }
+    if !INTERRUPTING.load(SeqCst) {
+        return None;
+    }
+    let announced = ANNOUNCED.load(SeqCst);
+    Some(if announced >= TRUST_AFTER {
+        format!("Interrupts: by message (MSI), proved ({TRUST_AFTER} lots of frames in a row each came with one): when it's quiet, the card is looked at when it interrupts, or every 100 ms ({heard} heard).")
+    } else {
+        format!("Interrupts: by message (MSI), on trial: {announced} of {TRUST_AFTER} lots of frames have come with one, so the card is still looked at by the clock too ({heard} heard).")
+    })
+}
 
 /// Waits up to `ms` milliseconds for `done`. Returns how long it took.
 fn wait(ms: u64, mut done: impl FnMut() -> bool) -> Option<u64> {
@@ -539,6 +619,10 @@ struct Driver {
     collecting: bool,
     /// Where the firmware logs an error: the LMAC's and the UMAC's tables.
     error_tables: (u32, u32),
+    /// Messages taken from the card so far.
+    taken: u64,
+    /// While it interrupts: how it did before, and the look under way.
+    interrupts: Option<Interrupts>,
     /// Send queues.
     queues: Vec<TxQueue>,
     /// The association ID, once associated.
@@ -549,13 +633,18 @@ struct Driver {
     /// the other end, and not.
     acked: u32,
     unacked: u32,
+    /// The country the firmware said it learned (MCC_CHUB_UPDATE: its code
+    /// and source), for asking for its rules.
+    country_learned: Option<(u16, u8)>,
 }
 
 impl Driver {
     /// Takes what the card sent: frames to `frames` (while collecting),
     /// the rest to `waiting`.
     fn pump(&mut self) {
-        for message in self.receiver.take(&self.card, self.memory) {
+        let messages = self.receiver.take(&self.card, self.memory);
+        self.taken += messages.len() as u64;
+        for message in messages {
             // How a frame went: its queue's slots up to there are free.
             if message.group <= 1 && message.command == tx::TX_COMMAND && message.sequence & NOTIFICATION == 0 {
                 if let Some(sent) = tx::sent(&message.data) {
@@ -574,6 +663,10 @@ impl Driver {
                 }
                 continue;
             }
+            if message.group <= 1 && message.command == regulatory::COUNTRY_LEARNED && message.sequence & NOTIFICATION != 0 {
+                self.country_learned = regulatory::country_learned(&message.data);
+                continue;
+            }
             if (message.group, message.command) == RX_MPDU {
                 if self.collecting
                     && self.frames.len() < 2048
@@ -589,6 +682,52 @@ impl Driver {
 
     fn failed(&self) -> bool {
         self.card.read(INT) & (INT_SW_ERR | INT_HW_ERR) != 0
+    }
+
+    /// Has the card interrupt by a message (MSI) to this core, for what
+    /// iwlwifi has it interrupt for while running. What came before is
+    /// taken first, so every frame from now on is one an interrupt should
+    /// announce.
+    fn take_interrupts(&mut self, log: &mut Vec<String>) {
+        *NOT_INTERRUPTING.lock() = None;
+        ANNOUNCED.store(0, SeqCst);
+        if GAVE_UP.load(SeqCst) {
+            log.push(String::from("   Interrupts: not used (frames came before that no interrupt announced); the card is looked at by the clock."));
+            return;
+        }
+        let Some(address) = apic::message_address(apic::local_apic_id()) else {
+            *NOT_INTERRUPTING.lock() = Some("this core's APIC ID doesn't fit in a message");
+            return;
+        };
+        self.card.write(INT_MASK, 0);
+        self.card.write(INT, !INT_ERRORS);
+        self.card.write(FH_INT_STATUS, FH_RX_CAUSES | FH_TX_CAUSES);
+        self.pump();
+        REGISTERS.store(self.card.base, SeqCst);
+        let Some(before) = self.device.interrupt_by_message(address, interrupts::WIFI_VECTOR as u16) else {
+            REGISTERS.store(0, SeqCst);
+            *NOT_INTERRUPTING.lock() = Some("the card can't interrupt by a message (MSI)");
+            log.push(String::from("   Interrupts: the card can't interrupt by a message (MSI), so it's looked at by the clock."));
+            return;
+        };
+        let heard = HEARD.load(SeqCst);
+        self.interrupts = Some(Interrupts { before, since: heard, start: heard, taken: self.taken, announced: 0 });
+        INTERRUPTING.store(true, SeqCst);
+        self.card.write(INT_MASK, RUNNING_CAUSES);
+        log.push(format!(
+            "   Interrupts: by message (MSI, vector {}); it's looked at by the clock too until {TRUST_AFTER} lots of frames have each come with one.",
+            interrupts::WIFI_VECTOR
+        ));
+    }
+
+    /// Switches its interrupts off, as they were before.
+    fn drop_interrupts(&mut self) {
+        if let Some(interrupts) = self.interrupts.take() {
+            self.card.write(INT_MASK, 0);
+            REGISTERS.store(0, SeqCst);
+            self.device.interrupt_as_before(&interrupts.before);
+            INTERRUPTING.store(false, SeqCst);
+        }
     }
 
     /// Sends a command (group, ID) and waits for its answer.
@@ -992,14 +1131,22 @@ pub fn start(device: &pci::Device, firmware: &Firmware, settings: Option<&[u8]>,
         frames: Vec::new(),
         collecting: false,
         error_tables: (alive.lmac_errors, alive.umac_errors),
+        taken: 0,
+        interrupts: None,
         queues: Vec::new(),
         aid: 0,
         sent: Vec::new(),
         acked: 0,
         unacked: 0,
+        country_learned: None,
     };
-    match set_up(&mut driver, subsystem, log) {
-        Some(own) => Some(Running { driver, own }),
+    // (Firmware with this capability answers MCC_UPDATE with version 4.)
+    let wide_answer = firmware.has_capability(MCC_UPDATE_11AX);
+    match set_up(&mut driver, subsystem, wide_answer, log) {
+        Some((own, rules)) => {
+            driver.take_interrupts(log);
+            Some(Running { driver, own, rules, wide_answer })
+        }
         None => {
             stop(&card, device, log);
             None
@@ -1098,7 +1245,7 @@ fn give_settings(
 /// Steps 7 and 8: the firmware finishes starting (and says what the card
 /// has), then it's set up as a station, ready to scan. Returns the card's
 /// address.
-fn set_up(driver: &mut Driver, subsystem: u16, log: &mut Vec<String>) -> Option<Address> {
+fn set_up(driver: &mut Driver, subsystem: u16, wide_answer: bool, log: &mut Vec<String>) -> Option<(Address, Option<Rules>)> {
     // 7. Its own setup, then what its NVM says.
     let begun = driver
         .command(setup::INIT_EXTENDED_CONFIG, &setup::init_extended_config())
@@ -1160,7 +1307,10 @@ fn set_up(driver: &mut Driver, subsystem: u16, log: &mut Vec<String>) -> Option<
         ("sharing with Bluetooth", setup::BT_CONFIG, setup::bt_config().to_vec()),
         ("the chip's timing", setup::SOC_CONFIG, soc.to_vec()),
         ("temperature handling", setup::TEMPERATURE_THRESHOLDS, setup::temperature_thresholds().to_vec()),
-        ("power saving", setup::POWER_TABLE, setup::power_table(false).to_vec()),
+        // (The card's own power saving on, as iwlwifi has it unless told
+        // to stay awake: it powers down what it isn't using. Dozing while
+        // in a network is the MAC's, set once joined.)
+        ("power saving", setup::POWER_TABLE, setup::power_table(true).to_vec()),
     ];
     for (what, id, payload) in steps {
         if let Err(why) = driver.command(id, &payload) {
@@ -1169,8 +1319,9 @@ fn set_up(driver: &mut Driver, subsystem: u16, log: &mut Vec<String>) -> Option<
         }
     }
     // The country: "the world" to start with; the firmware narrows it down
-    // from what it hears.
+    // from what it hears. Its answer lists what each channel allows.
     let mut country = String::from("set by the card");
+    let mut rules = None;
     if info.lar {
         match driver.command(scan::MCC_UPDATE, &scan::mcc_update()) {
             Ok(answer) => match scan::mcc_answer(&answer) {
@@ -1180,6 +1331,7 @@ fn set_up(driver: &mut Driver, subsystem: u16, log: &mut Vec<String>) -> Option<
                     } else {
                         format!("{}'s rules", String::from_utf8_lossy(&code))
                     };
+                    rules = regulatory::rules(&answer, wide_answer);
                 }
                 Some((status, _)) => {
                     log.push(format!("8. Setting the country's rules: the firmware said no (status {status})."));
@@ -1208,19 +1360,59 @@ fn set_up(driver: &mut Driver, subsystem: u16, log: &mut Vec<String>) -> Option<
         }
     }
     log.push(format!("8. Set up as a station ({country}{}).", if long_latency { ", the long-latency crystal" } else { "" }));
-    Some(own)
+    log.push(match &rules {
+        Some(rules) => format!("   {}.", rules.summary()),
+        None => String::from("   No channel list from the firmware: probing on 2.4 GHz's 1 to 11 only, listening elsewhere, joining at 20 MHz."),
+    });
+    Some((own, rules))
+}
+
+/// The firmware capability saying MCC_UPDATE's answer is version 4.
+const MCC_UPDATE_11AX: u32 = 89;
+
+/// While the card interrupts: how it did before (to put back), and the
+/// looks: how many times it had interrupted when the last one and this one
+/// began, the messages taken before this one, and how many of the looks
+/// that found frames each came with an interrupt.
+struct Interrupts {
+    before: pci::Interrupting,
+    since: u32,
+    start: u32,
+    taken: u64,
+    announced: u32,
 }
 
 /// A card that's running, set up as a station: Wi-Fi's thread keeps it.
 pub struct Running {
     driver: Driver,
     own: Address,
+    /// The country's rules the firmware gave (if it did).
+    rules: Option<Rules>,
+    wide_answer: bool,
 }
 
 impl Running {
     /// Scans for networks, saying how it went in `log`.
     pub fn scan(&mut self, log: &mut Vec<String>) -> Vec<Found> {
-        scan_for_networks(&mut self.driver, &self.own, log)
+        scan_for_networks(&mut self.driver, &self.own, self.rules.as_ref(), log)
+    }
+
+    /// If the firmware has learned the country (from what it heard), asks
+    /// for that country's rules, as Linux does, saying so in `log`.
+    pub fn country_update(&mut self, log: &mut Vec<String>) {
+        self.driver.pump();
+        let Some((code, source)) = self.driver.country_learned.take() else { return };
+        let name = String::from_utf8_lossy(&[(code >> 8) as u8, code as u8]).into_owned();
+        match self.driver.command(scan::MCC_UPDATE, &regulatory::mcc_update(code, source)) {
+            Ok(answer) => match regulatory::rules(&answer, self.wide_answer).filter(|r| r.status <= 1) {
+                Some(rules) => {
+                    log.push(format!("   The card learned the country ({name}): {}.", rules.summary()));
+                    self.rules = Some(rules);
+                }
+                None => log.push(format!("   The card learned the country ({name}), but its rules' answer ({} bytes) didn't read right.", answer.len())),
+            },
+            Err(why) => log.push(format!("   The card learned the country ({name}), but asking for its rules: {why}.")),
+        }
     }
 
     /// Whether the firmware has stopped (an error it reported).
@@ -1233,9 +1425,99 @@ impl Running {
         self.driver.error_report()
     }
 
-    /// Stops the card (it can be started again).
-    pub fn stop(self, log: &mut Vec<String>) {
+    /// Stops the card (it can be started again), its interrupts off first.
+    pub fn stop(mut self, log: &mut Vec<String>) {
+        self.driver.drop_interrupts();
         stop(&self.driver.card, &self.driver.device, log);
+    }
+
+    /// Before a look at the card: what it raised, acknowledged (all but its
+    /// errors, which `failed` reads), as iwlwifi's `iwl_pcie_irq_handler`
+    /// does: INT, then FH_INT_STATUS's receive and send bits; and the
+    /// periodic interrupt as a one-shot, 8 ms after real frames, for any
+    /// the card hadn't yet said were written when it interrupted.
+    pub fn heard(&mut self) {
+        let driver = &mut self.driver;
+        let Some(interrupts) = driver.interrupts.as_mut() else { return };
+        interrupts.since = interrupts.start;
+        interrupts.start = HEARD.load(SeqCst);
+        interrupts.taken = driver.taken;
+        let card = driver.card;
+        let raised = card.read(INT);
+        if raised == u32::MAX {
+            return;
+        }
+        card.write(INT, (raised | !RUNNING_CAUSES) & !INT_ERRORS);
+        if raised & (INT_FH_RX | INT_SW_RX) != 0 {
+            card.write(FH_INT_STATUS, FH_RX_CAUSES);
+        }
+        if raised & INT_RX_PERIODIC != 0 || raised & (INT_FH_RX | INT_SW_RX) != 0 {
+            card.write8(INT_PERIODIC, PERIODIC_OFF);
+            if raised & (INT_FH_RX | INT_SW_RX) != 0 {
+                card.write8(INT_PERIODIC, PERIODIC_8MS);
+            }
+        }
+        if raised & INT_FH_TX != 0 {
+            card.write(FH_INT_STATUS, FH_TX_CAUSES);
+        }
+    }
+
+    /// After a look: its interrupts on again (the handler turned them off),
+    /// and whether the frames it found came with one: an interrupt since
+    /// the last look began, or within `ANNOUNCED_WITHIN` ms. One that came
+    /// without gives up on them for good. Says so when they've proved
+    /// themselves, or been given up on.
+    pub fn listened(&mut self) -> Option<String> {
+        let driver = &mut self.driver;
+        let interrupts = driver.interrupts.as_mut()?;
+        driver.card.write(INT_MASK, RUNNING_CAUSES);
+        if driver.taken == interrupts.taken {
+            return None;
+        }
+        let since = interrupts.since;
+        let announced = HEARD.load(SeqCst) != since || wait(ANNOUNCED_WITHIN, || HEARD.load(SeqCst) != since).is_some();
+        if announced {
+            interrupts.announced = interrupts.announced.saturating_add(1);
+            ANNOUNCED.store(interrupts.announced, SeqCst);
+            return (interrupts.announced == TRUST_AFTER).then(|| {
+                format!("   Interrupts proved themselves: {TRUST_AFTER} lots of frames in a row each came with one, so when it's quiet the card is looked at every 100 ms, or when it interrupts.")
+            });
+        }
+        let after = interrupts.announced;
+        GAVE_UP.store(true, SeqCst);
+        driver.drop_interrupts();
+        Some(format!(
+            "   Interrupts given up on: frames came that no interrupt announced (after {after} lots that did), so the card is looked at by the clock from now on (every 10 ms when quiet in a network)."
+        ))
+    }
+
+    /// How long Wi-Fi's thread may leave the card when it's quiet (ms):
+    /// `by_clock` until its interrupts have proved themselves, then 100.
+    pub fn patience(&self, by_clock: u64) -> u64 {
+        match &self.driver.interrupts {
+            Some(interrupts) if interrupts.announced >= TRUST_AFTER => 100,
+            _ => by_clock,
+        }
+    }
+
+    /// Its interrupts switched off and set up again, from nothing raised
+    /// (leaving a network): what they've proved so far stands.
+    pub fn interrupts_again(&mut self) {
+        let driver = &mut self.driver;
+        if driver.interrupts.is_none() {
+            return;
+        }
+        let card = driver.card;
+        card.write(INT_MASK, 0);
+        card.write8(INT_PERIODIC, PERIODIC_OFF);
+        card.write(INT, !INT_ERRORS);
+        card.write(FH_INT_STATUS, FH_RX_CAUSES | FH_TX_CAUSES);
+        driver.pump();
+        if let Some(interrupts) = driver.interrupts.as_mut() {
+            let heard = HEARD.load(SeqCst);
+            (interrupts.since, interrupts.start, interrupts.taken) = (heard, heard, driver.taken);
+        }
+        card.write(INT_MASK, RUNNING_CAUSES);
     }
 }
 
@@ -1247,14 +1529,17 @@ pub struct Found {
     pub signal: i8,
 }
 
-/// Scans every channel for networks (`own` is the card's address), saying
-/// what it found in `log`.
-fn scan_for_networks(driver: &mut Driver, own: &Address, log: &mut Vec<String>) -> Vec<Found> {
-    let channels = scan::channels();
+/// Scans the channels the country's rules allow (`own` is the card's
+/// address), probing only where they let us, saying what it found in `log`.
+fn scan_for_networks(driver: &mut Driver, own: &Address, rules: Option<&Rules>, log: &mut Vec<String>) -> Vec<Found> {
+    let channels = match rules {
+        Some(rules) if !rules.scan_channels().is_empty() => rules.scan_channels(),
+        _ => scan::channels(),
+    };
     driver.frames.clear();
     driver.collecting = true;
     let started = interrupts::ticks();
-    if let Err(why) = driver.command(scan::SCAN_REQUEST, &scan::scan_request(own, &channels, true)) {
+    if let Err(why) = driver.command(scan::SCAN_REQUEST, &scan::scan_request(own, &channels)) {
         log.push(format!("9. The scan didn't start: {why}."));
         return Vec::new();
     }
@@ -1289,8 +1574,9 @@ fn scan_for_networks(driver: &mut Driver, own: &Address, log: &mut Vec<String>) 
             names.push(name);
         }
     }
+    let probed = channels.iter().filter(|&&(_, _, probe)| probe).count();
     log.push(format!(
-        "9. Scanned {} channels in {ms} ms ({how}): heard {heard} frames, {} routers, {} networks{}",
+        "9. Scanned {} channels ({probed} probed, the rest listened on) in {ms} ms ({how}): heard {heard} frames, {} routers, {} networks{}",
         channels.len(),
         found.len(),
         names.len(),
@@ -1301,7 +1587,16 @@ fn scan_for_networks(driver: &mut Driver, own: &Address, log: &mut Vec<String>) 
         let name = if f.network.ssid.is_empty() { String::from("(hidden)") } else { f.network.name() };
         // (A TKIP group cipher is a WPA/WPA2 mixed-mode router.)
         let group = if f.network.group_cipher == Cipher::Tkip && f.network.security != Security::Open { " (group frames TKIP)" } else { "" };
-        log.push(format!("   {name}: channel {} ({band}), {}{group}, {} dBm", f.network.channel, f.network.security.name(), f.signal));
+        // What it runs: Wi-Fi 5 or 4, and how wide.
+        let kind = if f.network.vht.is_some() && f.network.channel > 14 {
+            format!(", Wi-Fi 5 ({} MHz)", f.network.router_width().mhz())
+        } else if f.network.ht_in_use().is_some() {
+            format!(", Wi-Fi 4 ({} MHz)", f.network.router_width().mhz())
+        } else {
+            String::new()
+        };
+        let radar = if rules.is_some_and(|r| r.channel(f.network.channel).is_some_and(|c| c.radar())) { ", a radar channel" } else { "" };
+        log.push(format!("   {name}: channel {} ({band}{radar}), {}{group}{kind}, {} dBm", f.network.channel, f.network.security.name(), f.signal));
     }
     found
 }
