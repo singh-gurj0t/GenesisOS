@@ -4,9 +4,8 @@
 
 use alloc::vec::Vec;
 
-use spin::Mutex;
-
 use crate::cpu::{inl, outl};
+use crate::sync::Mutex;
 
 const CONFIG_ADDRESS: u16 = 0xCF8;
 const CONFIG_DATA: u16 = 0xCFC;
@@ -14,12 +13,21 @@ const CONFIG_DATA: u16 = 0xCFC;
 const COMMAND: u8 = 0x04;
 const COMMAND_MEMORY: u32 = 1 << 1;
 const COMMAND_BUS_MASTER: u32 = 1 << 2;
+/// No interrupts by the old wires (INTx).
+const COMMAND_NO_WIRE: u32 = 1 << 10;
 const BAR0: u8 = 0x10;
 const CAPABILITIES: u8 = 0x34;
 /// In the status register (the top half of COMMAND's dword): there's a
 /// list of capabilities.
 const STATUS_CAPABILITIES: u32 = 1 << 4;
 const CAPABILITY_POWER: u32 = 0x01;
+/// Interrupts by messages (MSI), and what its first register says.
+const CAPABILITY_MSI: u32 = 0x05;
+const MSI_ENABLE: u32 = 1 << 16;
+/// How many messages it may send (their number's logarithm).
+const MSI_SEVERAL: u32 = 7 << 20;
+const MSI_64_BIT: u32 = 1 << 23;
+const MSI_CAN_MASK: u32 = 1 << 24;
 const BAR_64_BIT: u32 = 0b100;
 
 /// One function of one device on the bus.
@@ -94,6 +102,10 @@ pub fn config_write(bus: u8, slot: u8, function: u8, offset: u16, width: u8, val
     Some(())
 }
 
+/// How a device was set to interrupt, before [`Device::interrupt_by_message`]:
+/// registers of its configuration, and what they said.
+pub struct Interrupting(Vec<(u8, u32)>);
+
 impl Device {
     pub fn read(&self, offset: u8) -> u32 {
         read(self.bus, self.slot, self.function, offset)
@@ -114,9 +126,8 @@ impl Device {
         Some(high << 32 | (low & !0xF) as u64)
     }
 
-    /// What the device's power-management registers say: its power state
-    /// (0 is full power, 3 asleep), if it has them.
-    pub fn power_state(&self) -> Option<u32> {
+    /// Where in its configuration capability `id` is, if it has it.
+    fn capability(&self, id: u32) -> Option<u8> {
         if (self.read(COMMAND) >> 16) & STATUS_CAPABILITIES == 0 {
             return None;
         }
@@ -126,12 +137,56 @@ impl Device {
                 return None;
             }
             let header = self.read(at);
-            if header & 0xFF == CAPABILITY_POWER {
-                return Some(self.read(at + 4) & 3);
+            if header & 0xFF == id {
+                return Some(at);
             }
             at = ((header >> 8) & 0xFC) as u8;
         }
         None
+    }
+
+    /// Has the device interrupt by a message (MSI): writing `data` to
+    /// `address`, which is how it reaches a processor (see
+    /// `apic::message_address`). `None` if it can't. The other way back is
+    /// [`Device::interrupt_as_before`].
+    pub fn interrupt_by_message(&self, address: u32, data: u16) -> Option<Interrupting> {
+        let at = self.capability(CAPABILITY_MSI)?;
+        let control = self.read(at);
+        let wide = control & MSI_64_BIT != 0;
+        let data_at = at + if wide { 12 } else { 8 };
+        // (The status in the command register's upper half clears where
+        // ones are written: none are.)
+        let mut before = Vec::from([(at, control), (at + 4, self.read(at + 4)), (data_at, self.read(data_at)), (COMMAND, self.read(COMMAND) & 0xFFFF)]);
+        let off = control & !(MSI_ENABLE | MSI_SEVERAL);
+        self.write(at, off);
+        self.write(at + 4, address);
+        if wide {
+            before.push((at + 8, self.read(at + 8)));
+            self.write(at + 8, 0);
+        }
+        self.write(data_at, data as u32);
+        if control & MSI_CAN_MASK != 0 {
+            before.push((data_at + 4, self.read(data_at + 4)));
+            self.write(data_at + 4, 0);
+        }
+        self.write(COMMAND, self.read(COMMAND) & 0xFFFF | COMMAND_NO_WIRE);
+        self.write(at, off | MSI_ENABLE);
+        Some(Interrupting(before))
+    }
+
+    /// Puts back how the device interrupted `before`.
+    pub fn interrupt_as_before(&self, before: &Interrupting) {
+        let (at, control) = before.0[0];
+        // (Off while the rest changes, then as it was.)
+        self.write(at, self.read(at) & !MSI_ENABLE);
+        before.0[1..].iter().for_each(|&(register, was)| self.write(register, was));
+        self.write(at, control);
+    }
+
+    /// What the device's power-management registers say: its power state
+    /// (0 is full power, 3 asleep), if it has them.
+    pub fn power_state(&self) -> Option<u32> {
+        Some(self.read(self.capability(CAPABILITY_POWER)? + 4) & 3)
     }
 
     fn header_type(&self) -> u32 {

@@ -5,7 +5,9 @@
 //! transfers ("bulk-only transport"); hubs, whose ports it looks after much
 //! as the controller does its own; and phones sharing their connection (USB
 //! tethering), over RNDIS (as Android phones speak it) or CDC Ethernet,
-//! whose frames it passes to and from the network (see `net::Link`).
+//! whose frames it passes to and from the network (see `net::Link`); and
+//! Bluetooth controllers, whose commands, events and data it carries for
+//! `bluetooth`.
 //!
 //! The controller works from rings of 16-byte "TRBs" in memory: we put
 //! commands on the command ring and transfers on each endpoint's transfer
@@ -19,10 +21,9 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering, fence};
 
-use spin::Mutex;
-
 use crate::block::{self, BlockDevice, SECTOR_SIZE};
 use crate::net::Link;
+use crate::sync::Mutex;
 use crate::{console, fs, interrupts, keyboard, memory, mouse, net, pci, scheduler, storage};
 
 // Capability, operational and runtime registers.
@@ -142,9 +143,8 @@ struct Device {
     /// The interrupt endpoint's context index, and its ring.
     endpoint: u8,
     ring: Ring,
-    /// The keyboard's last report, and the key held (for repeating it).
-    last: [u8; 8],
-    held: Option<(u8, u64)>,
+    /// A keyboard's keys.
+    keys: Keys,
     /// Reports received so far.
     reports: u64,
 }
@@ -211,6 +211,35 @@ struct NetDevice {
     frames_in: u64,
     frames_out: u64,
 }
+
+/// A Bluetooth controller (class E0, subclass 1, protocol 1): HCI commands
+/// go to it as class requests on endpoint 0, events come from its
+/// interrupt endpoint, and data on its bulk endpoints (in Intel's
+/// bootloader, its firmware goes out and events come back on them too).
+struct Bluetooth {
+    slot: u8,
+    place: Place,
+    vendor: u16,
+    product: u16,
+    /// Endpoint 0, for commands (taken out while one is under way).
+    ep0: Option<Ring>,
+    /// A page commands' bytes go out from.
+    page: u64,
+    event_endpoint: u8,
+    event_ring: Ring,
+    in_endpoint: u8,
+    in_ring: Ring,
+    out_endpoint: u8,
+    out_ring: Ring,
+    /// A page data goes out from.
+    out_page: u64,
+}
+
+/// Pieces of events in flight from a Bluetooth controller's interrupt
+/// endpoint (each a packet, at most 64 bytes), and transfers from its bulk
+/// one (1 KiB each, in a page).
+const BLUETOOTH_EVENT_PIECES: u64 = 8;
+const BLUETOOTH_BULK_PIECES: u64 = 4;
 
 /// Pages a network device's frames arrive in, each waiting on a transfer.
 const NET_RECEIVE_PAGES: u64 = 4;
@@ -312,6 +341,9 @@ fn speed_name(speed: u32) -> &'static str {
 
 
 static NEXT_DRIVE: AtomicU32 = AtomicU32::new(1);
+/// The vendor of the Bluetooth controller plugged in (0: none), for asking
+/// without waiting for a drive that's being read.
+static BLUETOOTH_VENDOR: AtomicU32 = AtomicU32::new(0);
 /// Each drive's id, and the disk it became (such as "usb0").
 static DRIVE_NAMES: Mutex<Vec<(u32, String)>> = Mutex::new(Vec::new());
 
@@ -344,6 +376,9 @@ pub fn describe() -> Option<Vec<String>> {
             let kind = if phone.rndis { "RNDIS" } else { "CDC Ethernet" };
             found.push(line(&phone.place, format!("network ({kind}): {} frames in, {} out", phone.frames_in, phone.frames_out)));
         }
+        for radio in &controller.bluetooth {
+            found.push(line(&radio.place, format!("Bluetooth ({:04x}:{:04x}): see 'bluetooth'", radio.vendor, radio.product)));
+        }
         for (place, why) in &controller.unused {
             found.push(line(place, format!("not used: {why}")));
         }
@@ -375,6 +410,7 @@ struct Controller {
     drives: Vec<Drive>,
     hubs: Vec<Hub>,
     nets: Vec<NetDevice>,
+    bluetooth: Vec<Bluetooth>,
     /// Phones plugged in since the USB thread last looked, for it to give
     /// the network (outside the controllers' lock).
     net_plugged: Vec<Arc<Link>>,
@@ -547,10 +583,19 @@ impl BlockDevice for UsbDisk {
     }
 
     fn flush(&self) -> block::Result<()> {
-        // SYNCHRONIZE CACHE(10); drives without a cache may refuse it.
+        // SYNCHRONIZE CACHE(10). Drives without a cache may refuse it: so
+        // it's asked what was wrong (REQUEST SENSE). Its medium, or its own
+        // hardware: then what was written may be lost.
         self.with(|controller, index| {
-            let _ = controller.scsi(index, &[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], false, 0);
-            Ok(())
+            if controller.scsi(index, &[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0], false, 0).is_some() {
+                return Ok(());
+            }
+            let failed = Err("the USB drive couldn't store what was written to it");
+            if controller.scsi(index, &[0x03, 0, 0, 0, 18, 0], true, 18).is_none() {
+                return failed;
+            }
+            let sense = unsafe { (memory::phys_to_virt(controller.drives[index].data + 2) as *const u8).read_volatile() };
+            if matches!(sense & 0xF, 0x3 | 0x4) { failed } else { Ok(()) }
         })
     }
 }
@@ -632,6 +677,7 @@ impl Controller {
             drives: Vec::new(),
             hubs: Vec::new(),
             nets: Vec::new(),
+            bluetooth: Vec::new(),
             net_plugged: Vec::new(),
             plugged: Vec::new(),
             unplugged: Vec::new(),
@@ -662,17 +708,29 @@ impl Controller {
         Some(event)
     }
 
-    /// Waits for an event that `wanted` accepts, keeping the others for later.
+    /// Waits a second for an event that `wanted` accepts, keeping the others
+    /// for later.
     fn wait_event(&mut self, wanted: impl Fn(&[u32; 4]) -> bool) -> Option<[u32; 4]> {
-        let until = interrupts::ticks() + interrupts::TIMER_HZ;
-        while interrupts::ticks() < until {
+        self.wait_event_for(1, wanted)
+    }
+
+    /// The same, for as many seconds: but no longer than one if something
+    /// is plugged in or pulled out meanwhile, which may be what's waited for.
+    fn wait_event_for(&mut self, seconds: u64, wanted: impl Fn(&[u32; 4]) -> bool) -> Option<[u32; 4]> {
+        let started = interrupts::ticks();
+        loop {
+            // (Looked at before the event, not after: this core may not have
+            // run for a while in between, in a virtual machine.)
+            let waited = interrupts::ticks() - started;
+            let changed = || self.deferred.iter().any(|event| (event[3] >> 10) & 0x3F == PORT_STATUS_CHANGE);
+            let out_of_time = waited >= seconds * interrupts::TIMER_HZ || waited >= interrupts::TIMER_HZ && changed();
             match self.next_event() {
                 Some(event) if wanted(&event) => return Some(event),
                 Some(event) => self.deferred.push(event),
+                None if out_of_time => return None,
                 None => core::hint::spin_loop(),
             }
         }
-        None
     }
 
     /// Runs a command; returns the completion event if it succeeded.
@@ -740,6 +798,7 @@ impl Controller {
             || self.drives.iter().any(|d| d.place.same(place))
             || self.hubs.iter().any(|h| h.place.same(place))
             || self.nets.iter().any(|n| n.place.same(place))
+            || self.bluetooth.iter().any(|b| b.place.same(place))
             || self.unused.iter().any(|u| u.0.same(place))
     }
 
@@ -842,6 +901,10 @@ impl Controller {
         let mut data_interface = false;
         let (mut net_in, mut net_out) = (None, None);
         let mut mac_string = 0u8;
+        // A Bluetooth controller's interface: its interrupt endpoint
+        // (number, packet size, interval) and bulk ones (number, size).
+        let mut radio_interface = false;
+        let (mut radio_events, mut radio_in, mut radio_out) = (None, None, None);
         while at + 1 < total {
             let (length, kind) = (byte(at) as usize, byte(at + 1));
             if length == 0 {
@@ -862,6 +925,7 @@ impl Controller {
                     if net_control.is_none() && (rndis || class == (0x02, 0x06, 0x00)) {
                         net_control = Some((byte(at + 2), rndis));
                     }
+                    radio_interface = class == (0xE0, 0x01, 0x01) && byte(at + 3) == 0;
                     data_interface = class.0 == 0x0A && net_control.is_some() && (net_in.is_none() || net_out.is_none());
                     if data_interface {
                         net_data = Some((byte(at + 2), byte(at + 3)));
@@ -901,6 +965,14 @@ impl Controller {
                             net_out = net_out.or(endpoint);
                         }
                     }
+                    if radio_interface {
+                        match (attributes & 3, address & 0x80 != 0) {
+                            (3, true) => radio_events = radio_events.or(Some((address & 0xF, max_packet, byte(at + 6)))),
+                            (2, true) => radio_in = radio_in.or(Some((address & 0xF, max_packet))),
+                            (2, false) => radio_out = radio_out.or(Some((address & 0xF, max_packet))),
+                            _ => {}
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -918,6 +990,10 @@ impl Controller {
                 self.control(slot, &mut ep0, [0x01, 11, alternate, 0, data, 0, 0, 0], buffer).ok_or("its network side didn't switch on")?;
             }
             return self.attach_net(slot, place, &mut ep0, input, buffer, (control, rndis, mac_string), inward, outward);
+        }
+        if let (Some(events), Some(inward), Some(outward)) = (radio_events, radio_in, radio_out) {
+            self.control(slot, &mut ep0, [0x00, 9, configuration, 0, 0, 0, 0, 0], buffer).ok_or("it didn't switch on")?;
+            return self.attach_bluetooth(slot, place, ep0, input, buffer, events, inward, outward);
         }
         let Some((kind, number, endpoint_number, max_packet, interval)) = found else {
             let (Some(inward), Some(outward)) = (bulk_in, bulk_out) else { return Err(UNSUPPORTED) };
@@ -946,7 +1022,7 @@ impl Controller {
         put(e + 16, max_packet | max_packet << 16);
         self.command(input, 0, CONFIGURE_ENDPOINT << 10 | (slot as u32) << 24).ok_or("its endpoint couldn't be set up")?;
 
-        let mut device = Device { slot, place, kind, endpoint, ring, last: [0; 8], held: None, reports: 0 };
+        let mut device = Device { slot, place, kind, endpoint, ring, keys: Keys::new(), reports: 0 };
         // Each report lands in its own 64 bytes of the page.
         for i in 0..8u64 {
             device.ring.push(buffer + i * 64, max_packet.min(64), NORMAL << 10 | 1 << 5);
@@ -1110,6 +1186,113 @@ impl Controller {
         self.nets.push(device);
         self.net_plugged.push(link);
         Ok(())
+    }
+
+    /// Sets up a Bluetooth controller's endpoints: its interrupt one (for
+    /// events) and its bulk ones, each with transfers waiting.
+    #[allow(clippy::too_many_arguments)]
+    fn attach_bluetooth(&mut self, slot: u8, place: Place, mut ep0: Ring, input: u64, buffer: u64, events: (u8, u32, u8), inward: (u8, u32), outward: (u8, u32)) -> Result<(), &'static str> {
+        const MEMORY: &str = "there wasn't the memory for it";
+        // Its IDs, from the whole device descriptor.
+        self.control(slot, &mut ep0, [0x80, 6, 0, 1, 0, 0, 18, 0], buffer).ok_or("it didn't say what it is")?;
+        let data = memory::phys_to_virt(buffer) as *const u8;
+        let word = |at: usize| unsafe { data.add(at).read_volatile() as u16 | (data.add(at + 1).read_volatile() as u16) << 8 };
+        let (vendor, product) = (word(8), word(10));
+        let (event_endpoint, in_endpoint, out_endpoint) = (events.0 * 2 + 1, inward.0 * 2 + 1, outward.0 * 2);
+        let (event_ring, in_ring, out_ring) = (Ring::new().ok_or(MEMORY)?, Ring::new().ok_or(MEMORY)?, Ring::new().ok_or(MEMORY)?);
+        let c = self.context;
+        let context = memory::phys_to_virt(input);
+        let put = |offset: u64, value: u32| unsafe { ((context + offset) as *mut u32).write_volatile(value) };
+        unsafe { core::ptr::write_bytes(context as *mut u8, 0, 4096) };
+        put(4, 1 | 1 << event_endpoint | 1 << in_endpoint | 1 << out_endpoint);
+        self.slot_context(input, &place, event_endpoint.max(in_endpoint).max(out_endpoint) as u32, None);
+        let e = (event_endpoint as u64 + 1) * c;
+        put(e, poll_interval(place.speed, events.2) << 16);
+        put(e + 4, 3 << 1 | 7 << 3 | events.1 << 16); // interrupt in
+        put(e + 8, event_ring.base as u32 | 1);
+        put(e + 12, (event_ring.base >> 32) as u32);
+        put(e + 16, events.1 | events.1 << 16);
+        for (endpoint, kind, packet, ring) in [(in_endpoint, 6, inward.1, &in_ring), (out_endpoint, 2, outward.1, &out_ring)] {
+            let e = (endpoint as u64 + 1) * c;
+            put(e + 4, 3 << 1 | kind << 3 | packet << 16);
+            put(e + 8, ring.base as u32 | 1);
+            put(e + 12, (ring.base >> 32) as u32);
+            put(e + 16, 1024);
+        }
+        self.command(input, 0, CONFIGURE_ENDPOINT << 10 | (slot as u32) << 24).ok_or("its endpoints couldn't be set up")?;
+        let (event_page, in_page, out_page) = (
+            memory::allocate_zeroed_frame().ok_or(MEMORY)?,
+            memory::allocate_zeroed_frame().ok_or(MEMORY)?,
+            memory::allocate_zeroed_frame().ok_or(MEMORY)?,
+        );
+        let mut radio = Bluetooth { slot, place, vendor, product, ep0: Some(ep0), page: buffer, event_endpoint, event_ring, in_endpoint, in_ring, out_endpoint, out_ring, out_page };
+        for i in 0..BLUETOOTH_EVENT_PIECES {
+            radio.event_ring.push(event_page + i * 64, 64, NORMAL << 10 | COMPLETION_EVENT | SHORT_EVENT);
+        }
+        for i in 0..BLUETOOTH_BULK_PIECES {
+            radio.in_ring.push(in_page + i * 1024, 1024, NORMAL << 10 | COMPLETION_EVENT | SHORT_EVENT);
+        }
+        write32(self.doorbells + slot as u64 * 4, event_endpoint as u32);
+        write32(self.doorbells + slot as u64 * 4, in_endpoint as u32);
+        self.bluetooth.push(radio);
+        BLUETOOTH_VENDOR.store(vendor as u32, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// What came from a Bluetooth controller's interrupt or bulk in
+    /// endpoint: handed to `bluetooth`, and the buffer put back.
+    fn bluetooth_received(&mut self, index: usize, event: [u32; 4], bulk: bool) {
+        let doorbells = self.doorbells;
+        let radio = &mut self.bluetooth[index];
+        let trb = event[0] as u64 | (event[1] as u64) << 32;
+        let buffer = unsafe { (memory::phys_to_virt(trb) as *const u64).read_volatile() };
+        let size = if bulk { 1024 } else { 64 };
+        if matches!(event[2] >> 24, SUCCESS | SHORT_PACKET) {
+            let length = (size as usize).saturating_sub((event[2] & 0xFF_FFFF) as usize);
+            let data = unsafe { core::slice::from_raw_parts(memory::phys_to_virt(buffer) as *const u8, length) };
+            crate::bluetooth::received(bulk, data);
+        }
+        let (ring, endpoint) = if bulk { (&mut radio.in_ring, radio.in_endpoint) } else { (&mut radio.event_ring, radio.event_endpoint) };
+        ring.push(buffer, size, NORMAL << 10 | COMPLETION_EVENT | SHORT_EVENT);
+        write32(doorbells + radio.slot as u64 * 4, endpoint as u32);
+    }
+
+    /// An HCI command packet to the Bluetooth controller (a class request
+    /// on endpoint 0).
+    fn bluetooth_command(&mut self, packet: &[u8]) -> Result<(), &'static str> {
+        let radio = self.bluetooth.first_mut().ok_or("there's no Bluetooth controller")?;
+        if packet.len() > 2048 {
+            return Err("a command too big to send");
+        }
+        let (slot, page) = (radio.slot, radio.page);
+        let mut ep0 = radio.ep0.take().ok_or("a command is already being sent")?;
+        unsafe { core::ptr::copy_nonoverlapping(packet.as_ptr(), memory::phys_to_virt(page) as *mut u8, packet.len()) };
+        let length = (packet.len() as u16).to_le_bytes();
+        let sent = self.control(slot, &mut ep0, [0x20, 0, 0, 0, 0, 0, length[0], length[1]], page);
+        if let Some(radio) = self.bluetooth.iter_mut().find(|r| r.slot == slot) {
+            radio.ep0 = Some(ep0);
+        }
+        sent.ok_or("the controller didn't take the command")
+    }
+
+    /// Bytes to the Bluetooth controller's bulk out endpoint (Intel's
+    /// firmware, in its bootloader), waiting until they've gone.
+    fn bluetooth_bulk(&mut self, bytes: &[u8]) -> Result<(), &'static str> {
+        let doorbells = self.doorbells;
+        let radio = self.bluetooth.first_mut().ok_or("there's no Bluetooth controller")?;
+        if bytes.is_empty() || bytes.len() > 4096 {
+            return Err("data the wrong size to send");
+        }
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), memory::phys_to_virt(radio.out_page) as *mut u8, bytes.len()) };
+        let last = radio.out_ring.push(radio.out_page, bytes.len() as u32, NORMAL << 10 | COMPLETION_EVENT);
+        let (slot, endpoint) = (radio.slot, radio.out_endpoint);
+        write32(doorbells + slot as u64 * 4, endpoint as u32);
+        let event = self.wait_event(|e| (e[3] >> 10) & 0x3F == TRANSFER_EVENT && (e[3] >> 24) as u8 == slot && (e[0] as u64 | (e[1] as u64) << 32) == last);
+        match event {
+            Some(event) if event[2] >> 24 == SUCCESS => Ok(()),
+            Some(_) => Err("the controller didn't take the data"),
+            None => Err("the data didn't go within a second"),
+        }
     }
 
     /// RNDIS: starts the device (transfers to us at most a page each),
@@ -1464,14 +1647,14 @@ impl Controller {
     }
 
     /// One bulk transfer for drive `index`: `length` bytes at `buffer`, in
-    /// or out. Returns how many bytes moved.
+    /// or out, within so many seconds. Returns how many bytes moved.
     ///
     /// A TRB's buffer may not cross a 64 KiB boundary, so a long transfer
     /// is a chain of TRBs, each up to the next boundary, each saying how
     /// many packets are left after it (TD Size). The last asks for an
     /// event when it's done; every one for an event if a short packet
     /// ends the transfer there.
-    fn bulk(&mut self, index: usize, inward: bool, buffer: u64, length: u32) -> Option<u32> {
+    fn bulk(&mut self, index: usize, inward: bool, buffer: u64, length: u32, seconds: u64) -> Option<u32> {
         const MOST: usize = 8;
         let drive = &mut self.drives[index];
         let (slot, endpoint) = (drive.slot, if inward { drive.in_endpoint } else { drive.out_endpoint });
@@ -1497,7 +1680,7 @@ impl Controller {
         }
         let pieces = &pieces[..count];
         write32(self.doorbells + slot as u64 * 4, endpoint as u32);
-        let event = self.wait_event(|e| {
+        let event = self.wait_event_for(seconds, |e| {
             (e[3] >> 10) & 0x3F == TRANSFER_EVENT && (e[3] >> 24) as u8 == slot && pieces.iter().any(|p| p.0 == (e[0] as u64 | (e[1] as u64) << 32))
         })?;
         let address = event[0] as u64 | (event[1] as u64) << 32;
@@ -1513,6 +1696,10 @@ impl Controller {
     /// A SCSI command for drive `index`, wrapped for bulk-only transport,
     /// with `length` bytes of data in (or out of) the drive's data page.
     fn scsi(&mut self, index: usize, command: &[u8], inward: bool, length: u32) -> Option<()> {
+        // (Reading, writing, or writing out its cache may take a drive many
+        // seconds, now and then: Linux waits as long.)
+        let sectors = matches!(command.first(), Some(0x28 | 0x2A));
+        let seconds = if sectors || command.first() == Some(&0x35) { 30 } else { 1 };
         let drive = &mut self.drives[index];
         drive.tag = drive.tag.wrapping_add(1);
         let (tag, wrappers, data) = (drive.tag, drive.wrappers, drive.data);
@@ -1524,16 +1711,15 @@ impl Controller {
         wrapper[14] = command.len() as u8;
         wrapper[15..15 + command.len()].copy_from_slice(command);
         unsafe { core::ptr::copy_nonoverlapping(wrapper.as_ptr(), memory::phys_to_virt(wrappers) as *mut u8, 31) };
-        self.bulk(index, false, wrappers, 31)?;
+        self.bulk(index, false, wrappers, 31, seconds)?;
         if length > 0 {
-            self.bulk(index, inward, data, length)?;
+            self.bulk(index, inward, data, length, seconds)?;
         }
         // The status: "USBS", the same tag, and 0 for done. Reading and
         // writing sectors must also have moved everything (nothing left
         // over), or old data would pass for what was asked.
-        self.bulk(index, true, wrappers + 64, 13)?;
+        self.bulk(index, true, wrappers + 64, 13, seconds)?;
         let status = unsafe { core::slice::from_raw_parts(memory::phys_to_virt(wrappers + 64) as *const u8, 13) };
-        let sectors = matches!(command.first(), Some(0x28 | 0x2A));
         let complete = !sectors || status[8..12] == [0; 4];
         (status[0..4] == *b"USBS" && status[4..8] == tag.to_le_bytes() && status[12] == 0 && complete).then_some(())
     }
@@ -1553,6 +1739,11 @@ impl Controller {
         for phone in take_where(&mut self.nets, |n| gone(&n.place)) {
             phone.link.alive.store(false, Ordering::Relaxed);
             slots.push(phone.slot);
+        }
+        for radio in take_where(&mut self.bluetooth, |b| gone(&b.place)) {
+            crate::bluetooth::unplugged();
+            slots.push(radio.slot);
+            BLUETOOTH_VENDOR.store(self.bluetooth.first().map_or(0, |other| other.vendor as u32), Ordering::Relaxed);
         }
         for slot in slots {
             self.command(0, 0, DISABLE_SLOT << 10 | (slot as u32) << 24);
@@ -1575,6 +1766,11 @@ impl Controller {
                     let (slot, endpoint) = ((event[3] >> 24) as u8, ((event[3] >> 16) & 0x1F) as u8);
                     if let Some(index) = self.nets.iter().position(|n| n.slot == slot && n.in_endpoint == endpoint) {
                         self.net_received(index, event);
+                        continue;
+                    }
+                    if let Some(index) = self.bluetooth.iter().position(|b| b.slot == slot && (b.event_endpoint == endpoint || b.in_endpoint == endpoint)) {
+                        let bulk = self.bluetooth[index].in_endpoint == endpoint;
+                        self.bluetooth_received(index, event, bulk);
                         continue;
                     }
                     match self.hubs.iter().position(|h| h.slot == slot && h.endpoint == endpoint) {
@@ -1604,15 +1800,7 @@ impl Controller {
             }
         }
         // Repeat a held key, as PS/2 keyboards do by themselves.
-        let now = interrupts::ticks();
-        for device in &mut self.devices {
-            if let Some((usage, at)) = device.held
-                && now >= at
-            {
-                keyboard::inject_scancodes(scancode(usage).0);
-                device.held = Some((usage, now + interrupts::TIMER_HZ * 33 / 1000));
-            }
-        }
+        self.devices.iter_mut().for_each(|device| device.keys.repeat());
     }
 
     /// A report from a keyboard or mouse; then the buffer goes back in.
@@ -1631,7 +1819,7 @@ impl Controller {
                 *byte = unsafe { data.add(i).read_volatile() };
             }
             match device.kind {
-                Kind::Keyboard => keyboard_report(device, report),
+                Kind::Keyboard => device.keys.report(report),
                 Kind::Mouse => {
                     let (dx, dy) = (report[1] as i8 as i32, report[2] as i8 as i32);
                     mouse::inject(dx, dy, -(report[3] as i8 as i32) * mouse::NOTCH_ROWS, report[0] & 0b111);
@@ -1642,6 +1830,34 @@ impl Controller {
         device.ring.push(parameter, size.max(8), NORMAL << 10 | 1 << 5);
         write32(self.doorbells + slot as u64 * 4, endpoint as u32);
     }
+}
+
+/// Sends an HCI command packet to the Bluetooth controller.
+pub fn bluetooth_command(packet: &[u8]) -> Result<(), &'static str> {
+    let mut controllers = CONTROLLERS.lock();
+    let controller = controllers.iter_mut().find(|c| !c.bluetooth.is_empty()).ok_or("there's no Bluetooth controller")?;
+    controller.bluetooth_command(packet)
+}
+
+/// Sends bytes on the Bluetooth controller's bulk out endpoint.
+pub fn bluetooth_bulk(bytes: &[u8]) -> Result<(), &'static str> {
+    let mut controllers = CONTROLLERS.lock();
+    let controller = controllers.iter_mut().find(|c| !c.bluetooth.is_empty()).ok_or("there's no Bluetooth controller")?;
+    controller.bluetooth_bulk(bytes)
+}
+
+/// The vendor of the Bluetooth controller plugged in, or 0. (The desktop
+/// asks as it draws: this doesn't wait for the drives, as [`bluetooth`]
+/// does.)
+pub fn bluetooth_vendor() -> u32 {
+    BLUETOOTH_VENDOR.load(Ordering::Relaxed)
+}
+
+/// The Bluetooth controller plugged in, if any: its vendor and product
+/// IDs, and its port ("10", or "3.2" behind a hub).
+pub fn bluetooth() -> Option<(u16, u16, String)> {
+    let controllers = CONTROLLERS.lock();
+    controllers.iter().flat_map(|c| c.bluetooth.first()).next().map(|r| (r.vendor, r.product, r.place.name()))
 }
 
 /// Takes the items that `gone` picks out of `items`.
@@ -1683,38 +1899,62 @@ fn take_from_firmware(base: u64, capabilities: u32) {
     }
 }
 
-/// A boot keyboard report: modifier bits, then up to six keys held. Each
-/// change becomes the PS/2 scancodes for it.
-fn keyboard_report(device: &mut Device, report: [u8; 8]) {
-    const MODIFIERS: [&[u8]; 8] = [&[0x1D], &[0x2A], &[0x38], &[0xE0, 0x5B], &[0xE0, 0x1D], &[0x36], &[0xE0, 0x38], &[0xE0, 0x5C]];
-    let (old, new) = (device.last, report);
-    for (bit, codes) in MODIFIERS.iter().enumerate() {
-        let (was, is) = (old[0] & (1 << bit) != 0, new[0] & (1 << bit) != 0);
-        if was != is {
-            let mut bytes: Vec<u8> = codes.to_vec();
-            if !is {
-                *bytes.last_mut().unwrap() |= 0x80;
+/// The keys down on a USB (or Bluetooth) keyboard.
+pub struct Keys {
+    /// Its last report, and the key held (for repeating it).
+    last: [u8; 8],
+    held: Option<(u8, u64)>,
+}
+
+impl Keys {
+    pub const fn new() -> Keys {
+        Keys { last: [0; 8], held: None }
+    }
+
+    /// A boot keyboard report: modifier bits, then up to six keys held. Each
+    /// change becomes the PS/2 scancodes for it.
+    pub fn report(&mut self, new: [u8; 8]) {
+        const MODIFIERS: [&[u8]; 8] = [&[0x1D], &[0x2A], &[0x38], &[0xE0, 0x5B], &[0xE0, 0x1D], &[0x36], &[0xE0, 0x38], &[0xE0, 0x5C]];
+        let old = self.last;
+        for (bit, codes) in MODIFIERS.iter().enumerate() {
+            let (was, is) = (old[0] & (1 << bit) != 0, new[0] & (1 << bit) != 0);
+            if was != is {
+                let mut bytes: Vec<u8> = codes.to_vec();
+                if !is {
+                    *bytes.last_mut().unwrap() |= 0x80;
+                }
+                keyboard::inject_scancodes(&bytes);
             }
-            keyboard::inject_scancodes(&bytes);
+        }
+        // Released keys, then pressed ones.
+        for &usage in old[2..].iter().filter(|&&u| u > 3 && !new[2..].contains(&u)) {
+            let (codes, extended) = scancode(usage);
+            if let Some(&last) = codes.last() {
+                let mut bytes: Vec<u8> = if extended { alloc::vec![0xE0] } else { Vec::new() };
+                bytes.push(last | 0x80);
+                keyboard::inject_scancodes(&bytes);
+            }
+            if self.held.is_some_and(|(held, _)| held == usage) {
+                self.held = None;
+            }
+        }
+        for &usage in new[2..].iter().filter(|&&u| u > 3 && !old[2..].contains(&u)) {
+            keyboard::inject_scancodes(scancode(usage).0);
+            self.held = Some((usage, interrupts::ticks() + interrupts::TIMER_HZ * keyboard::REPEAT_DELAY_MS as u64 / 1000));
+        }
+        self.last = new;
+    }
+
+    /// Repeats a key that's held, as PS/2 keyboards do by themselves.
+    pub fn repeat(&mut self) {
+        let now = interrupts::ticks();
+        if let Some((usage, at)) = self.held
+            && now >= at
+        {
+            keyboard::inject_scancodes(scancode(usage).0);
+            self.held = Some((usage, now + interrupts::TIMER_HZ / keyboard::REPEAT_RATE as u64));
         }
     }
-    // Released keys, then pressed ones.
-    for &usage in old[2..].iter().filter(|&&u| u > 3 && !new[2..].contains(&u)) {
-        let (codes, extended) = scancode(usage);
-        if let Some(&last) = codes.last() {
-            let mut bytes: Vec<u8> = if extended { alloc::vec![0xE0] } else { Vec::new() };
-            bytes.push(last | 0x80);
-            keyboard::inject_scancodes(&bytes);
-        }
-        if device.held.is_some_and(|(held, _)| held == usage) {
-            device.held = None;
-        }
-    }
-    for &usage in new[2..].iter().filter(|&&u| u > 3 && !old[2..].contains(&u)) {
-        keyboard::inject_scancodes(scancode(usage).0);
-        device.held = Some((usage, interrupts::ticks() + interrupts::TIMER_HZ / 2));
-    }
-    device.last = report;
 }
 
 /// The PS/2 (set 1) scancode for a USB keyboard usage, and whether it's an
