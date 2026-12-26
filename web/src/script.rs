@@ -77,6 +77,9 @@ pub struct Page {
     pub(crate) geometry: crate::geometry::State,
     /// `<video>`, `<audio>` and MediaSources (see `crate::media`).
     pub media: crate::media::MediaHost,
+    /// Where `crypto`'s random bytes come from (the host's generator);
+    /// without one, the engine's own.
+    pub random: Option<alloc::boxed::Box<dyn FnMut(&mut [u8])>>,
 }
 
 impl Page {
@@ -124,6 +127,114 @@ pub struct Scripts {
     pub page: Rc<RefCell<Page>>,
 }
 
+/// Names of the web platform that pages check for (`x instanceof
+/// ShadowRoot`, `typeof MutationObserver`) and Browser doesn't have
+/// otherwise: types in their families (so `instanceof` answers rather than
+/// throws), a few that do nothing yet (observers), `performance.timing`,
+/// and Node's `isEqualNode`.
+const PLATFORM_GAPS: &str = r#"(() => {
+  const g = globalThis;
+  const type = (name, parent, body) => {
+    if (typeof g[name] !== 'undefined') return;
+    const f = body || function () { throw new TypeError('Illegal constructor'); };
+    Object.defineProperty(f, 'name', { value: name });
+    if (parent && g[parent]) {
+      f.prototype = Object.create(g[parent].prototype);
+      Object.defineProperty(f.prototype, 'constructor', { value: f, writable: true, configurable: true });
+      Object.setPrototypeOf(f, g[parent]);
+    }
+    Object.defineProperty(g, name, { value: f, writable: true, configurable: true });
+  };
+  type('DocumentFragment', 'Node');
+  type('ShadowRoot', 'DocumentFragment');
+  type('CharacterData', 'Node');
+  type('Comment', 'CharacterData');
+  type('SVGElement', 'Element');
+  type('SVGGraphicsElement', 'SVGElement');
+  type('SVGSVGElement', 'SVGGraphicsElement');
+  for (const name of ['HTMLInputElement', 'HTMLFormElement', 'HTMLButtonElement', 'HTMLTextAreaElement', 'HTMLSelectElement',
+    'HTMLAnchorElement', 'HTMLImageElement', 'HTMLDivElement', 'HTMLSpanElement', 'HTMLCanvasElement', 'HTMLIFrameElement',
+    'HTMLLabelElement', 'HTMLOptionElement', 'HTMLTemplateElement', 'HTMLBodyElement', 'HTMLHeadElement', 'HTMLScriptElement',
+    'HTMLStyleElement', 'HTMLLinkElement', 'HTMLMetaElement']) type(name, 'HTMLElement');
+  const event = (name, parent) => type(name, parent, function (kind, init) {
+    const e = new Event(kind, init);
+    Object.setPrototypeOf(e, g[name].prototype);
+    if (init) for (const key of Object.keys(init)) if (!(key in Event.prototype)) e[key] = init[key];
+    return e;
+  });
+  event('UIEvent', 'Event');
+  for (const name of ['KeyboardEvent', 'MouseEvent', 'FocusEvent', 'InputEvent', 'CompositionEvent']) event(name, 'UIEvent');
+  event('PointerEvent', 'MouseEvent');
+  event('WheelEvent', 'MouseEvent');
+  type('Window');
+  type('DOMException', 'Error', function (message, name) {
+    const e = new Error(message === undefined ? '' : String(message));
+    Object.setPrototypeOf(e, g.DOMException.prototype);
+    e.name = name === undefined ? 'Error' : String(name);
+    return e;
+  });
+  if (typeof g.Blob === 'function') type('File', 'Blob', function (parts, name, options) {
+    const f = new Blob(parts, options);
+    Object.setPrototypeOf(f, g.File.prototype);
+    f.name = String(name);
+    f.lastModified = (options && options.lastModified) || Date.now();
+    return f;
+  });
+  const observer = (name) => type(name, null, function (callback) {
+    if (!new.target) throw new TypeError("Failed to construct '" + name + "': use 'new'");
+    this.callback = callback;
+  });
+  for (const name of ['MutationObserver', 'PerformanceObserver']) {
+    observer(name);
+    const p = g[name].prototype;
+    if (!p.observe) {
+      p.observe = function () {};
+      p.disconnect = function () {};
+      p.takeRecords = function () { return []; };
+    }
+  }
+  if (g.PerformanceObserver && !g.PerformanceObserver.supportedEntryTypes) g.PerformanceObserver.supportedEntryTypes = [];
+  if (g.performance && !g.performance.timing) {
+    const timing = {};
+    for (const key of ['navigationStart', 'fetchStart', 'domainLookupStart', 'domainLookupEnd', 'connectStart', 'connectEnd',
+      'requestStart', 'responseStart', 'responseEnd', 'domLoading', 'domInteractive', 'domContentLoadedEventStart',
+      'domContentLoadedEventEnd', 'domComplete', 'loadEventStart', 'loadEventEnd']) timing[key] = 0;
+    g.performance.timing = timing;
+    g.performance.navigation = { type: 0, redirectCount: 0 };
+  }
+  if (g.Node && !g.Node.prototype.isEqualNode) {
+    g.Node.prototype.isEqualNode = function (other) {
+      if (!other || this.nodeType !== other.nodeType) return false;
+      if (this.nodeType === 1) return this.outerHTML === other.outerHTML;
+      if (this.nodeType === 3 || this.nodeType === 8) return this.textContent === other.textContent;
+      return this === other;
+    };
+    g.Node.prototype.isSameNode = function (other) { return this === other; };
+  }
+  if (g.Node && !g.Node.prototype.compareDocumentPosition) {
+    const positions = { DOCUMENT_POSITION_DISCONNECTED: 1, DOCUMENT_POSITION_PRECEDING: 2, DOCUMENT_POSITION_FOLLOWING: 4,
+      DOCUMENT_POSITION_CONTAINS: 8, DOCUMENT_POSITION_CONTAINED_BY: 16, DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC: 32 };
+    for (const key of Object.keys(positions)) {
+      if (!(key in g.Node)) g.Node[key] = positions[key];
+      if (!(key in g.Node.prototype)) g.Node.prototype[key] = positions[key];
+    }
+    // Where `other` is from this node: before (2) or after (4) it in the
+    // document, containing it (8, with 2) or inside it (16, with 4).
+    g.Node.prototype.compareDocumentPosition = function (other) {
+      if (this === other) return 0;
+      const path = (node) => { const out = []; for (let n = node; n; n = n.parentNode) out.unshift(n); return out; };
+      const a = path(this), b = path(other);
+      if (a[0] !== b[0]) return 1 | 32 | 2;
+      let i = 0;
+      while (i < a.length && i < b.length && a[i] === b[i]) i++;
+      if (i === a.length) return 16 | 4;
+      if (i === b.length) return 8 | 2;
+      const siblings = Array.prototype.slice.call(a[i - 1].childNodes);
+      return siblings.indexOf(b[i]) < siblings.indexOf(a[i]) ? 2 : 4;
+    };
+  }
+})();"#;
+
 impl Scripts {
     /// Whether a page has scripts to run: `<script>`s, or handlers in its
     /// attributes (`onclick="..."`).
@@ -155,6 +266,7 @@ impl Scripts {
             cookies_changed: false,
             geometry: crate::geometry::State::default(),
             media: crate::media::MediaHost::default(),
+            random: None,
         }));
         let mut interp = Interp::new();
         interp.hold_timers = true;
@@ -168,6 +280,9 @@ impl Scripts {
         interp.host = Some(Box::new(page.clone()));
         interp.describe_host = Some(describe);
         install(&mut interp, &page);
+        if let Err(problem) = interp.run(PLATFORM_GAPS) {
+            page.borrow_mut().log(&problem);
+        }
         Scripts { interp, page }
     }
 
@@ -188,20 +303,26 @@ impl Scripts {
     /// it's loaded.
     pub fn run_page(&mut self, fetch: &mut dyn FnMut(&str) -> Option<String>) {
         crate::network::page_scripts_started(&self.page);
+        // Classic scripts first, then modules (which are deferred: they
+        // run once the page is read, in order).
         let scripts: Vec<NodeId> = {
             let page = self.page.borrow();
-            page.tree.by_name(DOCUMENT, "script").into_iter().filter(|&s| runs(&page.tree, s)).collect()
+            let all: Vec<NodeId> = page.tree.by_name(DOCUMENT, "script").into_iter().filter(|&s| runs(&page.tree, s)).collect();
+            let (modules, classic): (Vec<NodeId>, Vec<NodeId>) = all.into_iter().partition(|&s| is_module(&page.tree, s));
+            classic.into_iter().chain(modules).collect()
         };
         let mut fetched = 0;
         let mut steps = 0;
         for script in scripts {
-            let (source, url) = {
+            let (source, url, module, page_url) = {
                 let page = self.page.borrow();
+                let module = is_module(&page.tree, script);
                 match page.tree.attribute(script, "src") {
-                    Some(src) => (None, resolve(&page.url, src)),
-                    None => (Some(page.tree.text_content(script)), None),
+                    Some(src) => (None, resolve(&page.url, src), module, page.url.clone()),
+                    None => (Some(page.tree.text_content(script)), None, module, page.url.clone()),
                 }
             };
+            let address = url.clone().unwrap_or(page_url);
             let source = match (source, url) {
                 (Some(source), _) => source,
                 (None, Some(url)) if fetched < MAX_FETCHED_SCRIPTS => {
@@ -224,7 +345,13 @@ impl Scripts {
                 }
                 (None, None) => continue,
             };
-            if let Err(problem) = self.interp.run(&source) {
+            if module {
+                // Its imports are fetched as the engine asks for them
+                // (`interp.module_loader`, which Browser sets).
+                if let Err(problem) = self.interp.run_module(&address, &source) {
+                    self.log(&problem);
+                }
+            } else if let Err(problem) = self.interp.run(&source) {
                 self.log(&problem);
             }
             steps += self.interp.steps();
@@ -295,6 +422,23 @@ impl Scripts {
     /// How the page's scripts' requests are sent (see `crate::network`).
     pub fn set_network(&mut self, driver: crate::network::Driver) {
         self.page.borrow_mut().net.driver = Some(driver);
+    }
+
+    /// Where `crypto.getRandomValues` and `randomUUID` get their bytes: a
+    /// secure generator of the host's.
+    pub fn set_random(&mut self, random: alloc::boxed::Box<dyn FnMut(&mut [u8])>) {
+        self.page.borrow_mut().random = Some(random);
+    }
+
+    /// What the scripts logged, and their errors, oldest first.
+    pub fn console(&self) -> Vec<String> {
+        self.page.borrow().console.clone()
+    }
+
+    /// The page's body as HTML, as the scripts left it.
+    pub fn body_html(&self) -> String {
+        let page = self.page.borrow();
+        page.tree.first_named("body").map(|body| page.tree.inner_html(body)).unwrap_or_default()
     }
 
     /// Runs some code on the page (a `javascript:` link's).
@@ -373,8 +517,19 @@ pub(crate) fn fire_node(i: &mut Interp, page: &Shared, node: NodeId, kind: &str)
 }
 
 fn runs(tree: &Tree, script: NodeId) -> bool {
-    let kind = tree.attribute(script, "type").unwrap_or("").trim().to_ascii_lowercase();
-    matches!(kind.as_str(), "" | "text/javascript" | "application/javascript" | "text/ecmascript" | "application/ecmascript" | "application/x-javascript")
+    // (`nomodule` scripts are for browsers without modules.)
+    if tree.attribute(script, "nomodule").is_some() {
+        return false;
+    }
+    is_module(tree, script) || {
+        let kind = tree.attribute(script, "type").unwrap_or("").trim().to_ascii_lowercase();
+        matches!(kind.as_str(), "" | "text/javascript" | "application/javascript" | "text/ecmascript" | "application/ecmascript" | "application/x-javascript")
+    }
+}
+
+/// Whether a `<script>` is an ES module (`type="module"`).
+fn is_module(tree: &Tree, script: NodeId) -> bool {
+    tree.attribute(script, "type").is_some_and(|kind| kind.trim().eq_ignore_ascii_case("module"))
 }
 
 /// `link` from the page at `base`, as an address.
@@ -2348,7 +2503,58 @@ fn install_window(i: &mut Interp, page: &Shared, storage: &Obj) {
 
     let performance = i.object();
     method(i, &performance, "now", 0, |i, _, _| Ok(Value::Number(i.queue.time)));
+    performance.define("timeOrigin", Value::Number(0.0), false);
+    // No timeline is kept: its lists are empty, and marks are dropped.
+    for name in ["getEntries", "getEntriesByType", "getEntriesByName"] {
+        method(i, &performance, name, 0, |i, _, _| Ok(i.array(Vec::new())));
+    }
+    for name in ["mark", "measure", "clearMarks", "clearMeasures", "clearResourceTimings", "setResourceTimingBufferSize"] {
+        method(i, &performance, name, 0, |_, _, _| Ok(Value::Undefined));
+    }
     global.define("performance", Value::Object(performance), false);
+
+    // crypto: random values and UUIDs (no `subtle`: scripts check for it).
+    let crypto = i.object();
+    method(i, &crypto, "getRandomValues", 1, |i, _, a| {
+        let target = arg(a, 0);
+        let page = shared(i)?;
+        let mut fallback = |bytes: &mut [u8]| {
+            for byte in bytes {
+                *byte = 0;
+            }
+        };
+        let filled = {
+            let mut p = page.borrow_mut();
+            match p.random.as_mut() {
+                Some(random) => i.fill_typed(&target, &mut **random),
+                None => i.fill_typed(&target, &mut fallback),
+            }
+        };
+        match filled {
+            Some(len) if len <= 65_536 => Ok(target),
+            Some(_) => i.throw("QuotaExceededError", "Failed to execute 'getRandomValues': the array is over 65536 bytes."),
+            None => i.throw("TypeError", "Failed to execute 'getRandomValues': the array isn't an integer typed array."),
+        }
+    });
+    method(i, &crypto, "randomUUID", 0, |i, _, _| {
+        let page = shared(i)?;
+        let mut bytes = [0u8; 16];
+        match page.borrow_mut().random.as_mut() {
+            Some(random) => random(&mut bytes),
+            None => {
+                for byte in &mut bytes {
+                    *byte = (i.next_random() * 256.0) as u8;
+                }
+            }
+        }
+        // Version 4, variant 10xx.
+        bytes[6] = bytes[6] & 0x0F | 0x40;
+        bytes[8] = bytes[8] & 0x3F | 0x80;
+        let hex: String = bytes.iter().map(|b| alloc::format!("{b:02x}")).collect();
+        let uuid = alloc::format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]);
+        Ok(Value::String(uuid.as_str().into()))
+    });
+    global.define("crypto", Value::Object(crypto), false);
 
     method(i, &global, "btoa", 1, |i, _, a| {
         let text = text_arg(i, a, 0)?;
@@ -2486,5 +2692,23 @@ mod tests {
     fn runaway_scripts_stop() {
         let s = page("<script>while (true) {}</script><p>still here</p>");
         assert!(s.page.borrow().console.iter().any(|l| l.contains("too long")), "{:?}", s.page.borrow().console);
+    }
+}
+
+#[cfg(test)]
+mod platform_gaps {
+    use super::*;
+
+    #[test]
+    fn names_pages_check_for() {
+        let mut scripts = Scripts::new(crate::dom::parse("<p>x</p><p>x</p><p>y</p>"), "https://example.com/");
+        scripts.run_page(&mut |_| None);
+        let check = "[ShadowRoot, SVGElement, HTMLInputElement, HTMLFormElement, DocumentFragment, DOMException, MutationObserver, \
+            PerformanceObserver, File, Window, KeyboardEvent, MouseEvent, PointerEvent, FocusEvent, InputEvent].every(f => typeof f === 'function') \
+            && !(document.body instanceof ShadowRoot) && document.body instanceof Node && new KeyboardEvent('keydown') instanceof Event \
+            && new DOMException('no', 'NotFoundError').name === 'NotFoundError' && performance.timing.navigationStart === 0 \
+            && document.body.children[0].isEqualNode(document.body.children[1]) && !document.body.children[0].isEqualNode(document.body.children[2])             && document.body.children[0].compareDocumentPosition(document.body.children[2]) === 4             && document.body.children[2].compareDocumentPosition(document.body.children[0]) === 2             && document.body.compareDocumentPosition(document.body.children[1]) === 20             && document.body.children[1].compareDocumentPosition(document.body) === 10";
+        let value = scripts.interp.run(check).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(scripts.interp.display(&value), "true");
     }
 }

@@ -1,0 +1,9 @@
+[package]
+name = "pdf"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+genesis = { path = "../../user" }
+genesis-pdf = { path = "../../pdf" }
+genesis-text = { path = "../../text" }
