@@ -1,0 +1,8 @@
+[package]
+name = "linuxtest"
+version.workspace = true
+edition.workspace = true
+
+# A Linux program, not a Genesis one: it doesn't use the genesis library,
+# so it has no Genesis note, and makes Linux's system calls itself.
+[dependencies]

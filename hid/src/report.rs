@@ -30,6 +30,10 @@ pub const INPUT_MODE: Usage = 0x000D_0052;
 pub const CONTACT_COUNT: Usage = 0x000D_0054;
 pub const SCAN_TIME: Usage = 0x000D_0056;
 
+/// The most fields read from a descriptor (a keyboard with a bit for every
+/// key has a few hundred): a device can ask for a thousand in four bytes.
+pub const MOST_FIELDS: usize = 4096;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     Input,
@@ -215,7 +219,7 @@ impl Descriptor {
                     let application = collections.iter().rev().find(|c| c.1 == 1).map_or(0, |c| c.0);
                     let logical = collections.iter().rev().find(|c| c.1 == 2).map_or(0, |c| c.2);
                     let variable = unsigned & 2 != 0;
-                    for i in 0..count {
+                    for i in 0..count.min((MOST_FIELDS - fields.len()) as u32) {
                         // A variable field each, with its own usage (the last
                         // repeats); an array's slots all get the first.
                         let usage = if variable { list.get(i as usize).or(list.last()) } else { list.first() };

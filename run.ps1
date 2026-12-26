@@ -18,6 +18,11 @@
 #   .\run.ps1 -Hub         plug the USB keyboard and mouse (and, with -Laptop,
 #                          the stick) into a USB hub instead of the PC
 #   .\run.ps1 -Cpus 16     give the virtual PC 16 processor cores (4 normally)
+#   .\run.ps1 -Memory 2G   give it 2 GiB of memory (512 MiB normally; Wine wants more)
+#   .\run.ps1 -Headless -TestDisk test-data-2.img
+#                          a headless run's data disk by another name in
+#                          target (test-data.img normally): two test runs
+#                          at once, each on its own disk
 #   .\run.ps1 -CpuFeatures '+sha-ni,+ssse3,+sse4.1'
 #                          give its processor more features than the plain
 #                          64-bit one (here, SHA instructions, which password
@@ -55,6 +60,8 @@ param(
     # Changes one program after signing, to see the bootloader notice.
     [switch]$TamperTest,
     [int]$Cpus = 4,
+    [ValidatePattern('^[0-9]+[MG]$')][string]$Memory = '512M',
+    [ValidatePattern('^test-data[A-Za-z0-9_-]*\.img$')][string]$TestDisk = 'test-data.img',
     [string]$CpuFeatures = '',
     [string]$Stick = ''
 )
@@ -93,8 +100,15 @@ Push-Location $PSScriptRoot
 try {
     cargo build -p genesis-boot --target x86_64-unknown-uefi @profileArgs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    # The kernel and every program in programs\ run on bare metal.
-    cargo build --workspace --exclude genesis-boot --target x86_64-unknown-none @profileArgs
+    # The kernel runs on bare metal without SSE, so it never has vector
+    # registers of its own to save.
+    cargo build -p genesis-kernel --target x86_64-unknown-none @profileArgs
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    # Programs (everything in programs\) use the processor's floating point
+    # and vector registers, which the kernel keeps for each thread: they're
+    # built for a target that has them (see .cargo\config.toml).
+    $programs = Get-ChildItem "$PSScriptRoot\programs" -Directory | ForEach-Object { '-p'; $_.Name }
+    cargo build @programs --target x86_64-unknown-linux-gnu @profileArgs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 } finally {
     Pop-Location
@@ -123,7 +137,7 @@ function Copy-Elf($from, $to) {
 }
 Copy-Elf "$targetDir\x86_64-unknown-none\$profileDir\genesis-kernel" "$esp\genesis\kernel.elf"
 foreach ($program in Get-ChildItem "$PSScriptRoot\programs" -Directory) {
-    Copy-Elf "$targetDir\x86_64-unknown-none\$profileDir\$($program.Name)" "$esp\genesis\programs\$($program.Name).elf"
+    Copy-Elf "$targetDir\x86_64-unknown-linux-gnu\$profileDir\$($program.Name)" "$esp\genesis\programs\$($program.Name).elf"
 }
 # Pictures for the desktop: the wallpapers and app icons (see assets\README.md).
 # (Their contents go into the folder, so a folder left over can't end up
@@ -140,6 +154,11 @@ Copy-Item "$PSScriptRoot\fonts\noto\*" "$esp\genesis\fonts\" -Force
 if (Test-Path "$PSScriptRoot\firmware\iwlwifi") {
     New-Item -ItemType Directory -Force "$esp\genesis\firmware" | Out-Null
     Copy-Item "$PSScriptRoot\firmware\iwlwifi\*" "$esp\genesis\firmware\"
+}
+# The same for Intel's Bluetooth firmware (`bluetooth start` reads it).
+if (Test-Path "$PSScriptRoot\firmware\ibt") {
+    New-Item -ItemType Directory -Force "$esp\genesis\firmware" | Out-Null
+    Copy-Item "$PSScriptRoot\firmware\ibt\*" "$esp\genesis\firmware\"
 }
 # The screen size the bootloader aims for.
 [System.IO.File]::WriteAllText("$esp\genesis\display.txt", $Resolution)
@@ -188,11 +207,12 @@ if (-not (Test-Path "$targetDir\firmware\$varsName")) {
 # A second disk for the OS's own files. It keeps its contents between runs.
 # Headless (test) runs get a disk of their own, so tests never touch your
 # account or files.
-$dataName = if ($Headless) { 'test-data.img' } else { 'data.img' }
+$dataName = if ($Headless) { $TestDisk } else { 'data.img' }
 $dataDisk = "$targetDir\$dataName"
 if ($FreshDisk -or -not (Test-Path $dataDisk)) {
     $file = [System.IO.File]::Create($dataDisk)
-    $file.SetLength(128MB)
+    # (The test disk is bigger: Linux programs as big as Wine go on it.)
+    $file.SetLength($(if ($Headless) { 4GB } else { 128MB }))
     $file.Close()
 }
 
@@ -203,9 +223,11 @@ try {
     # Platform when it's there, many times faster than emulating one; QEMU
     # falls back to emulating it if not.
     $accelerators = if ($Software) { @('-accel', 'tcg') } else { @('-accel', 'whpx,kernel-irqchip=off', '-accel', 'tcg') }
-    $cpu = if ($CpuFeatures) { "qemu64,-svm,$CpuFeatures" } else { 'qemu64,-svm' }
+    # (invtsc: its cycle counter is as steady as the PC's, which Genesis
+    # counts the time by. An emulated one isn't.)
+    $cpu = 'qemu64,-svm' + $(if ($Software) { '' } else { ',+invtsc' }) + $(if ($CpuFeatures) { ",$CpuFeatures" } else { '' })
     $qemuArgs = $accelerators + @(
-        '-machine', 'q35', '-cpu', $cpu, '-m', '512M', '-smp', "$Cpus", '-rtc', 'base=localtime',
+        '-machine', 'q35', '-cpu', $cpu, '-m', $Memory, '-smp', "$Cpus", '-rtc', 'base=localtime',
         # Networking: an Intel e1000 card behind QEMU's built-in router
         # (10.0.2.2), which shares your PC's connection.
         # (-Tether: none, the connection comes over USB instead.)
@@ -269,7 +291,7 @@ try {
         return
     }
 
-    Remove-Item serial.log, screen.png, audio.wav, monitor.log -ErrorAction SilentlyContinue
+    Remove-Item serial.log, screen.png, audio.wav, monitor.log, until.log -ErrorAction SilentlyContinue
     # -no-reboot makes QEMU exit when the OS restarts, so `reboot` ends the run.
     # QEMU's monitor, for typing and screenshots: port 55555, or the next free
     # one while another run (from another worktree, say) has it.
@@ -306,8 +328,10 @@ try {
         try {
         foreach ($command in $Type) {
             # Special steps: @move dx dy, @wheel n, @click, @rightclick, @down, @up,
-            # @key name (as QEMU names keys, e.g. pgup, alt-tab), @shot name,
-            # @wait seconds
+            # @key name (as QEMU names keys, e.g. pgup, alt-tab), @hold name ms
+            # (the key held down that long), @shot name, @wait seconds,
+            # @until seconds text (until the serial log has a line with that text,
+            # a regular expression, or that long: then until.log says so),
             if ($command.StartsWith('@')) {
                 switch -Regex ($command) {
                     '^@move (-?\d+) (-?\d+)$' {
@@ -326,6 +350,7 @@ try {
                     }
                     '^@wheel (.+)$' { $writer.WriteLine("mouse_move 0 0 $($Matches[1])") }
                     '^@key (.+)$' { $writer.WriteLine("sendkey $($Matches[1])") }
+                    '^@hold (\S+) (\d+)$' { $writer.WriteLine("sendkey $($Matches[1]) $($Matches[2])"); Start-Sleep -Milliseconds ([int]$Matches[2]) }
                     '^@click$' { $writer.WriteLine('mouse_button 1'); Start-Sleep -Milliseconds 200; $writer.WriteLine('mouse_button 0') }
                     '^@rightclick$' { $writer.WriteLine('mouse_button 2'); Start-Sleep -Milliseconds 200; $writer.WriteLine('mouse_button 0') }
                     '^@doubleclick$' {
@@ -335,6 +360,13 @@ try {
                     '^@up$' { $writer.WriteLine('mouse_button 0') }
                     '^@shot (.+)$' { $writer.WriteLine("screendump $($Matches[1]).png -f png") }
                     '^@wait (\d+)$' { Start-Sleep -Seconds ([int]$Matches[1]) }
+                    '^@until (\d+) (.+)$' {
+                        $last = (Get-Date).AddSeconds([int]$Matches[1])
+                        $text = $Matches[2]
+                        $there = { (Test-Path serial.log) -and (Select-String -Path serial.log -Pattern $text -CaseSensitive -Quiet) }
+                        while (-not (& $there) -and (Get-Date) -lt $last -and -not $qemu.HasExited) { Start-Sleep -Seconds 1 }
+                        if (-not (& $there)) { Add-Content -Path until.log -Value "never came: $text" }
+                    }
                     '^@monitor (.+)$' {
                         # A QEMU monitor command; its reply goes to monitor.log.
                         $stream = $monitor.GetStream()
