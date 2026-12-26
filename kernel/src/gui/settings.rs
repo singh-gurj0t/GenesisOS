@@ -7,8 +7,7 @@ use alloc::format;
 use alloc::string::String;
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use spin::Mutex;
-
+use crate::sync::Mutex;
 use super::theme::{Accent, Appearance};
 use super::wallpaper::Scene;
 use crate::fs;
@@ -48,6 +47,15 @@ pub struct Settings {
     /// Wi-Fi turns on at sign-in to join a network it knows (it's off if
     /// it was last turned off).
     pub wifi: bool,
+    /// Bluetooth turns on at sign-in, so paired devices come back (it's
+    /// off until it's first turned on).
+    pub bluetooth: bool,
+    /// Closing the lid puts the laptop to sleep (off until it's been tried
+    /// on real laptops: see `sleep`).
+    pub lid_sleep: bool,
+    /// The discrete graphics chip (which Genesis never uses) is turned off
+    /// (see `laptop`): off until it's been tried on real laptops.
+    pub discrete_off: bool,
 }
 
 impl Settings {
@@ -61,6 +69,9 @@ impl Settings {
         sounds: true,
         answer_pings: false,
         wifi: true,
+        bluetooth: false,
+        lid_sleep: false,
+        discrete_off: false,
     };
 
     /// Applies the "name=value" lines in `text`; anything it doesn't
@@ -98,6 +109,12 @@ impl Settings {
                 ("pings", "off") => self.answer_pings = false,
                 ("wifi", "on") => self.wifi = true,
                 ("wifi", "off") => self.wifi = false,
+                ("bluetooth", "on") => self.bluetooth = true,
+                ("bluetooth", "off") => self.bluetooth = false,
+                ("lid", "sleep") => self.lid_sleep = true,
+                ("lid", "nothing") => self.lid_sleep = false,
+                ("dgpu", "off") => self.discrete_off = true,
+                ("dgpu", "on") => self.discrete_off = false,
                 _ => {}
             }
         }
@@ -131,8 +148,11 @@ impl Settings {
         let sounds = if self.sounds { "on" } else { "off" };
         let pings = if self.answer_pings { "on" } else { "off" };
         let wifi = if self.wifi { "on" } else { "off" };
+        let bluetooth = if self.bluetooth { "on" } else { "off" };
+        let lid = if self.lid_sleep { "sleep" } else { "nothing" };
+        let dgpu = if self.discrete_off { "off" } else { "on" };
         format!(
-            "appearance={appearance}\naccent={accent}\nwallpaper={wallpaper}\npointer={pointer}\nclock={clock}\nvolume={}\nsounds={sounds}\npings={pings}\nwifi={wifi}\n",
+            "appearance={appearance}\naccent={accent}\nwallpaper={wallpaper}\npointer={pointer}\nclock={clock}\nvolume={}\nsounds={sounds}\npings={pings}\nwifi={wifi}\nbluetooth={bluetooth}\nlid={lid}\ndgpu={dgpu}\n",
             self.volume
         )
     }
@@ -167,6 +187,7 @@ pub fn change(text: &str) -> Result<(), &'static str> {
         *settings
     };
     CHANGED.store(true, Relaxed);
+    super::desktop::stir();
     if !fs::is_dir(FOLDER) {
         fs::make_dir(FOLDER)?;
     }

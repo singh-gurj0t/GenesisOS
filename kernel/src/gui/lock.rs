@@ -16,8 +16,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use spin::Mutex;
-
+use crate::sync::Mutex;
 use super::surface::{BODY, CAPTION, DISPLAY, SUBTITLE, Surface, TITLE, UI, shape};
 use super::theme::{RADIUS, palette};
 use crate::{accounts, fs, interrupts, keyboard, scheduler};
