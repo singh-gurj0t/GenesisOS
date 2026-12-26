@@ -18,6 +18,7 @@
 
 pub mod dhcp;
 pub mod dns;
+pub mod stream;
 pub mod tcp;
 
 use alloc::collections::VecDeque;

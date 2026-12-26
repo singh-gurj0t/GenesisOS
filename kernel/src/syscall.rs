@@ -64,11 +64,19 @@ const THREAD_JOIN: u64 = 39;
 const THREAD_DETACH: u64 = 40;
 const FUTEX_WAIT: u64 = 41;
 const FUTEX_WAKE: u64 = 42;
+const NET_STREAM_OPEN: u64 = 43;
+const NET_STREAM_HEAD: u64 = 44;
+const NET_STREAM_READ: u64 = 45;
+const NET_STREAM_CLOSE: u64 = 46;
 const AUDIO_PENDING: u64 = 48;
 const AUDIO_FLUSH: u64 = 49;
 
 /// Returned for calls that fail; LAST_ERROR then says why.
 const ERROR: u64 = u64::MAX;
+/// NET_STREAM_READ's answer when nothing arrived in the time allowed.
+const WAITING: u64 = u64::MAX - 1;
+/// The most NET_STREAM_READ hands over at once.
+const MAX_STREAM_READ: u64 = 1 << 20;
 const MAX_TRANSFER: u64 = 64 * 1024;
 
 type Result<T> = core::result::Result<T, &'static str>;
@@ -402,6 +410,39 @@ fn process_call(process: &Arc<Process>, number: u64, [a1, a2, a3, a4, a5]: [u64;
             }
             copy_out(&response, a3, a4, false)
         }
+        // (request, its length): sends a request (the text NET_FETCH takes)
+        // and waits for the answer's head; returns a stream to read the
+        // body from as it arrives
+        NET_STREAM_OPEN => {
+            let request = long_text_arg(a1, a2, MAX_REQUEST)?;
+            Ok(crate::net::stream::open(&process.streams, &request).unwrap_or_else(|why| process.fail(&why)))
+        }
+        // (stream, buffer, capacity): the answer's status line and headers,
+        // each line ending "\r\n"; their length, copied only if it fits
+        NET_STREAM_HEAD => copy_out(crate::net::stream::head(&process.streams, a1)?.as_bytes(), a2, a3, false),
+        // (stream, buffer, capacity, milliseconds or u64::MAX to wait for
+        // data): how many body bytes it read, 0 at the end, or WAITING if
+        // none came in time
+        NET_STREAM_READ => {
+            let capacity = a3.min(MAX_STREAM_READ);
+            if capacity == 0 {
+                return Err("there's no room to read into");
+            }
+            user_bytes_mut(a2, capacity)?;
+            let timeout = (a4 != u64::MAX).then_some(a4);
+            match crate::net::stream::read(&process.streams, a1, capacity as usize, timeout) {
+                Ok(crate::net::stream::Read::Data(data)) => {
+                    user_bytes_mut(a2, data.len() as u64)?.copy_from_slice(&data);
+                    Ok(data.len() as u64)
+                }
+                Ok(crate::net::stream::Read::End) => Ok(0),
+                Ok(crate::net::stream::Read::Waiting) => Ok(WAITING),
+                Err(why) => Ok(process.fail(&why)),
+            }
+        }
+        // (stream): closes it (keeping the connection for the next request
+        // if the answer was all read)
+        NET_STREAM_CLOSE => crate::net::stream::close(&process.streams, a1).map(|()| 0),
         // (window, smallest width, smallest height); 0 and 0 to not allow it
         WINDOW_SET_RESIZABLE => {
             process.window(a1)?.set_resizable(a2.min(2048) as usize, a3.min(2048) as usize);
