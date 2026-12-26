@@ -92,6 +92,12 @@ fn write(register: u32, value: u32) {
     }
 }
 
+/// Where a device writes an interrupt's vector to send it to the core with
+/// APIC ID `apic_id` (MSI); `None` for an ID past what fits there.
+pub fn message_address(apic_id: u32) -> Option<u32> {
+    (apic_id < 0xFF).then_some(0xFEE0_0000 | apic_id << 12)
+}
+
 /// Tells the local APIC the current interrupt has been handled.
 pub fn end_of_interrupt() {
     write(END_OF_INTERRUPT, 0);
@@ -133,6 +139,21 @@ pub fn send_startup(apic_id: u32, page: u8) {
 /// interrupts off can't ignore.
 pub fn interrupt_other_cores() {
     send_ipi(0, IPI_NMI_TO_OTHERS);
+}
+
+/// Interrupts the core with APIC ID `apic_id` with `vector`.
+pub fn interrupt_core(apic_id: u32, vector: u8) {
+    send_ipi(apic_id, vector as u32);
+}
+
+/// Stops this core's tick (tickless idle).
+pub fn stop_tick() {
+    write(TIMER_INITIAL_COUNT, 0);
+}
+
+/// Starts this core's tick again.
+pub fn start_tick() {
+    write(TIMER_INITIAL_COUNT, TICKS_PER_PERIOD.load(Relaxed));
 }
 
 /// Interrupts every other core with `vector`, an ordinary interrupt.

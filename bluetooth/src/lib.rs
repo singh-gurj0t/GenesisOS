@@ -1,0 +1,36 @@
+//! The hardware-free half of Bluetooth support. A Bluetooth controller
+//! (the radio and its own processor) talks to the operating system over
+//! HCI, the Host Controller Interface: commands go to it, events come
+//! back, and data (ACL, for connections) goes both ways. On USB, commands
+//! are control requests, events come on an interrupt endpoint, and data on
+//! bulk endpoints.
+//!
+//! - [`hci`]: commands and events, and putting them (and data) back
+//!   together from USB's pieces.
+//! - [`intel`]: Intel's controllers (in the AX211 and most Intel Wi-Fi
+//!   cards since 2019), which start in a bootloader and need their
+//!   firmware sent to them: reading what they are, which firmware file
+//!   that means, sending it, starting it, and its device configuration.
+//! - [`devices`]: what devices say about themselves (name, kind, signal),
+//!   and the list of what's around.
+//! - [`host`]: everything above the controller, as one state machine:
+//!   setting the controller up, finding devices.
+//! - [`sim`]: a simulated controller with simulated devices, for the tests
+//!   and for trying Bluetooth where there's none (QEMU).
+//!
+//! What devices send is never trusted: it's read with [`bytes`], which
+//! doesn't index past an end, and every list has a most it can hold.
+
+#![cfg_attr(not(test), no_std)]
+
+extern crate alloc;
+
+pub mod bytes;
+pub mod devices;
+pub mod hci;
+pub mod host;
+pub mod intel;
+pub mod sim;
+
+pub use bytes::Address;
+pub use host::Host;

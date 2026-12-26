@@ -13,17 +13,19 @@ boot menu differ.
 
 | | |
 |---|---|
-| Screen | Works, at the panel's resolution, through the firmware's framebuffer (no graphics acceleration yet) |
+| Screen | Works, at the panel's resolution, through the firmware's framebuffer (no graphics acceleration yet). The GPU driver's first steps are waiting to be tried: [six commands, in order](#trying-the-graphics-commands) |
 | Built-in keyboard | Should work: laptop keyboards behave like PS/2 ones |
 | Touchpad | **Works** (2 Dec: the ELAN pad's touches came through, about 1,800 reports in one session). Tap to click (two fingers for a right click), two fingers to scroll, press the pad to click (on the right with two fingers, or in the bottom right corner). `touchpad` (and the hardware report) says how it went |
 | USB keyboard and mouse | Should work (xHCI), plugged into the laptop or into a USB hub |
 | SSD (NVMe) | Should work. Windows' EFI partition shows up read-only; Genesis only ever writes to a partition labelled GENESIS |
 | Ethernet | **Works** (30 Nov: the Victus's Realtek RTL8111H got an address from the router at 100 Mb/s). Plug in a cable: Genesis gets an address by itself, and `net` shows the chip, the link speed and the address |
-| Wi-Fi | **Joins, but no traffic yet** (2 Dec: the AX211 scanned, joined a WPA2 network and finished the handshake, but nothing came through after that, so no address). The build after it accepts what the card decrypts the way Linux does, and its hardware report says what arrives after joining ("Traffic since joining"). Turn it on in Control Center's Wi-Fi tile; the firmware is on the stick in `genesis\firmware` |
+| Wi-Fi | **Works** (2 Dec: the AX211 joined a WPA2 network on 2.4 GHz, got an address by DHCP and carried 1,007 packets in and 765 out in its first two minutes, with none it couldn't decrypt; the build before it joined but threw away what the card decrypted). Turn it on in Control Center's Wi-Fi tile; the firmware is on the stick in `genesis\firmware`. Joining on 5 GHz (and as Wi-Fi 5 at 80 MHz) is new and not yet tried there: a network on both bands is now joined on 5 GHz when it's heard well, going back to 2.4 GHz if that fails |
+| Bluetooth | **First stage, not yet tried there.** The AX211's Bluetooth is a USB device (8087:0033, port 10). `bluetooth start` asks it what it is (and which firmware it needs), sends it Intel's firmware from `genesis\firmware`, starts it and reads its version. Nothing uses it yet: finding devices and pairing come next |
 | Phone tethering | **Should work, untried with a real phone** (tested with QEMU's emulated one). To get online without a cable: plug an Android phone in with a USB cable and turn on *USB tethering* (*Settings → Network & internet → Hotspot & tethering*). Genesis uses the phone's Wi-Fi or mobile data; `net` says so, and `usb` counts the frames going each way |
 | Sound | **Should work now.** On the first try the sound went to the NVIDIA card's HDMI output. Genesis now prefers Intel's audio (the "Smart Sound" controller works as plain HD Audio) and the codec with the speakers: on 30 Nov it chose the Victus's Realtek ALC245, "playing through the speaker and headphones" (whether it was heard isn't in the report). The microphones need firmware Genesis doesn't load |
 | Secure Boot | **Works** (30 Nov: "Secure Boot on: the bootloader, kernel and programs are all signed with Genesis's key"); see [secure-boot.md](secure-boot.md) |
-| Battery, keys, power button | **Battery works** (2 Dec: its level in the top bar, through the firmware's AML). HP's firmware keeps the battery's rate to itself, so the time left now comes from the embedded controller's current, read as the firmware's own code would (not yet tried on the laptop). The brightness-down key's events reached Genesis; whether the screen dimmed, the other keys and the power button weren't checked yet |
+| Battery, keys, power button | **Battery works** (2 Dec: its level in the top bar, through the firmware's AML). HP's firmware keeps the battery's rate to itself, so the time left now comes from the embedded controller's current, read as the firmware's own code would (not yet tried on the laptop). The brightness-down key's events reached Genesis; whether the screen dimmed, the other keys and the power button weren't checked yet Fn+F3 (brighter) came through the firmware (its `_Q11`), and Fn+F2 (dimmer) is its `_Q10`; an unknown key, E0 2B, came with them, which the report now times so it can be matched. Caps Lock's light, and the mute key's light (through the ALC245 codec, as Linux does for board 8A4F), are new and not yet tried there |
+| Lid and sleep | **New, not yet tried there.** The firmware's tables say the Victus sleeps by idling (no S3; its LPS0 device is `\_SB.PEPD`, its lid `\_SB.LID0`). With *Sleep when the lid closes* on (Settings, Power; off by default), closing the lid locks the screen, turns Wi-Fi and the backlight off and idles; opening it brings them back. `standby 10` tries it for ten seconds; `battery` says how it went |
 | USB stick | Genesis starts from it and reads it while running. Named GENESIS, it also keeps your account, settings and files |
 | Other USB drives | Show up when plugged in, even while Genesis is running: at `/data2` if named GENESIS, otherwise read-only at `/disk2` (and so on). Sticks formatted FAT32 only, for now |
 
@@ -213,7 +215,47 @@ since. In Genesis's terminal, too:
 - `wifi` names the Wi-Fi card, and checks the firmware on the stick fits it;
   `wifi start` tries starting the card with that firmware (see below),
 - `touchpad` says how the touchpad was looked for, step by step, and what it
-  answered (a photo of this is the most useful thing if it doesn't work).
+  answered (a photo of this is the most useful thing if it doesn't work),
+- `gpu` says what it read from the Intel graphics chip (see below).
+
+### Trying the graphics commands
+
+The driver for the laptop's Intel graphics is tested against a simulated
+chip; it hasn't met a real one yet (QEMU has none). Nothing touches the
+chip at boot, only these commands, and nothing they do outlasts a restart.
+[Every register each one writes](gpu-registers.md) is listed; none of the
+display's power, clocks or resolution is among them.
+
+Do them **in this order, and stop at the first that goes wrong**: each
+relies on what the one before showed. Save your work first, stay on the
+laptop's own screen (no external one plugged in), and type `report` after
+each, so what it said is on the stick even if the next one hangs.
+
+| | Type | What it does | What should appear |
+|---|---|---|---|
+| 1 | `gpu` | Only reads, after waking the chip | `Forcewake: woke ...`, 64 EUs (on the i7-12650H), and the screen on pipe A's plane 1, at the address Genesis draws at. The screen doesn't change |
+| 2 | `gpu blit` | The blitter fills a small picture in memory | `The blitter works.` The screen doesn't change |
+| 3 | `gpu render` | The render engine and the blitter each run a small job, then one that never ends, are reset, and run the small one again | `Both engines work, and come back from work that never ends.` The screen doesn't change |
+| 4 | `gpu flip` | Shows 120 pictures through the GPU, then goes back | A white line goes down the screen once, smoothly, in a second or two (120 pictures at the panel's speed); then `Page flips work.` and how many times the processor was interrupted (about 240; 0 means it managed without) |
+| 5 | `gpu screen on` | The desktop shown by the GPU, for 15 seconds | Everything looks as before. Move windows about: nothing tears or flickers. After 15 seconds it goes back by itself |
+| 6 | `gpu screen on`, then `gpu screen keep` | The same, till `gpu screen off` | The same, for as long as you like; `gpu screen` says how long copies and flips take. Then `gpu screen off` |
+
+If something else happens:
+
+- **It says it failed.** The desktop should go on as before, drawn by the
+  processor. Type `report`, and don't go on to the next command. If it says to
+  restart the computer, do that before trying again.
+- **The picture is wrong, or black, in 4 or 5.** Wait: 4 goes back by
+  itself after a second or two, and 5 after 15. Then `report`.
+- **It says "Not touching the screen", with a reason.** The firmware set
+  the display up in a way the driver doesn't take on. That's worth a
+  `report`; 1 to 3 are still good.
+- **The laptop stops responding.** Give it half a minute, then hold the
+  power button till it's off, and start it again: the graphics chip
+  starts afresh. Say which command it was, as the report can't.
+
+Bring back `genesis\hardware-report.txt`: its "Graphics (the GPU)" section
+has what each command found last.
 
 ### Trying `wifi start`
 
