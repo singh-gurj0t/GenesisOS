@@ -5,9 +5,8 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use spin::Mutex;
-
 use crate::block::{BlockDevice, Counted, SECTOR_SIZE, Slice};
+use crate::sync::Mutex;
 use crate::{ahci, fat, nvme, pci};
 
 const MBR_SIGNATURE: [u8; 2] = [0x55, 0xAA];

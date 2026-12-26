@@ -12,9 +12,8 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{Ordering, fence};
 
-use spin::Mutex;
-
 use crate::block::{self, BlockDevice, Result, SECTOR_SIZE};
+use crate::sync::Mutex;
 use crate::{interrupts, memory, pci};
 
 const CAP: u64 = 0x00;

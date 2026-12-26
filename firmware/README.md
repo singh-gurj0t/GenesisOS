@@ -1,4 +1,4 @@
-# Wi-Fi firmware
+# Wi-Fi and Bluetooth firmware
 
 `iwlwifi\` holds Intel's firmware for the Wi-Fi in the HP Victus 15 (Intel
 Wi-Fi 6E AX211: an "So" chip with a "Gf" radio). The build copies it to
@@ -39,3 +39,35 @@ disclaimer. It doesn't allow reverse engineering, decompiling or
 disassembling them. Genesis only reads the file's layout, as Linux does.
 If you share Genesis with these files included, include that licence
 too. Read the licence for the exact terms.
+
+## Bluetooth
+
+`ibt\` is for Intel's firmware for the AX211's Bluetooth (a USB device,
+8087:0033, on the Victus's port 10). The build copies it to
+`genesis\firmware` too, where `bluetooth start` reads it. The controller
+names the files it needs (`bluetooth start` says, from its version):
+Linux names them from its CNVi and CNVR, and for the AX211's "Solar"
+controller they're expected to be
+
+| File | Bytes | What it is |
+|---|---|---|
+| `ibt-0040-0041.sfi` | 721,300 | The firmware (build 75, week 39 of 2026): Intel's signed headers (RSA and ECDSA), then 2,910 secure send commands' worth of HCI commands, started at 0x100800 |
+| `ibt-0040-0041.ddc` | 9 | Its device configuration: two records |
+
+Downloaded on 22 Dec 2026 from linux-firmware's GitLab mirror:
+
+    https://gitlab.com/kernel-firmware/linux-firmware/-/raw/main/intel/<file>
+
+Their SHA-256 and git blob IDs are the ones GitLab's API gives for the
+files in linux-firmware:
+
+| File | SHA-256 | Git blob |
+|---|---|---|
+| `ibt-0040-0041.sfi` | `38fd572c478686917f6a48bae1660129b6a4b53c0e36003bf393b49b3801a059` | `771a6d1a378a784c4c1d38d46e8510f533f21263` |
+| `ibt-0040-0041.ddc` | `fe272982577efdc289cfe3e8bedafca607c0b7d6c9df1aab1880e22ef930d077` | `6e067796ed5e452f5914f576e750263123672c02` |
+
+`cargo test -p genesis-bluetooth` reads them when they're here. They're
+under Intel's Bluetooth firmware licence (`LICENCE.ibt_firmware` in
+linux-firmware): read it before sharing them. Like the Wi-Fi files,
+they aren't on Genesis's signed list: the controller checks Intel's
+signature on the firmware before it runs any of it.
