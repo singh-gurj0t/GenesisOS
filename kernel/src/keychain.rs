@@ -13,8 +13,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use genesis_tls::aead::Aead;
-use spin::Mutex;
 
+use crate::sync::Mutex;
 use crate::{crypto, fs, random};
 
 pub const FILE: &str = "/data/genesis/keychain.txt";
