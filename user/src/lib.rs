@@ -75,6 +75,10 @@ mod call {
     pub const THREAD_DETACH: u64 = 40;
     pub const FUTEX_WAIT: u64 = 41;
     pub const FUTEX_WAKE: u64 = 42;
+    pub const NET_STREAM_OPEN: u64 = 43;
+    pub const NET_STREAM_HEAD: u64 = 44;
+    pub const NET_STREAM_READ: u64 = 45;
+    pub const NET_STREAM_CLOSE: u64 = 46;
     pub const AUDIO_PENDING: u64 = 48;
     pub const AUDIO_FLUSH: u64 = 49;
 }
@@ -447,6 +451,7 @@ pub mod audio {
 
 /// The network.
 pub mod net {
+    use alloc::string::String;
     use alloc::vec;
     use alloc::vec::Vec;
 
@@ -478,12 +483,18 @@ pub mod net {
     /// a `body` of any text, and `cookies`. Returns the whole response, as
     /// `fetch` does.
     pub fn send(url: &str, method: &str, headers: &[(&str, &str)], body: Option<&str>, cookies: Option<&str>) -> Result<Vec<u8>> {
+        fetch(&request_text(url, method, headers, body, cookies)?)
+    }
+
+    /// A request as the text the kernel takes: the address, then a line
+    /// each for the method, the cookies and each header, then the body.
+    fn request_text(url: &str, method: &str, headers: &[(&str, &str)], body: Option<&str>, cookies: Option<&str>) -> Result<String> {
         // Line breaks would start lines of their own.
         let broken = |text: &str| text.contains(['\n', '\r']);
         if broken(url) || broken(method) || headers.iter().any(|(name, value)| broken(name) || broken(value)) || cookies.is_some_and(broken) {
             return Err(super::Error::new("a request's address, method and headers can't have line breaks"));
         }
-        let mut text = alloc::string::String::from(url);
+        let mut text = String::from(url);
         text.push_str("\nMethod: ");
         text.push_str(method);
         if let Some(cookies) = cookies {
@@ -496,7 +507,7 @@ pub mod net {
         if let Some(body) = body {
             text.push_str(&alloc::format!("\nBody: {}\n{body}", body.len()));
         }
-        fetch(&text)
+        Ok(text)
     }
 
     /// Downloads `url` (https:// or http://) and returns the whole
@@ -512,6 +523,149 @@ pub mod net {
                 return Ok(buffer);
             }
             buffer = vec![0u8; length];
+        }
+    }
+
+    /// What NET_STREAM_READ says when nothing came in the time allowed.
+    const WAITING: u64 = u64::MAX - 1;
+
+    /// An answer read as it arrives: its status and headers as soon as
+    /// they're in, then its body a piece at a time. For big files (video):
+    /// no more is downloaded than is read (the kernel holds up to 1 MiB
+    /// ahead, and the server waits), and the connection stays open for the
+    /// next request to the same server, so asking for one range of a file
+    /// after another doesn't connect (or do TLS's handshake) again.
+    ///
+    /// ```ignore
+    /// let mut stream = genesis::net::Stream::range("https://example.com/clip.webm", 0, Some(1 << 20))?;
+    /// let total = stream.total_length();      // the whole file's size
+    /// let mut piece = vec![0u8; 64 * 1024];
+    /// loop {
+    ///     let count = stream.read(&mut piece)?;
+    ///     if count == 0 { break }             // all of the range is here
+    ///     use_it(&piece[..count]);
+    /// }
+    /// ```
+    ///
+    /// Redirects aren't followed: a 3xx answer comes back as it is, with
+    /// its `location` header. Closed when dropped.
+    pub struct Stream {
+        handle: u64,
+        status: u16,
+        /// The status line and header lines, each ending "\r\n".
+        head: String,
+    }
+
+    impl Stream {
+        /// Asks for `url` (http:// or https://), with extra `headers`.
+        pub fn open(url: &str, headers: &[(&str, &str)]) -> Result<Stream> {
+            Stream::request(url, "GET", headers, None, None)
+        }
+
+        /// Asks for bytes `start` to `end` (inclusive; `None`: to the end)
+        /// of `url`. A server that can sends just those (status 206, with
+        /// `total_length` the whole file's); one that can't sends it all
+        /// (200).
+        pub fn range(url: &str, start: u64, end: Option<u64>) -> Result<Stream> {
+            let range = match end {
+                Some(end) => alloc::format!("bytes={start}-{end}"),
+                None => alloc::format!("bytes={start}-"),
+            };
+            Stream::open(url, &[("Range", &range)])
+        }
+
+        /// Sends a request of any kind, as `send` does, and waits for the
+        /// answer's head.
+        pub fn request(url: &str, method: &str, headers: &[(&str, &str)], body: Option<&str>, cookies: Option<&str>) -> Result<Stream> {
+            let text = request_text(url, method, headers, body, cookies)?;
+            let handle = check(unsafe { syscall(call::NET_STREAM_OPEN, text.as_ptr() as u64, text.len() as u64, 0, 0) })?;
+            let length = unsafe { syscall(call::NET_STREAM_HEAD, handle, 0, 0, 0) };
+            let mut head = vec![0u8; if length == FAILED { 0 } else { length as usize }];
+            unsafe { syscall(call::NET_STREAM_HEAD, handle, head.as_mut_ptr() as u64, head.len() as u64, 0) };
+            let head = String::from_utf8_lossy(&head).into_owned();
+            let status = head.split(' ').nth(1).and_then(|code| code.parse().ok()).unwrap_or(0);
+            Ok(Stream { handle, status, head })
+        }
+
+        /// The status code: 200, 206 for a range, 404...
+        pub fn status(&self) -> u16 {
+            self.status
+        }
+
+        /// The status line and header lines, each ending "\r\n".
+        pub fn head(&self) -> &str {
+            &self.head
+        }
+
+        /// The headers, as (name, value).
+        pub fn headers(&self) -> impl Iterator<Item = (&str, &str)> {
+            self.head.split("\r\n").skip(1).filter_map(|line| line.split_once(':')).map(|(name, value)| (name.trim(), value.trim()))
+        }
+
+        /// A header's value, by name in any case.
+        pub fn header(&self, name: &str) -> Option<&str> {
+            self.headers().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, value)| value)
+        }
+
+        /// How long the body is, if the server said.
+        pub fn length(&self) -> Option<u64> {
+            self.header("content-length")?.parse().ok()
+        }
+
+        /// For a range: the whole file's size ("Content-Range: bytes
+        /// 0-99/5000" says 5000), if the server said; otherwise the body's
+        /// length.
+        pub fn total_length(&self) -> Option<u64> {
+            match self.header("content-range") {
+                Some(range) => range.rsplit_once('/')?.1.trim().parse().ok(),
+                None => self.length(),
+            }
+        }
+
+        /// Reads body bytes into `buffer`, waiting until some arrive (or the
+        /// server sends nothing for a minute, an error). 0 at the end.
+        pub fn read(&mut self, buffer: &mut [u8]) -> Result<usize> {
+            Ok(self.read_waiting(buffer, u64::MAX)?.unwrap_or(0))
+        }
+
+        /// The same, waiting at most `milliseconds` (0 just looks):
+        /// `None` if nothing arrived in that time, so a player can go on
+        /// drawing.
+        pub fn read_timeout(&mut self, buffer: &mut [u8], milliseconds: u64) -> Result<Option<usize>> {
+            self.read_waiting(buffer, milliseconds.min(u64::MAX - 1))
+        }
+
+        fn read_waiting(&mut self, buffer: &mut [u8], milliseconds: u64) -> Result<Option<usize>> {
+            if buffer.is_empty() {
+                return Ok(Some(0));
+            }
+            let call = unsafe { syscall(call::NET_STREAM_READ, self.handle, buffer.as_mut_ptr() as u64, buffer.len() as u64, milliseconds) };
+            if call == WAITING {
+                return Ok(None);
+            }
+            Ok(Some(check(call)? as usize))
+        }
+
+        /// Reads the rest of the body onto the end of `out`; returns how
+        /// much it read.
+        pub fn read_to_end(&mut self, out: &mut Vec<u8>) -> Result<usize> {
+            let start = out.len();
+            let mut piece = vec![0u8; 256 * 1024];
+            loop {
+                let count = self.read(&mut piece)?;
+                if count == 0 {
+                    return Ok(out.len() - start);
+                }
+                out.extend_from_slice(&piece[..count]);
+            }
+        }
+    }
+
+    impl Drop for Stream {
+        /// Closes it; if its body was all read, the connection is kept for
+        /// the next request to the same server.
+        fn drop(&mut self) {
+            unsafe { syscall(call::NET_STREAM_CLOSE, self.handle, 0, 0, 0) };
         }
     }
 }

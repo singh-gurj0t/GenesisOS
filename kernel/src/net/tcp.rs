@@ -21,8 +21,14 @@ const PSH: u8 = 0x08;
 const ACK: u8 = 0x10;
 /// The most we put in one segment (fits a 1500-byte Ethernet frame).
 const MSS: usize = 1460;
-/// How much we can take in before the program reads it.
-const WINDOW: u16 = 65535;
+/// The most the window can say (without window scaling).
+const WINDOW: usize = 65535;
+/// How much of what's arrived is kept until it's read, unless a connection
+/// says otherwise (`set_receive_limit`); the window we advertise shrinks
+/// as it fills, so the sender waits rather than having data dropped.
+const RECEIVE_LIMIT: usize = 4 << 20;
+/// Reading frees room: if the window had shrunk below this, say so.
+const WINDOW_UPDATE: usize = 8 * MSS;
 const MAX_RETRIES: u32 = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -55,11 +61,18 @@ pub struct Connection {
     peer_window: usize,
     retransmit_at: Option<u64>,
     retries: u32,
+    /// The most of `received` kept until it's read.
+    receive_limit: usize,
 }
 
 impl Connection {
     pub fn local_port(&self) -> u16 {
         self.local_port
+    }
+
+    /// The room left for what arrives, which the window advertises.
+    fn window(&self) -> usize {
+        self.receive_limit.saturating_sub(self.received.len()).min(WINDOW)
     }
 
     /// One line for the `firewall` command.
@@ -93,7 +106,7 @@ fn send_segment(net: &mut Net, index: usize, flags: u8, sequence: u32, payload: 
     segment.extend_from_slice(&(if flags & ACK != 0 { c.expected } else { 0 }).to_be_bytes());
     segment.push(((header / 4) as u8) << 4);
     segment.push(flags);
-    segment.extend_from_slice(&WINDOW.to_be_bytes());
+    segment.extend_from_slice(&(c.window() as u16).to_be_bytes());
     segment.extend_from_slice(&[0, 0, 0, 0]);
     segment.extend_from_slice(options);
     segment.extend_from_slice(payload);
@@ -205,7 +218,7 @@ pub fn handle(net: &mut Net, source: Ip, destination: Ip, segment: &[u8]) {
                 }
             }
             if !payload.is_empty() {
-                if sequence == c.expected && c.received.len() < 4 << 20 {
+                if sequence == c.expected && c.received.len() + payload.len() <= c.receive_limit {
                     c.received.extend(payload);
                     c.expected = c.expected.wrapping_add(payload.len() as u32);
                 }
@@ -285,6 +298,7 @@ pub fn connect(remote: Ip, port: u16) -> Result<u32, &'static str> {
             peer_window: MSS,
             retransmit_at: Some(interrupts::ticks() + interrupts::TIMER_HZ),
             retries: 0,
+            receive_limit: RECEIVE_LIMIT,
         });
         let index = net.tcp.len() - 1;
         send_segment(net, index, SYN, start, &[]);
@@ -339,6 +353,50 @@ pub fn receive(id: u32, ms: u64) -> Option<Vec<u8>> {
         (c.peer_closed || c.reset || c.state == State::Closed).then_some(None)
     })
     .flatten()
+}
+
+/// Takes up to `max` bytes of what's arrived, waiting up to `ms`
+/// milliseconds for some. `Ok` with nothing if none came in time (or the
+/// program is being ended); `Err` once the other end has closed and
+/// everything's been read, or the connection broke. If the window had
+/// nearly closed, tells the other end there's room again.
+pub fn receive_up_to(id: u32, max: usize, ms: u64) -> Result<Vec<u8>, ()> {
+    wait_for(ms, |net| {
+        let Some(index) = net.tcp.iter().position(|c| c.id == id) else { return Some(Err(())) };
+        let c = &mut net.tcp[index];
+        if !c.received.is_empty() {
+            let window_before = c.window();
+            let data: Vec<u8> = c.received.drain(..c.received.len().min(max)).collect();
+            if window_before < WINDOW_UPDATE && c.state == State::Established {
+                let next = c.next;
+                send_segment(net, index, ACK, next, &[]);
+            }
+            return Some(Ok(data));
+        }
+        (c.peer_closed || c.reset || c.state == State::Closed).then_some(Err(()))
+    })
+    .unwrap_or(Ok(Vec::new()))
+}
+
+/// Sets how much of what arrives on connection `id` is kept until it's
+/// read (the window shrinks to match).
+pub fn set_receive_limit(id: u32, bytes: usize) {
+    with(|net| {
+        if let Some(c) = net.tcp.iter_mut().find(|c| c.id == id) {
+            c.receive_limit = bytes.max(WINDOW);
+        }
+    });
+}
+
+/// Whether connection `id`, kept open between requests, can carry
+/// another: still open both ways, with nothing unexpected waiting on it.
+pub fn reusable(id: u32) -> bool {
+    with(|net| {
+        net.tcp.iter().find(|c| c.id == id).is_some_and(|c| {
+            c.state == State::Established && !c.peer_closed && !c.reset && !c.closing && c.received.is_empty()
+        })
+    })
+    .unwrap_or(false)
 }
 
 /// Forgets the connection.
