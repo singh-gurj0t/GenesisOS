@@ -8,7 +8,7 @@ mod apps;
 mod assets;
 pub mod client;
 mod cursor;
-mod desktop;
+pub mod desktop;
 mod icons;
 mod lock;
 pub mod profile;
@@ -19,6 +19,7 @@ pub mod surface;
 mod taskman;
 mod theme;
 mod wallpaper;
+mod wayland;
 
 use alloc::boxed::Box;
 
@@ -34,4 +35,6 @@ pub fn start() {
         Some(id) => scheduler::detach(id),
         None => drop(unsafe { Box::from_raw(desktop as *mut desktop::Desktop) }),
     }
+    // Linux programs' windows (see wayland/).
+    wayland::start();
 }

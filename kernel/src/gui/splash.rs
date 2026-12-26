@@ -20,8 +20,7 @@ use alloc::vec::Vec;
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use spin::Mutex;
-
+use crate::sync::Mutex;
 use super::surface::{CAPTION, Color, SUBTITLE, Surface, shape};
 use crate::{console, interrupts, scheduler};
 

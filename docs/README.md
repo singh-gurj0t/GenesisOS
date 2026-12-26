@@ -21,6 +21,8 @@ on the front page is the short version.
   options, QEMU, the disks, and putting Genesis on a real PC.
 - [Genesis on a real PC](real-hardware.md): a USB stick, keeping your
   files, dual boot, and what works on the HP Victus 15.
+- [What Genesis writes on the graphics chip](gpu-registers.md): every
+  register, by command.
 - [Genesis with Secure Boot on](secure-boot.md): enrolling Genesis's key
   once, so Secure Boot can stay on.
 - [Testing](testing.md): tests on the build machine for each crate,
