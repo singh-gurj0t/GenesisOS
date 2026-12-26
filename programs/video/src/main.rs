@@ -93,6 +93,7 @@ fn main() {
         }
     };
     window.set_resizable(480, 320);
+    window.take_files();
     let mut p = Player {
         ui: Ui::new(window),
         name: String::new(),
@@ -133,6 +134,11 @@ fn main() {
                 Event::Key(key) => p.key(key.code),
                 Event::MouseDown { x, y } if y >= p.ui.height() - BAR => p.click_bar(x, y),
                 Event::Resize { .. } => p.picture = None,
+                Event::Drop { .. } => {
+                    if let Some(path) = p.ui.window().dropped() {
+                        p.replace(&path);
+                    }
+                }
                 _ => {}
             }
             p.draw();
@@ -144,6 +150,15 @@ fn main() {
 }
 
 impl Player {
+    /// Plays another file instead: one dropped on the window.
+    fn replace(&mut self, path: &str) {
+        self.playing = false;
+        (self.sound, self.media) = (None, None);
+        (self.frame, self.picture, self.problem) = (None, None, None);
+        (self.next, self.frame_ns, self.duration_ns) = (0, 0, 0);
+        self.open(path);
+    }
+
     fn open(&mut self, argument: &str) {
         let mut name = argument.to_string();
         if name.is_empty() {
