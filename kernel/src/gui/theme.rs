@@ -6,8 +6,7 @@
 //! The colours come from the user's settings, so they're looked up as the
 //! desktop draws: `palette()` gives the current set.
 
-use spin::Mutex;
-
+use crate::sync::Mutex;
 use super::surface::{Color, WHITE};
 
 /// Cards and panels inside apps.

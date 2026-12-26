@@ -6,8 +6,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use spin::Mutex;
-
+use crate::sync::Mutex;
 use super::{Ip, wait_for, wait_for_address, with};
 use crate::interrupts;
 

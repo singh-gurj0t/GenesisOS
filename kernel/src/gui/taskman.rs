@@ -10,10 +10,10 @@
 //!   processor and processor time.
 //! - **System**: the hardware Genesis found, and Genesis itself.
 //!
-//! Figures come from counters the kernel keeps: timer ticks per thread and
-//! per core (each tick goes to whatever is running then), each program's
-//! pages, and bytes through the disks and the network card. They're read
-//! once a second, and the differences make the rates.
+//! Figures come from counters the kernel keeps: how long each thread has had
+//! a processor and each core has been busy, each program's pages, and bytes
+//! through the disks and the network card. They're read once a second, and
+//! the differences make the rates.
 
 use alloc::collections::VecDeque;
 use alloc::format;
@@ -87,9 +87,9 @@ enum Sort {
 struct Reading {
     /// When, in timer ticks.
     at: u64,
-    /// Each core's ticks, and how many of them it was busy.
+    /// How long each core has run, and how much of that it was busy (ns).
     cores: Vec<(u64, u64)>,
-    /// Each thread's ticks on a processor.
+    /// How long each thread has had a processor (ns).
     threads: Vec<(Who, u64)>,
     /// Bytes read from and written to disks, and received and sent.
     disk: (u64, u64),
@@ -98,8 +98,8 @@ struct Reading {
 
 impl Reading {
     fn now() -> Reading {
-        let cores = smp::cpus().map(|core| (core.ticks.load(Relaxed), core.busy_ticks.load(Relaxed))).collect();
-        let threads = scheduler::snapshot().into_iter().flatten().map(|t| ((t.id, t.started), t.cpu_ticks)).collect();
+        let cores = scheduler::core_times().into_iter().map(|(busy, idle)| (busy.time + idle, busy.time)).collect();
+        let threads = scheduler::snapshot().into_iter().map(|t| ((t.id, t.started), t.ran.time)).collect();
         Reading {
             at: interrupts::ticks(),
             cores,
@@ -382,26 +382,26 @@ impl TaskManager {
         let now = Reading::now();
         let before = &self.last;
         let elapsed = now.at.saturating_sub(before.at).max(1);
-        let (mut all_ticks, mut all_busy) = (0, 0);
+        let (mut all_time, mut all_busy) = (0, 0);
         self.figures.cores = now
             .cores
             .iter()
             .enumerate()
-            .map(|(i, &(ticks, busy))| {
-                let (ticks_before, busy_before) = before.cores.get(i).copied().unwrap_or((ticks, busy));
-                let (ticks, busy) = (ticks.saturating_sub(ticks_before), busy.saturating_sub(busy_before));
-                all_ticks += ticks;
+            .map(|(i, &(ran, busy))| {
+                let (ran_before, busy_before) = before.cores.get(i).copied().unwrap_or((ran, busy));
+                let (ran, busy) = (ran.saturating_sub(ran_before), busy.saturating_sub(busy_before));
+                all_time += ran;
                 all_busy += busy;
-                (busy * 1000 / ticks.max(1)) as u32
+                (busy * 1000 / ran.max(1)) as u32
             })
             .collect();
-        self.figures.cpu = (all_busy * 1000 / all_ticks.max(1)) as u32;
+        self.figures.cpu = (all_busy * 1000 / all_time.max(1)) as u32;
         self.figures.threads = now
             .threads
             .iter()
-            .map(|&(who, ticks)| {
-                let ticks_before = before.threads.iter().find(|(w, _)| *w == who).map_or(0, |&(_, t)| t);
-                (who, (ticks.saturating_sub(ticks_before) * 1000 / all_ticks.max(1)).min(1000) as u32)
+            .map(|&(who, ran)| {
+                let ran_before = before.threads.iter().find(|(w, _)| *w == who).map_or(0, |&(_, t)| t);
+                (who, (ran.saturating_sub(ran_before) * 1000 / all_time.max(1)).min(1000) as u32)
             })
             .collect();
         let per_second = |now: u64, then: u64| now.saturating_sub(then) * interrupts::TIMER_HZ / elapsed;
@@ -428,7 +428,7 @@ impl TaskManager {
     /// One line for each app (its first thread, which stands for all its
     /// threads: see `scheduler::snapshot`) and each of Genesis's threads.
     fn threads() -> Vec<ThreadInfo> {
-        scheduler::snapshot().into_iter().flatten().filter(|t| !t.worker && !matches!(t.state, State::Exited { .. })).collect()
+        scheduler::snapshot().into_iter().filter(|t| !t.worker && !matches!(t.state, State::Exited { .. })).collect()
     }
 
     /// Every thread there is, apps' threads included.
@@ -441,7 +441,7 @@ impl TaskManager {
             Sort::Name => threads.sort_by_cached_key(|t| friendly(t).to_ascii_lowercase()),
             Sort::Id => threads.sort_by_key(|t| t.id),
             Sort::Cpu => threads.sort_by_key(|t| (core::cmp::Reverse(self.share((t.id, t.started))), friendly(t).to_ascii_lowercase())),
-            Sort::CpuTime => threads.sort_by_key(|t| (core::cmp::Reverse(t.cpu_ticks), t.id)),
+            Sort::CpuTime => threads.sort_by_key(|t| (core::cmp::Reverse(t.ran.time), t.id)),
             Sort::Memory => threads.sort_by_key(|t| (core::cmp::Reverse(t.memory), friendly(t).to_ascii_lowercase())),
         }
         threads
@@ -658,7 +658,7 @@ impl TaskManager {
                 (id_x, 42, format!("{}", thread.id)),
                 (core_x, 46, thread.cpu.map_or(String::from("—"), |c| format!("{c}"))),
                 (cpu_x, 58, percent(self.share(who))),
-                (time_x, 76, clock(thread.cpu_ticks * 1000 / interrupts::TIMER_HZ)),
+                (time_x, 76, clock(thread.ran.time / crate::time::MILLISECOND)),
                 (memory_x, 84, if thread.program { bytes(thread.memory) } else { String::from("—") }),
             ];
             for (x, w, text) in cells {
