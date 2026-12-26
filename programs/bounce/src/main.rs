@@ -1,12 +1,15 @@
 //! Balls bouncing around a window, about 50 frames a second. Click to add
 //! a ball where you clicked, press Space to add one anywhere, and C to
-//! start over. The window can be resized, and the balls fill it.
+//! start over; hold an arrow key to blow the balls that way (it follows
+//! keys held, as games do). The window can be resized, and the balls fill
+//! it.
 
 #![no_std]
 #![no_main]
 
 use core::fmt::Write;
 
+use genesis::gui::scancodes;
 use genesis::ui::theme::{self, Palette};
 use genesis::{Color, Event, Key, Window};
 
@@ -17,6 +20,10 @@ const HEIGHT: usize = 340;
 /// Positions and speeds are kept in 1/16ths of a pixel.
 const SCALE: i32 = 16;
 const GRAVITY: i32 = 6;
+/// How hard an arrow key held blows, each frame, and the fastest it blows
+/// a ball sideways.
+const WIND: i32 = 5;
+const MAX_SPEED: i32 = 360;
 const MAX_BALLS: usize = 16;
 const FRAME_MS: u64 = 16;
 const COLORS: [Color; 6] = [
@@ -74,6 +81,7 @@ fn main() {
         }
     };
     window.set_resizable(240, 160);
+    window.track_keys();
     let mut random = Random(genesis::uptime_ms() | 1);
     let mut balls = [Ball { x: 0, y: 0, dx: 0, dy: 0, radius: 0, color: Color::BLACK }; MAX_BALLS];
     let mut count = 0;
@@ -84,21 +92,29 @@ fn main() {
 
     let mut colors = theme::system();
     let (mut frames, mut fps, mut second_started) = (0, 0, genesis::uptime_ms());
+    // The arrow keys held: left, right, up, down.
+    let mut held = [false; 4];
+    let arrow = |scancode: u16| [scancodes::LEFT, scancodes::RIGHT, scancodes::UP, scancodes::DOWN].iter().position(|&s| s == scancode);
     loop {
         while let Some(event) = window.poll_event() {
             match event {
                 Event::Close => return,
                 Event::MouseDown { x, y } => add_ball(&mut balls, &mut count, &mut random, Some((x, y)), size(&window)),
+                Event::Key(Key { scancode, .. }) if arrow(scancode).is_some() => held[arrow(scancode).unwrap_or(0)] = true,
+                Event::KeyUp(Key { scancode, .. }) if arrow(scancode).is_some() => held[arrow(scancode).unwrap_or(0)] = false,
                 Event::Key(Key { code: b' ', .. }) => add_ball(&mut balls, &mut count, &mut random, None, size(&window)),
                 Event::Key(Key { code: b'c' | b'C', .. }) => count = 0,
                 Event::SettingsChanged => colors = theme::system(),
                 _ => {}
             }
         }
+        let wind = (held[1] as i32 - held[0] as i32, held[3] as i32 - held[2] as i32);
         for ball in &mut balls[..count] {
+            ball.dx = (ball.dx + wind.0 * WIND).clamp(-MAX_SPEED, MAX_SPEED);
+            ball.dy += wind.1 * WIND * 2;
             step(ball, size(&window));
         }
-        draw(&mut window, &balls[..count], fps, &colors);
+        draw(&mut window, &balls[..count], fps, wind, &colors);
         window.present();
 
         frames += 1;
@@ -154,7 +170,7 @@ fn step(ball: &mut Ball, (width, height): (i32, i32)) {
     }
 }
 
-fn draw(window: &mut Window, balls: &[Ball], fps: u32, colors: &Palette) {
+fn draw(window: &mut Window, balls: &[Ball], fps: u32, wind: (i32, i32), colors: &Palette) {
     let (width, height) = (window.width() as i32, window.height() as i32);
     window.fill_rect(0, 0, width, height, colors.layer);
     for ball in balls {
@@ -166,7 +182,14 @@ fn draw(window: &mut Window, balls: &[Ball], fps: u32, colors: &Palette) {
     let mut text = Text { bytes: [0; 64], len: 0 };
     let plural = if balls.len() == 1 { "" } else { "s" };
     let _ = write!(text, "{} ball{plural}, {fps} frames a second", balls.len());
+    let arrows = [(wind.0 < 0, " ←"), (wind.0 > 0, " →"), (wind.1 < 0, " ↑"), (wind.1 > 0, " ↓")];
+    if wind != (0, 0) {
+        let _ = write!(text, "; blowing");
+        for (_, arrow) in arrows.iter().filter(|(on, _)| *on) {
+            let _ = write!(text, "{arrow}");
+        }
+    }
     let line = core::str::from_utf8(&text.bytes[..text.len]).unwrap_or("");
     window.draw_text(12, 10, line, colors.text);
-    window.draw_text(12, height - 26, "Click or press Space to add a ball; C clears.", colors.text_secondary);
+    window.draw_text(12, height - 26, "Click or Space adds a ball; C clears; hold arrows to blow.", colors.text_secondary);
 }

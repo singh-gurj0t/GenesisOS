@@ -1,0 +1,236 @@
+//! Where the power goes, for `power` and the hardware report: the
+//! battery's drain, the processor's energy counters and the time its
+//! package and cores spent in each idle state, and which devices are awake.
+//!
+//! The processor's counters are model-specific registers, read as Linux's
+//! `turbostat` reads them on Alder Lake: Intel's RAPL counters of the
+//! energy used by the package, its cores, its graphics and the whole
+//! platform (PSYS), in units the processor gives (MSR_RAPL_POWER_UNIT);
+//! and the time the package spent in PC2, PC3, PC6, PC8 and PC10 and a core
+//! in C1, C6 and C7, counted at the cycle counter's rate. Each is read with
+//! `cpu::try_read_msr`, so a processor without one (or a virtual machine)
+//! just doesn't show it. The energy counters are 32 bits and wrap (at
+//! 10 W, every few hours), so only differences over a short time are
+//! shown. A core's counters are its own: the ones shown are the core
+//! `power` ran on.
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU8, Ordering::SeqCst};
+
+use crate::sync::Mutex;
+use crate::{cpu, laptop, pci, scheduler};
+
+const RAPL_UNIT: u32 = 0x606;
+const ENERGY: [(&str, u32); 4] = [("package", 0x611), ("cores", 0x639), ("graphics", 0x641), ("platform", 0x64D)];
+const PACKAGE_STATES: [(&str, u32); 5] = [("PC2", 0x60D), ("PC3", 0x3F8), ("PC6", 0x3F9), ("PC8", 0x630), ("PC10", 0x632)];
+const CORE_STATES: [(&str, u32); 3] = [("C1", 0x660), ("C6", 0x3FD), ("C7", 0x3FE)];
+
+/// The counters at one moment.
+#[derive(Clone, Copy)]
+pub struct Sample {
+    cycles: u64,
+    energy: [Option<u64>; 4],
+    package: [Option<u64>; 5],
+    core: [Option<u64>; 3],
+    core_index: usize,
+}
+
+/// Reads every counter now (the core ones on the core this runs on).
+pub fn sample() -> Sample {
+    cpu::without_interrupts(|| Sample {
+        cycles: cpu::cycles(),
+        energy: ENERGY.map(|(_, msr)| cpu::try_read_msr(msr)),
+        package: PACKAGE_STATES.map(|(_, msr)| cpu::try_read_msr(msr)),
+        core: CORE_STATES.map(|(_, msr)| cpu::try_read_msr(msr)),
+        core_index: scheduler::core(),
+    })
+}
+
+/// Microjoules per count of the energy counters (their unit is 1/2^n
+/// joules, n in bits 12-8 of MSR_RAPL_POWER_UNIT).
+fn microjoules_per_count() -> Option<u128> {
+    let unit = cpu::try_read_msr(RAPL_UNIT)?;
+    let shift = (unit >> 8) & 0x1F;
+    Some((1_000_000u128 << 16) >> shift)
+}
+
+/// Watts, to a tenth.
+fn watts(milliwatts: u128) -> String {
+    format!("{}.{} W", milliwatts / 1000, milliwatts % 1000 / 100)
+}
+
+fn percent(part: u64, whole: u64) -> u64 {
+    if whole == 0 { 0 } else { (part as u128 * 100 / whole as u128).min(100) as u64 }
+}
+
+/// What the counters say about the time from `before` to `after`: the
+/// power each part drew, and how long the package and the core spent in
+/// each idle state.
+pub fn between(before: &Sample, after: &Sample) -> Vec<String> {
+    let mut lines = Vec::new();
+    let cycles = after.cycles.saturating_sub(before.cycles);
+    let mhz = cpu::cycle_counter_mhz().max(1);
+    let microseconds = (cycles / mhz).max(1);
+    lines.push(format!("Over {}.{} s:", microseconds / 1_000_000, microseconds % 1_000_000 / 100_000));
+    if let Some(per_count) = microjoules_per_count() {
+        let parts: Vec<String> = ENERGY
+            .iter()
+            .zip(before.energy.iter().zip(after.energy.iter()))
+            .filter_map(|(&(name, _), (a, b))| {
+                let counts = ((*b)? as u32).wrapping_sub((*a)? as u32) as u128;
+                // (A counter that never moves isn't counted by this processor.)
+                (counts > 0).then(|| format!("{name} {}", watts(counts * per_count / 65536 * 1000 / microseconds as u128)))
+            })
+            .collect();
+        if !parts.is_empty() {
+            lines.push(format!("  Power: {}.", parts.join(", ")));
+        }
+    }
+    let states = |names: &[(&str, u32)], a: &[Option<u64>], b: &[Option<u64>]| -> Vec<String> {
+        names.iter().zip(a.iter().zip(b.iter())).filter_map(|(&(name, _), (a, b))| Some(format!("{name} {}%", percent((*b)?.wrapping_sub((*a)?), cycles)))).collect()
+    };
+    let package = states(&PACKAGE_STATES, &before.package, &after.package);
+    if !package.is_empty() {
+        lines.push(format!("  The package idle: {}.", package.join(", ")));
+    }
+    let core = states(&CORE_STATES, &before.core, &after.core);
+    if !core.is_empty() && before.core_index == after.core_index {
+        lines.push(format!("  Core {} idle: {}.", after.core_index, core.join(", ")));
+    }
+    if lines.len() == 1 {
+        lines.push(String::from("  The processor's energy and idle counters can't be read here (not an Intel processor, or a virtual machine)."));
+    }
+    lines
+}
+
+/// The battery: how full, how fast it's draining (or charging), and how
+/// long that leaves.
+pub fn battery_line() -> String {
+    let Some(battery) = laptop::battery() else {
+        return String::from("Battery: none read (not a laptop, or the firmware's tables couldn't be read).");
+    };
+    let how = match (battery.charging, battery.plugged_in) {
+        (true, _) => "charging",
+        (false, true) => "on the charger, not charging",
+        (false, false) => "on battery",
+    };
+    let rate = battery.milliwatts.filter(|&mw| mw > 0).map(|mw| format!(", {} {}", if battery.charging { "taking" } else { "drawing" }, watts(mw as u128))).unwrap_or_default();
+    let left = match battery.minutes {
+        Some(minutes) if !battery.plugged_in => format!(": {} h {} min left at that rate", minutes / 60, minutes % 60),
+        Some(minutes) if battery.charging => format!(": full in {} h {} min", minutes / 60, minutes % 60),
+        _ => String::new(),
+    };
+    format!("Battery: {}%, {how}{rate}{left}.", battery.percent)
+}
+
+/// Each device's power state (D0 awake, D3 asleep) and its PCI Express
+/// link's power states (ASPM) where it has a link.
+pub fn devices() -> Vec<String> {
+    let names = ["off", "L0s", "L1", "L0s and L1"];
+    pci::devices()
+        .iter()
+        .map(|d| {
+            let state = d.power_state().map(|s| format!("D{s}")).unwrap_or_else(|| String::from("no power states"));
+            let link = match d.link_power() {
+                Some((_, _, false)) => String::from(", link down"),
+                Some((supported, on, true)) => format!(", link power saving {} (it can do {})", names[on as usize & 3], names[supported as usize & 3]),
+                None => String::new(),
+            };
+            format!("{:02x}:{:02x}.{} {:04x}:{:04x} {}: {state}{link}", d.bus, d.slot, d.function, d.vendor, d.device, d.description())
+        })
+        .collect()
+}
+
+/// `power`: the battery now, the counters over `seconds`, and the devices.
+pub fn measure(seconds: u64) -> Vec<String> {
+    let before = sample();
+    scheduler::sleep(seconds.clamp(1, 600) * 1000);
+    let after = sample();
+    let mut lines = alloc::vec![battery_line()];
+    lines.extend(between(&before, &after));
+    lines.push(String::from("Devices:"));
+    lines.extend(devices().into_iter().map(|d| format!("  {d}")));
+    lines
+}
+
+/// Whether the PC runs on its battery now (not on the charger).
+pub fn on_battery() -> bool {
+    laptop::battery().is_some_and(|b| !b.plugged_in)
+}
+
+/// The discrete graphics chip, if the PC has one: a display controller
+/// that isn't Intel's (NVIDIA's RTX 3050 on the Victus), which Genesis
+/// never uses.
+pub fn discrete_graphics() -> Option<pci::Device> {
+    pci::devices().into_iter().find(|d| d.class == 0x03 && d.vendor != 0x8086 && d.function == 0)
+}
+
+/// Turning the discrete graphics off or on: asked here (`power gpu off`,
+/// Settings), done by the laptop thread, which holds the firmware's AML.
+/// 0 nothing asked, 1 off, 2 on.
+static GPU_ASKED: AtomicU8 = AtomicU8::new(0);
+/// How the last turning off or on went.
+static GPU_DONE: Mutex<Option<String>> = Mutex::new(None);
+
+/// Asks for the discrete graphics off (or on), and waits up to 20 seconds
+/// for how it went.
+pub fn switch_discrete_graphics(on: bool) -> String {
+    *GPU_DONE.lock() = None;
+    GPU_ASKED.store(if on { 2 } else { 1 }, SeqCst);
+    for _ in 0..200 {
+        scheduler::sleep(100);
+        if let Some(done) = GPU_DONE.lock().clone() {
+            return done;
+        }
+    }
+    String::from("The laptop thread didn't do it within 20 seconds (it does it only where the firmware's tables could be read).")
+}
+
+/// For the laptop thread: whether the discrete graphics were asked off
+/// (`Some(false)`) or on.
+pub fn discrete_graphics_asked() -> Option<bool> {
+    match GPU_ASKED.swap(0, SeqCst) {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
+/// For the laptop thread: how turning them off or on went.
+pub fn discrete_graphics_done(how: String) {
+    *GPU_DONE.lock() = Some(how);
+}
+
+/// How turning the discrete graphics off or on last went, for the report.
+pub fn discrete_graphics_state() -> Option<String> {
+    GPU_DONE.lock().clone()
+}
+
+/// The counters when the hardware report was last written.
+static LAST: Mutex<Option<Sample>> = Mutex::new(None);
+
+/// The hardware report's Power section: the battery, the counters since
+/// the report was last written (if it was at least 5 seconds ago), the
+/// package's idle states since the PC was turned on, and the devices.
+pub fn report() -> Vec<String> {
+    let now = sample();
+    let mut lines = alloc::vec![battery_line()];
+    if let Some(how) = discrete_graphics_state() {
+        lines.push(format!("The discrete graphics: {how}"));
+    }
+    let last = LAST.lock().replace(now);
+    let five_seconds = cpu::cycle_counter_mhz() * 5_000_000;
+    if let Some(last) = last.filter(|l| now.cycles.saturating_sub(l.cycles) >= five_seconds) {
+        lines.push(String::from("Since the report was last written:"));
+        lines.extend(between(&last, &now));
+    }
+    let since_on: Vec<String> = PACKAGE_STATES.iter().zip(now.package.iter()).filter_map(|(&(name, _), count)| Some(format!("{name} {}%", percent((*count)?, now.cycles)))).collect();
+    if !since_on.is_empty() {
+        lines.push(format!("The package idle since the PC was turned on: {}.", since_on.join(", ")));
+    }
+    lines.push(String::from("Devices:"));
+    lines.extend(devices().into_iter().map(|d| format!("  {d}")));
+    lines
+}
