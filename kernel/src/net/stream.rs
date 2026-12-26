@@ -31,8 +31,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use genesis_http::{Reader, Request};
-use spin::Mutex;
 
+use crate::sync::Mutex;
 use super::{resolve, tcp};
 use crate::interrupts;
 

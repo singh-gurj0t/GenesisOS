@@ -204,7 +204,7 @@ fn pixel(header: &Header, row: &[u8], x: usize, palette: &[u32], transparent: Op
 }
 
 /// CRC-32 (PNG's chunk checksum), for `data`.
-fn crc32(parts: &[&[u8]]) -> u32 {
+pub(crate) fn crc32(parts: &[&[u8]]) -> u32 {
     const TABLE: [u32; 256] = {
         let mut table = [0u32; 256];
         let mut n = 0;
