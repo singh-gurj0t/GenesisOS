@@ -1,13 +1,13 @@
 //! Where the video's frames and sound come from.
 //!
-//! A file on the drive (or a small download that isn't WebM) is read
-//! whole, and its frames are places in it. A WebM from the web is
-//! streamed: read as it arrives with `genesis::net::Stream`, a range at a
-//! time, through the streaming WebM reader, a few seconds ahead of what's
-//! playing; jumping elsewhere asks the server for the bytes from the
-//! Cluster that holds that moment (found in the Cues, fetched from the end
-//! of the file if that's where they are, or by a quick search of the
-//! Clusters' times if the file has none).
+//! A WebM is streamed: read through the streaming WebM reader a few
+//! seconds ahead of what's playing, from the web as it arrives (with
+//! `genesis::net::Stream`, a range at a time) or from a file on the drive
+//! a piece at a time, so a video can be far bigger than memory. Jumping
+//! elsewhere reads on from the Cluster that holds that moment (found in
+//! the Cues, read from the end of the file if that's where they are, or by
+//! a quick search of the Clusters' times if the file has none). Anything
+//! else (IVF, say) is read whole, and its frames are places in it.
 //!
 //! Either way the player sees two tracks of packets, video and audio,
 //! numbered in order; numbers keep counting up after a jump, so an old
@@ -25,6 +25,52 @@ use genesis_video::ivf::Ivf;
 use genesis_video::webm::{WebM, WebMStream};
 
 use crate::decoder::Codec;
+
+/// Where a streamed video comes from.
+#[derive(Clone)]
+enum Origin {
+    Web(String),
+    Drive(String),
+}
+
+/// A video's bytes, from some point on.
+enum Feed {
+    Web(Stream),
+    Drive(genesis::File),
+}
+
+impl Feed {
+    fn read(&mut self, buffer: &mut [u8]) -> genesis::Result<usize> {
+        match self {
+            Feed::Web(stream) => stream.read(buffer),
+            Feed::Drive(file) => file.read(buffer),
+        }
+    }
+
+    /// What's arrived (waiting up to `wait_ms`), or None if nothing has.
+    fn read_timeout(&mut self, buffer: &mut [u8], wait_ms: u64) -> genesis::Result<Option<usize>> {
+        match self {
+            Feed::Web(stream) => stream.read_timeout(buffer, wait_ms),
+            Feed::Drive(file) => file.read(buffer).map(Some),
+        }
+    }
+
+    /// Whether it can be read from anywhere in the file (a server that
+    /// sends ranges; a file always can).
+    fn ranges(&self) -> bool {
+        match self {
+            Feed::Web(stream) => stream.status() == 206,
+            Feed::Drive(_) => true,
+        }
+    }
+
+    fn total(&self) -> Option<u64> {
+        match self {
+            Feed::Web(stream) => stream.total_length(),
+            Feed::Drive(file) => file.size().ok(),
+        }
+    }
+}
 
 /// The most a file read whole may be.
 const MAX_WHOLE: usize = 64 << 20;
@@ -133,11 +179,11 @@ enum Source {
 }
 
 struct Streamed {
-    url: String,
+    origin: Origin,
     /// The server sends ranges (so jumping works).
     ranges: bool,
     total: Option<u64>,
-    stream: Option<Stream>,
+    stream: Option<Feed>,
     reader: WebMStream,
     piece: Vec<u8>,
     video_track: u64,
@@ -150,9 +196,18 @@ impl Media {
     /// Opens a file on the drive, or a web address (http:// or https://).
     pub fn open(name: &str) -> Result<Media, String> {
         if name.starts_with("http://") || name.starts_with("https://") {
-            return Media::open_url(name);
+            return Media::open_streamed(Origin::Web(name.to_string()));
         }
+        let mut start = [0u8; 4];
+        let mut file = genesis::File::open(name).map_err(|e| e.message().to_string())?;
+        if file.read_full(&mut start).ok() == Some(4) && start == [0x1A, 0x45, 0xDF, 0xA3] {
+            return Media::open_streamed(Origin::Drive(name.to_string()));
+        }
+        drop(file);
         let data = genesis::read_file(name).map_err(|e| e.message().to_string())?;
+        if data.len() > MAX_WHOLE {
+            return Err("it's too big to read whole, and it isn't WebM".into());
+        }
         Media::whole(data)
     }
 
@@ -237,10 +292,10 @@ impl Media {
         Ok(media)
     }
 
-    fn open_url(url: &str) -> Result<Media, String> {
-        let (url, mut stream) = open_range(url, 0, None)?;
-        let ranges = stream.status() == 206;
-        let total = stream.total_length();
+    fn open_streamed(origin: Origin) -> Result<Media, String> {
+        let (origin, mut stream) = open_range(&origin, 0, None)?;
+        let ranges = stream.ranges();
+        let total = stream.total();
         let mut piece = vec![0u8; 256 * 1024];
         // The first bytes say what it is.
         let mut start = Vec::new();
@@ -293,7 +348,7 @@ impl Media {
         // The Cues, if they're further on (at the end, usually).
         if ranges && reader.cues.is_empty() {
             if let Some(at) = reader.cues_offset {
-                if let Ok(cues) = fetch_element(&url, at) {
+                if let Ok(cues) = fetch_element(&origin, at) {
                     reader.read_cues_element(&cues);
                 }
             }
@@ -312,7 +367,7 @@ impl Media {
             source: Source::Whole(Vec::new()),
         };
         let streamed = Streamed {
-            url,
+            origin,
             ranges,
             total,
             stream: Some(stream),
@@ -473,9 +528,9 @@ impl Streamed {
     /// Reads on from file offset `offset` (the start of a Cluster).
     fn jump(&mut self, offset: u64) -> Result<(), String> {
         self.stream = None;
-        let (_, stream) = open_range(&self.url, offset, None)?;
-        if stream.status() != 206 {
-            return Err(format!("the server sent {} rather than part of the file", stream.status()));
+        let (_, stream) = open_range(&self.origin, offset, None)?;
+        if !stream.ranges() {
+            return Err("the server sent the whole file rather than part of it".into());
         }
         self.stream = Some(stream);
         self.reader.seek(offset);
@@ -528,7 +583,7 @@ impl Streamed {
     /// can be megabytes long).
     fn probe(&self, offset: u64) -> Option<(i64, u64)> {
         const LOOK: u64 = 4 << 20;
-        let (_, mut stream) = open_range(&self.url, offset, Some(offset + LOOK - 1)).ok()?;
+        let (_, mut stream) = open_range(&self.origin, offset, Some(offset + LOOK - 1)).ok()?;
         let mut data = Vec::new();
         let mut piece = vec![0u8; 64 * 1024];
         while data.len() < LOOK as usize {
@@ -548,14 +603,22 @@ impl Streamed {
     }
 }
 
-/// Opens `url` from byte `start` on (to `end`, inclusive, if given),
-/// following redirects; returns the address it ended up at.
-fn open_range(url: &str, start: u64, end: Option<u64>) -> Result<(String, Stream), String> {
-    let mut url = url.to_string();
+/// Opens the video from byte `start` on (to `end`, inclusive, if given:
+/// a server may send no more), following redirects; returns where it ended
+/// up.
+fn open_range(origin: &Origin, start: u64, end: Option<u64>) -> Result<(Origin, Feed), String> {
+    let mut url = match origin {
+        Origin::Web(url) => url.to_string(),
+        Origin::Drive(path) => {
+            let mut file = genesis::File::open(path).map_err(|e| e.message().to_string())?;
+            file.seek(start).map_err(|e| e.message().to_string())?;
+            return Ok((origin.clone(), Feed::Drive(file)));
+        }
+    };
     for _ in 0..5 {
         let stream = Stream::range(&url, start, end).map_err(|e| e.message().to_string())?;
         match stream.status() {
-            200 | 206 => return Ok((url, stream)),
+            200 | 206 => return Ok((Origin::Web(url), Feed::Web(stream))),
             301 | 302 | 303 | 307 | 308 => {
                 let location = stream.header("location").ok_or("the server redirected without saying where")?.to_string();
                 url = if location.starts_with("http://") || location.starts_with("https://") {
@@ -574,8 +637,8 @@ fn open_range(url: &str, start: u64, end: Option<u64>) -> Result<(String, Stream
 }
 
 /// The EBML element at file offset `at`, whole.
-fn fetch_element(url: &str, at: u64) -> Result<Vec<u8>, String> {
-    let (_, mut stream) = open_range(url, at, None)?;
+fn fetch_element(origin: &Origin, at: u64) -> Result<Vec<u8>, String> {
+    let (_, mut stream) = open_range(origin, at, None)?;
     let mut data = Vec::new();
     let mut piece = vec![0u8; 64 * 1024];
     loop {
