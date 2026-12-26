@@ -200,12 +200,9 @@ fn read_mac(base: u64) -> [u8; 6] {
     for word in 0..3u32 {
         write(base, EERD, word << 8 | 1);
         let until = interrupts::ticks() + 10;
-        let mut value = 0;
-        while interrupts::ticks() < until {
+        let mut value = read(base, EERD);
+        while value & (1 << 4) == 0 && interrupts::ticks() < until {
             value = read(base, EERD);
-            if value & (1 << 4) != 0 {
-                break;
-            }
         }
         let data = (value >> 16) as u16;
         mac[word as usize * 2] = data as u8;

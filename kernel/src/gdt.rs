@@ -5,6 +5,15 @@
 //! stacks: the kernel stack to use when an interrupt arrives in user mode,
 //! and the emergency stack it switches to on a double fault, so that even a
 //! kernel stack overflow ends on the crash screen.
+//!
+//! The user segments are where Linux has them, as Linux programs count on
+//! (Wine runs 32-bit Windows code in the segment at 0x23): 32-bit code,
+//! data, 64-bit code. Then three thread-local segments a program sets
+//! for itself (`set_thread_area`, see linux/tls.rs), each thread its own,
+//! put in its core's table as it runs. Every user segment is ring 3 with
+//! a 32-bit base and limit, so 32-bit code reaches no further than the
+//! program's own low 4 GiB, and its page tables still decide what it may
+//! touch there.
 
 use alloc::boxed::Box;
 use core::arch::asm;
@@ -16,11 +25,20 @@ use crate::smp;
 
 pub const KERNEL_CODE: u16 = 0x08;
 pub const KERNEL_DATA: u16 = 0x10;
-// Ring 3 (user mode) selectors. `syscall`/`sysret` need the order kernel
-// code, kernel data, user data, user code.
-pub const USER_DATA: u16 = 0x18 | 3;
-pub const USER_CODE: u16 = 0x20 | 3;
-const TSS_SELECTOR: u16 = 0x28;
+// Ring 3 (user mode) selectors, as Linux's: `sysret` builds the data and
+// 64-bit code ones from the 32-bit code one (+8, +16).
+pub const USER32_CODE: u16 = 0x20 | 3;
+pub const USER_DATA: u16 = 0x28 | 3;
+pub const USER_CODE: u16 = 0x30 | 3;
+const TSS_SELECTOR: u16 = 0x40;
+/// The thread-local segments' first entry, and how many there are (Linux's
+/// 12 to 14: selectors 0x63, 0x6B and 0x73).
+pub const TLS_FIRST: usize = 12;
+pub const TLS_ENTRIES: usize = 3;
+/// The table's entries.
+const ENTRIES: usize = 16;
+/// A segment descriptor's "present" bit.
+const PRESENT: u64 = 1 << 47;
 
 /// Interrupt Stack Table slot used for double faults (slots are numbered from 1).
 pub const DOUBLE_FAULT_IST: u8 = 1;
@@ -41,7 +59,7 @@ struct TaskStateSegment {
 /// One core's GDT, TSS and emergency stack.
 #[repr(C, align(16))]
 pub struct CpuTables {
-    gdt: [u64; 7],
+    gdt: [u64; ENTRIES],
     tss: TaskStateSegment,
     emergency_stack: [u8; EMERGENCY_STACK_SIZE],
 }
@@ -53,9 +71,18 @@ impl CpuTables {
                 0,
                 0x00AF_9A00_0000_FFFF, // kernel code: present, ring 0, executable, 64-bit
                 0x00CF_9200_0000_FFFF, // kernel data: present, ring 0, writable
+                0,
+                0x00CF_FA00_0000_FFFF, // user 32-bit code: present, ring 3, executable, 4 GiB
                 0x00CF_F200_0000_FFFF, // user data: present, ring 3, writable
                 0x00AF_FA00_0000_FFFF, // user code: present, ring 3, executable, 64-bit
-                0,                     // TSS descriptor (16 bytes), filled in by `load`
+                0,
+                0, // TSS descriptor (16 bytes), filled in by `load`
+                0,
+                0,
+                0,
+                0, // the running thread's thread-local segments (`set_tls`)
+                0,
+                0,
                 0,
             ],
             tss: TaskStateSegment {
@@ -108,7 +135,7 @@ unsafe fn load(tables: *mut CpuTables) {
         (*tables).gdt[tss_entry + 1] = tss >> 32;
 
         cpu::load_gdt(&DescriptorTablePointer {
-            limit: (size_of::<[u64; 7]>() - 1) as u16,
+            limit: (size_of::<[u64; ENTRIES]>() - 1) as u16,
             base: (&raw const (*tables).gdt) as u64,
         });
 
@@ -140,4 +167,37 @@ unsafe fn load(tables: *mut CpuTables) {
 pub fn set_kernel_stack(top: u64) {
     let tables = smp::current().tables.load(Relaxed);
     unsafe { (*tables).tss.privilege_stacks = [top, 0, 0] };
+}
+
+/// Puts a program thread's thread-local segments in this core's table, as
+/// it runs (`scheduler::perform`) or sets one (`set_thread_area`).
+pub fn set_tls(entries: &[u64; TLS_ENTRIES]) {
+    let tables = smp::current().tables.load(Relaxed);
+    for (i, entry) in entries.iter().enumerate() {
+        unsafe {
+            let slot = &raw mut (*tables).gdt[TLS_FIRST + i];
+            if *slot != *entry {
+                *slot = *entry;
+            }
+        }
+    }
+}
+
+/// Whether a program's `selector` may be loaded into a segment register
+/// for it: one of its own (ring 3, in this table) and present. The kernel
+/// loads FS again as it switches to a thread whose 32-bit code had loaded
+/// one; a thread-local segment cleared since is loaded as none instead.
+pub fn loadable(selector: u16) -> bool {
+    let index = (selector >> 3) as usize;
+    if selector & 7 != 3 {
+        return false;
+    }
+    match index {
+        4..=6 => true,
+        _ if (TLS_FIRST..TLS_FIRST + TLS_ENTRIES).contains(&index) => {
+            let tables = smp::current().tables.load(Relaxed);
+            unsafe { (*tables).gdt[index] & PRESENT != 0 }
+        }
+        _ => false,
+    }
 }
