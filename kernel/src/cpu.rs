@@ -68,6 +68,46 @@ pub fn enable_interrupts_and_wait() {
     unsafe { asm!("sti; hlt", options(nostack)) };
 }
 
+/// The idle states a core can sleep in with MWAIT: its hint, and how long
+/// a sleep must be, in microseconds, for it to be worth going so deep (a
+/// deeper one saves more, and takes longer in and out). As Linux's idle
+/// driver has them for laptops' Alder Lake: C1E, C6, C8 and C10.
+const IDLE_STATES: [(u32, u64); 4] = [(0x60, DEEP_SLEEP), (0x40, 600), (0x20, 500), (0x01, 0)];
+/// What makes the deepest worth it.
+pub const DEEP_SLEEP: u64 = 700;
+
+/// The MWAIT hint for a core with nothing to do for `expected` microseconds,
+/// or None to use HLT: the deepest state worth it that CPUID leaf 5 lists.
+/// (Only C1E where the APIC timer, which is to end the sleep, stops in
+/// deeper ones.)
+pub fn idle_hint(expected: u64) -> Option<u32> {
+    static LISTED: spin::Once<[bool; IDLE_STATES.len()]> = spin::Once::new();
+    let listed = LISTED.call_once(|| {
+        if cpuid(0).0 < 6 || cpuid(1).2 & (1 << 3) == 0 {
+            return [false; IDLE_STATES.len()];
+        }
+        let (_, _, ecx, edx) = cpuid(5);
+        // MWAIT's extensions listed, and interrupts end it.
+        if ecx & 3 != 3 {
+            return [false; IDLE_STATES.len()];
+        }
+        let timer_goes_on = cpuid(6).0 & (1 << 2) != 0;
+        IDLE_STATES.map(|(hint, _)| (edx >> (((hint >> 4) + 1) * 4)) & 0xF > (hint & 0xF) && (timer_goes_on || hint == 0x01))
+    });
+    IDLE_STATES.iter().zip(listed).find(|&(&(_, worth), &listed)| listed && expected >= worth).map(|(&(hint, _), _)| hint)
+}
+
+/// Sleeps with MWAIT (`hint`) until an interrupt or a write to `watched`,
+/// interrupts on. (STI's one-instruction delay covers MWAIT, so an
+/// interrupt arriving between them isn't missed.)
+pub fn wait_with_mwait(watched: &core::sync::atomic::AtomicU64, hint: u32) {
+    let address = watched as *const _ as u64;
+    unsafe {
+        asm!("monitor", in("rax") address, in("ecx") 0u32, in("edx") 0u32, options(nostack));
+        asm!("sti; mwait", in("eax") hint, in("ecx") 1u32, options(nostack));
+    }
+}
+
 pub fn halt_forever() -> ! {
     loop {
         unsafe { asm!("cli; hlt", options(nostack)) };
@@ -101,6 +141,104 @@ pub unsafe fn read_msr(msr: u32) -> u64 {
 
 pub unsafe fn write_msr(msr: u32, value: u64) {
     unsafe { asm!("wrmsr", in("ecx") msr, in("eax") value as u32, in("edx") (value >> 32) as u32, options(nostack, preserves_flags)) };
+}
+
+// `msr_read(msr, out)` reads a model-specific register into `*out` and
+// returns 0; `msr_write(msr, value)` writes one and returns 0. A register
+// this processor doesn't have (or won't take that value) faults: the fault
+// handler sends the instruction to its way out (see `msr_way_out`), which
+// returns 1 instead of stopping the kernel, as Linux's `rdmsr_safe` and
+// `wrmsr_safe` do.
+core::arch::global_asm!(
+    ".global msr_read",
+    ".global msr_read_access",
+    ".global msr_read_out",
+    "msr_read:",
+    "mov ecx, edi",
+    "msr_read_access:",
+    "rdmsr",
+    "shl rdx, 32",
+    "or rax, rdx",
+    "mov [rsi], rax",
+    "xor eax, eax",
+    "ret",
+    "msr_read_out:",
+    "mov eax, 1",
+    "ret",
+    "",
+    ".global msr_write",
+    ".global msr_write_access",
+    ".global msr_write_out",
+    "msr_write:",
+    "mov ecx, edi",
+    "mov rax, rsi",
+    "mov rdx, rsi",
+    "shr rdx, 32",
+    "msr_write_access:",
+    "wrmsr",
+    "xor eax, eax",
+    "ret",
+    "msr_write_out:",
+    "mov eax, 1",
+    "ret",
+);
+
+unsafe extern "sysv64" {
+    fn msr_read(msr: u32, out: *mut u64) -> u32;
+    fn msr_read_access();
+    fn msr_read_out();
+    fn msr_write(msr: u32, value: u64) -> u32;
+    fn msr_write_access();
+    fn msr_write_out();
+}
+
+/// Reads a model-specific register, or `None` if this processor doesn't
+/// have it (a fault, taken and passed over).
+pub fn try_read_msr(msr: u32) -> Option<u64> {
+    let mut value = 0;
+    (unsafe { msr_read(msr, &mut value) } == 0).then_some(value)
+}
+
+/// Writes a model-specific register; `false` if the processor refused it.
+/// Only for registers whose meaning has been checked in Linux's source: a
+/// write changes how the processor runs.
+pub fn try_write_msr(msr: u32, value: u64) -> bool {
+    unsafe { msr_write(msr, value) == 0 }
+}
+
+/// Where a general protection fault at `rip` goes on: the way out of a
+/// `try_read_msr` or `try_write_msr`, if it was one of theirs.
+pub fn msr_way_out(rip: u64) -> Option<u64> {
+    let table = [(msr_read_access as *const (), msr_read_out as *const ()), (msr_write_access as *const (), msr_write_out as *const ())];
+    table.iter().find(|(at, _)| *at as u64 == rip).map(|(_, out)| *out as u64)
+}
+
+/// The selector in FS: a program's own, as it left it (the kernel never
+/// loads one), 0 unless its 32-bit code loaded one.
+pub fn read_fs() -> u16 {
+    let selector: u16;
+    unsafe { asm!("mov {0:x}, fs", out(reg) selector, options(nomem, nostack, preserves_flags)) };
+    selector
+}
+
+/// Loads `selector` into FS (and its segment's base, unless it's 0). The
+/// segment must be present and the program's (see `gdt::loadable`).
+pub unsafe fn load_fs(selector: u16) {
+    unsafe { asm!("mov fs, {0:x}", in(reg) selector, options(nostack, preserves_flags)) };
+}
+
+/// The selectors in DS and ES: a program's own, as it left them (64-bit
+/// code doesn't use them; 32-bit code does, and Wine loads them for it).
+pub fn read_data_selectors() -> [u16; 2] {
+    let (ds, es): (u16, u16);
+    unsafe { asm!("mov {0:x}, ds", "mov {1:x}, es", out(reg) ds, out(reg) es, options(nomem, nostack, preserves_flags)) };
+    [ds, es]
+}
+
+/// Loads DS and ES. Each must be 0 or a present segment of the program's
+/// (see `gdt::loadable`).
+pub unsafe fn load_data_selectors([ds, es]: [u16; 2]) {
+    unsafe { asm!("mov ds, {0:x}", "mov es, {1:x}", in(reg) ds, in(reg) es, options(nostack, preserves_flags)) };
 }
 
 /// The page attribute table: the memory types a page's PWT, PCD and PAT
@@ -145,6 +283,44 @@ pub fn enable_protections() -> &'static str {
     }
 }
 
+const IA32_APERF: u32 = 0xE8;
+
+/// How fast this core runs while busy, in MHz: its count of cycles actually
+/// run (APERF) over a few milliseconds of work, against the cycle counter's
+/// steady rate. `None` if the processor doesn't count them.
+pub fn busy_speed_mhz(milliseconds: u64) -> Option<u64> {
+    if cpuid(0).0 < 6 || cpuid(6).2 & 1 == 0 {
+        return None;
+    }
+    let mhz = cycle_counter_mhz();
+    let (from, start) = (unsafe { read_msr(IA32_APERF) }, cycles());
+    while cycles() - start < mhz * 1000 * milliseconds {
+        core::hint::spin_loop();
+    }
+    let (to, end) = (unsafe { read_msr(IA32_APERF) }, cycles());
+    let elapsed = end - start;
+    (elapsed > 0 && to > from).then(|| (to - from) * mhz / elapsed)
+}
+
+/// Which kind of core this is on a processor with two kinds: "a P-core"
+/// (performance) or "an E-core" (efficient), else "".
+pub fn core_kind() -> &'static str {
+    if cpuid(0).0 < 0x1A || cpuid_count(7, 0).3 & (1 << 15) == 0 {
+        return "";
+    }
+    match cpuid(0x1A).0 >> 24 {
+        0x40 => "a P-core",
+        0x20 => "an E-core",
+        _ => "",
+    }
+}
+
+/// "2.3 GHz" for 2300 MHz.
+pub fn ghz_text(mhz: u64) -> String {
+    let tenths = (mhz + 50) / 100;
+    alloc::format!("{}.{} GHz", tenths / 10, tenths % 10)
+}
+
 /// The processor's cycle counter (its time-stamp counter).
 pub fn cycles() -> u64 {
     let (low, high): (u32, u32);
@@ -152,45 +328,32 @@ pub fn cycles() -> u64 {
     (high as u64) << 32 | low as u64
 }
 
-/// How fast `cycles` counts, in MHz (worked out once): the rate the
-/// processor gives for it (CPUID leaf 0x15: its crystal's frequency times
-/// a ratio; on the i7-12650H, 38.4 MHz x 140 / 2 = 2688 MHz, above its
-/// 2300 MHz base speed), else its base speed if it says (Intel's from 2015
-/// on do, and older ones count at that speed), else measured for a
-/// twentieth of a second against the ACPI power-management timer (which
-/// keeps real time even in a virtual machine), or failing that the timer.
+/// The same, read after all this core did before and before all it does
+/// next, not a little sooner or later (as `cycles` may be): for the time.
+pub fn cycles_now() -> u64 {
+    let (low, high): (u32, u32);
+    unsafe { asm!("lfence", "rdtsc", "lfence", out("eax") low, out("edx") high, options(nostack, preserves_flags)) };
+    (high as u64) << 32 | low as u64
+}
+
+/// How fast `cycles` counts, in MHz: as `time` found, or where it isn't
+/// steady enough to count the time by (it may change its speed), about how
+/// fast it is, measured once.
 pub fn cycle_counter_mhz() -> u64 {
     static MHZ: spin::Once<u64> = spin::Once::new();
-    *MHZ.call_once(|| {
-        let leaf0 = cpuid(0).0;
-        if leaf0 >= 0x15 {
-            let (denominator, numerator, crystal_hz, _) = cpuid(0x15);
-            if denominator > 0 && numerator > 0 && crystal_hz > 0 {
-                return (crystal_hz as u64 * numerator as u64 / denominator as u64 / 1_000_000).max(1);
-            }
-        }
-        if leaf0 >= 0x16 {
-            let mhz = cpuid(0x16).0 & 0xFFFF;
-            if mhz > 0 {
-                return mhz as u64;
-            }
-        }
-        if let Some((port, mask)) = crate::acpi::pm_timer() {
-            const PM_HZ: u64 = 3_579_545;
-            let read = || unsafe { inl(port) } & mask;
-            let (from, start) = (read(), cycles());
-            for _ in 0..100_000_000 {
-                let elapsed = (read().wrapping_sub(from) & mask) as u64;
-                if elapsed >= PM_HZ / 20 {
-                    return ((cycles() - start) * PM_HZ / elapsed / 1_000_000).max(1);
-                }
-            }
-        }
-        let (ticks, start) = (crate::interrupts::ticks(), cycles());
-        while crate::interrupts::ticks() - ticks < 100 {
-            core::hint::spin_loop();
-        }
-        ((cycles() - start) / ((crate::interrupts::ticks() - ticks) * 1000)).max(1)
+    match crate::time::rate() {
+        Some(rate) => ((rate + 500_000) / 1_000_000).max(1),
+        None => *MHZ.call_once(|| (crate::time::rate_of(&cycles_now).unwrap_or(1_000_000_000) / 1_000_000).max(1)),
+    }
+}
+
+/// What the processor says it can do (CPUID leaf 1's ECX and EDX). It's
+/// asked once: in a virtual machine, each question goes to the host.
+pub fn features() -> (u32, u32) {
+    static FEATURES: spin::Once<(u32, u32)> = spin::Once::new();
+    *FEATURES.call_once(|| {
+        let (_, _, ecx, edx) = cpuid(1);
+        (ecx, edx)
     })
 }
 
@@ -257,6 +420,13 @@ pub fn without_interrupts<R>(f: impl FnOnce() -> R) -> R {
         enable_interrupts();
     }
     result
+}
+
+/// Whether this core takes interrupts now.
+pub fn interrupts_enabled() -> bool {
+    let flags: u64;
+    unsafe { asm!("pushfq", "pop {}", out(reg) flags, options(nomem, preserves_flags)) };
+    flags & INTERRUPTS_ENABLED != 0
 }
 
 const INTERRUPTS_ENABLED: u64 = 1 << 9;

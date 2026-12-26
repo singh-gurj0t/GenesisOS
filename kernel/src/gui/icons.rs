@@ -5,8 +5,8 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use genesis_image::Image;
-use spin::Mutex;
 
+use crate::sync::Mutex;
 use super::surface::{BLACK, BODY_STRONG, Color, SUBTITLE, Surface, TITLE, WHITE, shape};
 
 /// Colourful pictures for apps and files.
@@ -31,6 +31,12 @@ pub enum Icon {
     Photos,
     /// The video player.
     Video,
+    /// The music player (and songs).
+    Music,
+    /// The PDF viewer (and PDFs).
+    Pdf,
+    /// The code editor (and source files).
+    Code,
     Calculator,
     Browser,
     /// Any other app: its initial on a tile.
@@ -47,6 +53,9 @@ impl Icon {
             "settings" => Icon::Settings,
             "photos" => Icon::Photos,
             "video" => Icon::Video,
+            "music" => Icon::Music,
+            "pdf" => Icon::Pdf,
+            "code" => Icon::Code,
             "calculator" => Icon::Calculator,
             "browser" => Icon::Browser,
             _ => Icon::Letter(name.chars().next().unwrap_or('?').to_ascii_uppercase()),
@@ -94,6 +103,12 @@ pub enum Symbol {
     Chip,
     /// A dot with two arcs spreading up from it: Wi-Fi.
     Wifi,
+    /// Bluetooth's rune: a B with a tail to its left at each end.
+    Bluetooth,
+    /// A keyboard, seen from above.
+    Keyboard,
+    /// A mouse, with its wheel.
+    Mouse,
     /// A battery on its side, filled as far as it's charged: green with a
     /// bolt while charging, red when nearly empty.
     Battery { percent: u8, charging: bool },
@@ -220,13 +235,16 @@ pub fn forget() {
 
 /// The apps' icons, and the sizes the desktop shows them at (title bars,
 /// the island's notices, the launcher, the shelf).
-const APPS: [Icon; 12] = [
+const APPS: [Icon; 15] = [
     Icon::Files,
     Icon::Terminal,
     Icon::Browser,
     Icon::Notes,
     Icon::Photos,
     Icon::Video,
+    Icon::Music,
+    Icon::Pdf,
+    Icon::Code,
     Icon::Calculator,
     Icon::Monitor,
     Icon::Paint,
@@ -408,6 +426,34 @@ fn paint(surface: &mut Surface, icon: Icon, x: i32, y: i32, size: i32) {
             let corners = [g.point(39, 30), g.point(39, 70), g.point(74, 50)];
             let bounds = (g.x - 1, g.y - 1, g.x + g.size + 1, g.y + g.size + 1);
             surface.draw_shape(bounds, GLYPH, 255, move |px, py| triangle(px, py, corners));
+        }
+        Icon::Pdf => {
+            // A page with its corner folded, on red, and lines of text.
+            g.gradient_tile(surface, Color(244, 84, 72), Color(196, 32, 36));
+            let (x, y, w, h) = g.rect(30, 20, 42, 60);
+            surface.fill_rect(x, y, w, h, WHITE);
+            let (fx, fy, fw, fh) = g.rect(58, 20, 14, 14);
+            surface.fill_rect(fx, fy, fw, fh, Color(220, 60, 56));
+            for line in 0..4 {
+                let (lx, ly, lw, lh) = g.rect(37, 42 + line * 9, if line == 3 { 18 } else { 28 }, 3);
+                surface.fill_rect(lx, ly, lw, lh, Color(232, 120, 112));
+            }
+        }
+        Icon::Code => {
+            // </> in white and teal, on deep blue.
+            g.gradient_tile(surface, Color(72, 88, 140), Color(26, 32, 64));
+            g.polyline(surface, &[(36, 32), (20, 50), (36, 68)], 7, WHITE);
+            g.polyline(surface, &[(64, 32), (80, 50), (64, 68)], 7, WHITE);
+            g.line(surface, (57, 28), (43, 72), 7, Color(96, 220, 210));
+        }
+        Icon::Music => {
+            // Two notes joined by a beam: white on pink.
+            g.gradient_tile(surface, Color(255, 112, 140), Color(206, 34, 92));
+            g.line(surface, (44, 30), (44, 68), 5, WHITE);
+            g.line(surface, (72, 24), (72, 62), 5, WHITE);
+            g.polyline(surface, &[(44, 31), (72, 25)], 10, WHITE);
+            g.circle(surface, 36, 69, 9, WHITE);
+            g.circle(surface, 64, 63, 9, WHITE);
         }
         Icon::Calculator => {
             g.gradient_tile(surface, Color(76, 76, 84), Color(30, 30, 34));
@@ -671,6 +717,20 @@ pub fn symbol(surface: &mut Surface, symbol: Symbol, x: i32, y: i32, size: i32, 
                     .unwrap_or(i32::MAX);
                 arcs.min(shape::circle(px, py, cx, cy, dot))
             });
+        }
+        Symbol::Bluetooth => g.polyline(surface, &[(24, 30), (74, 68), (50, 90), (50, 10), (74, 32), (24, 70)], 9, color),
+        Symbol::Keyboard => {
+            let (x0, y0, w, h) = g.rect(4, 22, 92, 56);
+            surface.round_outline(x0, y0, w, h, (size / 7).max(2), color, 255);
+            for gx in [24, 41, 59, 76] {
+                g.circle(surface, gx, 42, 5, color);
+            }
+            g.line(surface, (32, 62), (68, 62), 8, color);
+        }
+        Symbol::Mouse => {
+            let (x0, y0, w, h) = g.rect(24, 6, 52, 88);
+            surface.round_outline(x0, y0, w, h, w / 2, color, 255);
+            g.line(surface, (50, 26), (50, 42), 9, color);
         }
         Symbol::Battery { percent, charging } => {
             let (bx, by, bw, bh) = g.rect(2, 26, 84, 48);

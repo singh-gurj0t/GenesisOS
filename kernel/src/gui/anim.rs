@@ -88,12 +88,19 @@ impl Spring {
         self.value != self.target || self.velocity != 0
     }
 
-    /// Moves it on to now. Returns whether it moved.
+    /// Moves it on to now. Returns whether it moved. With the battery
+    /// saver on it goes straight there: no frames drawn for the motion.
     pub fn step(&mut self) -> bool {
         let now = interrupts::ticks();
         if !self.moving() {
             self.last = now;
             return false;
+        }
+        if crate::energy::saver_active() {
+            self.value = self.target;
+            self.velocity = 0;
+            self.last = now;
+            return true;
         }
         // After a long pause (a slow frame), catch up by at most a tenth
         // of a second, so it never jumps.
