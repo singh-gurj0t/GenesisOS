@@ -78,6 +78,7 @@ fn main() {
         }
     };
     window.set_resizable(420, 300);
+    window.take_files();
     let mut photos = Photos {
         ui: Ui::new(window),
         folder,
@@ -108,6 +109,11 @@ fn main() {
             }
             Event::MouseUp { .. } => photos.dragging = None,
             Event::Resize { .. } => photos.shrunk = None,
+            Event::Drop { .. } => {
+                if let Some(path) = photos.ui.window().dropped() {
+                    photos.show_dropped(&path);
+                }
+            }
             _ => {}
         }
         photos.draw();
@@ -120,6 +126,24 @@ fn is_picture(name: &str) -> bool {
 }
 
 impl Photos {
+    /// Shows a picture dropped on the window, among the others in its
+    /// folder.
+    fn show_dropped(&mut self, path: &str) {
+        let (folder, name) = match path.rsplit_once('/') {
+            Some(("", name)) => ("/", name),
+            Some((folder, name)) => (folder, name),
+            None => (".", path),
+        };
+        if !is_picture(name) {
+            self.problem = Some(format!("Photos shows pictures; {name} isn't one."));
+            (self.image, self.shrunk) = (None, None);
+            return;
+        }
+        self.folder = folder.to_string();
+        self.find_pictures(name);
+        self.load();
+    }
+
     /// Lists the pictures in the folder, and picks `name` (or the first).
     fn find_pictures(&mut self, name: &str) {
         let mut buffer = vec![0u8; 64 * 1024];
@@ -151,7 +175,7 @@ impl Photos {
         match genesis::read_file(&self.path(&name)) {
             Ok(data) => {
                 self.bytes = data.len();
-                match genesis_image::decode(&data) {
+                match genesis_image::decode_with(&data, &genesis::thread::parallel) {
                     Ok(image) => {
                         // See-through parts show over the backdrop.
                         let pixels = image.over(self.ui.palette().layer.mix(Color::BLACK, 90).pixel());

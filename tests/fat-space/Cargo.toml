@@ -1,0 +1,14 @@
+# Checks, on the build machine, how free room is found on a FAT drive: that
+# it's quick on a drive that's nearly full, and that no cluster is ever lost
+# or used twice. Not part of Genesis, nor of its workspace: run it by itself,
+# with
+#   cargo run --release --manifest-path tests/fat-space/Cargo.toml
+[workspace]
+
+[package]
+name = "fat-space"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+spin = "0.12"
