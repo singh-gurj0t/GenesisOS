@@ -27,8 +27,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use spin::Mutex;
-
+use crate::sync::Mutex;
 use super::surface::{Color, Surface, WHITE};
 use super::theme::{Accent, Appearance, Palette};
 use crate::scheduler;

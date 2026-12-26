@@ -26,16 +26,18 @@ use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 
 pub use card::Found;
 pub use genesis_wifi::ieee80211::{Network, Security};
 
+use genesis_wifi::ieee80211::Width;
+
 use genesis_wifi::chip::{self, CSR_HW_REV, CSR_HW_RF_ID, Chip, NEWEST_API, OLDEST_API};
 use genesis_wifi::firmware::{self, Image, Part};
 use genesis_wifi::pnvm;
-use spin::Mutex;
 
+use crate::sync::Mutex;
 use crate::{fs, memory, pci};
 
 /// Where firmware files go on the boot drive.
@@ -142,8 +144,8 @@ pub fn request(request: Request) {
     }
 }
 
-/// News for the island: a title and a line (the scan's results, joining,
-/// what went wrong).
+/// News for the island: a title and a line (what went wrong; the top bar
+/// and the Wi-Fi panel show the rest).
 static NEWS: Mutex<VecDeque<(String, String)>> = Mutex::new(VecDeque::new());
 
 fn tell(title: &str, detail: String) {
@@ -221,7 +223,77 @@ pub fn present() -> bool {
 
 /// Turns Wi-Fi on: a thread of its own starts the card and scans. Returns
 /// whether it's on (or turning on): not without a card.
+/// Networks whose routers refused us as Wi-Fi 4 (HT), by name.
+static HT_REFUSED: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+/// Networks whose routers refused us on a channel wider than 20 MHz, by
+/// name: joined at 20 MHz from then on.
+static NARROW: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+/// How well a 5 GHz router must be heard (dBm) to be preferred to the same
+/// network's 2.4 GHz one, and by how much it's preferred then: 5 GHz is
+/// faster and less crowded, but carries less far.
+const FIVE_GHZ_GOOD: i8 = -70;
+const FIVE_GHZ_BONUS: i32 = 15;
+
+/// The routers of `network`'s name (and security) from the last scan, best
+/// first: by signal, a 5 GHz one heard well enough ahead (unless the name
+/// is in `avoid_5ghz`: a 5 GHz router that gave no address).
+fn routers_for(network: &Network, found: &[Found], avoid_5ghz: &[Vec<u8>]) -> Vec<Network> {
+    let avoid = avoid_5ghz.contains(&network.ssid);
+    let mut routers: Vec<&Found> = found.iter().filter(|f| f.network.ssid == network.ssid && f.network.security == network.security).collect();
+    let score = |f: &Found| {
+        let five = f.network.channel > 14;
+        let bonus = if five && avoid {
+            -100
+        } else if five && f.signal >= FIVE_GHZ_GOOD {
+            FIVE_GHZ_BONUS
+        } else {
+            0
+        };
+        f.signal as i32 + bonus
+    };
+    routers.sort_by_key(|f| -score(f));
+    let mut list: Vec<Network> = routers.iter().map(|f| f.network.clone()).collect();
+    if list.is_empty() {
+        list.push(network.clone());
+    }
+    list
+}
+
+/// Joins one router of a network, stepping down next time when it refuses
+/// us: first to 20 MHz, then to the older rates (no HT).
+fn join_router(running: &mut card::Running, network: &Network, password: &str, log: &mut Vec<String>) -> Result<card::Joined, String> {
+    let network = if HT_REFUSED.lock().contains(&network.ssid) { Network { wmm: false, ..network.clone() } } else { network.clone() };
+    let narrow = NARROW.lock().contains(&network.ssid);
+    let widest = if narrow { Width::Mhz20 } else { Width::Mhz80 };
+    let result = running.join(&network, password, widest, log);
+    if let Err(why) = &result
+        && why.contains("said no to joining")
+        && network.ht_in_use().is_some()
+    {
+        if !narrow && network.router_width() > Width::Mhz20 {
+            log.push(String::from("   It refused us on a wider channel: it's joined at 20 MHz next time."));
+            NARROW.lock().push(network.ssid.clone());
+        } else {
+            log.push(String::from("   It refused Wi-Fi 4 (HT): it's joined the older way next time."));
+            HT_REFUSED.lock().push(network.ssid.clone());
+        }
+    }
+    result
+}
+
+/// The log of a run whose firmware stopped, carried into the next run's
+/// (so the report keeps it), and how often the card was started again.
+static CARRIED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static RESTARTS: AtomicUsize = AtomicUsize::new(0);
+
 pub fn turn_on() -> bool {
+    RESTARTS.store(0, SeqCst);
+    start_thread()
+}
+
+/// Starts Wi-Fi's thread, unless it's running.
+fn start_thread() -> bool {
     if CARD.lock().is_none() {
         return false;
     }
@@ -281,21 +353,9 @@ fn furthest(log: &[String]) -> String {
     step.or(log.last()).cloned().unwrap_or_default()
 }
 
-/// The networks found, by name (once each), for the island.
-fn names(found: &[Found]) -> String {
-    let mut names: Vec<String> = Vec::new();
-    for f in found {
-        let name = f.network.name();
-        if !name.is_empty() && !names.contains(&name) {
-            names.push(name);
-        }
-    }
-    if names.is_empty() { String::from("No networks found") } else { format!("{} networks: {}", names.len(), names.join(", ")) }
-}
-
 /// Wi-Fi's thread: starts the card, scans, then does what it's asked.
 fn run(_: usize) {
-    let mut log = Vec::new();
+    let mut log = core::mem::take(&mut *CARRIED.lock());
     let running = boot(&mut log);
     let Some(mut running) = running else {
         keep(&log);
@@ -306,10 +366,11 @@ fn run(_: usize) {
         return;
     };
     let found = running.scan(&mut log);
-    tell("Wi-Fi is on", names(&found));
+    running.country_update(&mut log);
     // Networks left by hand aren't joined again by themselves (until Wi-Fi
-    // is next turned on).
+    // is next turned on); nor are 5 GHz routers that gave no address.
     let mut left: Vec<Vec<u8>> = Vec::new();
+    let mut avoid_5ghz: Vec<Vec<u8>> = Vec::new();
     if let Some(network) = to_rejoin(&found, &left) {
         REQUESTS.lock().push_front(Request::JoinSaved(network));
     }
@@ -322,6 +383,8 @@ fn run(_: usize) {
     let mut joined_at = 0;
     let mut checks_done = 0;
     let mut traffic_line: Option<usize> = None;
+    // Whether a 5 GHz join has been checked for an address yet.
+    let mut band_checked = false;
     loop {
         let mut request = REQUESTS.lock().pop_front();
         if let Some(Request::JoinSaved(network)) = request {
@@ -340,6 +403,7 @@ fn run(_: usize) {
                 *LAST_FAILURE.lock() = None;
                 set_state(State::Scanning);
                 let found = running.scan(&mut log);
+                running.country_update(&mut log);
                 if let Some(network) = to_rejoin(&found, &left) {
                     REQUESTS.lock().push_front(Request::JoinSaved(network));
                 }
@@ -355,7 +419,21 @@ fn run(_: usize) {
                 let name = network.name();
                 *LAST_FAILURE.lock() = None;
                 set_state(State::Joining(name.clone()));
-                let result = running.join(&network, &password, &mut log);
+                // Its best router (5 GHz when heard well); if that fails
+                // (other than for the password), its next one.
+                let routers = routers_for(&network, &NETWORKS.lock(), &avoid_5ghz);
+                let mut result = Err(String::from("no router for it"));
+                for (i, router) in routers.iter().take(2).enumerate() {
+                    if i > 0 {
+                        let band = if router.channel > 14 { "5" } else { "2.4" };
+                        log.push(format!("   Trying its router on channel {} ({band} GHz) instead.", router.channel));
+                    }
+                    result = join_router(&mut running, router, &password, &mut log);
+                    match &result {
+                        Err(why) if !why.contains("password") => {}
+                        _ => break,
+                    }
+                }
                 if result.is_ok() {
                     // Remembered, to be joined by itself from now on.
                     if let Err(why) = crate::keychain::set(&saved_name(&network.ssid), &password) {
@@ -367,12 +445,12 @@ fn run(_: usize) {
                 match result {
                     Ok(now) => {
                         log.push(format!("   {}", crate::net::attach_link(now.link.clone())));
-                        tell("Wi-Fi", format!("Joined {name}"));
                         set_state(State::Joined(name));
                         joined = Some(now);
                         joined_at = now_ms();
                         checks_done = 0;
                         traffic_line = None;
+                        band_checked = false;
                     }
                     Err(why) => {
                         *LAST_FAILURE.lock() = Some(format!("Couldn't join {name}: {why}"));
@@ -422,6 +500,24 @@ fn run(_: usize) {
             }
             keep(&log);
         }
+        // On 5 GHz with no address after 30 seconds: its 2.4 GHz router
+        // instead, if the last scan heard one (5 GHz hasn't been tried much
+        // on real routers yet).
+        if let Some(now) = joined.as_ref()
+            && !band_checked
+            && now.network.channel > 14
+            && now_ms() >= joined_at + 30_000
+        {
+            band_checked = true;
+            let addressed = crate::net::with(|net| net.ip() != [0; 4]).unwrap_or(false);
+            let other = NETWORKS.lock().iter().any(|f| f.network.ssid == now.network.ssid && f.network.channel <= 14);
+            if !addressed && other {
+                log.push(format!("   No address from {} on 5 GHz within 30 s: trying its 2.4 GHz router.", now.network.name()));
+                avoid_5ghz.push(now.network.ssid.clone());
+                REQUESTS.lock().push_front(Request::JoinSaved(now.network.clone()));
+                keep(&log);
+            }
+        }
         // In a network: frames both ways, every millisecond or so.
         if let Some(now) = joined.as_mut() {
             if let Some(why) = running.service(now) {
@@ -429,6 +525,11 @@ fn run(_: usize) {
                 log.push(format!("   Lost {name}: {why}."));
                 if let Some(old) = joined.take() {
                     running.leave(old, false, &mut log);
+                }
+                // A router that moved channel is found again by a scan
+                // (which joins it again).
+                if why.contains("moving to channel") {
+                    REQUESTS.lock().push_back(Request::Scan);
                 }
                 keep(&log);
                 tell(&format!("Left {name}"), why);
@@ -443,6 +544,17 @@ fn run(_: usize) {
                 old.link.alive.store(false, SeqCst);
             }
             running.stop(&mut log);
+            // As Linux does: start the card again (a few times at most),
+            // which scans and joins a known network again.
+            if RESTARTS.fetch_add(1, SeqCst) < 3 {
+                log.push(String::from("Starting the card again, as Linux does when its firmware stops."));
+                keep(&log);
+                *CARRIED.lock() = core::mem::take(&mut log);
+                RUNNING.store(false, SeqCst);
+                if start_thread() {
+                    return;
+                }
+            }
             keep(&log);
             tell("Wi-Fi stopped", String::from("its firmware reported an error"));
             set_state(State::Failed(String::from("its firmware reported an error")));

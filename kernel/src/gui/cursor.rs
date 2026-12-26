@@ -5,8 +5,7 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use spin::Mutex;
-
+use crate::sync::Mutex;
 use super::surface::{Color, Surface, shape};
 
 /// The picture's size, and how far up and left of the arrow's tip it
