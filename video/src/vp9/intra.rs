@@ -1,7 +1,10 @@
 //! Intra prediction: a block predicted from the decoded pixels above and to
 //! its left, in one of ten ways. Ported from libvpx (vp9_reconintra.c and
 //! vpx_dsp/intrapred.c), including how it fills in the edge at frame borders
-//! and where neighbours aren't available.
+//! and where neighbours aren't available. The four simple ways (DC,
+//! vertical, horizontal, TrueMotion) have AVX2 versions.
+
+use super::simd;
 
 pub const DC_PRED: u8 = 0;
 pub const V_PRED: u8 = 1;
@@ -49,8 +52,9 @@ pub struct Edges {
     pub crosses_bottom: bool,
 }
 
-/// Predicts the `4 << tx_size` square block at `e.x, e.y` in place.
-pub fn predict(buf: &mut [u8], stride: usize, mode: u8, tx_size: usize, e: &Edges) {
+/// Predicts the `4 << tx_size` square block at `e.x, e.y` in place, with
+/// AVX2 if `avx2`.
+pub fn predict(buf: &mut [u8], stride: usize, mode: u8, tx_size: usize, e: &Edges, avx2: bool) {
     let bs = 4usize << tx_size;
     let at = e.y * stride + e.x;
     let mut left = [0u8; 32];
@@ -111,23 +115,26 @@ pub fn predict(buf: &mut [u8], stride: usize, mode: u8, tx_size: usize, e: &Edge
     let a = &above_data;
     let l = &left;
     let dst = &mut buf[at..];
+    if avx2 && matches!(mode, DC_PRED | V_PRED | H_PRED | TM_PRED) {
+        assert!((bs - 1) * stride + bs <= dst.len());
+        let d = dst.as_mut_ptr();
+        let s = stride as isize;
+        // SAFETY: AVX2 is there; the block is inside `dst` (checked), and
+        // the kernels read at most 32 bytes of `left` and `above_data[1..]`
+        // (65 long).
+        unsafe {
+            match mode {
+                DC_PRED => simd::fill_dc(d, s, bs, dc(a, l, bs, e) as u64),
+                V_PRED => simd::fill_v(d, s, bs, a[1..].as_ptr()),
+                H_PRED => simd::fill_h(d, s, bs, l.as_ptr()),
+                _ => simd::tm(d, s, bs, a[1..].as_ptr(), l.as_ptr(), a[0] as u64),
+            }
+        }
+        return;
+    }
     match mode {
         DC_PRED => {
-            let value = match (e.have_left, e.have_top) {
-                (false, false) => 128,
-                (false, true) => {
-                    let sum: u32 = a[1..=bs].iter().map(|&v| v as u32).sum();
-                    (sum + (bs as u32 >> 1)) / bs as u32
-                }
-                (true, false) => {
-                    let sum: u32 = l[..bs].iter().map(|&v| v as u32).sum();
-                    (sum + (bs as u32 >> 1)) / bs as u32
-                }
-                (true, true) => {
-                    let sum: u32 = a[1..=bs].iter().chain(&l[..bs]).map(|&v| v as u32).sum();
-                    (sum + bs as u32) / (2 * bs as u32)
-                }
-            } as u8;
+            let value = dc(a, l, bs, e);
             for r in 0..bs {
                 dst[r * stride..r * stride + bs].fill(value);
             }
@@ -158,6 +165,25 @@ pub fn predict(buf: &mut [u8], stride: usize, mode: u8, tx_size: usize, e: &Edge
         D153_PRED => d153(dst, stride, bs, a, l),
         _ => {}
     }
+}
+
+/// DC prediction's value: the average of the edges there are.
+fn dc(a: &[u8; 65], l: &[u8; 32], bs: usize, e: &Edges) -> u8 {
+    (match (e.have_left, e.have_top) {
+        (false, false) => 128,
+        (false, true) => {
+            let sum: u32 = a[1..=bs].iter().map(|&v| v as u32).sum();
+            (sum + (bs as u32 >> 1)) / bs as u32
+        }
+        (true, false) => {
+            let sum: u32 = l[..bs].iter().map(|&v| v as u32).sum();
+            (sum + (bs as u32 >> 1)) / bs as u32
+        }
+        (true, true) => {
+            let sum: u32 = a[1..=bs].iter().chain(&l[..bs]).map(|&v| v as u32).sum();
+            (sum + bs as u32) / (2 * bs as u32)
+        }
+    }) as u8
 }
 
 #[inline(always)]
