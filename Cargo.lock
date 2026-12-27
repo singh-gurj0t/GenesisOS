@@ -182,6 +182,9 @@ version = "0.3.0"
 [[package]]
 name = "genesis-video"
 version = "0.3.0"
+dependencies = [
+ "genesis-video",
+]
 
 [[package]]
 name = "genesis-web"

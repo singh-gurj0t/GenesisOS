@@ -5,6 +5,8 @@
 //! reference repeat its edge, and the scaled case reproduces libvpx's own
 //! arithmetic.
 
+use super::simd;
+
 pub type Kernel = [[i16; 8]; 16];
 
 /// A plane of a reference frame.
@@ -80,14 +82,16 @@ impl Scale {
 
 /// Scratch space for one prediction.
 pub struct Scratch {
-    src: [u8; 135 * 136],
+    /// The source window, when it had to be copied (with slack for the
+    /// AVX2 filters' reads past each row's end).
+    src: [u8; 135 * 136 + 64],
     tmp: [u8; 64 * 135],
     pred: [u8; 64 * 64],
 }
 
 impl Scratch {
     pub fn new() -> alloc::boxed::Box<Scratch> {
-        alloc::boxed::Box::new(Scratch { src: [0; 135 * 136], tmp: [0; 64 * 135], pred: [0; 64 * 64] })
+        alloc::boxed::Box::new(Scratch { src: [0; 135 * 136 + 64], tmp: [0; 64 * 135], pred: [0; 64 * 64] })
     }
 }
 
@@ -117,6 +121,7 @@ pub fn predict(
     mv_row: i32,
     mv_col: i32,
     kernel: &Kernel,
+    avx2: bool,
 ) {
     let (w, h) = (t.w, t.h);
     let subx = (mv_col & 15) as usize;
@@ -130,18 +135,83 @@ pub fn predict(
     let (src, sstride, sat): (&[u8], usize, usize) = if inside {
         (r.data, r.stride, wy as usize * r.stride + wx as usize)
     } else {
+        // The window with the edges repeated: rows clamped to the frame;
+        // within a row, the columns left of the frame take its first pixel,
+        // those right of it its last, and the rest are copied.
+        let start = (-wx).clamp(0, ww as i32) as usize;
+        let end = (r.width - wx).clamp(start as i32, ww as i32) as usize;
         for row in 0..wh {
-            for col in 0..ww {
-                s.src[row * ww + col] = r.clamped(wx + col as i32, wy + row as i32);
+            let sy = (wy + row as i32).clamp(0, r.height - 1) as usize;
+            let line = &r.data[sy * r.stride..sy * r.stride + r.width as usize];
+            let out = &mut s.src[row * ww..(row + 1) * ww];
+            out[..start].fill(line[0]);
+            if end > start {
+                let from = (wx + start as i32) as usize;
+                out[start..end].copy_from_slice(&line[from..from + end - start]);
             }
+            out[end..].fill(line[r.width as usize - 1]);
         }
         (&s.src[..], ww, 0)
     };
+    // A block that isn't averaged can be filtered straight into the frame.
+    let direct = !t.average;
+    // Blocks 4 and 8 wide have kernels of their own.
+    type Filter = unsafe extern "sysv64" fn(*const u8, isize, *mut u8, isize, usize, usize, *const i16);
+    let (filter_h, filter_v): (Filter, Filter) =
+        if w < 16 { (simd::filter_h8, simd::filter_v8) } else { (simd::filter_h, simd::filter_v) };
     let pred = &mut s.pred;
     match (subx != 0, suby != 0) {
+        (false, false) if !t.average => {
+            // Whole pixels: straight into place.
+            let d = t.y * t.stride + t.x;
+            copy_block(&src[sat..], sstride, &mut t.dst[d..], t.stride, w, h, avx2);
+            return;
+        }
         (false, false) => {
-            for row in 0..h {
-                pred[row * 64..row * 64 + w].copy_from_slice(&src[sat + row * sstride..sat + row * sstride + w]);
+            copy_block(&src[sat..], sstride, &mut pred[..], 64, w, h, avx2);
+        }
+        (true, false) if avx2 && direct => {
+            let d = t.y * t.stride + t.x;
+            check_rows(t, h);
+            // SAFETY: as below; the output rows are inside `dst` (checked)
+            // and exactly `w` wide.
+            unsafe { filter_h(src.as_ptr().add(sat), sstride as isize, t.dst.as_mut_ptr().add(d), t.stride as isize, w, h, kernel[subx].as_ptr()) };
+            return;
+        }
+        (false, true) if avx2 && direct => {
+            let d = t.y * t.stride + t.x;
+            check_rows(t, h);
+            // SAFETY: as below.
+            unsafe { filter_v(src.as_ptr().add(sat), sstride as isize, t.dst.as_mut_ptr().add(d), t.stride as isize, w, h, kernel[suby].as_ptr()) };
+            return;
+        }
+        (true, true) if avx2 && direct => {
+            let d = t.y * t.stride + t.x;
+            check_rows(t, h);
+            let tmp = &mut s.tmp;
+            // SAFETY: as below.
+            unsafe {
+                filter_h(src.as_ptr().add(sat), sstride as isize, tmp.as_mut_ptr(), 64, w, h + 7, kernel[subx].as_ptr());
+                filter_v(tmp.as_ptr(), 64, t.dst.as_mut_ptr().add(d), t.stride as isize, w, h, kernel[suby].as_ptr());
+            }
+            return;
+        }
+        (true, false) if avx2 => {
+            // SAFETY: AVX2 is there; the window (and the 16 pixels a row's
+            // last group may read past it) lies within the source, which
+            // has a margin, and the outputs within `pred`'s 64 columns.
+            unsafe { filter_h(src.as_ptr().add(sat), sstride as isize, pred.as_mut_ptr(), 64, w, h, kernel[subx].as_ptr()) };
+        }
+        (false, true) if avx2 => {
+            // SAFETY: as above.
+            unsafe { filter_v(src.as_ptr().add(sat), sstride as isize, pred.as_mut_ptr(), 64, w, h, kernel[suby].as_ptr()) };
+        }
+        (true, true) if avx2 => {
+            let tmp = &mut s.tmp;
+            // SAFETY: as above; `tmp` holds h + 7 rows of 64.
+            unsafe {
+                filter_h(src.as_ptr().add(sat), sstride as isize, tmp.as_mut_ptr(), 64, w, h + 7, kernel[subx].as_ptr());
+                filter_v(tmp.as_ptr(), 64, pred.as_mut_ptr(), 64, w, h, kernel[suby].as_ptr());
             }
         }
         (true, false) => {
@@ -178,7 +248,7 @@ pub fn predict(
             }
         }
     }
-    store(t, pred);
+    store(t, pred, avx2);
 }
 
 /// A prediction from a reference of a different size, the way libvpx does
@@ -287,7 +357,7 @@ pub fn predict_scaled(
         }
     }
     let pred = s.pred;
-    store(t, &pred);
+    store(t, &pred, false);
 }
 
 #[inline(always)]
@@ -299,16 +369,71 @@ fn tap8(f: &[i16; 8], px: impl Fn(usize) -> u8) -> u8 {
     ((sum + 64) >> 7).clamp(0, 255) as u8
 }
 
-fn store(t: &mut Target, pred: &[u8; 64 * 64]) {
+fn store(t: &mut Target, pred: &[u8; 64 * 64], avx2: bool) {
+    if avx2 && t.average {
+        let at = t.y * t.stride + t.x;
+        assert!(at + (t.h - 1) * t.stride + t.w <= t.dst.len());
+        let dst = t.dst.as_mut_ptr();
+        // SAFETY: AVX2 is there, and the rows written are inside `dst`
+        // (checked) and exactly `w` wide (4, 8 or a multiple of 16).
+        unsafe {
+            if t.w < 16 {
+                simd::average8(pred.as_ptr(), 64, dst.add(at), t.stride as isize, t.w, t.h);
+            } else {
+                simd::average(pred.as_ptr(), 64, dst.add(at), t.stride as isize, t.w, t.h);
+            }
+        }
+        return;
+    }
+    if !t.average {
+        let d = t.y * t.stride + t.x;
+        copy_block(&pred[..], 64, &mut t.dst[d..], t.stride, t.w, t.h, avx2);
+        return;
+    }
     for row in 0..t.h {
         let d = &mut t.dst[(t.y + row) * t.stride + t.x..][..t.w];
         let p = &pred[row * 64..row * 64 + t.w];
-        if t.average {
-            for (a, &b) in d.iter_mut().zip(p) {
-                *a = ((*a as u32 + b as u32 + 1) >> 1) as u8;
-            }
-        } else {
-            d.copy_from_slice(p);
+        for (a, &b) in d.iter_mut().zip(p) {
+            *a = ((*a as u32 + b as u32 + 1) >> 1) as u8;
+        }
+    }
+}
+
+/// Checks that `h` rows of the target fit in its buffer.
+fn check_rows(t: &Target, h: usize) {
+    assert!((t.y + h - 1) * t.stride + t.x + t.w <= t.dst.len());
+}
+
+/// Copies `h` rows of `w` bytes. Without SSE, `memcpy` starts slowly
+/// (`rep movs`), which costs more than these short rows; so 8 bytes at a
+/// time, or AVX2 for rows a multiple of 16.
+fn copy_block(src: &[u8], sstride: usize, dst: &mut [u8], dstride: usize, w: usize, h: usize, avx2: bool) {
+    if h == 0 || w == 0 {
+        return;
+    }
+    assert!((h - 1) * sstride + w <= src.len() && (h - 1) * dstride + w <= dst.len());
+    if avx2 && w % 16 == 0 {
+        // SAFETY: AVX2 is there; the rows are inside both (checked).
+        unsafe { simd::copy(src.as_ptr(), sstride as isize, dst.as_mut_ptr(), dstride as isize, w, h) };
+        return;
+    }
+    for row in 0..h {
+        let s = &src[row * sstride..row * sstride + w];
+        let d = &mut dst[row * dstride..row * dstride + w];
+        let mut i = 0;
+        while i + 8 <= w {
+            let v = u64::from_ne_bytes(s[i..i + 8].try_into().unwrap());
+            d[i..i + 8].copy_from_slice(&v.to_ne_bytes());
+            i += 8;
+        }
+        if i + 4 <= w {
+            let v = u32::from_ne_bytes(s[i..i + 4].try_into().unwrap());
+            d[i..i + 4].copy_from_slice(&v.to_ne_bytes());
+            i += 4;
+        }
+        while i < w {
+            d[i] = s[i];
+            i += 1;
         }
     }
 }

@@ -13,7 +13,10 @@ edition.workspace = true
 [features]
 # Counts the processor cycles each decoding stage takes (see vp9::profile).
 profile = []
+# A thread pool on `std` threads, for the build machine (`pool::StdPool`).
+std = []
 
 [dependencies]
 
 [dev-dependencies]
+genesis-video = { path = ".", features = ["std"] }
