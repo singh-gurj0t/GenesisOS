@@ -131,8 +131,7 @@ impl Counts {
         }
     }
 
-    /// Adds another tile's counts (for decoding tiles in parallel).
-    #[allow(dead_code)]
+    /// Adds another tile column's counts.
     pub fn add(&mut self, o: &Counts) {
         fn add<const N: usize>(a: &mut [u32; N], b: &[u32; N]) {
             for (x, y) in a.iter_mut().zip(b) {

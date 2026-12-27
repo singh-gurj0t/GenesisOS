@@ -16,7 +16,9 @@
 
 extern crate alloc;
 
+mod mem;
 mod sound;
+mod threads;
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -104,7 +106,7 @@ fn main() {
         data: Vec::new(),
         packets: Vec::new(),
         duration_ns: 0,
-        decoder: vp9::Decoder::new(),
+        decoder: threads::decoder(),
         next: 0,
         frame: None,
         frame_ns: 0,
@@ -348,7 +350,7 @@ impl Player {
         let target_ns = target_ns.clamp(0, self.duration_ns);
         let target = self.packets.iter().rposition(|p| p.time_ns <= target_ns).unwrap_or(0);
         let key = self.packets[..=target].iter().rposition(|p| p.key).unwrap_or(0);
-        self.decoder = vp9::Decoder::new();
+        self.decoder = threads::decoder();
         self.next = key;
         while self.next < target {
             self.decode_next(false);
@@ -412,6 +414,24 @@ impl Player {
             genesis::println!("video: {problem}");
         }
         self.report();
+        // Where decoding's time went (with genesis-video's `profile` feature).
+        let stages = genesis_video::vp9::profile::cycles();
+        let total: u64 = stages.iter().sum();
+        if total > 0 {
+            let mut line = alloc::string::String::from("video: time in stages:");
+            for (name, c) in genesis_video::vp9::profile::STAGES.iter().zip(stages) {
+                line.push_str(&format!(" {name} {}%", c * 100 / total));
+            }
+            genesis::println!("{line}");
+        }
+        // And what showing a frame in a 1280x720 window costs.
+        if let Some(frame) = self.frame.clone() {
+            let start = genesis::cycles();
+            for _ in 0..10 {
+                let _ = genesis_video::yuv::to_rgb(&frame, 1280, 720);
+            }
+            genesis::println!("video: showing a frame at 1280x720 takes {} kcycles", (genesis::cycles() - start) / 10 / 1000);
+        }
     }
 
     /// Prints how fast decoding went (to the terminal that started us).
@@ -529,7 +549,7 @@ impl Player {
         }
         let rect = Rect::new(area.x + (area.w - dw as i32) / 2, area.y + (area.h - dh as i32) / 2, dw as i32, dh as i32);
         if self.picture.as_ref().is_none_or(|(r, _)| *r != rect) {
-            self.picture = Some((rect, convert(&frame, rect.w as usize, rect.h as usize)));
+            self.picture = Some((rect, genesis_video::yuv::to_rgb(&frame, rect.w as usize, rect.h as usize)));
         }
         let (rect, pixels) = self.picture.as_ref().unwrap();
         let rect = *rect;
@@ -569,70 +589,3 @@ fn first_video(folder: &str) -> Option<String> {
     names.into_iter().next()
 }
 
-/// The frame scaled to `w` by `h` window pixels (0x00RRGGBB): each pixel
-/// takes the nearest source pixel, converted from YUV with the stream's
-/// colour matrix.
-fn convert(frame: &Frame, w: usize, h: usize) -> Vec<u32> {
-    let m = Matrix::for_frame(frame);
-    let mut out = vec![0u32; w * h];
-    let xs: Vec<usize> = (0..w).map(|x| (x * frame.width / w).min(frame.width - 1)).collect();
-    let [py, pu, pv] = &frame.planes;
-    for y in 0..h {
-        let sy = (y * frame.height / h).min(frame.height - 1);
-        let yrow = &py.data[sy * py.stride..];
-        let urow = &pu.data[(sy / 2) * pu.stride..];
-        let vrow = &pv.data[(sy / 2) * pv.stride..];
-        let row = &mut out[y * w..(y + 1) * w];
-        for (o, &sx) in row.iter_mut().zip(&xs) {
-            *o = m.rgb(yrow[sx], urow[sx / 2], vrow[sx / 2]);
-        }
-    }
-    out
-}
-
-/// YUV to RGB in 16-bit fixed point.
-struct Matrix {
-    y_scale: i32,
-    y_offset: i32,
-    r_v: i32,
-    g_u: i32,
-    g_v: i32,
-    b_u: i32,
-}
-
-impl Matrix {
-    fn for_frame(frame: &Frame) -> Matrix {
-        // Kr and Kb (x 10000) of BT.601, BT.709 and BT.2020.
-        let (kr, kb) = match frame.color_space {
-            1 | 3 => (2990, 1140),
-            2 | 4 => (2126, 722),
-            5 => (2627, 593),
-            // Unknown: the usual guess by size.
-            _ if frame.height >= 720 => (2126, 722),
-            _ => (2990, 1140),
-        };
-        let kg = 10000 - kr - kb;
-        // Chroma's range: 224 of 255 in studio range.
-        let (y_scale, y_offset, c_scale) =
-            if frame.full_range { (65536, 0, 65536i64) } else { (255 * 65536 / 219, 16, 255 * 65536 / 224) };
-        let f = |v: i64| (v * c_scale / 10000) as i32;
-        Matrix {
-            y_scale,
-            y_offset,
-            r_v: f(2 * (10000 - kr as i64)),
-            b_u: f(2 * (10000 - kb as i64)),
-            g_u: f(2 * (10000 - kb as i64) * kb as i64 / kg as i64),
-            g_v: f(2 * (10000 - kr as i64) * kr as i64 / kg as i64),
-        }
-    }
-
-    #[inline(always)]
-    fn rgb(&self, y: u8, u: u8, v: u8) -> u32 {
-        let y = (y as i32 - self.y_offset) * self.y_scale + 32768;
-        let (u, v) = (u as i32 - 128, v as i32 - 128);
-        let r = ((y + self.r_v * v) >> 16).clamp(0, 255) as u32;
-        let g = ((y - self.g_u * u - self.g_v * v) >> 16).clamp(0, 255) as u32;
-        let b = ((y + self.b_u * u) >> 16).clamp(0, 255) as u32;
-        r << 16 | g << 8 | b
-    }
-}

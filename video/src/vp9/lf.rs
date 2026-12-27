@@ -192,14 +192,58 @@ pub fn adjust_mask(lfm: &mut Mask, mi_row: usize, mi_col: usize, mi_rows: usize,
     }
 }
 
-/// A plane being filtered: its pixels and stride.
-pub struct PlaneBuf<'a> {
-    pub data: &'a mut [u8],
+/// Pixels being filtered, by raw pointer: the frame's superblock rows are
+/// filtered on several threads at once, each waiting until the rows it
+/// touches are done with (see `decode::loop_filter`), so no two threads
+/// ever touch one pixel at the same time.
+#[derive(Clone, Copy)]
+pub struct Px {
+    ptr: *mut u8,
+    len: usize,
+}
+
+// SAFETY: threads share a `Px` only as described above.
+unsafe impl Send for Px {}
+unsafe impl Sync for Px {}
+
+impl Px {
+    pub fn new(data: &mut [u8]) -> Px {
+        Px { ptr: data.as_mut_ptr(), len: data.len() }
+    }
+
+    /// The address of `start`, checking that `rows` rows of `width` bytes
+    /// from there (`stride` apart) are inside the plane.
+    fn region(self, start: usize, rows: usize, stride: usize, width: usize) -> *mut u8 {
+        assert!(rows > 0 && start + (rows - 1) * stride + width <= self.len);
+        // SAFETY: inside the plane (checked).
+        unsafe { self.ptr.add(start) }
+    }
+
+    #[inline(always)]
+    fn get(self, i: usize) -> u8 {
+        assert!(i < self.len);
+        // SAFETY: inside the plane (checked), which outlives the filtering.
+        unsafe { *self.ptr.add(i) }
+    }
+
+    #[inline(always)]
+    fn set(self, i: usize, v: u8) {
+        assert!(i < self.len);
+        // SAFETY: as `get`.
+        unsafe { *self.ptr.add(i) = v }
+    }
+}
+
+/// A plane being filtered: its pixels and stride, and whether to use the
+/// AVX2 code.
+pub struct PlaneBuf {
+    pub px: Px,
     pub stride: usize,
+    pub simd: bool,
 }
 
 /// Filters one superblock's luma (vp9_filter_block_plane_ss00).
-pub fn filter_sb_y(p: &mut PlaneBuf, origin: usize, mi_row: usize, mi_rows: usize, lfm: &Mask, th: &[Thresh; 64]) {
+pub fn filter_sb_y(p: &PlaneBuf, origin: usize, mi_row: usize, mi_rows: usize, lfm: &Mask, th: &[Thresh; 64]) {
     let stride = p.stride;
     let (mut m16, mut m8, mut m4, mut m4i) = (lfm.left_y[2], lfm.left_y[1], lfm.left_y[0], lfm.int_4x4_y);
     let mut r = 0;
@@ -233,7 +277,7 @@ pub fn filter_sb_y(p: &mut PlaneBuf, origin: usize, mi_row: usize, mi_rows: usiz
 }
 
 /// Filters one superblock of a 4:2:0 chroma plane (vp9_filter_block_plane_ss11).
-pub fn filter_sb_uv(p: &mut PlaneBuf, origin: usize, mi_row: usize, mi_rows: usize, lfm: &Mask, th: &[Thresh; 64]) {
+pub fn filter_sb_uv(p: &PlaneBuf, origin: usize, mi_row: usize, mi_rows: usize, lfm: &Mask, th: &[Thresh; 64]) {
     let stride = p.stride;
     let mut lfl_uv = [0u8; 16];
     let (mut m16, mut m8, mut m4, mut m4i) = (lfm.left_uv[2], lfm.left_uv[1], lfm.left_uv[0], lfm.int_4x4_uv);
@@ -276,7 +320,7 @@ pub fn filter_sb_uv(p: &mut PlaneBuf, origin: usize, mi_row: usize, mi_rows: usi
 /// Vertical edges for two rows of 8x8 blocks (filter_selectively_vert_row2).
 #[allow(clippy::too_many_arguments)]
 fn vert_row2(
-    p: &mut PlaneBuf,
+    p: &PlaneBuf,
     origin: usize,
     chroma: bool,
     mut m16: u32,
@@ -297,40 +341,16 @@ fn vert_row2(
         if mask & dual != 0 {
             let t = [th[lfl[li] as usize], th[lfl[li + forward] as usize]];
             let s = [s0, s0 + 8 * stride];
-            if m16 & dual != 0 {
-                if m16 & dual == dual {
-                    // Both rows with the first row's thresholds, as libvpx.
-                    filter16(p.data, s[0], 1, stride, 16, t[0]);
-                } else {
-                    let k = (m16 & 1 == 0) as usize;
-                    filter16(p.data, s[k], 1, stride, 8, t[k]);
-                }
-            }
-            if m8 & dual != 0 {
-                if m8 & dual == dual {
-                    filter8(p.data, s[0], 1, stride, 8, t[0]);
-                    filter8(p.data, s[1], 1, stride, 8, t[1]);
-                } else {
-                    let k = (m8 & 1 == 0) as usize;
-                    filter8(p.data, s[k], 1, stride, 8, t[k]);
-                }
-            }
-            if m4 & dual != 0 {
-                if m4 & dual == dual {
-                    filter4(p.data, s[0], 1, stride, 8, t[0]);
-                    filter4(p.data, s[1], 1, stride, 8, t[1]);
-                } else {
-                    let k = (m4 & 1 == 0) as usize;
-                    filter4(p.data, s[k], 1, stride, 8, t[k]);
-                }
-            }
-            if m4i & dual != 0 {
-                if m4i & dual == dual {
-                    filter4(p.data, s[0] + 4, 1, stride, 8, t[0]);
-                    filter4(p.data, s[1] + 4, 1, stride, 8, t[1]);
-                } else {
-                    let k = (m4i & 1 == 0) as usize;
-                    filter4(p.data, s[k] + 4, 1, stride, 8, t[k]);
+            // Each kind of edge in turn, for both rows of blocks at once
+            // where both have it. (16-wide on both rows uses the first
+            // row's thresholds, as libvpx does.)
+            for (m, kind, offset) in [(m16, 2u8, 0usize), (m8, 1, 0), (m4, 0, 0), (m4i, 0, 4)] {
+                if m & dual == dual {
+                    let t1 = if kind == 2 { t[0] } else { t[1] };
+                    edge(p, s[0] + offset, true, kind, 16, t[0], t1);
+                } else if m & dual != 0 {
+                    let k = (m & 1 == 0) as usize;
+                    edge(p, s[k] + offset, true, kind, 8, t[k], t[k]);
                 }
             }
         }
@@ -346,7 +366,7 @@ fn vert_row2(
 
 /// Horizontal edges for one row of 8x8 blocks (filter_selectively_horiz).
 #[allow(clippy::too_many_arguments)]
-fn horiz(p: &mut PlaneBuf, origin: usize, mut m16: u32, mut m8: u32, mut m4: u32, mut m4i: u32, th: &[Thresh; 64], lfl: &[u8]) {
+fn horiz(p: &PlaneBuf, origin: usize, mut m16: u32, mut m8: u32, mut m4: u32, mut m4i: u32, th: &[Thresh; 64], lfl: &[u8]) {
     let stride = p.stride;
     let mut s = origin;
     let mut li = 0;
@@ -357,38 +377,33 @@ fn horiz(p: &mut PlaneBuf, origin: usize, mut m16: u32, mut m8: u32, mut m4: u32
             let t = th[lfl[li] as usize];
             if m16 & 1 != 0 {
                 if m16 & 3 == 3 {
-                    filter16(p.data, s, stride, 1, 16, t);
+                    edge(p, s, false, 2, 16, t, t);
                     count = 2;
                 } else {
-                    filter16(p.data, s, stride, 1, 8, t);
+                    edge(p, s, false, 2, 8, t, t);
                 }
             } else if m8 & 1 != 0 || m4 & 1 != 0 {
-                let wide = m8 & 1 != 0;
-                let pair = if wide { m8 & 3 == 3 } else { m4 & 3 == 3 };
-                let edge = |d: &mut [u8], at: usize, t: Thresh| {
-                    if wide { filter8(d, at, stride, 1, 8, t) } else { filter4(d, at, stride, 1, 8, t) }
-                };
+                let kind = (m8 & 1 != 0) as u8;
+                let pair = if kind == 1 { m8 & 3 == 3 } else { m4 & 3 == 3 };
                 if pair {
                     let tn = th[lfl[li + 1] as usize];
-                    edge(p.data, s, t);
-                    edge(p.data, s + 8, tn);
+                    edge(p, s, false, kind, 16, t, tn);
                     if m4i & 3 == 3 {
-                        filter4(p.data, s + 4 * stride, stride, 1, 8, t);
-                        filter4(p.data, s + 8 + 4 * stride, stride, 1, 8, tn);
+                        edge(p, s + 4 * stride, false, 0, 16, t, tn);
                     } else if m4i & 1 != 0 {
-                        filter4(p.data, s + 4 * stride, stride, 1, 8, t);
+                        edge(p, s + 4 * stride, false, 0, 8, t, t);
                     } else if m4i & 2 != 0 {
-                        filter4(p.data, s + 8 + 4 * stride, stride, 1, 8, tn);
+                        edge(p, s + 8 + 4 * stride, false, 0, 8, tn, tn);
                     }
                     count = 2;
                 } else {
-                    edge(p.data, s, t);
+                    edge(p, s, false, kind, 8, t, t);
                     if m4i & 1 != 0 {
-                        filter4(p.data, s + 4 * stride, stride, 1, 8, t);
+                        edge(p, s + 4 * stride, false, 0, 8, t, t);
                     }
                 }
             } else {
-                filter4(p.data, s + 4 * stride, stride, 1, 8, t);
+                edge(p, s + 4 * stride, false, 0, 8, t, t);
             }
         }
         s += 8 * count;
@@ -398,6 +413,91 @@ fn horiz(p: &mut PlaneBuf, origin: usize, mut m16: u32, mut m8: u32, mut m4: u32
         m4 >>= count;
         m4i >>= count;
         mask >>= count;
+    }
+}
+
+/// Filters an edge along `lines` (8 or 16) lines from `at`: a vertical
+/// edge (pixels left and right of `at`, rows going down) or a horizontal
+/// one (pixels above and below, going right). `kind` 0 is the 4-tap
+/// filter, 1 up to the 8-tap, 2 up to the 16-tap; the first 8 lines use
+/// `t0`, the next `t1`.
+#[allow(clippy::too_many_arguments)]
+fn edge(p: &PlaneBuf, at: usize, vertical: bool, kind: u8, lines: usize, t0: Thresh, t1: Thresh) {
+    if p.simd {
+        return edge_simd(p, at, vertical, kind, lines, t0, t1);
+    }
+    let (across, along) = if vertical { (1, p.stride) } else { (p.stride, 1) };
+    let f: fn(Px, usize, usize, usize, usize, Thresh) = match kind {
+        0 => filter4,
+        1 => filter8,
+        _ => filter16,
+    };
+    f(p.px, at, across, along, 8, t0);
+    if lines == 16 {
+        f(p.px, at + 8 * along, across, along, 8, t1);
+    }
+}
+
+/// `edge` with AVX2: the pixels are gathered into 16 lines of 16 (one
+/// position across the edge each; transposed for a vertical edge),
+/// filtered all at once, and put back.
+#[allow(clippy::too_many_arguments)]
+fn edge_simd(p: &PlaneBuf, at: usize, vertical: bool, kind: u8, lines: usize, t0: Thresh, t1: Thresh) {
+    use super::simd;
+    let mut th = [0u8; 48];
+    for lane in 0..16 {
+        let t = if lane < 8 { t0 } else { t1 };
+        th[lane] = t.mblim;
+        th[16 + lane] = t.lim;
+        th[32 + lane] = t.hev_thr;
+    }
+    // Lines 0..16 of `buf` are p7..p0 and q0..q7; room for 16 more.
+    // Not cleared: the lines the 4- and 8-tap filters don't read (p7..p4,
+    // q4..q7) aren't gathered for them, and nothing from them is used.
+    let mut space = core::mem::MaybeUninit::<[u8; 512]>::uninit();
+    let buf = space.as_mut_ptr() as *mut u8;
+    // The 4- and 8-tap filters read only p3..q3.
+    let first = if kind == 2 { 0 } else { 4 };
+    let stride = p.stride;
+    if vertical {
+        // 16 columns from `at - 8 + first` become lines `first..first + 16`.
+        let start = at + first - 8;
+        let src = p.px.region(start, lines, stride, 16);
+        // SAFETY: AVX2 (the caller checked); the region is checked, and
+        // `buf` holds the 16 lines written from `first`.
+        unsafe {
+            simd::transpose(src, stride as isize, buf.add(16 * first), 16, lines, 16);
+            simd::lf_core(buf, th.as_ptr(), kind as u64);
+            simd::transpose(buf.add(16 * first), 16, src, stride as isize, 16, lines);
+        }
+    } else {
+        // Rows become lines, as they are.
+        let top = at - (8 - first) * stride;
+        let rows = 16 - 2 * first;
+        let src = p.px.region(top, rows, stride, 16);
+        for i in 0..rows {
+            // SAFETY: inside the checked region.
+            unsafe { core::ptr::copy_nonoverlapping(src.add(i * stride), buf.add(16 * (first + i)), 16) };
+        }
+        // SAFETY: AVX2 (the caller checked); `buf` and `th` are whole.
+        unsafe { simd::lf_core(buf, th.as_ptr(), kind as u64) };
+        // Put back the lines the filter changes, `lines` pixels of each.
+        let (from, to) = match kind {
+            0 => (6, 10),
+            1 => (5, 11),
+            _ => (1, 15),
+        };
+        for i in from..to {
+            // SAFETY: inside the checked region. (Constant lengths, so the
+            // copies are inlined rather than calls to `memcpy`.)
+            unsafe {
+                if lines == 16 {
+                    core::ptr::copy_nonoverlapping(buf.add(16 * i), src.add((i - first) * stride), 16);
+                } else {
+                    core::ptr::copy_nonoverlapping(buf.add(16 * i), src.add((i - first) * stride), 8);
+                }
+            }
+        }
     }
 }
 
@@ -429,7 +529,7 @@ fn flat4(p: &[i32; 4], q: &[i32; 4]) -> bool {
 
 /// The narrow filter on p1 p0 | q0 q1 (libvpx's filter4).
 #[inline(always)]
-fn apply4(d: &mut [u8], at: usize, across: usize, thresh: i32, p: &[i32; 4], q: &[i32; 4]) {
+fn apply4(d: Px, at: usize, across: usize, thresh: i32, p: &[i32; 4], q: &[i32; 4]) {
     let ps1 = p[1] - 128;
     let ps0 = p[0] - 128;
     let qs0 = q[0] - 128;
@@ -439,29 +539,29 @@ fn apply4(d: &mut [u8], at: usize, across: usize, thresh: i32, p: &[i32; 4], q: 
     filter = sclamp(filter + 3 * (qs0 - ps0));
     let filter1 = sclamp(filter + 4) >> 3;
     let filter2 = sclamp(filter + 3) >> 3;
-    d[at] = (sclamp(qs0 - filter1) + 128) as u8;
-    d[at - across] = (sclamp(ps0 + filter2) + 128) as u8;
+    d.set(at, (sclamp(qs0 - filter1) + 128) as u8);
+    d.set(at - across, (sclamp(ps0 + filter2) + 128) as u8);
     if !hev {
         let f = (filter1 + 1) >> 1;
-        d[at + across] = (sclamp(qs1 - f) + 128) as u8;
-        d[at - 2 * across] = (sclamp(ps1 + f) + 128) as u8;
+        d.set(at + across, (sclamp(qs1 - f) + 128) as u8);
+        d.set(at - 2 * across, (sclamp(ps1 + f) + 128) as u8);
     }
 }
 
 #[inline(always)]
-fn load4(d: &[u8], at: usize, across: usize) -> ([i32; 4], [i32; 4]) {
+fn load4(d: Px, at: usize, across: usize) -> ([i32; 4], [i32; 4]) {
     let mut p = [0; 4];
     let mut q = [0; 4];
     for k in 0..4 {
-        p[k] = d[at - (k + 1) * across] as i32;
-        q[k] = d[at + k * across] as i32;
+        p[k] = d.get(at - (k + 1) * across) as i32;
+        q[k] = d.get(at + k * across) as i32;
     }
     (p, q)
 }
 
 /// `count` lines of the 4-tap filter; the edge is between `at - across` and
 /// `at`, and `along` steps to the next line.
-pub fn filter4(d: &mut [u8], mut at: usize, across: usize, along: usize, count: usize, t: Thresh) {
+pub fn filter4(d: Px, mut at: usize, across: usize, along: usize, count: usize, t: Thresh) {
     for _ in 0..count {
         let (p, q) = load4(d, at, across);
         if filter_mask(t.lim as i32, t.mblim as i32, &p, &q) {
@@ -471,7 +571,7 @@ pub fn filter4(d: &mut [u8], mut at: usize, across: usize, along: usize, count: 
     }
 }
 
-pub fn filter8(d: &mut [u8], mut at: usize, across: usize, along: usize, count: usize, t: Thresh) {
+pub fn filter8(d: Px, mut at: usize, across: usize, along: usize, count: usize, t: Thresh) {
     for _ in 0..count {
         let (p, q) = load4(d, at, across);
         if filter_mask(t.lim as i32, t.mblim as i32, &p, &q) {
@@ -479,12 +579,12 @@ pub fn filter8(d: &mut [u8], mut at: usize, across: usize, along: usize, count: 
                 let [p0, p1, p2, p3] = p;
                 let [q0, q1, q2, q3] = q;
                 let r = |v: i32| ((v + 4) >> 3) as u8;
-                d[at - 3 * across] = r(p3 + p3 + p3 + 2 * p2 + p1 + p0 + q0);
-                d[at - 2 * across] = r(p3 + p3 + p2 + 2 * p1 + p0 + q0 + q1);
-                d[at - across] = r(p3 + p2 + p1 + 2 * p0 + q0 + q1 + q2);
-                d[at] = r(p2 + p1 + p0 + 2 * q0 + q1 + q2 + q3);
-                d[at + across] = r(p1 + p0 + q0 + 2 * q1 + q2 + q3 + q3);
-                d[at + 2 * across] = r(p0 + q0 + q1 + 2 * q2 + q3 + q3 + q3);
+                d.set(at - 3 * across, r(p3 + p3 + p3 + 2 * p2 + p1 + p0 + q0));
+                d.set(at - 2 * across, r(p3 + p3 + p2 + 2 * p1 + p0 + q0 + q1));
+                d.set(at - across, r(p3 + p2 + p1 + 2 * p0 + q0 + q1 + q2));
+                d.set(at, r(p2 + p1 + p0 + 2 * q0 + q1 + q2 + q3));
+                d.set(at + across, r(p1 + p0 + q0 + 2 * q1 + q2 + q3 + q3));
+                d.set(at + 2 * across, r(p0 + q0 + q1 + 2 * q2 + q3 + q3 + q3));
             } else {
                 apply4(d, at, across, t.hev_thr as i32, &p, &q);
             }
@@ -493,7 +593,7 @@ pub fn filter8(d: &mut [u8], mut at: usize, across: usize, along: usize, count: 
     }
 }
 
-pub fn filter16(d: &mut [u8], mut at: usize, across: usize, along: usize, count: usize, t: Thresh) {
+pub fn filter16(d: Px, mut at: usize, across: usize, along: usize, count: usize, t: Thresh) {
     for _ in 0..count {
         let (p, q) = load4(d, at, across);
         if filter_mask(t.lim as i32, t.mblim as i32, &p, &q) {
@@ -501,8 +601,8 @@ pub fn filter16(d: &mut [u8], mut at: usize, across: usize, along: usize, count:
                 let mut pp = [0i32; 8];
                 let mut qq = [0i32; 8];
                 for k in 0..8 {
-                    pp[k] = d[at - (k + 1) * across] as i32;
-                    qq[k] = d[at + k * across] as i32;
+                    pp[k] = d.get(at - (k + 1) * across) as i32;
+                    qq[k] = d.get(at + k * across) as i32;
                 }
                 let flat2 = (1..8).skip(3).all(|k| (pp[k] - pp[0]).abs() <= 1 && (qq[k] - qq[0]).abs() <= 1);
                 if flat2 {
@@ -523,18 +623,18 @@ pub fn filter16(d: &mut [u8], mut at: usize, across: usize, along: usize, count:
                         }
                         let v = ((sum + 8) >> 4) as u8;
                         let pos = if o < 8 { at - (8 - o as usize) * across } else { at + (o as usize - 8) * across };
-                        d[pos] = v;
+                        d.set(pos, v);
                     }
                 } else {
                     let [p0, p1, p2, p3] = p;
                     let [q0, q1, q2, q3] = q;
                     let r = |v: i32| ((v + 4) >> 3) as u8;
-                    d[at - 3 * across] = r(p3 + p3 + p3 + 2 * p2 + p1 + p0 + q0);
-                    d[at - 2 * across] = r(p3 + p3 + p2 + 2 * p1 + p0 + q0 + q1);
-                    d[at - across] = r(p3 + p2 + p1 + 2 * p0 + q0 + q1 + q2);
-                    d[at] = r(p2 + p1 + p0 + 2 * q0 + q1 + q2 + q3);
-                    d[at + across] = r(p1 + p0 + q0 + 2 * q1 + q2 + q3 + q3);
-                    d[at + 2 * across] = r(p0 + q0 + q1 + 2 * q2 + q3 + q3 + q3);
+                    d.set(at - 3 * across, r(p3 + p3 + p3 + 2 * p2 + p1 + p0 + q0));
+                    d.set(at - 2 * across, r(p3 + p3 + p2 + 2 * p1 + p0 + q0 + q1));
+                    d.set(at - across, r(p3 + p2 + p1 + 2 * p0 + q0 + q1 + q2));
+                    d.set(at, r(p2 + p1 + p0 + 2 * q0 + q1 + q2 + q3));
+                    d.set(at + across, r(p1 + p0 + q0 + 2 * q1 + q2 + q3 + q3));
+                    d.set(at + 2 * across, r(p0 + q0 + q1 + 2 * q2 + q3 + q3 + q3));
                 }
             } else {
                 apply4(d, at, across, t.hev_thr as i32, &p, &q);

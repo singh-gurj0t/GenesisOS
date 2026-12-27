@@ -18,8 +18,9 @@ use alloc::vec::Vec;
 
 const KERNELS: [&inter::Kernel; 4] = [&SUB_PEL_FILTERS_8, &SUB_PEL_FILTERS_8LP, &SUB_PEL_FILTERS_8S, &BILINEAR_FILTERS];
 
-/// Everything about the frame a block needs, and where it writes.
-struct Fs<'a> {
+/// What every tile reads: the frame's header, probabilities, quantizers
+/// and references.
+struct Shared<'a> {
     h: &'a Header,
     fc: &'a FrameContext,
     seg: &'a Segmentation,
@@ -32,15 +33,111 @@ struct Fs<'a> {
     refs: [Option<(Arc<Frame>, Option<Scale>)>; 3],
     prev_mvs: Option<&'a [MvRef]>,
     last_seg_map: &'a [u8],
-    seg_map: &'a mut [u8],
+    /// Use the AVX2 code.
+    simd: bool,
+}
+
+/// One tile column's share of the frame: its pixels, block info and
+/// contexts. Tile columns decode independently, so each can have a thread
+/// of its own; their strips are copied into the frame afterwards. Kept
+/// between frames, to reuse the memory.
+pub(super) struct Strip {
+    /// The first 8x8 column, how many, the superblocks across, and the
+    /// frame's height in 8x8 rows.
+    col0: usize,
+    cols: usize,
+    sb_cols: usize,
+    rows: usize,
+    /// Its pixels: plane `p` starts at the frame's x = (col0 * 8) >> ss.
+    planes: [Plane; 3],
     mi: Vec<Mi>,
     mvs: Vec<MvRef>,
+    seg_map: Vec<u8>,
     lfm: Vec<lf::Mask>,
-    lfm_stride: usize,
     above_partition: Vec<u8>,
     above_nz: [Vec<u8>; 3],
-    frame: &'a mut Frame,
+    counts: Box<Counts>,
+    buffers: Option<(Box<[i32; 1024]>, Box<[i32; 2048]>, Box<[u8; 1024]>, Box<Scratch>)>,
+    /// Where the tile's data ended (for the frame's last tile), or what
+    /// went wrong.
+    end: usize,
+    error: Option<&'static str>,
+}
+
+impl Strip {
+    fn new(col0: usize, cols: usize, mi_rows: usize) -> Strip {
+        let sb_cols = cols.div_ceil(8);
+        let sb_rows = mi_rows.div_ceil(8);
+        let plane = |ss: usize| {
+            let w = (sb_cols * 64) >> ss;
+            let h = (sb_rows * 64) >> ss;
+            Plane { data: vec![0; w * h], stride: w, width: w, height: h, rows: h }
+        };
+        Strip {
+            col0,
+            cols,
+            sb_cols,
+            rows: mi_rows,
+            planes: [plane(0), plane(1), plane(1)],
+            mi: vec![Mi::default(); cols * mi_rows],
+            mvs: vec![MvRef::default(); cols * mi_rows],
+            seg_map: vec![0; cols * mi_rows],
+            lfm: vec![lf::Mask::default(); sb_cols * sb_rows],
+            above_partition: vec![0; sb_cols * 8 + 8],
+            above_nz: [vec![0; sb_cols * 16 + 16], vec![0; sb_cols * 8 + 8], vec![0; sb_cols * 8 + 8]],
+            counts: Box::new(Counts::new()),
+            buffers: Some((Box::new([0; 1024]), Box::new([0; 2048]), Box::new([0; 1024]), Scratch::new())),
+            end: 0,
+            error: None,
+        }
+    }
+
+    /// Ready for a new frame.
+    fn reset(&mut self) {
+        self.lfm.fill(lf::Mask::default());
+        self.above_partition.fill(0);
+        for a in &mut self.above_nz {
+            a.fill(0);
+        }
+        *self.counts = Counts::new();
+        self.end = 0;
+        self.error = None;
+    }
+}
+
+/// A tile's view while it decodes: the frame's shared parts, and its strip.
+struct Fs<'a> {
+    h: &'a Header,
+    fc: &'a FrameContext,
+    seg: &'a Segmentation,
+    mi_rows: usize,
+    mi_cols: usize,
+    dequant: &'a [[[i32; 2]; 2]; 8],
+    lf_lvl: &'a [[[u8; 2]; 4]; 8],
+    refs: &'a [Option<(Arc<Frame>, Option<Scale>)>; 3],
+    prev_mvs: Option<&'a [MvRef]>,
+    last_seg_map: &'a [u8],
+    simd: bool,
+    /// The strip's first 8x8 column, its width in them, and in superblocks.
+    col0: usize,
+    cols: usize,
+    sb_cols: usize,
+    seg_map: &'a mut [u8],
+    mi: &'a mut [Mi],
+    mvs: &'a mut [MvRef],
+    lfm: &'a mut [lf::Mask],
+    above_partition: &'a mut [u8],
+    above_nz: &'a mut [Vec<u8>; 3],
+    planes: &'a mut [Plane; 3],
     counts: &'a mut Counts,
+}
+
+impl Fs<'_> {
+    /// Where the frame's 8x8 cell (row, col) is in the strip's arrays.
+    #[inline(always)]
+    fn cell(&self, row: usize, col: usize) -> usize {
+        row * self.cols + col - self.col0
+    }
 }
 
 /// One tile's reader and left-hand contexts.
@@ -52,7 +149,7 @@ struct Tile<'a> {
     left_nz: [[u8; 16]; 3],
     coefs: Box<[i32; 1024]>,
     /// The inverse transform's intermediate rows.
-    tx_tmp: Box<[i32; 1024]>,
+    tx_tmp: Box<[i32; 2048]>,
     /// Each coded position's token class, for the coefficient contexts.
     token_cache: Box<[u8; 1024]>,
     scratch: Box<Scratch>,
@@ -76,6 +173,19 @@ struct Blk {
     to_bottom: i32,
     above: Option<Mi>,
     left: Option<Mi>,
+}
+
+/// Strips handed to the pool's threads: job `i` takes strip `i` and no other.
+struct Slots(Vec<core::cell::UnsafeCell<Strip>>);
+
+// SAFETY: `Pool::run` calls each job index once, and job `i` only touches
+// slot `i`; everything else the jobs share is read-only.
+unsafe impl Sync for Slots {}
+
+impl Slots {
+    fn get(&self, i: usize) -> *mut Strip {
+        self.0[i].get()
+    }
 }
 
 pub(super) fn decode_tiles(
@@ -149,10 +259,45 @@ pub(super) fn decode_tiles(
         dec.last_seg_map.resize(cells, 0);
     }
     let prev_mvs = core::mem::take(&mut dec.prev_mvs);
-    let aligned_cols = (mi_cols + 7) & !7;
-    let sb_cols = aligned_cols >> 3;
+    let sb_cols = mi_cols.div_ceil(8);
     let sb_rows = mi_rows.div_ceil(8);
-    let mut fs = Fs {
+
+    // Where each tile is in the data: each but the last starts with its
+    // 4-byte size.
+    let tile_cols = 1usize << h.tile_cols_log2;
+    let tile_rows = 1usize << h.tile_rows_log2;
+    let offset = |i: usize, mis: usize, log2: u32| -> usize { (((i * mis.div_ceil(8)) >> log2) << 3).min(mis) };
+    let mut tiles: Vec<(usize, &[u8])> = Vec::with_capacity(tile_rows * tile_cols);
+    let mut pos = 0usize;
+    for i in 0..tile_rows * tile_cols {
+        let size = if i == tile_rows * tile_cols - 1 {
+            data.len().checked_sub(pos).ok_or("truncated tile")?
+        } else {
+            let b = data.get(pos..pos + 4).ok_or("truncated tile size")?;
+            pos += 4;
+            u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize
+        };
+        tiles.push((pos, data.get(pos..pos + size).ok_or("truncated tile")?));
+        pos += size;
+    }
+
+    // A strip per tile column (empty columns, in small frames, get none).
+    let mut columns: Vec<(usize, usize)> = (0..tile_cols)
+        .map(|c| (offset(c, mi_cols, h.tile_cols_log2), offset(c + 1, mi_cols, h.tile_cols_log2)))
+        .collect();
+    let col_of_strip: Vec<usize> = (0..tile_cols).filter(|&c| columns[c].0 < columns[c].1).collect();
+    columns.retain(|c| c.0 < c.1);
+    let mut strips = core::mem::take(&mut dec.strips);
+    let fits = strips.len() == columns.len()
+        && strips.iter().zip(&columns).all(|(s, c)| s.col0 == c.0 && s.cols == c.1 - c.0 && s.rows == mi_rows);
+    if !fits {
+        strips = columns.iter().map(|&(a, b)| Strip::new(a, b - a, mi_rows)).collect();
+    }
+    for s in &mut strips {
+        s.reset();
+    }
+    let slots = Slots(strips.into_iter().map(core::cell::UnsafeCell::new).collect());
+    let shared = Shared {
         h,
         fc,
         seg: &seg,
@@ -163,98 +308,190 @@ pub(super) fn decode_tiles(
         refs,
         prev_mvs: if use_prev_mvs && prev_mvs.len() == cells { Some(&prev_mvs) } else { None },
         last_seg_map: &dec.last_seg_map,
-        seg_map: &mut dec.seg_map,
-        mi: vec![Mi::default(); cells],
-        mvs: vec![MvRef::default(); cells],
-        lfm: vec![lf::Mask::default(); sb_cols * sb_rows],
-        lfm_stride: sb_cols,
-        above_partition: vec![0; aligned_cols + 8],
-        above_nz: [vec![0; aligned_cols * 2 + 16], vec![0; aligned_cols + 8], vec![0; aligned_cols + 8]],
-        frame,
-        counts,
+        simd: dec.simd,
     };
 
-    // Tile sizes: each tile but the last starts with a 4-byte size.
-    let tile_cols = 1usize << h.tile_cols_log2;
-    let tile_rows = 1usize << h.tile_rows_log2;
-    let offset = |i: usize, mis: usize, log2: u32| -> usize { ((((i * ((mis + 7) >> 3)) >> log2) << 3)).min(mis) };
-    let mut pos = 0usize;
-    let mut end = 0usize;
-    let mut scratch = Some(Scratch::new());
-    let mut coefs = Some((Box::new([0i32; 1024]), Box::new([0i32; 1024]), Box::new([0u8; 1024])));
+    // Tile rows one after another (each continues the one above); the tile
+    // columns of a row at the same time.
+    let pool = dec.pool.clone();
+    let last_tile = tile_rows * tile_cols - 1;
     for tr in 0..tile_rows {
-        for tc in 0..tile_cols {
-            let last = tr == tile_rows - 1 && tc == tile_cols - 1;
-            let size = if last {
-                data.len().checked_sub(pos).ok_or("truncated tile")?
+        let row_start = offset(tr, mi_rows, h.tile_rows_log2);
+        let row_end = offset(tr + 1, mi_rows, h.tile_rows_log2);
+        let job = |i: usize| {
+            // SAFETY: see `Slots`.
+            let strip = unsafe { &mut *slots.get(i) };
+            let index = tr * tile_cols + col_of_strip[i];
+            let (start, tile_data) = tiles[index];
+            decode_tile(&shared, strip, tile_data, row_start, row_end);
+            if index == last_tile {
+                strip.end += start;
             } else {
-                let b = data.get(pos..pos + 4).ok_or("truncated tile size")?;
-                pos += 4;
-                u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize
-            };
-            let tile_data = data.get(pos..pos + size).ok_or("truncated tile")?;
-            let buffers = coefs.take().unwrap();
-            let mut t = Tile {
-                r: BoolDecoder::new(tile_data).ok_or("damaged tile")?,
-                col_start: offset(tc, mi_cols, h.tile_cols_log2),
-                col_end: offset(tc + 1, mi_cols, h.tile_cols_log2),
-                left_partition: [0; 8],
-                left_nz: [[0; 16]; 3],
-                coefs: buffers.0,
-                tx_tmp: buffers.1,
-                token_cache: buffers.2,
-                scratch: scratch.take().unwrap(),
-            };
-            let row_start = offset(tr, mi_rows, h.tile_rows_log2);
-            let row_end = offset(tr + 1, mi_rows, h.tile_rows_log2);
-            let mut mi_row = row_start;
-            while mi_row < row_end {
-                t.left_partition = [0; 8];
-                t.left_nz = [[0; 16]; 3];
-                let mut mi_col = t.col_start;
-                while mi_col < t.col_end {
-                    decode_partition(&mut fs, &mut t, mi_row, mi_col, BLOCK_64X64, 4);
-                    mi_col += 8;
-                }
-                mi_row += 8;
+                strip.end = 0;
             }
-            if last {
-                end = pos + t.r.end();
-            }
-            coefs = Some((t.coefs, t.tx_tmp, t.token_cache));
-            scratch = Some(t.scratch);
-            pos += size;
+        };
+        match &pool {
+            Some(pool) if slots.0.len() > 1 => pool.run(slots.0.len(), &job),
+            _ => (0..slots.0.len()).for_each(job),
         }
     }
+    let mut strips: Vec<Strip> = slots.0.into_iter().map(|s| s.into_inner()).collect();
+    if let Some(e) = strips.iter().find_map(|s| s.error) {
+        dec.strips = strips;
+        return Err(e);
+    }
+    // The frame's last tile says where its data ends.
+    let end = strips.iter().map(|s| s.end).max().unwrap_or(0);
+
+    // Gather the strips into the frame.
+    let mut mvs = vec![MvRef::default(); cells];
+    let mut lfm = vec![lf::Mask::default(); sb_cols * sb_rows];
+    for s in &mut strips {
+        for (p, sp) in s.planes.iter().enumerate() {
+            let ss = (p > 0) as usize;
+            let fp = &mut frame.planes[p];
+            let x0 = (s.col0 * 8) >> ss;
+            let w = sp.width.min(fp.stride - x0);
+            for row in 0..sp.height.min(fp.rows) {
+                fp.data[row * fp.stride + x0..][..w].copy_from_slice(&sp.data[row * sp.stride..][..w]);
+            }
+        }
+        for row in 0..mi_rows {
+            let at = row * mi_cols + s.col0;
+            mvs[at..at + s.cols].copy_from_slice(&s.mvs[row * s.cols..(row + 1) * s.cols]);
+            if seg.enabled {
+                dec.seg_map[at..at + s.cols].copy_from_slice(&s.seg_map[row * s.cols..(row + 1) * s.cols]);
+            }
+        }
+        for sb_row in 0..sb_rows {
+            for c in 0..s.sb_cols {
+                lfm[sb_row * sb_cols + (s.col0 >> 3) + c] = s.lfm[sb_row * s.sb_cols + c];
+            }
+        }
+        counts.add(&s.counts);
+    }
+    dec.strips = strips;
 
     if h.filter_level != 0 {
-        time(Stage::LoopFilter, || loop_filter(&mut fs));
+        time(Stage::LoopFilter, || loop_filter(h, mi_rows, mi_cols, &mut lfm, sb_cols, frame, pool.as_ref(), dec.simd));
     }
-    let mvs = core::mem::take(&mut fs.mvs);
     Ok((mvs, end))
 }
 
-fn loop_filter(fs: &mut Fs) {
-    let th = lf::thresholds(fs.h.sharpness);
-    let (mi_rows, mi_cols) = (fs.mi_rows, fs.mi_cols);
-    let mut mi_row = 0;
-    while mi_row < mi_rows {
-        let mut mi_col = 0;
-        while mi_col < mi_cols {
-            let lfm = &mut fs.lfm[(mi_row >> 3) * fs.lfm_stride + (mi_col >> 3)];
-            lf::adjust_mask(lfm, mi_row, mi_col, mi_rows, mi_cols);
-            let lfm = *lfm;
-            let [py, pu, pv] = &mut fs.frame.planes;
-            let mut y = lf::PlaneBuf { data: &mut py.data, stride: py.stride };
-            lf::filter_sb_y(&mut y, mi_row * 8 * py.stride + mi_col * 8, mi_row, mi_rows, &lfm, &th);
-            for p in [pu, pv] {
-                let origin = mi_row * 4 * p.stride + mi_col * 4;
-                let mut b = lf::PlaneBuf { data: &mut p.data, stride: p.stride };
-                lf::filter_sb_uv(&mut b, origin, mi_row, mi_rows, &lfm, &th);
+/// Decodes one tile (a tile row's part of a tile column) into its strip.
+fn decode_tile(sh: &Shared, strip: &mut Strip, data: &[u8], row_start: usize, row_end: usize) {
+    if strip.error.is_some() {
+        return;
+    }
+    let Some(r) = BoolDecoder::new(data) else {
+        strip.error = Some("damaged tile");
+        return;
+    };
+    let (coefs, tx_tmp, token_cache, scratch) = strip.buffers.take().unwrap();
+    let mut t = Tile {
+        r,
+        col_start: strip.col0,
+        col_end: strip.col0 + strip.cols,
+        left_partition: [0; 8],
+        left_nz: [[0; 16]; 3],
+        coefs,
+        tx_tmp,
+        token_cache,
+        scratch,
+    };
+    {
+        let mut fs = Fs {
+            h: sh.h,
+            fc: sh.fc,
+            seg: sh.seg,
+            mi_rows: sh.mi_rows,
+            mi_cols: sh.mi_cols,
+            dequant: &sh.dequant,
+            lf_lvl: &sh.lf_lvl,
+            refs: &sh.refs,
+            prev_mvs: sh.prev_mvs,
+            last_seg_map: sh.last_seg_map,
+            simd: sh.simd,
+            col0: strip.col0,
+            cols: strip.cols,
+            sb_cols: strip.sb_cols,
+            seg_map: &mut strip.seg_map,
+            mi: &mut strip.mi,
+            mvs: &mut strip.mvs,
+            lfm: &mut strip.lfm,
+            above_partition: &mut strip.above_partition,
+            above_nz: &mut strip.above_nz,
+            planes: &mut strip.planes,
+            counts: &mut strip.counts,
+        };
+        let mut mi_row = row_start;
+        while mi_row < row_end {
+            t.left_partition = [0; 8];
+            t.left_nz = [[0; 16]; 3];
+            let mut mi_col = t.col_start;
+            while mi_col < t.col_end {
+                decode_partition(&mut fs, &mut t, mi_row, mi_col, BLOCK_64X64, 4);
+                mi_col += 8;
             }
-            mi_col += 8;
+            mi_row += 8;
         }
-        mi_row += 8;
+    }
+    strip.end = t.r.end();
+    strip.buffers = Some((t.coefs, t.tx_tmp, t.token_cache, t.scratch));
+}
+
+/// The loop filter, superblock row by row. With a pool, rows go on
+/// several threads as a wavefront: a superblock is filtered once the row
+/// above has finished the superblock above and to its right, as filtering
+/// reaches 8 pixels into its neighbours (that keeps the result exactly
+/// what filtering in raster order gives).
+#[allow(clippy::too_many_arguments)]
+fn loop_filter(
+    h: &Header,
+    mi_rows: usize,
+    mi_cols: usize,
+    lfm: &mut [lf::Mask],
+    sb_cols: usize,
+    frame: &mut Frame,
+    pool: Option<&Arc<dyn Pool>>,
+    simd: bool,
+) {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    let th = lf::thresholds(h.sharpness);
+    let sb_rows = mi_rows.div_ceil(8);
+    for r in 0..sb_rows {
+        for c in 0..sb_cols {
+            lf::adjust_mask(&mut lfm[r * sb_cols + c], r * 8, c * 8, mi_rows, mi_cols);
+        }
+    }
+    let lfm = &*lfm;
+    let planes: [lf::PlaneBuf; 3] = frame.planes.each_mut().map(|p| lf::PlaneBuf { px: lf::Px::new(&mut p.data), stride: p.stride, simd });
+    let progress: Vec<AtomicUsize> = (0..sb_rows).map(|_| AtomicUsize::new(0)).collect();
+    let row = |r: usize| {
+        let mi_row = r * 8;
+        for c in 0..sb_cols {
+            if r > 0 {
+                let need = (c + 2).min(sb_cols);
+                while progress[r - 1].load(Ordering::Acquire) < need {
+                    match pool {
+                        Some(p) => p.relax(),
+                        None => core::hint::spin_loop(),
+                    }
+                }
+            }
+            let m = &lfm[r * sb_cols + c];
+            let mi_col = c * 8;
+            let y = &planes[0];
+            lf::filter_sb_y(y, mi_row * 8 * y.stride + mi_col * 8, mi_row, mi_rows, m, &th);
+            for p in &planes[1..] {
+                lf::filter_sb_uv(p, mi_row * 4 * p.stride + mi_col * 4, mi_row, mi_rows, m, &th);
+            }
+            progress[r].store(c + 1, Ordering::Release);
+        }
+    };
+    match pool {
+        Some(p) if sb_rows > 1 => p.run(sb_rows, &row),
+        _ => (0..sb_rows).for_each(row),
     }
 }
 
@@ -267,7 +504,7 @@ fn decode_partition(fs: &mut Fs, t: &mut Tile, mi_row: usize, mi_col: usize, bsi
     }
     let has_rows = mi_row + hbs < fs.mi_rows;
     let has_cols = mi_col + hbs < fs.mi_cols;
-    let above = (fs.above_partition[mi_col] >> n8x8_l2) & 1;
+    let above = (fs.above_partition[mi_col - fs.col0] >> n8x8_l2) & 1;
     let left = (t.left_partition[mi_row & 7] >> n8x8_l2) & 1;
     let ctx = (left * 2 + above) as usize + n8x8_l2 * 4;
     let probs = if fs.h.intra() { &KF_PARTITION_PROBS[ctx] } else { &fs.fc.partition[ctx] };
@@ -309,7 +546,8 @@ fn decode_partition(fs: &mut Fs, t: &mut Tile, mi_row: usize, mi_col: usize, bsi
     }
     if bsize == BLOCK_8X8 || p != 3 {
         let [a, l] = PARTITION_CONTEXT_LOOKUP[subsize as usize];
-        fs.above_partition[mi_col..mi_col + num_8x8].fill(a);
+        let ac = mi_col - fs.col0;
+        fs.above_partition[ac..ac + num_8x8].fill(a);
         let lr = mi_row & 7;
         t.left_partition[lr..lr + num_8x8].fill(l);
     }
@@ -332,8 +570,8 @@ fn decode_block(fs: &mut Fs, t: &mut Tile, mi_row: usize, mi_col: usize, bsize: 
         to_bottom: (mi_rows as i32 - bh as i32 - mi_row as i32) * 64,
         to_left: -((mi_col * 8 * 8) as i32),
         to_right: (mi_cols as i32 - bw as i32 - mi_col as i32) * 64,
-        above: if mi_row != 0 { Some(fs.mi[(mi_row - 1) * mi_cols + mi_col]) } else { None },
-        left: if mi_col > t.col_start { Some(fs.mi[mi_row * mi_cols + mi_col - 1]) } else { None },
+        above: if mi_row != 0 { Some(fs.mi[fs.cell(mi_row - 1, mi_col)]) } else { None },
+        left: if mi_col > t.col_start { Some(fs.mi[fs.cell(mi_row, mi_col - 1)]) } else { None },
     };
     let mut mi = Mi { sb_type: bsize, ..Mi::default() };
     if fs.h.intra() {
@@ -342,7 +580,8 @@ fn decode_block(fs: &mut Fs, t: &mut Tile, mi_row: usize, mi_col: usize, bsize: 
         time(Stage::Modes, || read_inter_frame_mode_info(fs, t, &b, &mut mi));
         for y in 0..b.y_mis {
             for x in 0..b.x_mis {
-                fs.mvs[(mi_row + y) * mi_cols + mi_col + x] = MvRef { ref_frame: mi.ref_frame, mv: mi.mv };
+                let at = fs.cell(mi_row + y, mi_col + x);
+                fs.mvs[at] = MvRef { ref_frame: mi.ref_frame, mv: mi.mv };
             }
         }
     }
@@ -353,7 +592,7 @@ fn decode_block(fs: &mut Fs, t: &mut Tile, mi_row: usize, mi_col: usize, bsize: 
             let ss = (p > 0) as usize;
             let n4w = (bw << 1) >> ss;
             let n4h = (bh << 1) >> ss;
-            let a = (mi_col * 2) >> ss;
+            let a = ((mi_col - fs.col0) * 2) >> ss;
             fs.above_nz[p][a..a + n4w].fill(0);
             let l = ((mi_row * 2) & 15) >> ss;
             t.left_nz[p][l..l + n4h].fill(0);
@@ -392,8 +631,9 @@ fn decode_block(fs: &mut Fs, t: &mut Tile, mi_row: usize, mi_col: usize, bsize: 
                         let eob = tokens(fs, t, &b, &mi, p, row, col, tx, 0, maxw.1, maxh.1);
                         if eob > 0 {
                             let lossless = fs.h.lossless;
+                            let simd = fs.simd;
                             let (plane, at) = dst_at(fs, &b, p, row, col);
-                            time(Stage::Transform, || idct::inverse(&mut t.coefs[..], &mut t.tx_tmp, &mut plane.data, at, plane.stride, tx, 0, lossless, eob));
+                            time(Stage::Transform, || idct::inverse(&mut t.coefs[..], &mut t.tx_tmp, &mut plane.data, at, plane.stride, tx, 0, lossless, eob, simd));
                         }
                         eobtotal += eob;
                         col += step;
@@ -408,12 +648,12 @@ fn decode_block(fs: &mut Fs, t: &mut Tile, mi_row: usize, mi_col: usize, bsize: 
     }
 
     for y in 0..b.y_mis {
-        let at = (mi_row + y) * mi_cols + mi_col;
+        let at = fs.cell(mi_row + y, mi_col);
         fs.mi[at..at + b.x_mis].fill(mi);
     }
     if fs.h.filter_level != 0 {
         let lvl = fs.lf_lvl[mi.segment_id as usize][mi.ref_frame[0].max(0) as usize][MODE_LF_LUT[mi.mode as usize] as usize];
-        let lfm = &mut fs.lfm[(mi_row >> 3) * fs.lfm_stride + (mi_col >> 3)];
+        let lfm = &mut fs.lfm[(mi_row >> 3) * fs.sb_cols + ((mi_col - fs.col0) >> 3)];
         lf::build_mask(lfm, &mi, lvl, mi_row, mi_col, bw, bh);
     }
 }
@@ -437,8 +677,8 @@ fn uv_tx_size(mi: &Mi) -> usize {
 /// The plane and the offset of 4x4 unit (row, col) of the block.
 fn dst_at<'b>(fs: &'b mut Fs, b: &Blk, p: usize, row: usize, col: usize) -> (&'b mut Plane, usize) {
     let ss = (p > 0) as usize;
-    let plane = &mut fs.frame.planes[p];
-    let x = ((b.mi_col * 8) >> ss) + col * 4;
+    let plane = &mut fs.planes[p];
+    let x = (((b.mi_col - fs.col0) * 8) >> ss) + col * 4;
     let y = ((b.mi_row * 8) >> ss) + row * 4;
     let at = y * plane.stride + x;
     (plane, at)
@@ -452,7 +692,7 @@ fn intra_block(fs: &mut Fs, t: &mut Tile, b: &Blk, mi: &Mi, p: usize, row: usize
         mode = mi.bmode[(row << 1) + col];
     }
     let n4_wl = b.bwl - ss;
-    let x = ((b.mi_col * 8) >> ss) + col * 4;
+    let x = (((b.mi_col - fs.col0) * 8) >> ss) + col * 4;
     let y = ((b.mi_row * 8) >> ss) + row * 4;
     let e = Edges {
         x,
@@ -460,23 +700,25 @@ fn intra_block(fs: &mut Fs, t: &mut Tile, b: &Blk, mi: &Mi, p: usize, row: usize
         have_top: row != 0 || b.above.is_some(),
         have_left: col != 0 || b.left.is_some(),
         have_right: col + (1 << tx) < (1 << n4_wl),
-        frame_w: (fs.mi_cols * 8) >> ss,
+        frame_w: ((fs.mi_cols - fs.col0) * 8) >> ss,
         frame_h: (fs.mi_rows * 8) >> ss,
         crosses_right: b.to_right < 0,
         crosses_bottom: b.to_bottom < 0,
     };
     {
-        let plane = &mut fs.frame.planes[p];
-        time(Stage::Intra, || intra::predict(&mut plane.data, plane.stride, mode, tx, &e));
+        let simd = fs.simd;
+        let plane = &mut fs.planes[p];
+        time(Stage::Intra, || intra::predict(&mut plane.data, plane.stride, mode, tx, &e, simd));
     }
     if !mi.skip {
         let lossless = fs.h.lossless;
         let tx_type = if p > 0 || lossless { 0 } else { INTRA_MODE_TO_TX_TYPE[mode as usize] as usize };
         let eob = tokens(fs, t, b, mi, p, row, col, tx, tx_type, maxw, maxh);
         if eob > 0 {
-            let plane = &mut fs.frame.planes[p];
+            let simd = fs.simd;
+            let plane = &mut fs.planes[p];
             let at = y * plane.stride + x;
-            time(Stage::Transform, || idct::inverse(&mut t.coefs[..], &mut t.tx_tmp, &mut plane.data, at, plane.stride, tx, tx_type, lossless, eob));
+            time(Stage::Transform, || idct::inverse(&mut t.coefs[..], &mut t.tx_tmp, &mut plane.data, at, plane.stride, tx, tx_type, lossless, eob, simd));
         }
     }
 }
@@ -503,7 +745,7 @@ fn scan(tx: usize, tx_type: usize) -> (&'static [i16], &'static [i16]) {
 #[allow(clippy::too_many_arguments)]
 fn tokens(fs: &mut Fs, t: &mut Tile, b: &Blk, mi: &Mi, p: usize, row: usize, col: usize, tx: usize, tx_type: usize, maxw: usize, maxh: usize) -> usize {
     let ss = (p > 0) as usize;
-    let a_at = ((b.mi_col * 2) >> ss) + col;
+    let a_at = (((b.mi_col - fs.col0) * 2) >> ss) + col;
     let l_at = (((b.mi_row * 2) & 15) >> ss) + row;
     let n = 1usize << tx;
     let a = &fs.above_nz[p][a_at..a_at + n];
@@ -638,15 +880,16 @@ fn read_segment_id(t: &mut Tile, seg: &Segmentation) -> u8 {
 
 fn set_segment_id(fs: &mut Fs, b: &Blk, id: u8) {
     for y in 0..b.y_mis {
-        let at = (b.mi_row + y) * fs.mi_cols + b.mi_col;
+        let at = fs.cell(b.mi_row + y, b.mi_col);
         fs.seg_map[at..at + b.x_mis].fill(id);
     }
 }
 
 fn copy_segment_ids(fs: &mut Fs, b: &Blk) {
     for y in 0..b.y_mis {
-        let at = (b.mi_row + y) * fs.mi_cols + b.mi_col;
-        fs.seg_map[at..at + b.x_mis].copy_from_slice(&fs.last_seg_map[at..at + b.x_mis]);
+        let at = fs.cell(b.mi_row + y, b.mi_col);
+        let from = (b.mi_row + y) * fs.mi_cols + b.mi_col;
+        fs.seg_map[at..at + b.x_mis].copy_from_slice(&fs.last_seg_map[from..from + b.x_mis]);
     }
 }
 
@@ -1180,7 +1423,7 @@ fn candidate(fs: &Fs, t: &Tile, b: &Blk, pos: [i8; 2]) -> Option<Mi> {
     if r < 0 || c < t.col_start as i32 || r >= fs.mi_rows as i32 || c >= t.col_end as i32 {
         return None;
     }
-    Some(fs.mi[r as usize * fs.mi_cols + c as usize])
+    Some(fs.mi[fs.cell(r as usize, c as usize)])
 }
 
 fn sub_block_mv(c: &Mi, which: usize, search_col: i8, block: i32) -> Mv {
@@ -1470,8 +1713,11 @@ fn predict_inter(fs: &mut Fs, t: &mut Tile, b: &Blk, mi: &Mi) {
     let kernel = KERNELS[mi.interp_filter as usize & 3];
     let nrefs = 1 + mi.has_second_ref() as usize;
     for r in 0..nrefs {
-        let Some((rf, scale)) = fs.refs[(mi.ref_frame[r] - 1) as usize].clone() else { continue };
-        let Some(scale) = scale else { continue };
+        // Borrowed, not cloned: every tile thread would be counting
+        // references on the same frames.
+        let refs = fs.refs;
+        let Some((rf, scale)) = &refs[(mi.ref_frame[r] - 1) as usize] else { continue };
+        let Some(scale) = *scale else { continue };
         let scaled = scale.is_scaled();
         for p in 0..3 {
             let ss = (p > 0) as i32;
@@ -1481,7 +1727,9 @@ fn predict_inter(fs: &mut Fs, t: &mut Tile, b: &Blk, mi: &Mi) {
             let by = ((b.mi_row * 8) >> ss) as i32;
             let rp = &rf.planes[p];
             let refp = RefPlane { data: &rp.data, stride: rp.stride, width: rp.width as i32, height: rp.height as i32, rows: rp.rows };
-            let plane = &mut fs.frame.planes[p];
+            // The strip starts this far into the frame.
+            let x0 = ((fs.col0 * 8) >> ss) as i32;
+            let plane = &mut fs.planes[p];
             // Blocks under 8x8 are predicted 4x4 at a time.
             let mut pieces = [(0usize, 0usize, 0usize, 0usize, Mv::default()); 4];
             let count = if mi.sb_type < BLOCK_8X8 {
@@ -1502,7 +1750,7 @@ fn predict_inter(fs: &mut Fs, t: &mut Tile, b: &Blk, mi: &Mi) {
                 let mut tg = Target {
                     dst: &mut plane.data,
                     stride: plane.stride,
-                    x: bx as usize + ox,
+                    x: (bx - x0) as usize + ox,
                     y: by as usize + oy,
                     w,
                     h,
@@ -1530,7 +1778,7 @@ fn predict_inter(fs: &mut Fs, t: &mut Tile, b: &Blk, mi: &Mi) {
                 } else {
                     let mv_row = mv.row as i32 * (1 << (1 - ss));
                     let mv_col = mv.col as i32 * (1 << (1 - ss));
-                    inter::predict(&mut tg, &mut t.scratch, &refp, bx + ox as i32, by + oy as i32, mv_row, mv_col, kernel);
+                    inter::predict(&mut tg, &mut t.scratch, &refp, bx + ox as i32, by + oy as i32, mv_row, mv_col, kernel, fs.simd);
                 }
             }
         }

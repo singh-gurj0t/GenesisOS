@@ -36,8 +36,17 @@ fn packets(data: &[u8]) -> Result<Vec<Vec<u8>>, &'static str> {
     Ok(out)
 }
 
-/// Checks one vector; Err describes the first mismatch.
+
+/// Checks one vector, decoded with the plain code on one thread and then
+/// with AVX2 and tile columns on threads; Err describes the first mismatch.
 fn check(path: &Path) -> Result<usize, String> {
+    // Plain code on one thread, then AVX2 (where there is) and threads.
+    let n = check_with(path, false, false)?;
+    check_with(path, true, true).map_err(|e| format!("with AVX2 and threads: {e}"))?;
+    Ok(n)
+}
+
+fn check_with(path: &Path, threads: bool, simd: bool) -> Result<usize, String> {
     let data = std::fs::read(path).map_err(|e| e.to_string())?;
     let md5_path = PathBuf::from(format!("{}.md5", path.display()));
     let expected: Vec<String> = std::fs::read_to_string(&md5_path)
@@ -46,6 +55,10 @@ fn check(path: &Path) -> Result<usize, String> {
         .filter_map(|l| l.split_whitespace().next().map(str::to_string))
         .collect();
     let mut dec = vp9::Decoder::new();
+    dec.set_simd(simd);
+    if threads {
+        dec.set_pool(std::sync::Arc::new(genesis_video::pool::StdPool::new(threads_wanted())));
+    }
     let mut n = 0;
     for (i, packet) in packets(&data)?.iter().enumerate() {
         let frame = match dec.decode(packet) {
@@ -56,7 +69,7 @@ fn check(path: &Path) -> Result<usize, String> {
             Err(_) if n == expected.len() && path.to_string_lossy().contains("fuzz") => break,
             Err(e) => return Err(format!("packet {i}: {e}")),
         };
-        for f in frame {
+        if let Some(f) = frame {
             let got = md5::hex(&f.md5());
             match expected.get(n) {
                 Some(want) if *want == got => {}
@@ -120,4 +133,9 @@ fn vp9_conformance_vectors() {
     }
     eprintln!("{} of {} vectors match libvpx ({frames} frames)", results.len() - failed, results.len());
     assert_eq!(failed, 0, "{failed} vectors don't match libvpx");
+}
+
+/// As many threads as the machine has, but at most 8.
+fn threads_wanted() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get()).min(8)
 }
