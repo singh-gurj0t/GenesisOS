@@ -1,13 +1,16 @@
-//! Times VP9 decoding of a file (demuxing excluded), single-threaded:
-//!   cargo run -p genesis-video --example vp9bench --release -- FILE [REPEATS]
+//! Times VP9 decoding of a file (demuxing excluded), on one thread, or
+//! with tile columns on threads when the third argument is "threads":
+//!   cargo run -p genesis-video --example vp9bench --release -- FILE [REPEATS] [threads]
 
 use genesis_video::{ivf::Ivf, vp9, webm::WebM};
 use std::time::Instant;
+
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let data = std::fs::read(&args[1]).expect("read");
     let repeats: usize = args.get(2).map_or(3, |a| a.parse().unwrap());
+    let threads = args.get(3).is_some_and(|a| a == "threads");
     let packets: Vec<Vec<u8>> = if data.starts_with(b"DKIF") {
         Ivf::new(&data).unwrap().map(|f| f.data.to_vec()).collect()
     } else {
@@ -26,6 +29,9 @@ fn main() {
     let mut size = (0, 0);
     for _ in 0..repeats {
         let mut dec = vp9::Decoder::new();
+        if threads {
+            dec.set_pool(std::sync::Arc::new(genesis_video::pool::StdPool::new(threads_wanted())));
+        }
         shown = 0;
         let start = Instant::now();
         for p in &packets {
@@ -53,4 +59,9 @@ fn main() {
         best,
         shown as f64 / best
     );
+}
+
+/// As many threads as the machine has, but at most 8.
+fn threads_wanted() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get()).min(8)
 }

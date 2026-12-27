@@ -26,7 +26,9 @@ mod inter;
 mod intra;
 mod lf;
 mod probs;
+pub mod simd;
 mod txfm1d;
+mod txfm_avx2;
 
 use alloc::sync::Arc;
 use alloc::vec;
@@ -184,6 +186,11 @@ impl Frame {
         }
     }
 
+    /// A frame of this size, all zero (for tests and tools).
+    pub fn blank(width: usize, height: usize) -> Frame {
+        Frame::new(width, height)
+    }
+
     /// The MD5 libvpx's tests take of a frame: each plane's visible rows.
     pub fn md5(&self) -> [u8; 16] {
         let mut m = crate::md5::Md5::new();
@@ -256,6 +263,26 @@ impl Header {
     }
 }
 
+/// Runs a decoder's work on several threads. The decoder is `no_std` and
+/// can't start threads itself, so whoever uses it supplies them (Genesis's
+/// `genesis::thread`, or `std::thread` on the build machine).
+pub trait Pool: Send + Sync {
+    /// Calls `job(i)` once for each `i` in `0..count`, on as many threads
+    /// as it likes at once, and returns when every call has.
+    ///
+    /// A job may wait for lower-numbered jobs to make progress (the loop
+    /// filter's rows do), so jobs must start in increasing order, and a
+    /// job may only be run after every lower one has started (running them
+    /// one by one in order is fine).
+    fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync));
+
+    /// Called while a job waits for another: spin, or let another thread
+    /// run (on a machine with fewer cores than threads).
+    fn relax(&self) {
+        core::hint::spin_loop();
+    }
+}
+
 pub struct Decoder {
     refs: [Option<Arc<Frame>>; 8],
     contexts: [FrameContext; 4],
@@ -283,7 +310,13 @@ pub struct Decoder {
     color_space: u8,
     full_range: bool,
     /// Frames to reuse once nothing else holds them.
-    pool: Vec<Arc<Frame>>,
+    frames: Vec<Arc<Frame>>,
+    /// Threads for tile columns, if given.
+    pool: Option<Arc<dyn Pool>>,
+    /// Each tile column's working memory, kept between frames.
+    strips: Vec<decode::Strip>,
+    /// Use the AVX2 code (when the processor has it).
+    simd: bool,
 }
 
 impl Default for Decoder {
@@ -319,8 +352,23 @@ impl Decoder {
             started: false,
             color_space: 0,
             full_range: false,
-            pool: Vec::new(),
+            frames: Vec::new(),
+            pool: None,
+            strips: Vec::new(),
+            simd: simd::avx2(),
         }
+    }
+
+    /// Decodes tile columns on `pool`'s threads from now on. (Streams of
+    /// 1080p and up usually have 4 or more tile columns.)
+    pub fn set_pool(&mut self, pool: Arc<dyn Pool>) {
+        self.pool = Some(pool);
+    }
+
+    /// Whether to use the AVX2 code where the processor has it (it does by
+    /// default; tests compare both).
+    pub fn set_simd(&mut self, on: bool) {
+        self.simd = on && simd::avx2();
     }
 
     /// Decodes a packet (one frame, or a superframe of several) and returns
@@ -549,7 +597,7 @@ impl Decoder {
         }
 
         let frame = Arc::new(frame);
-        self.pool.push(frame.clone());
+        self.frames.push(frame.clone());
         for i in 0..8 {
             if h.refresh_frame_flags & (1 << i) != 0 {
                 self.refs[i] = Some(frame.clone());
@@ -576,9 +624,9 @@ impl Decoder {
     /// reused frames needn't be cleared.
     fn new_frame(&mut self, width: usize, height: usize) -> Frame {
         // Forget pooled frames of another size, and keep a few.
-        self.pool.retain(|f| f.width == width && f.height == height);
-        if let Some(i) = self.pool.iter().position(|f| Arc::strong_count(f) == 1) {
-            if let Ok(frame) = Arc::try_unwrap(self.pool.swap_remove(i)) {
+        self.frames.retain(|f| f.width == width && f.height == height);
+        if let Some(i) = self.frames.iter().position(|f| Arc::strong_count(f) == 1) {
+            if let Ok(frame) = Arc::try_unwrap(self.frames.swap_remove(i)) {
                 return frame;
             }
         }

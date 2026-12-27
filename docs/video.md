@@ -11,7 +11,7 @@ decoder and WebM, verified) took one long Claude Code session.
 | Stage | What | State |
 |---|---|---|
 | 1 | VP9 decoder (profile 0, 8-bit 4:2:0), WebM and IVF demuxers | **Done, verified** against all official conformance vectors |
-| 2 | Video app; fast (threads, SIMD) | **App plays local and HTTP WebM files**; the kernel side of threads and SIMD is done, the decoder's isn't yet |
+| 2 | Video app; fast (threads, SIMD) | **Mostly done**: tile-column and loop-filter threads; AVX2 assembly for motion compensation, inverse transforms, the loop filter, the common intra modes and colour conversion, all bit-exact; ~98 frames/s on a 1080p test clip and ~65 on a 4K one inside Genesis. Left: threads within a tile, the directional intra modes in assembly, scaling with filtering |
 | 3 | Opus audio, synchronized with the picture | **Done, verified**: the decoder passes all official test vectors; the Video app plays sound in sync (checked in QEMU, sample by sample) |
 | 4 | YouTube access | Not started; route recommended below |
 | 5 | AV1, 4K performance | Not started |
@@ -42,18 +42,21 @@ frames, superframes, spatial layers) and every
 frame's MD5 matches libvpx's. The vectors aren't in the repository; see
 `video/tests/vp9_vectors.rs` for where they come from.
 
-**Speed so far** (single thread, plain Rust, no SIMD, on the i7-12650H
-under Windows, `cargo run -p genesis-video --example vp9bench --release`):
+**Speed** on the i7-12650H, frames per second
+(`cargo run -p genesis-video --example vp9bench --release -- FILE 3 [threads]`
+on the build machine; `video --bench URL` inside Genesis, headless QEMU on
+the same laptop through Windows' hypervisor with 8 cores and AVX2, cycles
+counted at the processor's 2688 MHz):
 
-| Clip | Size | Frames/s |
-|---|---|---|
-| vp90-2-02-size-lf-1920x1080 (6.5 Mbit/s) | 1920x1080 | 25 |
-| vp90-2-08-tile_1x8 | 3840x2160 | 18 |
+| Clip | Size, tiles | First version (1 thread, plain) | Now, 1 thread | Now, 8 threads | Now, in Genesis |
+|---|---|---|---|---|---|
+| vp90-2-02-size-lf-1920x1080 (6.5 Mbit/s) | 1920x1080, 1 tile column | 25 | 100 | 115 | 98 |
+| vp90-2-08-tile_1x8 | 3840x2160, 8 tile columns | 18 | 50 | 131 | 65 |
+| vp90-2-08-tile-4x4 | 1920x1080, 4 columns, 4 rows | 34 | 113 | 222 | ~90 (5 frames) |
 
-YouTube's 1080p VP9 runs at 2-4 Mbit/s and its 4K at 15-25 Mbit/s, so
-real 4K clips will be slower than this short, simple test clip. (Speeds
-vary by a few frames a second from run to run with the laptop's power
-state.)
+(Speeds vary by a few frames a second from run to run with the laptop's
+power state. YouTube's 1080p VP9 runs at 2-4 Mbit/s and its 4K at 15-25
+Mbit/s, so real 4K is heavier than this short test clip.)
 
 Also: `video/tests/vp9_damaged.rs` feeds the decoder damaged and cut-short
 packets (808 of them) and checks it refuses them without crashing, and the
@@ -61,17 +64,25 @@ vectors pass in a debug build too (no integer overflow on valid streams).
 `cargo run -p genesis-video --example vp9dump -- FILE` lists a file's
 packets, for debugging.
 
-Where the time goes (`--features profile`, the same two clips): motion
-compensation 52-60%, the loop filter 22-34%, inverse transforms 7%,
-reading coefficients 1-4%, modes and motion vectors 2-4%, intra
-prediction 0-2%. So SIMD for the 8-tap filters and the loop filter comes
-first.
+Where the time goes now (`--features profile`), inside Genesis on the
+1080p clip: motion compensation 40%, reading coefficients 18%, modes and
+motion vectors 15%, the loop filter 14%, inverse transforms 10%, intra
+prediction under 1% (on the keyframe-heavy 4K clip: motion compensation
+53%, intra 5%). On the build machine, the compiler vectorises some plain
+Rust with SSE2 for free; Genesis programs are built for
+`x86_64-unknown-none`, which has no SSE at all, so the parts still in plain
+Rust cost more there.
 
-Note the host build gets SSE2 for free (the compiler vectorises some
-loops), but Genesis programs are built for `x86_64-unknown-none`, which
-has no SSE at all (and turns intrinsics into scalar code), so the same
-code is slower in Genesis until its hot paths are written in assembly
-(step 4 below).
+One finding from profiling that matters beyond video: the `memcpy` and
+`memset` Genesis programs get (compiler_builtins') run three `rep movs`
+(or `rep stos`) instructions per call, and each has a start-up cost of
+tens of cycles, so even a 4-byte copy costs 60-100 cycles. A decoder makes
+thousands of short copies and fills per frame. The Video program now has
+its own (`programs/video/src/mem.rs`: plain 8-byte moves up to 256 bytes,
+`rep movsb` beyond; checked against plain copies for every size to 600 at
+every alignment), which alone took the 1080p clip from 42 to 30 million
+cycles a frame. Every Genesis program, and probably the kernel, would gain
+from the same in the `genesis` crate.
 
 ## Stage 2: the Video app, and speed
 
@@ -82,18 +93,24 @@ stream's colour matrix (BT.601/709/2020, studio or full range), keeps time
 from the frames' timestamps (dropping frames from the screen, never from
 decoding, when behind), and seeks (Space, ←/→ 5 s, Home, click the bar).
 When playback ends it prints its decoding speed to the terminal;
-`video --bench clip.webm` decodes as fast as it can and prints that.
+`video --bench clip.webm` decodes as fast as it can and prints that, and
+what showing a frame at 1280x720 costs. It decodes on a pool of Genesis
+threads (`programs/video/src/threads.rs`: as many as there are cores, up
+to 8), and Files opens `.webm` and `.ivf` files in it (without reading
+them into the kernel first: Video reads them itself). It has its own icon,
+a play button on violet.
 
 **Verified in Genesis** (headless QEMU on the laptop, through Windows'
 hypervisor, so on the real processor): the app fetched the 1080p test clip
 over HTTP from the host and played it to the end, picture and controls
-right in the screenshots. `video --bench` decoded it at about 150 million
-cycles a frame: about 18 frames/s at the processor's 2688 MHz counter
-rate, below the host's 25-30 because Genesis programs get no SSE. Not
-measured reliably yet: 4K inside QEMU (the machine was busy with other
-builds and the virtual machine was starved), and anything on the laptop
-itself. Headless QEMU's clock runs several times slower than real time,
-so playback there crawls; on hardware it keeps time.
+right in the screenshots; opening a `.webm` from Files starts Video on
+it. Speeds are in the table above (the first version did 18 frames/s at
+1080p in Genesis). Without AVX2 (QEMU's plain processor) the plain code
+runs: 22 frames/s at 1080p, 30 at 4K on 8 threads. Showing a frame in a
+1280x720 window takes 2.3-2.9 ms with AVX2, 4.1 ms without. Not measured
+yet: anything on the laptop itself, booted into Genesis. Headless QEMU's
+clock runs several times slower than real time, so playback there crawls;
+on hardware it keeps time.
 
 Two things to know about memory: Genesis's program heap rounds each block
 up to a power of two and never gives memory back, so a 4K frame takes
@@ -101,10 +118,7 @@ about 24 MB (VP9 keeps up to 8 references plus a few being shown), and a
 program may have at most 1 GiB. Fine for 4K, but a smarter allocator for
 big blocks would halve it.
 
-Not done yet: Files doesn't open `.webm` files in Video (the association
-lives in `kernel/src/gui/apps.rs`), and Video has no icon of its own.
-
-What's left, in order:
+What was done, and what's left:
 
 1. **Kernel: save vector registers per thread.** The kernel used to zero
    SSE registers on every thread switch instead of saving them, so
@@ -125,22 +139,44 @@ What's left, in order:
    `naked_asm!`, as `programs/simdtest` does, chosen at run time by CPUID.
    The alternative, a hard-float custom target, would change how every
    program is built.
-3. **Decoder threads.** Tile columns decode independently (YouTube's 1080p
-   uses 4 tile columns, 4K 8), so they parallelise almost perfectly; then
-   the loop filter by superblock rows, a row behind decoding; then
-   wavefront threads within a tile for streams with few tiles. *About 3-5
-   days.*
-4. **SIMD (AVX2), in assembly** for the hot paths: the 8-tap
-   motion-compensation filters (the biggest cost), the loop filter, the
-   inverse transforms, intra prediction, and YUV-to-RGB with scaling. Each
-   is checked against the plain version and the vectors. Assembly rather
-   than intrinsics makes this slower to write: *about 2-3 weeks.*
-5. **A faster display path**: scaling done once with filtering (bilinear),
-   or by the desktop's compositor, without the extra copy.
+3. **Decoder threads. Done for tile columns and the loop filter.** The
+   decoder is `no_std` and takes a `vp9::Pool` from whoever uses it. Each
+   tile column decodes into a strip of its own (pixels, block info,
+   contexts), copied into the frame afterwards, so threads share nothing
+   mutable; tile rows go one after another. The loop filter then runs as a
+   wavefront over superblock rows: a superblock waits until the row above
+   has finished the one above-right of it, which keeps the result exactly
+   raster order's. Checked: every vector decodes bit-exactly on 8 threads.
+   **Left:** wavefront decoding *within* a tile, for streams with a single
+   tile column (only their loop filter is parallel today): libvpx splits
+   reading the bitstream (serial) from reconstruction (parallel by rows).
+   *About 1 week.*
+4. **SIMD (AVX2), in assembly. Done** for the 8-tap motion-compensation
+   filters (horizontal, vertical, 2-D, exact 32-bit sums; 16 pixels at a
+   time, with kernels of their own for blocks 4 and 8 wide, which are most
+   of the work), compound averaging and block copies; the inverse
+   transforms; the whole loop filter (one 16-line core for the 4-, 8- and
+   16-tap filters, transposes for vertical edges); the DC, vertical,
+   horizontal and TrueMotion intra modes; and YUV to RGB
+   (`video/src/yuv.rs`). The 8-, 16- and 32-point transforms are compiled
+   from libvpx's C, statement by statement, into assembly that runs eight
+   transforms side by side (`video/tools/gen_txfm_avx2.py` writes
+   `video/src/vp9/txfm_avx2.rs`); in 32-bit lanes that is exactly libvpx's
+   arithmetic. All the rest is in `video/src/vp9/simd.rs`. Chosen at run
+   time by CPUID (and XCR0), each checked against the plain code on all 341
+   vectors (`vp9_vectors.rs` decodes each twice: plain on one thread, AVX2
+   on 8; deliberately breaking any one of these makes it fail). **Left:**
+   the six directional intra modes (5% on keyframe-heavy video); then
+   coefficient reading, which is serial by nature. *2-3 days.*
+5. **A faster display path.** Done: colour conversion with AVX2 (the
+   nearest-pixel gather is still plain). **Left:** bilinear scaling, and
+   letting the desktop's compositor scale. *2-3 days.*
 
 Expected result: libvpx manages 4K60 VP9 on a CPU like this with AVX2 and 8
-threads. After steps 1-4, 1080p60 is very likely, 4K30 likely, and 4K60
-possible but will need profiling-led work. Hardware decoding (the Intel
+threads. Now: 1080p60 is there, even for single-tile streams (98
+frames/s); the 4K test clip decodes at 65 frames/s in Genesis, so 4K30 is
+there and 4K60 within reach. Real YouTube 4K (15-25 Mbit/s) is heavier
+than this short clip, so it still needs measuring. Hardware decoding (the Intel
 UHD's media engine, or the RTX 3050's NVDEC) isn't realistic from scratch:
 the Intel engine is documented but a driver for it is months of work, and
 NVDEC isn't documented.
