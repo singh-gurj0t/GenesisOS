@@ -77,12 +77,14 @@ One finding from profiling that matters beyond video: the `memcpy` and
 `memset` Genesis programs get (compiler_builtins') run three `rep movs`
 (or `rep stos`) instructions per call, and each has a start-up cost of
 tens of cycles, so even a 4-byte copy costs 60-100 cycles. A decoder makes
-thousands of short copies and fills per frame. The Video program now has
-its own (`programs/video/src/mem.rs`: plain 8-byte moves up to 256 bytes,
-`rep movsb` beyond; checked against plain copies for every size to 600 at
-every alignment), which alone took the 1080p clip from 42 to 30 million
-cycles a frame. Every Genesis program, and probably the kernel, would gain
-from the same in the `genesis` crate.
+thousands of short copies and fills per frame. The Video program got its
+own (plain 8-byte moves up to 256 bytes, `rep movsb` beyond), which alone
+took the 1080p clip from 42 to 30 million cycles a frame. It now lives in
+the `genesis` crate (`user/src/mem.rs`, with a `memmove` too), so every
+program gets it, and the kernel includes the same file: it calls these
+over a thousand places, and had the same three-`rep` versions. Checked
+against plain copies for every size to 600 at every alignment, and
+`memmove` at every overlap.
 
 ## Stage 2: the Video app, and speed
 
