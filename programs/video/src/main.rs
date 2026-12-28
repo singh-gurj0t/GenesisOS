@@ -16,7 +16,6 @@
 
 extern crate alloc;
 
-mod mem;
 mod sound;
 mod threads;
 
