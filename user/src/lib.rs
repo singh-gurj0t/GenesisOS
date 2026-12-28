@@ -86,6 +86,7 @@ mod call {
 pub mod cpu;
 pub mod gui;
 mod heap;
+mod mem;
 pub mod sync;
 pub mod thread;
 pub mod ui;
