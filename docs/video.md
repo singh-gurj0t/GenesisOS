@@ -13,7 +13,7 @@ decoder and WebM, verified) took one long Claude Code session.
 | 1 | VP9 decoder (profile 0, 8-bit 4:2:0), WebM and IVF demuxers | **Done, verified** against all official conformance vectors |
 | 2 | Video app; fast (threads, SIMD) | **Mostly done**: tile-column and loop-filter threads; AVX2 assembly for motion compensation, inverse transforms, the loop filter, the common intra modes and colour conversion, all bit-exact; ~98 frames/s on a 1080p test clip and ~65 on a 4K one inside Genesis. Left: threads within a tile, the directional intra modes in assembly, scaling with filtering |
 | 3 | Opus audio, synchronized with the picture | **Done, verified**: the decoder passes all official test vectors; the Video app plays sound in sync (checked in QEMU, sample by sample) |
-| 4 | YouTube access | Not started; route recommended below |
+| 4 | Streaming, and YouTube access | **Streaming playback done, verified**: WebM from the web plays as it arrives, with jumps anywhere (HTTP range requests, Cues or a search by time); checked in QEMU, sound sample by sample. YouTube itself paused: its media servers stop such clients after about a minute without a proof-of-origin token |
 | 5 | AV1, 4K performance | Not started |
 
 ## Stage 1: VP9 and WebM (done)
@@ -89,7 +89,8 @@ against plain copies for every size to 600 at every alignment, and
 ## Stage 2: the Video app, and speed
 
 `programs/video` plays a WebM (or IVF) file: `video clip.webm`, or a URL
-(`video http://host/clip.webm`, up to 8 MB until streaming exists). It fits
+(`video http://host/clip.webm`: a WebM is streamed as it plays, see stage
+4; anything else is read whole, up to 64 MB). It fits
 the picture to the window (nearest pixel), converts YUV to RGB with the
 stream's colour matrix (BT.601/709/2020, studio or full range), keeps time
 from the frames' timestamps (dropping frames from the screen, never from
@@ -258,7 +259,7 @@ follows the sound card, so it plays at the right speed anyway):
   frames were shown 5 ms after the sound on average, 12 ms at worst (the
   app measures it for every frame and prints it at the end).
 - `audio/examples/wavcheck.rs` then follows QEMU's recording of the sound
-  card (`targetudio.wav`, recorded at 48 kHz) sample by sample: the
+  card (`target\audio.wav`, recorded at 48 kHz) sample by sample: the
   sound from the start, then from each seek target (decoded from its
   pre-roll exactly as the app does), every sample in place at the mixer's
   volume, with no gap or overlap at either jump.
@@ -267,23 +268,138 @@ follows the sound card, so it plays at the right speed anyway):
   are not in the recording, so the pre-skip is dropped (picture 5 ms behind
   the sound on average, 12 ms at worst, over 240 frames).
 
-To repeat it: serve the clips (`python -I -m http.server 8000 --bind
-127.0.0.1 --directory <folder>`), run `.
-un.ps1 -Release -Headless` with
+To repeat it: serve the clips with range requests (`python -I
+tests/stream-server.py <folder> 8000`), run `.\run.ps1 -Release -Headless` with
 the steps `@wait 40`, the test account's password, `@wait 25`,
 `video http://10.0.2.2:8000/clip.webm`, `@wait 30`, then
-`cargo run -p genesis-audio --example wavcheck --release -- clip.webm.opus.bit targetudio.wav`.
+`cargo run -p genesis-audio --example wavcheck --release -- clip.webm.opus.bit target\audio.wav`.
 
 Not verified: real speakers on the Victus (only QEMU's emulated card);
-longer streams than 20 s; surround (mapping family 1) files beyond the
-host test.
+surround (mapping family 1) files beyond the host test. (Longer streams:
+stage 4's runs play 200-second ones.)
 
 Not done: WebM's DiscardPadding (the few milliseconds of padding at the
 very end of a stream), and other sound formats (Vorbis, AAC).
 
-## Stage 4: YouTube
+## Stage 4: streaming, and YouTube
 
-Two routes were weighed:
+**Where it stands (1 Dec 2026):** playing WebM from the web as it
+arrives, with jumps anywhere in it, is done and verified. YouTube itself is
+paused (below).
+
+### Streaming playback (done, verified)
+
+- **The streaming WebM reader** (`video/src/webm.rs`, `WebMStream`): bytes
+  are pushed in as they arrive and frames come out as soon as whole blocks
+  are in. It handles Segments and Clusters of unknown size, and the
+  SeekHead, so Cues at the end of a file (where ffmpeg and mkvmerge put
+  them) can be fetched on their own. It keeps the Cues (byte offsets for
+  seeking), and seeks to a Cluster. It also notes each Cluster it passes,
+  and whether what follows each has been read, so a player knows where it
+  has gaps; and it finds the first Cluster in a few bytes from anywhere in
+  a file (for files without Cues).
+  `video/tests/webm_stream.rs` feeds all 331 WebM VP9 vectors and the A/V
+  test clips in pieces of every size (down to a byte at a time): the frames
+  are exactly the whole-file reader's (29,569 of them, in 337 files), 418
+  seeks land where they should, the Cues come out the same whether read in
+  place or fetched through the SeekHead (332 files), jumping ahead
+  leaves a gap that reading across it later closes, and from 14,812
+  places in the files the next Cluster is found exactly (never something
+  in the frames that looks like one).
+- **The Video app streams** (`programs/video/src/media.rs`):
+  `video http://host/clip.webm` (or https) reads the file with part 27's
+  streaming downloads (`genesis::net::Stream`) through that reader, 12 s
+  ahead of what's playing, and lets go of what has been played (keeping
+  5 s of sound back, for pausing). A jump within what has been read is
+  immediate. Anywhere else, it asks the server for the file from the
+  Cluster that holds the moment (and the sound's 80 ms pre-roll before
+  it), and decodes from the first keyframe there. It finds that Cluster
+  in the Cues, fetching them from the end of the file if the SeekHead says
+  they're there. Failing that, it uses the Clusters already seen, where
+  there's no gap after one. Failing that, it searches the gap by the
+  Clusters' times (up to 14 range requests, each read only until a
+  Cluster's start turns up). It follows redirects. It shows
+  "Loading…" while it waits, and how far it has read on the bar. From a
+  server that can't send ranges it plays straight through, and a jump
+  says why it can't. Anything that isn't WebM is still read whole (up to
+  64 MB).
+
+**Verified in QEMU** (headless, the files served from the build machine
+by `tests/stream-server.py`):
+
+- A 200-second VP9 + Opus WebM with its Cues at the end (9.9 MB, 61
+  Clusters, from `audio/tools/make_test_webm.py --cues=end`). It played
+  from the start, made four jumps forward (each within what had been read),
+  one back (fetched again, on the connection the kernel had kept open
+  from fetching the Cues) and a click at 90% of the bar (fetched from its
+  Cluster, found in the Cues), then played to the end: 1712 frames, with
+  the picture 15 ms behind the sound on average.
+- `audio/examples/wavcheck.rs` on the recording: every stretch of sound is
+  the right one. After each jump it starts where it should, with the
+  pre-roll and pre-skip exactly as on the build machine. The only breaks
+  are 14 skips of exactly 2048 samples (43 ms). That's QEMU's emulated
+  sound card (`hw/audio/hda-codec.c`): it holds 8 KiB of what it took
+  from the ring and drops all of it when its output falls behind, as it
+  does on a busy host. They happen even when nothing is being read, and
+  they also account for the worst sync figure (94 ms), since the picture
+  follows the card. wavcheck now looks for a stream going on after a break
+  and names these.
+- The same clip without Cues (made without `--cues`): a click at 90% of
+  the bar found its Cluster by searching the Clusters' times (14 range
+  requests). Then three jumps back: the first straight from the Clusters
+  read since the click, and the other two by searching the gap between
+  those and the ones read at the start. The recording shows every jump
+  starting exactly where it should (180.33, 182.96, 177.96 and 172.96 s),
+  and only 1589 frames were decoded in all (1050 shown). Earlier tries
+  found two bugs, both fixed: the search misread Timecodes written with
+  long size fields, so it fell back to decoding from 20 s on, all the way
+  to 180 s; and Clusters seen before and after a jump were taken as one
+  unbroken run.
+- How often QEMU's card drops its buffer varies with what else the host
+  is doing: never in one run, about 50 times in the busiest (other
+  sessions were building, and the guest decoded 3-4 times slower than in
+  the others). Two runs also had a few gaps of 4-15 ms of silence (five
+  in one, one in another), after which the stream went on with nothing
+  skipped; whether that was QEMU's card running short or Genesis held up
+  isn't settled. The sound between them was always the right sound.
+
+To repeat it: make the clips (`python -I audio/tools/make_test_webm.py
+<vp9.ivf> <testvector.bit> 200 long-cues-end.webm 0 --cues=end`, and the
+same without `--cues` for one with none), serve them (`python -I
+tests/stream-server.py <folder> 8077`), run `.\run.ps1 -Release
+-Headless` with the steps `@wait 40`, the test account's password,
+`@wait 25`, `video http://10.0.2.2:8077/long-cues-end.webm`, then jumps
+(`@key right`, `@key left`, or `@move 78 405` and `@click` for 90% of the
+bar), then `cargo run -p genesis-audio --example wavcheck --release --
+long-cues-end.webm.opus.bit target\audio.wav`.
+
+Not verified yet: real web servers and HTTPS on the Victus over Wi-Fi; a
+network slower than the video (the "Loading…" wait was only seen at
+jumps); searching a file without Cues whose Clusters are big (these are
+about 160 KB; the search reads up to 4 MB to find one).
+
+### YouTube (paused)
+
+A small YouTube client was written for route A (a crate,
+`genesis-youtube`, kept out of the repository while this is paused): a
+JSON reader, the search and player requests (YouTube's InnerTube API),
+reading search results (title, channel, length, views, a thumbnail) and
+formats, choosing VP9 (up to a height) and Opus (itag 251), and
+recognising YouTube links. Its live test, talking to YouTube with curl,
+found that search works without an account, and the player request gives
+direct media addresses (no scrambled signature), whose first megabyte of
+1080p VP9 and of the Opus track decode, including a seek through the
+Cues.
+
+The catch: without a proof-of-origin token, YouTube's media servers send
+only about the first minute of each file to such a client and refuse
+ranges after that. The token is YouTube's check that a real YouTube
+player is asking. Getting around it isn't something Genesis will do, so
+this route is paused there. The streaming playback above is what a
+YouTube player needs, and works for any WebM on the web. YouTube's own
+player in Genesis's browser (route B below) is the way that remains.
+
+How the two routes compared, before the work began:
 
 **A. A dedicated app speaking YouTube's InnerTube API** (as NewPipe,
 yt-dlp and Invidious do): POST to `youtubei/v1/player` with a client
@@ -297,31 +413,14 @@ player is several megabytes of modern JavaScript (and a Polymer UI) that
 needs MSE, the full media element API, and a far more complete JS engine
 (generators, modules, and much more) and CSS than Genesis's browser has.
 
-**Recommendation: A.** It needs only the decoders, WebM, HTTPS and a
-streaming download API, all of which Genesis has or is building, and it's
-weeks of work rather than many months. B makes the browser better at the
-whole web, but YouTube is one of the hardest sites there is, and it would
-still need everything A's media pipeline needs.
-
-What A needs, and its risks:
-
-- **Streaming downloads**: today a fetch returns the whole response, up to
-  8 MB. Playback needs range requests read as they arrive, in a buffer,
-  with flow control. (This is in `kernel/src/net`, so it should be
-  coordinated with the Wi-Fi work there.) *About 1 week.*
-- **An incremental WebM demuxer** that takes data as it arrives (today's
-  works on a whole file in memory). *2-3 days.*
-- **The YouTube glue**: player requests, format choice, adaptive quality
-  by measured bandwidth, search UI. *1-2 weeks.*
-- **Risk**: YouTube changes its API often. Some clients' URLs carry a
-  scrambled signature and an "n" parameter that must be transformed by
-  functions in YouTube's player JavaScript, and YouTube increasingly asks
-  for proof-of-origin tokens. Lightweight clients keep up by updating
-  regularly; Genesis's glue should be small and isolated so it can too.
-  Running the extracted transform functions may need Genesis's JS engine.
-- **Terms**: YouTube's Terms of Service restrict watching other than
-  through YouTube's own player. That's the user's call to make; nothing is
-  built for it yet.
+A was recommended: it needed only the decoders, WebM, HTTPS and streaming
+downloads, weeks of work rather than many months. Of what it needed,
+streaming downloads (part 27), the incremental WebM reader and playback
+from range requests are done; the YouTube glue is written but paused, as
+above. The risks named then still stand: YouTube changes its API often,
+some clients' addresses carry a scrambled signature and an "n" parameter
+transformed by YouTube's player JavaScript, and YouTube's Terms of
+Service restrict watching other than through YouTube's own player.
 
 ## Stage 5: AV1, and 4K
 

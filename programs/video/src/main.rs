@@ -7,7 +7,8 @@
 //!
 //!   video                      the first video in the current folder
 //!   video clip.webm            that file
-//!   video http://host/x.webm   a file from the web (up to 8 MB for now)
+//!   video http://host/x.webm   a WebM from the web, streamed as it plays
+//!                              (other files from the web: up to 64 MB)
 //!   video --bench clip.webm    decode every frame as fast as it can (twice,
 //!                              timing the second), print the speed, quit
 
@@ -16,6 +17,7 @@
 
 extern crate alloc;
 
+mod media;
 mod sound;
 mod threads;
 
@@ -28,10 +30,9 @@ use alloc::vec::Vec;
 use genesis::gui::{ellipsize, fonts, keys};
 use genesis::ui::{Rect, Style, Ui};
 use genesis::{Color, Event, Window};
-use genesis_video::ivf::Ivf;
 use genesis_video::vp9::{self, Frame};
-use genesis_video::webm::WebM;
-use sound::{AudioPacket, Sound};
+use media::Media;
+use sound::Sound;
 
 genesis::entry!(main);
 
@@ -41,24 +42,17 @@ const PLAY: u32 = 1;
 /// How far ← and → jump.
 const JUMP_NS: i64 = 5_000_000_000;
 
-/// A video frame's place in the file.
-#[derive(Clone, Copy)]
-struct Packet {
-    start: usize,
-    end: usize,
-    time_ns: i64,
-    key: bool,
-}
-
 struct Player {
     ui: Ui,
     name: String,
-    data: Vec<u8>,
-    packets: Vec<Packet>,
+    /// Where the frames and sound come from (None if it couldn't be opened).
+    media: Option<Media>,
     duration_ns: i64,
     decoder: vp9::Decoder,
-    /// The next packet to decode.
-    next: usize,
+    /// The next video packet to decode.
+    next: u64,
+    /// Waiting for the network: the frame that's due hasn't arrived.
+    buffering: bool,
     /// What's on screen, and its time.
     frame: Option<Arc<Frame>>,
     frame_ns: i64,
@@ -102,11 +96,11 @@ fn main() {
     let mut p = Player {
         ui: Ui::new(window),
         name: String::new(),
-        data: Vec::new(),
-        packets: Vec::new(),
+        media: None,
         duration_ns: 0,
         decoder: threads::decoder(),
         next: 0,
+        buffering: false,
         frame: None,
         frame_ns: 0,
         playing: false,
@@ -161,87 +155,51 @@ impl Player {
         }
         self.name = name.rsplit('/').next().unwrap_or(&name).to_string();
         self.ui.window().set_title(&format!("{} – Video", self.name));
-        let loaded = if name.starts_with("http://") || name.starts_with("https://") {
-            genesis::net::fetch(&name).map_err(|e| e.message().to_string()).and_then(http_body)
-        } else {
-            genesis::read_file(&name).map_err(|e| e.message().to_string())
-        };
-        match loaded {
-            Ok(data) => self.data = data,
+        // (Show something while a download gets going.)
+        self.buffering = true;
+        self.draw();
+        let media = match Media::open(&name) {
+            Ok(media) => media,
             Err(problem) => {
-                self.problem = Some(format!("Can't open {}: {problem}.", self.name));
+                self.buffering = false;
+                self.problem = Some(format!("Can't play {}: {problem}.", self.name));
                 return;
             }
+        };
+        self.buffering = false;
+        self.duration_ns = media.duration_ns;
+        self.next = media.video.start();
+        // Sound, if it's Opus (other kinds play silently).
+        if let Some(a) = &media.audio_setup {
+            match Sound::new(&a.codec_private, a.codec_delay_ns, a.seek_preroll_ns) {
+                Ok(sound) => self.sound = Some(sound),
+                Err(problem) => genesis::println!("video: playing without sound: {problem}"),
+            }
         }
-        if let Err(problem) = self.index() {
-            self.problem = Some(format!("Can't play {}: {problem}.", self.name));
-            return;
-        }
+        self.media = Some(media);
         // Show the first frame and start.
         self.decode_next(true);
         self.play();
     }
 
-    /// Lists the video frames in the file.
-    fn index(&mut self) -> Result<(), &'static str> {
-        let base = self.data.as_ptr() as usize;
-        let at = |d: &[u8]| d.as_ptr() as usize - base;
-        if self.data.starts_with(b"DKIF") {
-            let ivf = Ivf::new(&self.data)?;
-            if &ivf.fourcc != b"VP90" {
-                return Err("only VP9 video is supported");
-            }
-            let (num, den) = (ivf.timebase_num.max(1) as i64, ivf.timebase_den.max(1) as i64);
-            for f in ivf {
-                let key = f.data.first().is_some_and(|b| b & 0x04 == 0 && b & 0x08 == 0);
-                let time_ns = f.timestamp as i64 * num * 1_000_000_000 / den;
-                self.packets.push(Packet { start: at(f.data), end: at(f.data) + f.data.len(), time_ns, key });
-            }
-        } else {
-            let mut webm = WebM::new(&self.data)?;
-            let track = webm.video_track().ok_or("there's no video in it")?.clone();
-            if track.codec != "V_VP9" {
-                return Err(if track.codec == "V_AV1" { "AV1 video isn't supported yet" } else { "only VP9 video is supported" });
-            }
-            // Sound, if it's Opus (other kinds play silently).
-            let audio = webm.audio_track().filter(|t| t.codec == "A_OPUS").cloned();
-            if let Some(a) = &audio {
-                match Sound::new(a.codec_private, a.codec_delay_ns, a.seek_preroll_ns) {
-                    Ok(sound) => self.sound = Some(sound),
-                    Err(problem) => genesis::println!("video: playing without sound: {problem}"),
-                }
-            }
-            while let Some(p) = webm.next_packet() {
-                if p.track == track.number {
-                    self.packets.push(Packet { start: at(p.data), end: at(p.data) + p.data.len(), time_ns: p.time_ns, key: p.keyframe });
-                } else if let (Some(a), Some(sound)) = (&audio, &mut self.sound) {
-                    if p.track == a.number {
-                        sound.packets.push(AudioPacket { start: at(p.data), end: at(p.data) + p.data.len(), time_ns: p.time_ns });
-                    }
-                }
-            }
-            self.duration_ns = webm.duration_ns.unwrap_or(0) as i64;
-        }
-        if self.packets.is_empty() {
-            return Err("there are no video frames in it");
-        }
-        let last = self.packets[self.packets.len() - 1].time_ns;
-        let step = if self.packets.len() > 1 { (last - self.packets[0].time_ns) / (self.packets.len() as i64 - 1) } else { 33_000_000 };
-        self.duration_ns = self.duration_ns.max(last + step);
-        Ok(())
-    }
-
     /// Decodes the next packet; with `show`, puts its frame on screen.
+    /// Waits for the packet if it's on its way; false at the end.
     fn decode_next(&mut self, show: bool) -> bool {
-        let Some(&packet) = self.packets.get(self.next) else { return false };
+        let Some(media) = self.media.as_mut() else { return false };
+        if !media.wait_for(self.next) {
+            return false;
+        }
+        let Some(packet) = media.video.get(self.next) else { return false };
+        let time_ns = packet.time_ns;
+        let data = media.bytes(packet);
         self.next += 1;
         let start = genesis::cycles();
-        let result = self.decoder.decode(&self.data[packet.start..packet.end]);
+        let result = self.decoder.decode(data);
         self.decode_cycles += genesis::cycles() - start;
         match result {
             Ok(Some(frame)) => {
                 self.decoded += 1;
-                self.frame_ns = packet.time_ns;
+                self.frame_ns = time_ns;
                 if show {
                     self.frame = Some(frame);
                     self.picture = None;
@@ -259,9 +217,9 @@ impl Player {
     /// The media time now: the sound's, when it's playing; else kept by
     /// the system clock, carrying on from the sound's last reading.
     fn now_ns(&mut self) -> i64 {
-        if let Some(sound) = &self.sound {
+        if let (Some(sound), Some(media)) = (&self.sound, &self.media) {
             if let Some(t) = sound.clock_ns() {
-                if !sound.finished() {
+                if !sound.finished(&media.audio) {
                     self.clock_ms = genesis::uptime_ms();
                     self.clock_ns = t;
                     return t;
@@ -272,42 +230,80 @@ impl Player {
     }
 
     fn feed_sound(&mut self) {
-        if let Some(sound) = &mut self.sound {
-            sound.feed(&self.data);
+        if let (Some(sound), Some(media)) = (&mut self.sound, &self.media) {
+            sound.feed(media);
         }
     }
 
+    /// Reads what the network has brought, and lets go of what's played.
+    fn pump(&mut self) {
+        let next = self.next;
+        if let Some(media) = &mut self.media {
+            let audio_next = self.sound.as_ref().map_or(media.audio.end(), |s| s.next());
+            media.pump(next, audio_next);
+        }
+    }
+
+    fn start_sound(&mut self) {
+        if let (Some(sound), Some(media)) = (&mut self.sound, &self.media) {
+            sound.start(self.frame_ns, &media.audio);
+        }
+        self.feed_sound();
+    }
+
+    /// Whether the video has been played to its end.
+    fn at_end(&self) -> bool {
+        self.media.as_ref().is_none_or(|m| m.video.done && self.next >= m.video.end())
+    }
+
     fn play(&mut self) {
-        if self.problem.is_some() || self.packets.is_empty() {
+        if self.problem.is_some() || self.media.is_none() {
             return;
         }
-        if self.next >= self.packets.len() {
+        if self.at_end() {
             self.seek(0);
         }
         self.playing = true;
         self.clock_ms = genesis::uptime_ms();
         self.clock_ns = self.frame_ns;
-        if let Some(sound) = &mut self.sound {
-            sound.start(self.frame_ns);
-        }
-        self.feed_sound();
+        self.start_sound();
     }
 
     /// Plays on: shows the frame that's due, or waits for it.
     fn tick(&mut self) {
+        self.pump();
         self.feed_sound();
-        if self.next >= self.packets.len() {
-            // The picture's done; let the sound finish.
-            if self.sound.as_ref().is_some_and(|s| s.working && !s.finished()) {
-                genesis::sleep(10);
-                return;
-            }
+        let Some(media) = &self.media else { return };
+        if let Some(problem) = media.problem() {
+            self.problem = Some(format!("The video stopped: {problem}."));
             self.playing = false;
-            self.report();
             self.draw();
             return;
         }
-        let due = self.packets[self.next].time_ns;
+        let Some(due) = media.video.get(self.next).map(|p| p.time_ns) else {
+            if media.video.done {
+                // The picture's done; let the sound finish.
+                if self.sound.as_ref().is_some_and(|s| s.working && !s.finished(&media.audio)) {
+                    genesis::sleep(10);
+                    return;
+                }
+                self.playing = false;
+                self.report();
+                self.draw();
+            } else {
+                // The frame that's due is still on its way.
+                if !self.buffering {
+                    self.buffering = true;
+                    self.draw();
+                }
+                genesis::sleep(5);
+            }
+            return;
+        };
+        if self.buffering {
+            self.buffering = false;
+            self.draw();
+        }
         let now = self.now_ns();
         if due > now {
             genesis::sleep(((due - now) / 1_000_000).clamp(1, 10) as u64);
@@ -317,7 +313,7 @@ impl Player {
         // be decoded, as later ones are built from it), but show at least
         // every fourth.
         let mut skipped = 0;
-        while self.next + 1 < self.packets.len() && self.packets[self.next + 1].time_ns <= now && skipped < 3 {
+        while self.media.as_ref().and_then(|m| m.video.get(self.next + 1)).is_some_and(|p| p.time_ns <= now) && skipped < 3 {
             self.decode_next(false);
             self.feed_sound();
             skipped += 1;
@@ -344,24 +340,41 @@ impl Player {
         }
     }
 
-    /// Jumps to `target_ns`: decodes from the keyframe before it.
+    /// Jumps to `target_ns`: decodes from the keyframe before it (for a
+    /// stream, from where the server sends the Cluster that holds it).
     fn seek(&mut self, target_ns: i64) {
-        let target_ns = target_ns.clamp(0, self.duration_ns);
-        let target = self.packets.iter().rposition(|p| p.time_ns <= target_ns).unwrap_or(0);
-        let key = self.packets[..=target].iter().rposition(|p| p.key).unwrap_or(0);
+        let target_ns = if self.duration_ns > 0 { target_ns.clamp(0, self.duration_ns) } else { target_ns.max(0) };
+        let Some(media) = self.media.as_mut() else { return };
+        if media.streamed() {
+            self.buffering = true;
+            self.draw();
+        }
+        let Some(media) = self.media.as_mut() else { return };
+        match media.seek(target_ns) {
+            Ok(key) => self.next = key,
+            Err(problem) => {
+                self.buffering = false;
+                genesis::println!("video: can't jump: {problem}");
+                return;
+            }
+        }
         self.decoder = threads::decoder();
-        self.next = key;
-        while self.next < target {
-            self.decode_next(false);
+        // Decode, without showing, the frames before the one at the target.
+        loop {
+            let Some(media) = self.media.as_mut() else { return };
+            if !media.wait_for(self.next + 1) || media.video.get(self.next + 1).is_none_or(|p| p.time_ns > target_ns) {
+                break;
+            }
+            if !self.decode_next(false) {
+                break;
+            }
         }
         self.decode_next(true);
+        self.buffering = false;
         self.clock_ms = genesis::uptime_ms();
         self.clock_ns = self.frame_ns;
         if self.playing {
-            if let Some(sound) = &mut self.sound {
-                sound.start(self.frame_ns);
-            }
-            self.feed_sound();
+            self.start_sound();
         }
     }
 
@@ -405,7 +418,15 @@ impl Player {
     fn bench(&mut self) {
         self.playing = false;
         while self.problem.is_none() && self.decode_next(false) {}
-        self.next = 0;
+        let Some(media) = self.media.as_mut() else { return };
+        match media.seek(0) {
+            Ok(key) => self.next = key,
+            Err(problem) => {
+                genesis::println!("video: {problem}");
+                return;
+            }
+        }
+        self.decoder = threads::decoder();
         self.decoded = 0;
         self.decode_cycles = 0;
         while self.problem.is_none() && self.decode_next(false) {}
@@ -500,13 +521,18 @@ impl Player {
             self.ui.text(x.max(8), area.h / 2 - 10, &problem, &fonts::BODY, Color(200, 200, 200));
         } else {
             self.draw_picture(area);
+            if self.buffering {
+                let text = "Loading…";
+                let x = (w - fonts::BODY.width(text) as i32) / 2;
+                self.ui.text(x.max(8), area.h / 2 - 10, text, &fonts::BODY, Color(220, 220, 220));
+            }
         }
 
         // The control bar.
         let y = h - BAR;
         self.ui.window().fill_rect(0, y, w, BAR, p.chrome);
         self.ui.window().fill_rect(0, y, w, 1, p.stroke);
-        self.ui.set_enabled(self.problem.is_none() && !self.packets.is_empty());
+        self.ui.set_enabled(self.problem.is_none() && self.media.is_some());
         let label = if self.playing { "Pause" } else { "Play" };
         if self.ui.button(PLAY, Rect::new(10, y + 12, 56, 32), label, Style::Normal) {
             self.toggle();
@@ -516,6 +542,11 @@ impl Player {
         let track = self.track_rect();
         self.ui.window().fill_round_rect(track.x, track.y, track.w, track.h, 2, p.stroke_strong);
         if self.duration_ns > 0 {
+            // How far a stream has been read ahead, faintly.
+            if let Some(until) = self.media.as_ref().and_then(|m| m.buffered_until()) {
+                let read = (track.w as i64 * until.clamp(0, self.duration_ns) / self.duration_ns) as i32;
+                self.ui.window().fill_round_rect(track.x, track.y, read.max(4), track.h, 2, p.text_secondary);
+            }
             let filled = (track.w as i64 * self.frame_ns.clamp(0, self.duration_ns) / self.duration_ns) as i32;
             self.ui.window().fill_round_rect(track.x, track.y, filled.max(4), track.h, 2, p.accent);
             self.ui.window().fill_circle(track.x + filled, track.y + 2, 6, p.accent);
@@ -565,16 +596,6 @@ impl Player {
 fn clock(ns: i64) -> String {
     let s = ns.max(0) / 1_000_000_000;
     if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
-}
-
-/// An HTTP response's body, if it says 200.
-fn http_body(response: Vec<u8>) -> Result<Vec<u8>, String> {
-    let end = response.windows(4).position(|w| w == b"\r\n\r\n").ok_or("the server's answer was damaged")?;
-    let status = core::str::from_utf8(&response[..end]).unwrap_or("").lines().next().unwrap_or("").to_string();
-    if !status.split(' ').nth(1).is_some_and(|code| code == "200") {
-        return Err(format!("the server said {status}"));
-    }
-    Ok(response[end + 4..].to_vec())
 }
 
 fn first_video(folder: &str) -> Option<String> {

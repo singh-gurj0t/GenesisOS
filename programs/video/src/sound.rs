@@ -16,25 +16,19 @@ use alloc::vec::Vec;
 
 use genesis_audio::opus::{MAX_FRAME, MultistreamDecoder, OpusHead};
 
+use crate::media::{Media, Track};
+
 const RATE: i64 = 48_000;
 /// How much sound to keep queued ahead of what's heard.
 const AHEAD_FRAMES: usize = 14_400; // 300 ms
 
-#[derive(Clone, Copy)]
-pub struct AudioPacket {
-    pub start: usize,
-    pub end: usize,
-    pub time_ns: i64,
-}
-
 pub struct Sound {
     decoder: MultistreamDecoder,
-    pub packets: Vec<AudioPacket>,
     codec_delay_ns: i64,
     preroll_ns: i64,
     pub channels: usize,
-    /// The next packet to decode.
-    next: usize,
+    /// The next packet of the audio track to decode.
+    next: u64,
     /// Samples earlier than this media time are dropped.
     keep_from_ns: i64,
     /// The media time of the first sample queued since starting, and the
@@ -55,7 +49,6 @@ impl Sound {
         let codec_delay_ns = if codec_delay_ns > 0 { codec_delay_ns as i64 } else { head.pre_skip as i64 * 1_000_000_000 / RATE };
         Ok(Sound {
             decoder,
-            packets: Vec::new(),
             codec_delay_ns,
             preroll_ns: if seek_preroll_ns > 0 { seek_preroll_ns as i64 } else { 80_000_000 },
             channels: head.channels,
@@ -69,12 +62,13 @@ impl Sound {
         })
     }
 
-    /// Starts (or restarts) the sound from media time `at_ns`.
-    pub fn start(&mut self, at_ns: i64) {
+    /// Starts (or restarts) the sound from media time `at_ns`, with the
+    /// packets of `audio`.
+    pub fn start(&mut self, at_ns: i64, audio: &Track) {
         self.stop();
         self.decoder.reset();
         let from = at_ns - self.preroll_ns;
-        self.next = self.packets.iter().rposition(|p| p.time_ns - self.codec_delay_ns <= from).unwrap_or(0);
+        self.next = audio.last_at_or_before(from + self.codec_delay_ns).unwrap_or(audio.start());
         self.keep_from_ns = at_ns.max(0);
         self.playing = true;
     }
@@ -99,12 +93,18 @@ impl Sound {
     }
 
     /// Whether everything has been decoded and heard.
-    pub fn finished(&self) -> bool {
-        self.next >= self.packets.len() && genesis::audio::pending().map_or(true, |p| p == 0)
+    pub fn finished(&self, audio: &Track) -> bool {
+        audio.done && self.next >= audio.end() && genesis::audio::pending().map_or(true, |p| p == 0)
     }
 
-    /// Decodes and queues sound until enough is waiting. Never waits.
-    pub fn feed(&mut self, data: &[u8]) {
+    /// The next packet it will decode.
+    pub fn next(&self) -> u64 {
+        self.next
+    }
+
+    /// Decodes and queues sound until enough is waiting (or the packets
+    /// that have arrived run out). Never waits.
+    pub fn feed(&mut self, media: &Media) {
         if !self.playing || !self.working {
             return;
         }
@@ -116,9 +116,10 @@ impl Sound {
             if pending / 2 >= AHEAD_FRAMES {
                 return;
             }
-            let Some(&packet) = self.packets.get(self.next) else { return };
+            self.next = self.next.max(media.audio.start());
+            let Some(packet) = media.audio.get(self.next) else { return };
             self.next += 1;
-            let n = match self.decoder.decode(Some(&data[packet.start..packet.end]), &mut self.pcm) {
+            let n = match self.decoder.decode(Some(media.bytes(packet)), &mut self.pcm) {
                 Ok(n) => n,
                 // A damaged packet: conceal it.
                 Err(_) => self.decoder.decode(None, &mut self.pcm).unwrap_or(0),

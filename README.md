@@ -375,7 +375,8 @@ Genesis mark is a disc cut by a horizon: something rising.
     and `200 + 10%` means 200 plus 10% of 200.
   - **Video:** plays VP9 video with Opus sound from WebM (and IVF) files,
     fitted to the window: `video clip.webm` in the terminal, or a file
-    from the web (`video http://host/clip.webm`, up to 8 MB for now).
+    from the web (`video http://host/clip.webm`): a WebM plays as it
+    downloads, about 12 seconds ahead, and can jump anywhere in it.
     Space plays and pauses, **←** and **→** jump 5 seconds, **Home** goes
     back to the start, and a click on the bar under the picture jumps
     there; the sound card keeps time and the picture follows it. `video
@@ -1057,8 +1058,9 @@ Known limits to fix next:
   when that script needs more than Genesis has. `localStorage` lasts while
   the page is open, `alert` shows in the status bar, and `confirm`
   answers no.
-  (YouTube is read from its data instead, but its videos don't play:
-  Genesis has no video decoder). Pictures are PNG, JPEG
+  (YouTube is read from its data instead, but its videos don't play
+  there: YouTube's own player needs far more of the web than Browser
+  has; see docs/video.md). Pictures are PNG, JPEG
   and GIF (the first frame) only: WebP and SVG ones show their
   descriptions. Each picture comes over a connection of its own, so a page
   with many fills in slowly (Wikipedia's article on cats: about 40 in 40
