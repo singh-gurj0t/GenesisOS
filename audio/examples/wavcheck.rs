@@ -14,6 +14,12 @@
 //! handled exactly as intended. The mixer scales by the volume, so a
 //! sample matches as `x * v / 10000` for the volume's v.
 //!
+//! Where a stretch stops matching without a restart, it looks for the same
+//! stream going on (within a second back and ten seconds on) and says how
+//! much was skipped or heard again. A skip of exactly 2048 samples with
+//! nothing in between is QEMU's emulated sound card dropping its 8 KiB
+//! buffer when its output falls behind (a busy host), not Genesis.
+//!
 //!     cargo run -p genesis-audio --example wavcheck --release -- <clip.webm.opus.bit> <audio.wav>
 
 use std::collections::HashMap;
@@ -143,10 +149,29 @@ fn main() {
     let frames = rec.len() / 2;
     let mut r = 0usize;
     let mut segments: Vec<(usize, usize, i64, usize, usize)> = Vec::new(); // (rec start, rec end, start time, stream start, stream end)
+    // After a stretch ends without a restart, the same stream may go on
+    // after a glitch (samples dropped, repeated or overwritten): its
+    // stretches of sound from a second before to ten after, to recognise
+    // that by.
+    let mut going_on: HashMap<Vec<i16>, usize> = HashMap::new();
+    let mut current: Option<(i64, Vec<i16>)> = None;
     while r + KEY / 2 < frames {
-        // The next place a stream begins.
-        let Some((rs, t, f)) = (r..frames - KEY / 2).find_map(|p| starts.get(&rec[2 * p..2 * p + KEY]).map(|&(t, f)| (p, t, f))) else { break };
-        let s = scale(&clip.played_from(t, usize::MAX));
+        // The next place a stream begins (or goes on).
+        let found = (r..frames - KEY / 2).find_map(|p| {
+            let w = &rec[2 * p..2 * p + KEY];
+            if let Some(&(t, f)) = starts.get(w) {
+                return Some((p, t, f, false));
+            }
+            match (going_on.get(w), &current) {
+                (Some(&q), Some((t, _))) => Some((p, *t, q, true)),
+                _ => None,
+            }
+        });
+        let Some((rs, t, f, on)) = found else { break };
+        let s = match (&current, on) {
+            (Some((_, s)), true) => s.clone(),
+            _ => scale(&clip.played_from(t, usize::MAX)),
+        };
         // Back up over the silent start, then go as far as it matches.
         let mut a = rs;
         let mut j = f;
@@ -161,6 +186,16 @@ fn main() {
         }
         segments.push((a, b, t, j, k));
         r = b.max(rs + 1);
+        going_on.clear();
+        if k - j >= 4800 && k < s.len() / 2 {
+            for q in k.saturating_sub(48_000)..(k + 480_000).min(s.len() / 2 - KEY / 2) {
+                let w = &s[2 * q..2 * q + KEY];
+                if w.iter().any(|&x| x.abs() > 4) {
+                    going_on.entry(w.to_vec()).or_insert(q);
+                }
+            }
+        }
+        current = Some((t, s));
     }
     let raw = clip.raw();
     for (n, &(a, b, t, j, k)) in segments.iter().enumerate() {
@@ -173,8 +208,22 @@ fn main() {
             if k == clip.played_from(t, usize::MAX).len() / 2 { ", to the end" } else { "" }
         );
         if n > 0 {
-            let (_, pb, ..) = segments[n - 1];
+            let (_, pb, pt, _, pk) = segments[n - 1];
             println!("          ({:+.1} ms after the previous stretch ended)", (a as f64 - pb as f64) / 48.0);
+            if pt == t && j + 48_000 > pk && j < pk + 480_000 {
+                // The same stream, going on after something else was heard.
+                println!(
+                    "          (the same stream going on: {} samples of other sound in between, and {} of the stream {}{})",
+                    a - pb,
+                    (j as i64 - pk as i64).abs(),
+                    if j >= pk { "skipped" } else { "heard again" },
+                    // QEMU's HD Audio device keeps 8192 bytes (2048 stereo
+                    // samples) of what it took from the ring, and drops
+                    // them all when its sound output falls behind
+                    // (hw/audio/hda-codec.c, "drop buffer"): not Genesis.
+                    if a == pb && j == pk + 2048 { ": QEMU's sound card dropping its buffer" } else { "" }
+                );
+            }
         }
     }
     // Was the pre-skip dropped? The stream started at 0 begins at the raw
