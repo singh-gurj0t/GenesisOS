@@ -1,7 +1,7 @@
 """Builds a VP9 + Opus WebM for testing the Video app's sound, from
 official test vectors (there's no encoder here):
 
-    python -I audio/tools/make_test_webm.py <video.ivf> <audio.bit> <seconds> <out.webm> [first packet]
+    python -I audio/tools/make_test_webm.py <video.ivf> <audio.bit> <seconds> <out.webm> [first packet] [--cues=end|front]
 
 - video: a libvpx VP9 test vector in IVF form (e.g. vp90-2-12-droppable_1.ivf,
   99 frames of 352x288 at 30 frames/s), repeated from its keyframe to fill
@@ -11,6 +11,12 @@ official test vectors (there's no encoder here):
   start mid-music rather than in silence), with an OpusHead saying stereo, a pre-skip of
   312 samples (6.5 ms, as libopus encoders use) and the matching WebM
   CodecDelay, and an 80 ms SeekPreRoll.
+
+Each Cluster starts at a keyframe (the clip's first frame, each time round).
+With --cues, the file gets a SeekHead and Cues (an index of the Clusters
+for seeking), at the end as ffmpeg and mkvmerge write them, or before the
+Clusters as YouTube's (DASH) files have them; without, it has neither. The
+sound goes round the vector's packets again if it's longer than they are.
 
 It also writes <out.webm>.opus.bit, the audio packets used, in the vectors'
 format, so the expected sound can be decoded on the host to compare with
@@ -42,6 +48,11 @@ def string(eid, s):
 
 def float64(eid, v):
     return element(eid, struct.pack('>d', v))
+
+
+def uint8(eid, v):
+    """A uint in exactly 8 bytes (so sizes don't depend on values)."""
+    return element(eid, v.to_bytes(8, 'big'))
 
 
 def ivf_frames(path):
@@ -89,8 +100,10 @@ def opus_samples(p):
 
 
 def main():
-    ivf, bit, seconds, out = sys.argv[1], sys.argv[2], float(sys.argv[3]), sys.argv[4]
-    first_packet = int(sys.argv[5]) if len(sys.argv) > 5 else 0
+    args = [a for a in sys.argv[1:] if not a.startswith('--')]
+    cues_mode = next((a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--cues=')), None)
+    ivf, bit, seconds, out = args[0], args[1], float(args[2]), args[3]
+    first_packet = int(args[4]) if len(args) > 4 else 0
     w, h, rate, scale, frames = ivf_frames(ivf)
     period_ns = 1_000_000_000 * scale // rate
     clip_ns = len(frames) * period_ns
@@ -109,11 +122,11 @@ def main():
     codec_delay_ns = pre_skip * 1_000_000_000 // 48000
     t = 0
     used = []
-    for p, rng in bit_packets(bit)[first_packet:]:
-        if not p:
-            continue
-        if t >= seconds * 1e9 + codec_delay_ns:
-            break
+    packets = [(p, rng) for p, rng in bit_packets(bit)[first_packet:] if p]
+    k = 0
+    while t < seconds * 1e9 + codec_delay_ns:
+        p, rng = packets[k % len(packets)]
+        k += 1
         blocks.append((t, 2, True, p))
         used.append((p, rng))
         t += opus_samples(p) * 1_000_000_000 // 48000
@@ -125,27 +138,60 @@ def main():
     audio = element(0xAE, uint(0xD7, 2) + uint(0x73C5, 2) + uint(0x83, 2) + string(0x86, 'A_OPUS') + element(0x63A2, head)
                     + uint(0x56AA, codec_delay_ns) + uint(0x56BB, 80_000_000) + element(0xE1, float64(0xB5, 48000.0) + uint(0x9F, 2)))
     tracks = element(0x1654AE6B, video + audio)
-    clusters = b''
+    # Clusters, each starting at a video keyframe.
+    cluster_list = []  # (start ms, bytes)
     i = 0
     while i < len(blocks):
         start_ms = blocks[i][0] // 1_000_000
         body = uint(0xE7, start_ms)
-        while i < len(blocks) and blocks[i][0] // 1_000_000 - start_ms < 1000:
+        first = True
+        while i < len(blocks):
             tms, track, key, data = blocks[i]
             rel = tms // 1_000_000 - start_ms
+            if not first and ((track == 1 and key) or rel > 30000):
+                break
+            first = False
             body += element(0xA3, bytes([0x80 | track]) + struct.pack('>h', rel) + bytes([0x80 if key else 0]) + data)
             i += 1
-        clusters += element(0x1F43B675, body)
+        cluster_list.append((start_ms, element(0x1F43B675, body)))
+    clusters = b''.join(c for _, c in cluster_list)
     ebml = element(0x1A45DFA3, uint(0x4286, 1) + uint(0x42F7, 1) + uint(0x42F2, 4) + uint(0x42F3, 8) + string(0x4282, 'webm')
                    + uint(0x4287, 4) + uint(0x4285, 2))
-    segment = element(0x18538067, element(0x1549A966, info) + tracks + clusters)
+    head_part = element(0x1549A966, info) + tracks
+
+    def cues_for(clusters_at):
+        points = b''
+        at = clusters_at
+        for start_ms, c in cluster_list:
+            points += element(0xBB, uint8(0xB3, start_ms) + element(0xB7, uint8(0xF7, 1) + uint8(0xF1, at)))
+            at += len(c)
+        return element(0x1C53BB6B, points)
+
+    def seek_head(cues_at):
+        return element(0x114D9B74, element(0x4DBB, element(0x53AB, bytes([0x1C, 0x53, 0xBB, 0x6B])) + uint8(0x53AC, cues_at)))
+
+    if cues_mode == 'end':
+        sh_len = len(seek_head(0))
+        clusters_at = sh_len + len(head_part)
+        cues = cues_for(clusters_at)
+        body = seek_head(clusters_at + len(clusters)) + head_part + clusters + cues
+    elif cues_mode == 'front':
+        sh_len = len(seek_head(0))
+        cues_at = sh_len + len(head_part)
+        cues_len = len(cues_for(0))
+        cues = cues_for(cues_at + cues_len)
+        body = seek_head(cues_at) + head_part + cues + clusters
+    else:
+        body = head_part + clusters
+    segment = element(0x18538067, body)
     with open(out, 'wb') as f:
         f.write(ebml + segment)
     with open(out + '.opus.bit', 'wb') as f:
         for p, rng in used:
             f.write(struct.pack('>II', len(p), rng) + p)
     nv = sum(1 for b in blocks if b[1] == 1)
-    print('%s: %dx%d, %d video frames, %d Opus packets, %.1f s, %d bytes' % (out, w, h, nv, len(used), seconds, len(ebml + segment)))
+    print('%s: %dx%d, %d video frames, %d Opus packets, %d Clusters, Cues %s, %.1f s, %d bytes'
+          % (out, w, h, nv, len(used), len(cluster_list), cues_mode or 'none', seconds, len(ebml + segment)))
 
 
 if __name__ == '__main__':
