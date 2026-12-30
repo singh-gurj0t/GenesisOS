@@ -7,3 +7,4 @@ edition.workspace = true
 genesis = { path = "../../user" }
 genesis-video = { path = "../../video" }
 genesis-audio = { path = "../../audio" }
+genesis-av1 = { path = "../../av1" }

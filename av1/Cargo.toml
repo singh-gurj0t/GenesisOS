@@ -1,0 +1,23 @@
+[package]
+name = "genesis-av1"
+version.workspace = true
+edition.workspace = true
+
+# An AV1 decoder, our own, for the Video app: written from the AV1
+# specification, with its constant tables generated from the specification's
+# source (tools/gen_tables.py). Tested on the build machine against libaom's
+# AV1 test vectors (every decoded frame must match the published MD5):
+#   cargo test -p genesis-av1 --release
+# The vectors live outside the repository; see tests/av1_vectors.rs.
+
+[features]
+# Counts the processor cycles each decoding stage takes (see profile.rs).
+profile = []
+# A thread pool on `std` threads, for the build machine (`pool::StdPool`).
+std = []
+
+[dependencies]
+
+[dev-dependencies]
+genesis-av1 = { path = ".", features = ["std"] }
+genesis-video = { path = "../video" }
