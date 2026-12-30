@@ -114,6 +114,14 @@ name = "genesis-audio"
 version = "0.3.0"
 
 [[package]]
+name = "genesis-av1"
+version = "0.3.0"
+dependencies = [
+ "genesis-av1",
+ "genesis-video",
+]
+
+[[package]]
 name = "genesis-boot"
 version = "0.3.0"
 dependencies = [
@@ -455,6 +463,7 @@ version = "0.3.0"
 dependencies = [
  "genesis",
  "genesis-audio",
+ "genesis-av1",
  "genesis-video",
 ]
 
