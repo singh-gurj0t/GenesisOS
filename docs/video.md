@@ -14,7 +14,7 @@ decoder and WebM, verified) took one long Claude Code session.
 | 2 | Video app; fast (threads, SIMD) | **Mostly done**: tile-column and loop-filter threads; AVX2 assembly for motion compensation, inverse transforms, the loop filter, the common intra modes and colour conversion, all bit-exact; ~98 frames/s on a 1080p test clip and ~65 on a 4K one inside Genesis. Left: threads within a tile, the directional intra modes in assembly, scaling with filtering |
 | 3 | Opus audio, synchronized with the picture | **Done, verified**: the decoder passes all official test vectors; the Video app plays sound in sync (checked in QEMU, sample by sample) |
 | 4 | Streaming, and YouTube access | **Streaming playback done, verified**: WebM from the web plays as it arrives, with jumps anywhere (HTTP range requests, Cues or a search by time); checked in QEMU, sound sample by sample. YouTube itself paused: its media servers stop such clients after about a minute without a proof-of-origin token |
-| 5 | AV1, 4K performance | Not started |
+| 5 | AV1, 4K performance | **AV1 decoder done and verified, not yet fast**: all of AV1 (three profiles, 8/10/12-bit), bit-exact on all 242 of libaom's test vectors and on all 2,763 streams of the Argon conformance suite; threads for tiles and filters; plays in the Video app (checked in Genesis). Not fast yet: ~45 frames/s at 720p on one thread on the build machine, ~9 at 1080p in Genesis, far from 4K. Left: an 8-bit path, AVX2 assembly, threads within a tile, frame buffer reuse |
 
 ## Stage 1: VP9 and WebM (done)
 
@@ -88,7 +88,7 @@ against plain copies for every size to 600 at every alignment, and
 
 ## Stage 2: the Video app, and speed
 
-`programs/video` plays a WebM (or IVF) file: `video clip.webm`, or a URL
+`programs/video` plays a WebM (or IVF) file, VP9 or AV1: `video clip.webm`, or a URL
 (`video http://host/clip.webm`: a WebM is streamed as it plays, see stage
 4; anything else is read whole, up to 64 MB). It fits
 the picture to the window (nearest pixel), converts YUV to RGB with the
@@ -427,12 +427,123 @@ Service restrict watching other than through YouTube's own player.
 AV1 is a much bigger format than VP9: 64x64 transforms, many more
 prediction tools (chroma-from-luma, palette, intra block copy, wedge and
 difference-weighted compound, warped and global motion, OBMC), CDEF,
-loop restoration, super-resolution and film grain, and 10-bit. A decoder
-that passes the AOM conformance vectors is roughly **3-6 months**; dav1d
-(the fastest one) took a team about a year. Since YouTube still serves VP9
-up to 4K for nearly all videos, AV1 should come after VP9 is fast and
-YouTube works.
+loop restoration, super-resolution and film grain, and 10-bit. YouTube
+serves some videos (and some 4K) only as AV1.
+
+### The decoder: correct, not yet fast
+
+`av1/` (crate `genesis-av1`, `no_std`, no dependencies) decodes AV1: all
+three profiles (8-, 10- and 12-bit; 4:2:0, 4:2:2, 4:4:4 and monochrome),
+written from the AV1 specification and following its decoding process
+closely (its variable names are kept, so the code can be checked against
+the text):
+
+- `header.rs` — sequence and frame headers, reference selection (short
+  signalling), segmentation, quantizer, loop filter, CDEF, restoration,
+  global motion and film grain parameters. `lib.rs` — OBUs (the
+  low-overhead format of IVF/WebM/MP4, and Annex B's length-delimited
+  one), `av1C` codec configuration, tile groups, reference updates,
+  show-existing frames, spatial layers, output.
+- `symbol.rs`, `cdf.rs` — the arithmetic decoder and its adaptive CDFs.
+- `decode.rs`, `residual.rs` — partitions down to 4x4, every mode-info
+  syntax element with its contexts, palette (with its colour cache and
+  colour-index contexts), coefficients, transform types and sizes
+  (including the inter transform tree).
+- `intra.rs` — all intra modes: directional with edge filtering and
+  upsampling, smooth, Paeth, DC, recursive filter intra, chroma from
+  luma, palette. `mvpred.rs` — the motion vector stack (spatial,
+  temporal and extra candidates), warp samples, motion field projection.
+  `inter.rs` — 8-tap sub-pixel prediction with scaled references, local
+  and global warped motion, compound average, distance-weighted, wedge
+  and difference-weighted masks, inter-intra, OBMC, intra block copy.
+- `txfm.rs` — DCT 4-64, ADST 4-16, flipped ADST, identity, Walsh-Hadamard.
+- `lf.rs`, `cdef.rs`, `lr.rs`, `grain.rs` — the deblocking filter, CDEF,
+  super-resolution upscaling, loop restoration (Wiener and self-guided),
+  and film grain synthesis.
+- The constants and every table (default CDFs, scans, quantizer lookups
+  and matrices, filter taps, wedge codebooks, the Gaussian sequence...)
+  are generated from the specification's own source by
+  `av1/tools/gen_tables.py`, not typed by hand. (The script found one
+  typo in that source, a missing comma in `Split_Tx_Size`, and handles
+  it.)
+- Threads: on a `Pool` (as VP9's), tiles decode in parallel, and so do
+  bands of the deblocking filter, rows of CDEF blocks and restoration
+  stripes.
+
+**Verified:**
+
+- `cargo test -p genesis-av1 --release` decodes all 242 of libaom's AV1
+  test vectors (611 frames: every quantizer in 8 and 10 bits, 100 frame
+  sizes, all-intra, size changes with scaled references, CDF updates,
+  motion vectors, motion field projection, intra block copy, spatial and
+  temporal layers, film grain, monochrome) and every frame's MD5 matches
+  libaom's, on one thread and on eight; also in a debug build (no integer
+  overflow). The vectors aren't in the repository; see
+  `av1/tests/av1_vectors.rs`.
+- `cargo test -p genesis-av1 --release --test argon` decodes **all 2,763
+  streams of the Argon conformance suite** (29,811 frames), AOM's formal
+  AV1 conformance streams, which are built to reach every syntax element
+  and decoding path: profiles 0, 1 and 2; 8-, 10- and 12-bit; 4:2:0,
+  4:2:2, 4:4:4 and monochrome; Annex B and low-overhead streams; the
+  special (stress) sets and sequence changes. Every stream's MD5 (over all
+  its frames, all layers) matches the suite's reference, on one thread and
+with `ARGON_THREADS=4` on a pool of four. That's the same
+  set dav1d checks itself against (everything but large-scale tiles); it
+  takes about 13 minutes on the build machine. The streams come from
+  https://streams.videolan.org/argon/argon.tar.zst (2.6 GB, linked from
+  dav1d's README; SHA-512 checked), kept outside the repository.
+- `av1/tests/av1_damaged.rs` feeds the decoder damaged and cut-short
+  packets and checks it refuses them without crashing (7,620 packets
+  with `AV1_DAMAGE_ROUNDS=60`).
+
+**Speed** (`cargo run -p genesis-av1 --release --example av1bench --
+FILE [rounds] [threads]`, `--features profile` for where the time goes),
+on the i7-12650H: about 48 frames/s at 352x288 for all-intra content and
+about 42 for a 1280x720 inter clip on one thread (67 on eight); a
+1080p intra frame takes about 0.1 s. That's far from 4K60: this first
+version follows the specification's per-sample processes literally, in
+16-bit samples, with no SIMD. On inter content, motion compensation is
+about half the time and CDEF and restoration most of the rest; on
+intra-heavy content, reading coefficients and CDEF lead.
+
+**In the Video app.** `programs/video/src/decoder.rs` picks the decoder by
+the WebM codec (`V_VP9` or `V_AV1`, giving AV1 the track's `av1C`) or the
+IVF fourcc (`VP90`, `AV01`; AV1 keyframes for seeking come from
+`genesis_av1::is_keyframe`), and both run on the app's one thread pool.
+Pictures are shown through `genesis_video::yuv::planes_to_rgb`, which
+narrows 10- and 12-bit samples to 8 bits as it gathers them, handles any
+chroma subsampling or monochrome, takes the matrix from AV1's CICP
+`matrix_coefficients`, and feeds the same AVX2 colour kernel (checked to
+give exactly `to_rgb`'s pixels for 8-bit 4:2:0 and a 10-bit copy).
+Checked in Genesis (headless QEMU on the laptop through Windows'
+hypervisor, 8 cores, AVX2, cycles at 2688 MHz): `video --bench` on
+libaom's vectors over HTTP decoded every frame; a clip that grows to
+1280x720 (WebM) took 42.8 M cycles a frame (63 frames/s), 352x288
+all-intra (IVF) 59.4 M (45 frames/s), a 10-bit 640x360 clip 59.1 M, and a
+1080p intra frame 292 M (about 9 frames/s); the 720p clip then played with
+the right picture. While playing, frames cost more (185 M cycles on the
+same clip) than in the benchmark's second pass: every frame's buffers are
+fresh memory, which the buffer pool below fixes.
+
+### What's left for AV1
+
+1. **Speed, the long part.** As VP9 did, in this order: an 8-bit sample
+   path (u8 planes; 10-bit stays u16); AVX2 assembly (naked functions, as
+   in `video/src/vp9/simd.rs`) for motion compensation, CDEF, the loop
+   filter, loop restoration, the inverse transforms and the common intra
+   modes, each checked against the plain code on every vector; then
+   threads within a tile, which AV1 needs more than VP9 since many
+   streams have one tile per frame: parse a superblock row (serial) while
+   reconstructing and filtering earlier rows (parallel), as dav1d does,
+   and frame threads. Also: reuse frame buffers from a pool instead of
+   allocating the current frame, CDEF and restoration copies and the
+   output each frame (Genesis's heap rounds blocks up to powers of two and
+   keeps them). dav1d decodes 4K60 on CPUs like this with all of
+   that; *roughly 2-3 months* of focused work to get near it.
+2. Large-scale tile decoding (a special mode for VR/light fields, not in
+   normal streams): not done, not needed for YouTube.
 
 4K60 VP9 is stage 2's work carried further, guided by profiling. 4K frames
 are 12 MB each and VP9 keeps up to 8 references, so memory for decoded
-frames is around 150 MB at 4K.
+frames is around 150 MB at 4K (AV1 in 16-bit samples: twice that, until
+the 8-bit path).

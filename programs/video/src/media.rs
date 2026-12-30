@@ -24,6 +24,8 @@ use genesis::net::Stream;
 use genesis_video::ivf::Ivf;
 use genesis_video::webm::{WebM, WebMStream};
 
+use crate::decoder::Codec;
+
 /// The most a file read whole may be.
 const MAX_WHOLE: usize = 64 << 20;
 /// How far ahead (in media time) a stream is read.
@@ -114,6 +116,10 @@ pub struct AudioSetup {
 
 pub struct Media {
     pub video: Track,
+    /// The video's codec, and its CodecPrivate (AV1's av1C; empty for VP9
+    /// and IVF).
+    pub video_codec: Codec,
+    pub video_private: Vec<u8>,
     pub audio: Track,
     pub audio_setup: Option<AudioSetup>,
     /// How long it lasts (0 if unknown).
@@ -173,24 +179,35 @@ impl Media {
     }
 
     fn whole(data: Vec<u8>) -> Result<Media, String> {
-        let mut media = Media { video: Track::new(), audio: Track::new(), audio_setup: None, duration_ns: 0, source: Source::Whole(Vec::new()) };
+        let mut media = Media {
+            video: Track::new(),
+            video_codec: Codec::Vp9,
+            video_private: Vec::new(),
+            audio: Track::new(),
+            audio_setup: None,
+            duration_ns: 0,
+            source: Source::Whole(Vec::new()),
+        };
         let base = data.as_ptr() as usize;
         let at = |d: &[u8]| d.as_ptr() as usize - base;
         if data.starts_with(b"DKIF") {
             let ivf = Ivf::new(&data)?;
-            if &ivf.fourcc != b"VP90" {
-                return Err("only VP9 video is supported".into());
-            }
+            let codec = Codec::from_ivf(&ivf.fourcc).ok_or("only VP9 and AV1 video are supported")?;
+            media.video_codec = codec;
             let (num, den) = (ivf.timebase_num.max(1) as i64, ivf.timebase_den.max(1) as i64);
             for f in ivf {
-                let key = f.data.first().is_some_and(|b| b & 0x04 == 0 && b & 0x08 == 0);
+                let key = match codec {
+                    Codec::Vp9 => f.data.first().is_some_and(|b| b & 0x04 == 0 && b & 0x08 == 0),
+                    Codec::Av1 => genesis_av1::is_keyframe(f.data),
+                };
                 let time_ns = f.timestamp as i64 * num * 1_000_000_000 / den;
                 media.video.push(Pkt { time_ns, key, body: Body::Range(at(f.data), at(f.data) + f.data.len()) });
             }
         } else {
             let mut webm = WebM::new(&data)?;
             let track = webm.video_track().ok_or("there's no video in it")?.clone();
-            check_video(&track.codec)?;
+            media.video_codec = video_codec(&track.codec)?;
+            media.video_private = track.codec_private.to_vec();
             let audio = webm.audio_track().filter(|t| t.codec == "A_OPUS").cloned();
             media.audio_setup = audio.as_ref().map(|a| AudioSetup {
                 codec_private: a.codec_private.to_vec(),
@@ -271,7 +288,7 @@ impl Media {
             reader.push(&piece[..n]);
         }
         let video = reader.video_track().ok_or("there's no video in it")?.clone();
-        check_video(&video.codec)?;
+        let video_codec = video_codec(&video.codec)?;
         let audio = reader.audio_track().filter(|t| t.codec == "A_OPUS").cloned();
         // The Cues, if they're further on (at the end, usually).
         if ranges && reader.cues.is_empty() {
@@ -283,6 +300,8 @@ impl Media {
         }
         let mut media = Media {
             video: Track::new(),
+            video_codec,
+            video_private: video.codec_private.clone(),
             audio: Track::new(),
             audio_setup: audio.as_ref().map(|a| AudioSetup {
                 codec_private: a.codec_private.clone(),
@@ -398,12 +417,9 @@ impl Media {
     }
 }
 
-fn check_video(codec: &str) -> Result<(), String> {
-    match codec {
-        "V_VP9" => Ok(()),
-        "V_AV1" => Err("AV1 video isn't supported yet".into()),
-        _ => Err("only VP9 video is supported".into()),
-    }
+/// The codec of a WebM video track, if Genesis plays it.
+fn video_codec(codec: &str) -> Result<Codec, String> {
+    Codec::from_webm(codec).ok_or_else(|| "only VP9 and AV1 video are supported".into())
 }
 
 impl Streamed {
