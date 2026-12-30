@@ -1,5 +1,7 @@
-//! The decoder's thread pool, on Genesis's threads: VP9 decodes tile
-//! columns and loop-filter rows in parallel when it's given one.
+//! The decoders' thread pool, on Genesis's threads: VP9 decodes tile
+//! columns and loop-filter rows in parallel when it's given one, and AV1
+//! tiles, deblocking bands, CDEF rows and restoration stripes. One set of
+//! threads serves both.
 
 use alloc::sync::Arc;
 
@@ -7,9 +9,17 @@ use genesis::sync::{Condvar, Mutex};
 use genesis::thread;
 use genesis_video::vp9::{self, Pool};
 
-/// A decoder that uses the pool (started the first time it's asked for).
+/// A VP9 decoder that uses the pool (started the first time it's asked
+/// for).
 pub fn decoder() -> vp9::Decoder {
     let mut decoder = vp9::Decoder::new();
+    decoder.set_pool(pool());
+    decoder
+}
+
+/// An AV1 decoder that uses the same pool.
+pub fn av1_decoder() -> genesis_av1::Decoder {
+    let mut decoder = genesis_av1::Decoder::new();
     decoder.set_pool(pool());
     decoder
 }
@@ -120,5 +130,11 @@ impl Pool for GenesisPool {
     fn relax(&self) {
         // Let another thread run: there may be more threads than cores.
         thread::yield_now();
+    }
+}
+
+impl genesis_av1::Pool for GenesisPool {
+    fn run(&self, count: usize, job: &(dyn Fn(usize) + Sync)) {
+        Pool::run(self, count, job);
     }
 }

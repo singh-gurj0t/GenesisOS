@@ -1,5 +1,5 @@
-//! Video: plays VP9 video from WebM (and IVF) files, fitted to the window,
-//! with Opus sound.
+//! Video: plays VP9 and AV1 video from WebM (and IVF) files, fitted to the
+//! window, with Opus sound.
 //!
 //! Space (or the button) plays and pauses; ← and → jump 5 seconds; Home goes
 //! back to the start; clicking the bar under the picture jumps there. With
@@ -17,20 +17,20 @@
 
 extern crate alloc;
 
+mod decoder;
 mod media;
 mod sound;
 mod threads;
 
 use alloc::format;
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use genesis::gui::{ellipsize, fonts, keys};
 use genesis::ui::{Rect, Style, Ui};
 use genesis::{Color, Event, Window};
-use genesis_video::vp9::{self, Frame};
+use decoder::{Codec, Decoder, Picture};
 use media::Media;
 use sound::Sound;
 
@@ -48,13 +48,13 @@ struct Player {
     /// Where the frames and sound come from (None if it couldn't be opened).
     media: Option<Media>,
     duration_ns: i64,
-    decoder: vp9::Decoder,
+    decoder: Decoder,
     /// The next video packet to decode.
     next: u64,
     /// Waiting for the network: the frame that's due hasn't arrived.
     buffering: bool,
     /// What's on screen, and its time.
-    frame: Option<Arc<Frame>>,
+    frame: Option<Picture>,
     frame_ns: i64,
     playing: bool,
     /// Playback's clock: at uptime `clock_ms`, the video was at `clock_ns`.
@@ -98,7 +98,7 @@ fn main() {
         name: String::new(),
         media: None,
         duration_ns: 0,
-        decoder: threads::decoder(),
+        decoder: Decoder::new(Codec::Vp9, &[]),
         next: 0,
         buffering: false,
         frame: None,
@@ -168,6 +168,7 @@ impl Player {
         };
         self.buffering = false;
         self.duration_ns = media.duration_ns;
+        self.decoder = Decoder::new(media.video_codec, &media.video_private);
         self.next = media.video.start();
         // Sound, if it's Opus (other kinds play silently).
         if let Some(a) = &media.audio_setup {
@@ -358,7 +359,7 @@ impl Player {
                 return;
             }
         }
-        self.decoder = threads::decoder();
+        self.decoder.restart();
         // Decode, without showing, the frames before the one at the target.
         loop {
             let Some(media) = self.media.as_mut() else { return };
@@ -426,7 +427,7 @@ impl Player {
                 return;
             }
         }
-        self.decoder = threads::decoder();
+        self.decoder.restart();
         self.decoded = 0;
         self.decode_cycles = 0;
         while self.problem.is_none() && self.decode_next(false) {}
@@ -434,12 +435,16 @@ impl Player {
             genesis::println!("video: {problem}");
         }
         self.report();
-        // Where decoding's time went (with genesis-video's `profile` feature).
-        let stages = genesis_video::vp9::profile::cycles();
+        // Where decoding's time went (with genesis-video's or genesis-av1's
+        // `profile` feature).
+        let (names, stages): (&[&str], Vec<u64>) = match self.decoder.codec() {
+            Codec::Vp9 => (&genesis_video::vp9::profile::STAGES, genesis_video::vp9::profile::cycles().to_vec()),
+            Codec::Av1 => (&genesis_av1::profile::STAGES, genesis_av1::profile::cycles().to_vec()),
+        };
         let total: u64 = stages.iter().sum();
         if total > 0 {
             let mut line = alloc::string::String::from("video: time in stages:");
-            for (name, c) in genesis_video::vp9::profile::STAGES.iter().zip(stages) {
+            for (name, c) in names.iter().zip(stages) {
                 line.push_str(&format!(" {name} {}%", c * 100 / total));
             }
             genesis::println!("{line}");
@@ -448,7 +453,7 @@ impl Player {
         if let Some(frame) = self.frame.clone() {
             let start = genesis::cycles();
             for _ in 0..10 {
-                let _ = genesis_video::yuv::to_rgb(&frame, 1280, 720);
+                let _ = frame.to_rgb(1280, 720);
             }
             genesis::println!("video: showing a frame at 1280x720 takes {} kcycles", (genesis::cycles() - start) / 10 / 1000);
         }
@@ -460,7 +465,7 @@ impl Player {
             return;
         }
         self.reported = true;
-        let (w, h) = self.frame.as_ref().map_or((0, 0), |f| (f.width, f.height));
+        let (w, h) = self.frame.as_ref().map_or((0, 0), |f| f.size());
         genesis::println!(
             "video: {} {w}x{h}: decoded {} frames, {} kcycles each, {} frames/s at {} MHz",
             self.name,
@@ -562,7 +567,8 @@ impl Player {
                 Some(_) => " · no sound card",
                 None => "",
             };
-            let info = format!("{}×{} · VP9{sound} · decodes at {} fps", f.width, f.height, self.decode_fps());
+            let (fw, fh) = f.size();
+            let info = format!("{fw}×{fh} · {}{sound} · decodes at {} fps", self.decoder.codec().name(), self.decode_fps());
             self.ui.text(tx, y + 30, &info, &fonts::CAPTION, p.text_secondary);
         }
         self.ui.present();
@@ -571,7 +577,8 @@ impl Player {
     fn draw_picture(&mut self, area: Rect) {
         let Some(frame) = self.frame.clone() else { return };
         // Fit, keeping the shape.
-        let (fw, fh) = (frame.width as i64, frame.height as i64);
+        let (fw, fh) = frame.size();
+        let (fw, fh) = (fw as i64, fh as i64);
         let (mut dw, mut dh) = (area.w as i64, area.w as i64 * fh / fw);
         if dh > area.h as i64 {
             dh = area.h as i64;
@@ -579,7 +586,7 @@ impl Player {
         }
         let rect = Rect::new(area.x + (area.w - dw as i32) / 2, area.y + (area.h - dh as i32) / 2, dw as i32, dh as i32);
         if self.picture.as_ref().is_none_or(|(r, _)| *r != rect) {
-            self.picture = Some((rect, genesis_video::yuv::to_rgb(&frame, rect.w as usize, rect.h as usize)));
+            self.picture = Some((rect, frame.to_rgb(rect.w as usize, rect.h as usize)));
         }
         let (rect, pixels) = self.picture.as_ref().unwrap();
         let rect = *rect;
