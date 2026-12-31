@@ -1,0 +1,21 @@
+[package]
+name = "genesis-media"
+version.workspace = true
+edition.workspace = true
+
+# Video and sound in web pages, hardware-free: the HTML media element's
+# model (<video>, <audio>: ready and network states, playing, pausing,
+# seeking, time ranges, and their events in the HTML spec's order), Media
+# Source Extensions (MediaSource, SourceBuffer, the coded frame processing
+# algorithm), and the byte streams they read: WebM and fragmented MP4 (ISO
+# BMFF). Decoding is left to genesis-video and genesis-audio. Tested on the
+# build machine by appending real segments:
+#   cargo test -p genesis-media --release
+# Some tests read media files that live outside the repository; see
+# tests/segments.rs for where they come from.
+
+[dependencies]
+
+[dev-dependencies]
+genesis-video = { path = "../video", features = ["std"] }
+genesis-audio = { path = "../audio" }
