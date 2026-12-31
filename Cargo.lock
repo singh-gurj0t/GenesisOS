@@ -184,6 +184,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "genesis-media"
+version = "0.3.0"
+dependencies = [
+ "genesis-audio",
+ "genesis-video",
+]
+
+[[package]]
 name = "genesis-tls"
 version = "0.3.0"
 
