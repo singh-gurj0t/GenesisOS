@@ -1,5 +1,5 @@
 [workspace]
-members = ["aml", "audio", "boot", "calc", "common", "fonts", "gfx", "hid", "http", "image", "kernel", "tls", "web", "wifi", "js", "user", "video", "av1", "programs/*"]
+members = ["aml", "audio", "boot", "calc", "common", "fonts", "gfx", "hid", "http", "image", "kernel", "tls", "web", "wifi", "js", "user", "video", "av1", "media", "programs/*"]
 resolver = "3"
 
 [workspace.package]
