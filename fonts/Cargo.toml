@@ -3,8 +3,9 @@ name = "genesis-fonts"
 version.workspace = true
 edition.workspace = true
 
-# The fonts are turned into glyph bitmaps while building, on the build
-# machine, so the OS itself never has to read font files.
+# Noto Sans (noto/NotoSans.ttf) is turned into glyph bitmaps while
+# building, on the build machine, with Genesis's own font reader and
+# rasterizer, so the kernel and every program have text without reading
+# font files.
 [build-dependencies]
-fontdue = "0.9"
-ttf-noto-sans = { version = "0.1", features = ["bold"] }
+genesis-text = { path = "../text" }
