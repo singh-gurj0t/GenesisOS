@@ -116,6 +116,10 @@ foreach ($program in Get-ChildItem "$PSScriptRoot\programs" -Directory) {
 # holding a second copy inside it.)
 New-Item -ItemType Directory -Force "$esp\genesis\assets" | Out-Null
 Copy-Item "$PSScriptRoot\assets\*" "$esp\genesis\assets\" -Recurse -Force
+# Fonts, with their licences (see fonts\README.md): programs read them
+# from genesis\fonts.
+New-Item -ItemType Directory -Force "$esp\genesis\fonts" | Out-Null
+Copy-Item "$PSScriptRoot\fonts\noto\*" "$esp\genesis\fonts\" -Force
 # Intel Wi-Fi firmware, when it's been downloaded (see firmware\README.md):
 # the `wifi` command reads it. It isn't signed with Genesis's key: the card
 # checks Intel's signature on it itself.

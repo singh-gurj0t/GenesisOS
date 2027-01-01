@@ -1,0 +1,8 @@
+[package]
+name = "textdemo"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+genesis = { path = "../../user" }
+genesis-text = { path = "../../text" }
