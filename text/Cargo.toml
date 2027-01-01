@@ -1,0 +1,18 @@
+[package]
+name = "genesis-text"
+version.workspace = true
+edition.workspace = true
+
+# Text: reading OpenType/TrueType fonts (outlines, variable fonts, GSUB and
+# GPOS), drawing their glyphs at any size, shaping (Latin, Devanagari,
+# Gurmukhi, Arabic), bidirectional text and line breaking. No hardware, no
+# floating point in the hot paths (Genesis's programs are built for a
+# soft-float target). Tested on the build machine against FreeType and
+# HarfBuzz:
+#   cargo test -p genesis-text
+
+[dependencies]
+
+[dev-dependencies]
+# Unpacks the compressed reference data the tests compare against.
+genesis-image = { path = "../image" }

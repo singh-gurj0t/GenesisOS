@@ -32,6 +32,7 @@ fn is_system_path(inner: &str) -> bool {
     matches!(path.as_str(), "genesis" | "genesis/kernel.elf" | "genesis/display.txt" | "efi")
         || path.starts_with("genesis/programs")
         || path.starts_with("genesis/assets")
+        || path.starts_with("genesis/fonts")
         || path.starts_with("efi/")
 }
 
