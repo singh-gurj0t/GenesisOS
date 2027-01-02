@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="240" height="120">
+  <defs>
+    <linearGradient id="rainbow"><stop offset="0" stop-color="#f00"/><stop offset=".33" stop-color="#0f0"/><stop offset=".66" stop-color="#00f"/><stop offset="1" stop-color="#ff0"/></linearGradient>
+    <filter id="gray"><feColorMatrix type="saturate" values="0"/></filter>
+    <filter id="sat"><feColorMatrix type="saturate" values="0.4"/></filter>
+    <filter id="hue"><feColorMatrix type="hueRotate" values="90"/></filter>
+    <filter id="lum" color-interpolation-filters="sRGB"><feColorMatrix type="luminanceToAlpha"/></filter>
+    <filter id="invert" color-interpolation-filters="sRGB"><feColorMatrix values="-1 0 0 0 1 0 -1 0 0 1 0 0 -1 0 1 0 0 0 1 0"/></filter>
+    <filter id="multiply"><feFlood flood-color="#08f" result="f"/><feBlend in="SourceGraphic" in2="f" mode="multiply"/><feComposite in2="SourceAlpha" operator="in"/></filter>
+    <filter id="screen" color-interpolation-filters="sRGB"><feFlood flood-color="#800" result="f"/><feBlend in="SourceGraphic" in2="f" mode="screen"/><feComposite in2="SourceAlpha" operator="in"/></filter>
+    <filter id="darken" color-interpolation-filters="sRGB"><feFlood flood-color="#888" result="f"/><feBlend in="SourceGraphic" in2="f" mode="darken"/><feComposite in2="SourceAlpha" operator="in"/></filter>
+    <filter id="arith" color-interpolation-filters="sRGB"><feFlood flood-color="#0f0" result="f"/><feComposite in="SourceGraphic" in2="f" operator="arithmetic" k1="0" k2="0.5" k3="0.5" k4="0"/></filter>
+    <filter id="xor"><feOffset dx="8" dy="6" result="moved"/><feComposite in="SourceGraphic" in2="moved" operator="xor"/></filter>
+  </defs>
+  <rect x="5" y="5" width="70" height="25" fill="url(#rainbow)" filter="url(#gray)"/>
+  <rect x="85" y="5" width="70" height="25" fill="url(#rainbow)" filter="url(#sat)"/>
+  <rect x="165" y="5" width="70" height="25" fill="url(#rainbow)" filter="url(#hue)"/>
+  <rect x="5" y="40" width="70" height="25" fill="url(#rainbow)" filter="url(#lum)"/>
+  <rect x="85" y="40" width="70" height="25" fill="url(#rainbow)" filter="url(#invert)"/>
+  <rect x="165" y="40" width="70" height="25" fill="url(#rainbow)" filter="url(#multiply)"/>
+  <rect x="5" y="75" width="70" height="25" fill="url(#rainbow)" filter="url(#screen)"/>
+  <rect x="85" y="75" width="70" height="25" fill="url(#rainbow)" filter="url(#darken)"/>
+  <rect x="165" y="75" width="70" height="25" fill="url(#rainbow)" filter="url(#arith)"/>
+  <circle cx="20" cy="108" r="8" fill="#333" filter="url(#xor)"/>
+</svg>

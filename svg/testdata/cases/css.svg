@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="160" height="100">
+  <style>
+    rect { fill: #999 }
+    .red { fill: #c33 }
+    #special { fill: #36c }
+    g.box > rect { stroke: #000; stroke-width: 3 }
+    g circle { fill: #3a3 }
+    .big.red { fill: #a3a }
+    .important { fill: #fa0 !important }
+    [data-kind="x"] { fill: #068 }
+    /* comment */ @media print { rect { fill: #0f0 } }
+  </style>
+  <rect x="5" y="5" width="30" height="30"/>
+  <rect x="40" y="5" width="30" height="30" class="red"/>
+  <rect x="75" y="5" width="30" height="30" class="red" id="special"/>
+  <rect x="110" y="5" width="30" height="30" class="red big"/>
+  <g class="box"><rect x="5" y="50" width="30" height="30" fill="#ff0"/><circle cx="60" cy="65" r="15"/></g>
+  <rect x="85" y="50" width="30" height="30" class="important" style="fill: #000"/>
+  <rect x="120" y="50" width="30" height="30" data-kind="x" style="fill: #c0c"/>
+</svg>
