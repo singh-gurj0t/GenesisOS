@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="220" height="160">
+  <defs>
+    <filter id="shadow" x="-20%" y="-20%" width="150%" height="150%">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="3"/>
+      <feOffset dx="4" dy="4" result="offsetblur"/>
+      <feFlood flood-color="#000" flood-opacity="0.5"/>
+      <feComposite in2="offsetblur" operator="in"/>
+      <feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <filter id="drop" x="-30%" y="-30%" width="160%" height="160%"><feDropShadow dx="3" dy="-2" stdDeviation="2" flood-color="#06c" flood-opacity=".7"/></filter>
+    <filter id="figma" x="0" y="55" width="80" height="70" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feFlood flood-opacity="0" result="BackgroundImageFix"/>
+      <feColorMatrix in="SourceAlpha" type="matrix" values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 127 0" result="hardAlpha"/>
+      <feOffset dy="4"/>
+      <feGaussianBlur stdDeviation="2"/>
+      <feComposite in2="hardAlpha" operator="out"/>
+      <feColorMatrix type="matrix" values="0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0.25 0"/>
+      <feBlend mode="normal" in2="BackgroundImageFix" result="effect1_dropShadow"/>
+      <feBlend mode="normal" in="SourceGraphic" in2="effect1_dropShadow" result="shape"/>
+    </filter>
+    <filter id="glow"><feFlood flood-color="#fc0"/><feComposite in2="SourceAlpha" operator="in"/><feGaussianBlur stdDeviation="3"/><feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+    <filter id="box" primitiveUnits="objectBoundingBox"><feGaussianBlur stdDeviation=".05 .1"/></filter>
+    <filter id="part"><feFlood flood-color="#9c6" x="0" y="120" width="30" height="40"/><feComposite in="SourceGraphic" operator="over"/></filter>
+  </defs>
+  <rect x="10" y="10" width="60" height="40" rx="6" fill="#fff" stroke="#999" filter="url(#shadow)"/>
+  <circle cx="120" cy="30" r="20" fill="#e84" filter="url(#drop)"/>
+  <rect x="10" y="65" width="50" height="40" rx="8" fill="#eef" filter="url(#figma)"/>
+  <path d="M120 75 l10 20 h22 l-18 13 7 22 -21 -14 -21 14 7 -22 -18 -13 h22 z" fill="#c33" filter="url(#glow)"/>
+  <g transform="translate(160 90) scale(2)"><rect width="20" height="20" fill="#36c" filter="url(#box)"/></g>
+  <rect x="10" y="125" width="50" height="25" fill="#a3a" filter="url(#part)"/>
+</svg>

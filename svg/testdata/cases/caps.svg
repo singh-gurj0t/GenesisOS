@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120">
+  <g stroke="#246" stroke-width="12">
+    <line x1="20" y1="20" x2="100" y2="20" stroke-linecap="butt"/>
+    <line x1="20" y1="50" x2="100" y2="50" stroke-linecap="round"/>
+    <line x1="20" y1="80" x2="100" y2="80" stroke-linecap="square"/>
+    <path d="M30 105 l0 0" stroke-linecap="round" stroke="#c33"/>
+    <path d="M60 105 z" stroke-linecap="square" stroke="#3a3"/>
+    <path d="M90 100 l10 10" stroke-linecap="round" stroke-width="6" stroke="#a3a"/>
+  </g>
+</svg>
