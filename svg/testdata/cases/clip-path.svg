@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="160" height="120">
+  <defs>
+    <clipPath id="circle"><circle cx="40" cy="40" r="30"/></clipPath>
+    <clipPath id="box" clipPathUnits="objectBoundingBox"><rect x=".25" y=".25" width=".5" height=".5"/></clipPath>
+    <clipPath id="ring"><path d="M100 10 h50 v60 h-50 z M110 20 v40 h30 v-40 z" clip-rule="evenodd"/></clipPath>
+    <clipPath id="two"><rect x="10" y="80" width="30" height="30"/><circle cx="55" cy="95" r="15"/></clipPath>
+  </defs>
+  <g clip-path="url(#circle)"><rect width="80" height="80" fill="#c33"/><rect x="40" width="40" height="80" fill="#36c"/></g>
+  <rect x="90" y="5" width="65" height="70" fill="#3a3" clip-path="url(#ring)"/>
+  <ellipse cx="120" cy="100" rx="35" ry="18" fill="#a3a" clip-path="url(#box)"/>
+  <rect x="0" y="75" width="80" height="45" fill="#fa0" clip-path="url(#two)"/>
+</svg>

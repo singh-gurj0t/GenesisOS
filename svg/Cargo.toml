@@ -1,0 +1,16 @@
+[package]
+name = "genesis-svg"
+version.workspace = true
+edition.workspace = true
+
+# Drawing SVG pictures: our own XML reader, the parts of SVG and CSS that
+# sites' icons and logos use, and an anti-aliased rasterizer. Hardware-free;
+# tested on the build machine (against Edge's renderings, see
+# testdata/compare.py):
+#   cargo test -p genesis-svg
+
+[dependencies]
+
+# For the tests: reading the reference PNGs.
+[dev-dependencies]
+genesis-image = { path = "../image" }

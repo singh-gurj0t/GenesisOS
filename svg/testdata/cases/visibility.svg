@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="140" height="50">
+  <rect x="5" y="5" width="30" height="30" fill="#c33" display="none"/>
+  <g visibility="hidden"><rect x="40" y="5" width="30" height="30" fill="#36c"/><rect x="75" y="5" width="30" height="30" fill="#3a3" visibility="visible"/></g>
+  <g style="display:none"><rect x="110" y="5" width="30" height="30" fill="#000"/></g>
+  <rect x="110" y="5" width="25" height="25" fill="#a3a" style="display: inline"/>
+</svg>

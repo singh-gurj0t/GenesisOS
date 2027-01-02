@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120">
+  <path d="M10 10 L50 10 L50 50 Z" fill="#c33"/>
+  <path d="m60 10 h40 v20 h-20 v20 h-20 z" fill="#36c"/>
+  <path d="M10,60 L 30,60 30,80 10,80 Z M15 65 L25 65 L25 75 L15 75 Z" fill="#3a3"/>
+  <path d="M60 60l20 0l0 20l-20-0zm30 0 20 0 0 20-20 0z" fill="#a50"/>
+  <path d="M10 95 H110 V115 H10 V95 M20 100 V110 H100 V100 Z" fill="#555" fill-rule="evenodd"/>
+</svg>

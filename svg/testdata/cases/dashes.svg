@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="140" height="140">
+  <g fill="none" stroke="#135" stroke-width="4">
+    <line x1="10" y1="10" x2="130" y2="10" stroke-dasharray="10 5"/>
+    <line x1="10" y1="25" x2="130" y2="25" stroke-dasharray="10,5,2" stroke-dashoffset="7"/>
+    <line x1="10" y1="40" x2="130" y2="40" stroke-dasharray="0 12" stroke-linecap="round"/>
+    <line x1="10" y1="55" x2="130" y2="55" stroke-dasharray="15 6" stroke-linecap="square" stroke-dashoffset="-4"/>
+    <circle cx="40" cy="100" r="28" stroke-dasharray="20 8"/>
+    <rect x="80" y="72" width="50" height="56" stroke-dasharray="30 10" stroke-linejoin="round"/>
+    <path d="M10 70 q30 -10 60 0" stroke-dasharray="5%" stroke="#a50"/>
+  </g>
+</svg>

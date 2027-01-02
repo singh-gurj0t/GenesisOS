@@ -119,6 +119,9 @@ version = "0.3.0"
 [[package]]
 name = "genesis-image"
 version = "0.3.0"
+dependencies = [
+ "genesis-svg",
+]
 
 [[package]]
 name = "genesis-js"
@@ -151,6 +154,13 @@ version = "0.3.0"
 dependencies = [
  "genesis-audio",
  "genesis-video",
+]
+
+[[package]]
+name = "genesis-svg"
+version = "0.3.0"
+dependencies = [
+ "genesis-image",
 ]
 
 [[package]]
