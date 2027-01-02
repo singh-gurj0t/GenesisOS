@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="200" height="140">
+  <defs>
+    <filter id="b1"><feGaussianBlur stdDeviation="1"/></filter>
+    <filter id="b3"><feGaussianBlur stdDeviation="3"/></filter>
+    <filter id="b6x"><feGaussianBlur stdDeviation="6 1"/></filter>
+    <filter id="bs" color-interpolation-filters="sRGB"><feGaussianBlur stdDeviation="4"/></filter>
+    <filter id="wide" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="5"/></filter>
+    <filter id="half"><feGaussianBlur stdDeviation="0.5"/></filter>
+  </defs>
+  <rect x="10" y="10" width="40" height="30" fill="#c33" filter="url(#b1)"/>
+  <rect x="70" y="10" width="40" height="30" fill="#36c" filter="url(#b3)"/>
+  <rect x="135" y="10" width="40" height="30" fill="#3a3" filter="url(#b6x)"/>
+  <g filter="url(#bs)"><circle cx="35" cy="95" r="22" fill="#f80"/><circle cx="50" cy="95" r="15" fill="#08f"/></g>
+  <g filter="url(#b3)"><circle cx="105" cy="95" r="22" fill="#f80"/><circle cx="120" cy="95" r="15" fill="#08f"/></g>
+  <circle cx="170" cy="85" r="12" fill="#a3a" filter="url(#wide)"/>
+  <path d="M150 115 h40 v15 h-40 z" fill="none" stroke="#000" stroke-width="2" filter="url(#half)"/>
+</svg>

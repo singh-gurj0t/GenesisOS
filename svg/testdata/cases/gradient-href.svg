@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="140" height="100">
+  <defs>
+    <linearGradient id="base"><stop offset="0" stop-color="#08f"/><stop offset=".5" stop-color="#fff"/><stop offset="1" stop-color="#f80"/></linearGradient>
+    <linearGradient id="vertical" xlink:href="#base" x2="0" y2="1"/>
+    <radialGradient id="round" href="#base" r=".6"/>
+    <linearGradient id="user" href="#base" gradientUnits="userSpaceOnUse" x1="80" x2="130"/>
+  </defs>
+  <rect x="5" y="5" width="60" height="40" fill="url(#vertical)"/>
+  <rect x="75" y="5" width="60" height="40" fill="url(#round)"/>
+  <rect x="5" y="55" width="130" height="40" fill="url(#user)"/>
+  <rect x="5" y="55" width="40" height="10" fill="url(#missing) #c00"/>
+  <rect x="50" y="55" width="20" height="10" fill="url(#missing)"/>
+</svg>

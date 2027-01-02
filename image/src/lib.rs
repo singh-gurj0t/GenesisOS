@@ -1,7 +1,8 @@
 //! Reading pictures: PNG, JPEG (baseline and progressive), GIF (its first
-//! frame) and BMP, into 32-bit pixels; and writing PNGs (screenshots).
-//! Each decoder and encoder is our own; PNG's compression (DEFLATE) is in
-//! [`inflate`] and [`deflate`].
+//! frame), BMP and WebP (lossy, lossless, with alpha, and animated), into
+//! 32-bit pixels; and writing PNGs (screenshots). Each decoder and encoder
+//! is our own; PNG's compression (DEFLATE) is in [`inflate`] and
+//! [`deflate`].
 
 #![cfg_attr(not(test), no_std)]
 
@@ -13,6 +14,11 @@ pub mod gif;
 pub mod inflate;
 pub mod jpeg;
 pub mod png;
+pub mod webp;
+
+/// SVG, for drawing one at a size of your choosing ([`parse_svg`], then
+/// `draw`); [`decode`] draws them at their own size.
+pub use genesis_svg as svg;
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -39,7 +45,7 @@ pub fn format(data: &[u8]) -> Option<&'static str> {
         [b'G', b'I', b'F', b'8', ..] => "GIF",
         [b'B', b'M', ..] => "BMP",
         [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => "WebP",
-        _ if data.starts_with(b"<svg") || data.starts_with(b"<?xml") => "SVG",
+        _ if genesis_svg::is_svg(data) => "SVG",
         _ => return None,
     })
 }
@@ -51,10 +57,31 @@ pub fn decode(data: &[u8]) -> Result<Image> {
         Some("JPEG") => jpeg::decode(data),
         Some("GIF") => gif::decode(data),
         Some("BMP") => bmp::decode(data),
-        Some("WebP") => Err("WebP pictures aren't supported yet"),
-        Some("SVG") => Err("SVG pictures aren't supported yet"),
+        Some("WebP") => webp::decode(data),
+        // Drawn at its own size; to draw one at another size, use
+        // `parse_svg`.
+        Some("SVG") => {
+            let picture = parse_svg(data).ok_or("it isn't an SVG picture")?.draw_own_size();
+            Ok(Image { width: picture.width, height: picture.height, pixels: picture.pixels })
+        }
         _ => Err("it isn't a picture Genesis knows"),
     }
+}
+
+/// Reads an SVG file, ready to draw at any size (`draw(width, height)`),
+/// with the pictures it holds (PNG, JPEG, GIF, BMP, WebP) decoded here.
+pub fn parse_svg(data: &[u8]) -> Option<svg::Svg> {
+    let mut picture = svg::Svg::parse(data)?;
+    picture.set_image_decoder(picture_in_svg);
+    Some(picture)
+}
+
+/// Decodes a picture inside an SVG file (SVG ones are genesis-svg's).
+fn picture_in_svg(data: &[u8]) -> Option<svg::Picture> {
+    if format(data) == Some("SVG") {
+        return None;
+    }
+    decode(data).ok().map(|image| svg::Picture { width: image.width, height: image.height, pixels: image.pixels })
 }
 
 /// Checks a picture's size before decoding it.

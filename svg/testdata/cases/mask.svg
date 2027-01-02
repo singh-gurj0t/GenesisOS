@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="140" height="100">
+  <defs>
+    <linearGradient id="fade"><stop offset="0" stop-color="#fff"/><stop offset="1" stop-color="#000"/></linearGradient>
+    <mask id="m"><rect x="0" y="0" width="140" height="100" fill="url(#fade)"/></mask>
+    <mask id="hole" maskUnits="userSpaceOnUse" x="0" y="0" width="140" height="100"><rect width="140" height="100" fill="#fff"/><circle cx="105" cy="50" r="15" fill="#000"/></mask>
+  </defs>
+  <rect x="5" y="5" width="60" height="90" fill="#c33" mask="url(#m)"/>
+  <rect x="75" y="5" width="60" height="90" fill="#36c" mask="url(#hole)"/>
+</svg>
